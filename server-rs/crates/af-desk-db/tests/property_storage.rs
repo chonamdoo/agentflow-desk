@@ -14,13 +14,86 @@ use af_desk_db::write::normalize_mcp_catalog_entry_effective_surface;
 use af_desk_db::{DbError, DeskDb, ProjectionWriter};
 use serde_json::{Value, json};
 
-fn no_evidence_root() -> std::path::PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "af-qa-no-evidence-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+struct QaEvidenceFixture {
+    root: temp_dir::TempDirGuard,
+    artifacts: Vec<(&'static str, String, String, i64)>,
+}
+
+impl QaEvidenceFixture {
+    fn new() -> Self {
+        use sha2::{Digest, Sha256};
+        let root = temp_dir::TempDirGuard::new("qa-evidence");
+        let mut artifacts = Vec::new();
+        for (artifact_id, bytes) in [
+            ("summary.json", br#"{"status":"done"}"#.as_slice()),
+            ("report.html", b"<p>report</p>".as_slice()),
+        ] {
+            let rel = format!("req/android/1/{artifact_id}");
+            let file = root.path().join(&rel);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, bytes).unwrap();
+            artifacts.push((
+                artifact_id,
+                rel,
+                format!("{:x}", Sha256::digest(bytes)),
+                i64::try_from(bytes.len()).unwrap(),
+            ));
+        }
+        Self { root, artifacts }
+    }
+
+    fn root(&self) -> &std::path::Path {
+        self.root.path()
+    }
+
+    fn attach(&self, db: &DeskDb) {
+        for (artifact_id, rel, sha256, bytes) in &self.artifacts {
+            db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
+                request_id: "req",
+                platform: "android",
+                attempt: 1,
+                artifact_id: *artifact_id,
+                rel_path: rel,
+                sha256,
+                bytes: *bytes,
+            })
+            .unwrap();
+        }
+    }
+}
+
+struct TempDb {
+    db: Option<DeskDb>,
+    path: std::path::PathBuf,
+}
+
+impl TempDb {
+    fn open(
+        dir: &std::path::Path,
+        migrations: &std::path::Path,
+        seq: &std::sync::atomic::AtomicU64,
+    ) -> Self {
+        let id = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("iter-{id}.db"));
+        let db = DeskDb::open(&path, Some(migrations)).unwrap();
+        Self { db: Some(db), path }
+    }
+
+    fn db(&self) -> &DeskDb {
+        self.db.as_ref().unwrap()
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        drop(self.db.take());
+        let _ = fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut name = self.path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = fs::remove_file(name);
+        }
+    }
 }
 
 #[test]
@@ -58,37 +131,12 @@ fn p03_catalog_risk() {
     );
 }
 
-fn attach_qa_evidence(db: &DeskDb) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    let root = no_evidence_root();
-    for (artifact_id, bytes) in [
-        ("summary.json", br#"{"status":"done"}"#.as_slice()),
-        ("report.html", b"<p>report</p>".as_slice()),
-    ] {
-        let rel = format!("req/android/1/{artifact_id}");
-        let file = root.join(&rel);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, bytes).unwrap();
-        db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
-            request_id: "req",
-            platform: "android",
-            attempt: 1,
-            artifact_id,
-            rel_path: &rel,
-            sha256: &format!("{:x}", Sha256::digest(bytes)),
-            bytes: i64::try_from(bytes.len()).unwrap(),
-        })
-        .unwrap();
-    }
-    root
-}
-
-fn fresh_db() -> DeskDb {
-    DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap()
-}
-
 #[test]
 fn p06_qa_lease_evidence() {
+    let db_dir = temp_dir::TempDirGuard::new("p06-qa-db");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db_seq = std::sync::atomic::AtomicU64::new(0);
+    let evidence_fixture = QaEvidenceFixture::new();
     let finite = (0..2).flat_map(|late| {
         (0..3).flat_map(move |lease| (0..12).map(move |evidence| [late, lease, evidence, 0]))
     });
@@ -98,7 +146,8 @@ fn p06_qa_lease_evidence() {
         [2, 3, 12, u64::MAX],
         8,
         |[late, lease, evidence, salt]| {
-            let db = fresh_db();
+            let temp_db = TempDb::open(db_dir.path(), &migrations, &db_seq);
+            let db = temp_db.db();
             let sha = format!("a{salt:039x}");
             db.register_qa_node(&json!({
                 "nodeId": "node",
@@ -177,15 +226,14 @@ fn p06_qa_lease_evidence() {
                     _ => {}
                 }
             }
-            let evidence_root = attach_qa_evidence(&db);
+            evidence_fixture.attach(db);
             let result = db.report_qa_attempt_with_evidence_files(
                 Some("req"),
                 Some("android"),
                 Some(1),
                 &report,
-                &evidence_root,
+                evidence_fixture.root(),
             );
-            let _ = fs::remove_dir_all(&evidence_root);
             let request = db.get_qa_request("req").unwrap();
             let stored = &request["attempts"][0];
             let valid = late == 0 && lease == 0 && evidence == 0;
@@ -313,10 +361,14 @@ fn p06_projection_recovery() {
 #[test]
 fn p05_room_queue_rollback() {
     use af_desk_db::room_summary::RoomGrantFlags;
+    let db_dir = temp_dir::TempDirGuard::new("p05-room-db");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db_seq = std::sync::atomic::AtomicU64::new(0);
     let finite = (0..2).flat_map(|steer| (0..4).map(move |step| [step, 0, steer]));
     runner::check("P-05", finite, [4, 4, 2], 8, |[step, prefix, steer]| {
-        let db = fresh_db();
-        af_desk_db::test_support::seed_room_bots(&db, &["member"]);
+        let temp_db = TempDb::open(db_dir.path(), &migrations, &db_seq);
+        let db = temp_db.db();
+        af_desk_db::test_support::seed_room_bots(db, &["member"]);
         db.create_or_upsert_p4_room(
             &json!({"roomId":"room","name":"Room","mode":"coordinator","memberBotIds":["member"]}),
         )

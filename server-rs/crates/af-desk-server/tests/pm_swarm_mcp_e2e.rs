@@ -197,7 +197,7 @@ if "afdesk_pm" in servers:
         open(os.path.join(log, "ready"), "w").write("1")
         deadline = time.time() + 20
         while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.005)
         pm.append(["start_after_estop", pm_tool("start_session", start_args("req-estop-1"))])
     elif scenario == "queued":
         if not os.path.exists(os.path.join(log, "first-done")):
@@ -205,7 +205,7 @@ if "afdesk_pm" in servers:
             open(os.path.join(log, "ready"), "w").write("1")
             deadline = time.time() + 20
             while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
-                time.sleep(0.05)
+                time.sleep(0.005)
             pm.append(["first", {}])
         else:
             pm.append(["start_queued", pm_tool("start_session", start_args("req-queued-1"))])
@@ -218,7 +218,7 @@ if "afdesk_pm" in servers:
         os.replace(os.path.join(log, "handoff.tmp"), os.path.join(log, "handoff.json"))
         deadline = time.time() + 20
         while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.005)
         pm.append(["handoff", {}])
     elif scenario == "budget":
         for i in range(7):
@@ -270,8 +270,8 @@ case "$cmd" in
     if [ -f "{root}/logs/hold-host" ] && [ ! -f "{root}/logs/host-go" ]; then
       : > "{root}/logs/host-ready"
       i=0
-      while [ ! -f "{root}/logs/host-go" ] && [ "$i" -lt 400 ]; do
-        sleep 0.05
+      while [ ! -f "{root}/logs/host-go" ] && [ "$i" -lt 4000 ]; do
+        sleep 0.005
         i=$((i+1))
       done
     fi
@@ -290,7 +290,6 @@ case "$cmd" in
     printf '%s\n' "$task" >> "{root}/af-tasks.log"
     printf '%s\n' "$*" >> "{root}/af-start.log"
     printf '%s\n' "${{AF_HUMAN_SURFACE-unset}}" >> "{root}/af-start-env.log"
-    sleep 0.3
     while [ -f "{root}/hold-start" ]; do sleep 0.02; done
     n=$(wc -l < "{root}/af-start.log" | tr -d ' ')
     if [ -f "{root}/fail-start-$n" ]; then exit 1; fi
@@ -343,12 +342,16 @@ fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
 }
 
-fn python3_path() -> String {
-    let out = Command::new("python3")
-        .args(["-c", "import sys; print(sys.executable)"])
-        .output()
-        .expect("python3");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+fn python3_path() -> &'static str {
+    static PY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PY.get_or_init(|| {
+        let out = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("python3");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    })
+    .as_str()
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -610,7 +613,7 @@ impl Fx {
             {
                 return fx;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("server did not become healthy");
     }
@@ -667,7 +670,7 @@ impl Fx {
         write_exec(
             &self.sub("bin").join("claude"),
             &RECORDING_PROVIDER
-                .replace("__PY__", &python3_path())
+                .replace("__PY__", python3_path())
                 .replace("__LOG__", &logs.display().to_string()),
         );
         fs::copy(
@@ -848,25 +851,34 @@ impl Fx {
     }
 
     async fn wait_board_read(&self, dir: &str) {
+        self.wait_boards_read(&[dir]).await;
+    }
+
+    async fn wait_boards_read(&self, dirs: &[&str]) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !fs::read_to_string(self.sub("board-reads.log"))
-            .unwrap_or_default()
-            .lines()
-            .any(|line| line == dir)
-        {
-            assert!(Instant::now() < deadline, "the board of {dir} was not read");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        loop {
+            let log = fs::read_to_string(self.sub("board-reads.log")).unwrap_or_default();
+            if dirs.iter().all(|dir| log.lines().any(|line| line == *dir)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the boards of {dirs:?} were not read"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
     async fn fill_seven_slots(&self) {
-        for (dir, runs) in [("busy-1", 2), ("busy-2", 2), ("busy-3", 2), ("busy-4", 1)] {
+        let boards = [("busy-1", 2), ("busy-2", 2), ("busy-3", 2), ("busy-4", 1)];
+        for (dir, runs) in boards {
             self.write_board(dir, runs, "none");
             let path = self.make_repo(dir);
             self.create_project(dir, &path).await;
-            self.wait_board_read(dir).await;
         }
+        self.wait_boards_read(&["busy-1", "busy-2", "busy-3", "busy-4"])
+            .await;
     }
 
     async fn approve(&self, path: &str, body: Value) -> Value {
@@ -1004,7 +1016,7 @@ impl Fx {
                 if turns >= min_turns && all_settled && detail["session"]["status"] != "running" {
                     return detail;
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -1089,7 +1101,7 @@ impl Fx {
                         "turn failed before matching record: scenario={scenario} step={step} error_code={err_code}"
                     ));
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -1132,7 +1144,7 @@ impl Fx {
                         "turn failed before signal: scenario={scenario} step={step} error_code={err_code}"
                     ));
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await;
@@ -1876,49 +1888,95 @@ async fn pm_start_goes_ahead_when_another_project_or_the_whole_board_cannot_be_r
     fs::write(fx.sub("board-beta.fail"), "").expect("beta is unreadable");
     let seeded = fx.seed().await;
     let (path, body) = proposed_batch(&fx, &seeded).await;
-    fx.wait_board_read("alpha").await;
-    fx.wait_board_read("beta").await;
+    fx.wait_boards_read(&["alpha", "beta"]).await;
     fs::write(fx.sub("board-all.fail"), "").expect("no fresh board");
     let result = fx.approve(&path, body).await;
     assert!(result["dispatchError"].is_null(), "{result}");
     assert_eq!(fx.af_start_lines().len(), 2);
 }
 
+async fn run_cases<F>(cases: Vec<(&'static str, F)>)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    assert!(
+        cases.len() <= 6,
+        "too many concurrent test cases: {}",
+        cases.len()
+    );
+    let handles: Vec<(&'static str, tokio::task::JoinHandle<()>)> = cases
+        .into_iter()
+        .map(|(label, fut)| (label, tokio::spawn(fut)))
+        .collect();
+    let mut failures = Vec::new();
+    for (label, handle) in handles {
+        if let Err(err) = handle.await {
+            let detail = match err.try_into_panic() {
+                Ok(payload) => payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .map(str::to_string)
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic".to_string()),
+                Err(err) => err.to_string(),
+            };
+            failures.push(format!("{label}: {detail}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "case failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+async fn check_waiting_case(waiting: &'static str, starts: usize) {
+    let fx = Fx::start(&format!("start-{waiting}"), &[]).await;
+    fx.write_board("alpha", 2, waiting);
+    let seeded = fx.seed().await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    fx.wait_board_read("alpha").await;
+    let result = fx.approve(&path, body).await;
+    assert_eq!(result["dispatchError"].is_null(), starts == 2, "{result}");
+    if starts == 0 {
+        assert_eq!(result["dispatchError"]["code"], "admission_deferred");
+    }
+    assert_eq!(fx.af_start_lines().len(), starts);
+}
+
 #[tokio::test]
 async fn pm_start_skips_runs_waiting_for_a_person_and_defers_when_the_project_is_full() {
-    for (waiting, starts) in [("human", 2), ("none", 0)] {
-        let fx = Fx::start(&format!("start-{waiting}"), &[]).await;
-        fx.write_board("alpha", 2, waiting);
-        let seeded = fx.seed().await;
-        let (path, body) = proposed_batch(&fx, &seeded).await;
-        fx.wait_board_read("alpha").await;
-        let result = fx.approve(&path, body).await;
-        assert_eq!(result["dispatchError"].is_null(), starts == 2, "{result}");
-        if starts == 0 {
-            assert_eq!(result["dispatchError"]["code"], "admission_deferred");
-        }
-        assert_eq!(fx.af_start_lines().len(), starts);
-    }
+    run_cases(vec![
+        ("human", check_waiting_case("human", 2)),
+        ("none", check_waiting_case("none", 0)),
+    ])
+    .await;
+}
+
+async fn check_global_limit_case(provider: &'static str) {
+    let fx = Fx::start(&format!("start-ninth-{provider}"), &[]).await;
+    let seeded = fx.seed_provider(provider).await;
+    fx.fill_seven_slots().await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    fs::write(fx.sub("show-started-run"), "").expect("show the started run");
+    let result = fx.approve(&path, body).await;
+    assert_eq!(
+        result["dispatchError"],
+        json!({
+            "code": "admission_deferred",
+            "message": "global live run capacity is full (8/8)",
+        })
+    );
+    assert_eq!(fx.af_start_lines().len(), 1);
 }
 
 #[tokio::test]
 async fn pm_start_does_not_pass_the_global_limit_before_the_next_board_read() {
-    for provider in ["claude", "codex"] {
-        let fx = Fx::start(&format!("start-ninth-{provider}"), &[]).await;
-        let seeded = fx.seed_provider(provider).await;
-        fx.fill_seven_slots().await;
-        let (path, body) = proposed_batch(&fx, &seeded).await;
-        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
-        let result = fx.approve(&path, body).await;
-        assert_eq!(
-            result["dispatchError"],
-            json!({
-                "code": "admission_deferred",
-                "message": "global live run capacity is full (8/8)",
-            })
-        );
-        assert_eq!(fx.af_start_lines().len(), 1);
-    }
+    run_cases(vec![
+        ("claude", check_global_limit_case("claude")),
+        ("codex", check_global_limit_case("codex")),
+    ])
+    .await;
 }
 
 #[tokio::test]
@@ -1931,14 +1989,14 @@ async fn pm_start_in_progress_holds_the_last_slot_and_an_ended_run_gives_it_back
     fs::write(fx.sub("hold-start"), "").expect("hold the start");
     let race_beta = async {
         while fx.af_start_lines().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let beta_approval = fx.approve(&beta_path, beta_body);
         tokio::pin!(beta_approval);
         let result = loop {
             tokio::select! {
                 result = &mut beta_approval => break result,
-                () = tokio::time::sleep(Duration::from_millis(20)) => {
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
                     if fx.af_start_lines().len() > 1 {
                         let _ = fs::remove_file(fx.sub("hold-start"));
                     }
@@ -2012,17 +2070,19 @@ impl Fx {
         (slice.slice_id, slice.request_id)
     }
 
-    async fn running_slices(&self, dir: &str, runs: usize, provider: &str) {
-        self.write_board(dir, runs, "none");
-        let path = self.make_repo(dir);
-        let project_id = self.create_project(dir, &path).await;
-        for n in 1..=runs {
-            let (slice_id, _) = self.pm_slice(&project_id, provider);
-            self.db()
-                .record_pm_swarm_slice_run(&slice_id, &format!("{dir}-run-{n}"))
-                .expect("record the run");
+    async fn running_slices_batch(&self, dirs: &[&str], runs: usize, provider: &str) {
+        for dir in dirs {
+            self.write_board(dir, runs, "none");
+            let path = self.make_repo(dir);
+            let project_id = self.create_project(dir, &path).await;
+            for n in 1..=runs {
+                let (slice_id, _) = self.pm_slice(&project_id, provider);
+                self.db()
+                    .record_pm_swarm_slice_run(&slice_id, &format!("{dir}-run-{n}"))
+                    .expect("record the run");
+            }
         }
-        self.wait_board_read(dir).await;
+        self.wait_boards_read(dirs).await;
     }
 
     async fn waiting_slice(&self, dir: &str, provider: &str) -> WaitingSlice {
@@ -2079,7 +2139,7 @@ impl Fx {
             .is_none_or(|found| found.state != SliceState::Submitted)
         {
             assert!(Instant::now() < deadline, "the queued slice did not start");
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -2093,68 +2153,85 @@ impl Fx {
         let (before, deadline) = (reads(), Instant::now() + Duration::from_secs(60));
         while reads() < before + 3 {
             assert!(Instant::now() < deadline, "the queue was not read again");
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
+async fn check_queued_global_cap_case(provider: &'static str) {
+    let fx = Fx::start(&format!("queue-global-{provider}"), &[]).await;
+    fx.install_fakes();
+    fx.fill_seven_slots().await;
+    let first = fx.waiting_slice("alpha", provider).await;
+    let second = fx.waiting_slice("beta", provider).await;
+    fs::write(fx.sub("show-started-run"), "").expect("show the started run");
+    fx.write_queue(&[&first, &second]);
+
+    fx.wait_submitted(&first).await;
+    fx.write_queue(&[&second]);
+    fx.wait_three_rounds().await;
+    assert_eq!(
+        fx.started_requests(),
+        BTreeSet::from([first.request_id.clone()])
+    );
+
+    fx.write_board("busy-4", 0, "none");
+    fx.wait_submitted(&second).await;
+    assert_eq!(
+        fx.started_requests(),
+        BTreeSet::from([first.request_id, second.request_id])
+    );
+}
+
 #[tokio::test]
 async fn queued_pm_starts_of_several_projects_stop_at_the_global_cap_and_go_on_when_a_slot_frees() {
-    for provider in ["claude", "codex"] {
-        let fx = Fx::start(&format!("queue-global-{provider}"), &[]).await;
-        fx.install_fakes();
-        fx.fill_seven_slots().await;
-        let first = fx.waiting_slice("alpha", provider).await;
-        let second = fx.waiting_slice("beta", provider).await;
-        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
-        fx.write_queue(&[&first, &second]);
+    run_cases(vec![
+        ("claude", check_queued_global_cap_case("claude")),
+        ("codex", check_queued_global_cap_case("codex")),
+    ])
+    .await;
+}
 
-        fx.wait_submitted(&first).await;
-        fx.write_queue(&[&second]);
-        fx.wait_three_rounds().await;
-        assert_eq!(
-            fx.started_requests(),
-            BTreeSet::from([first.request_id.clone()])
-        );
+async fn check_queued_provider_case(full: &'static str, other: &'static str) {
+    let fx = Fx::start(&format!("queue-provider-{full}"), &[]).await;
+    fx.install_fakes();
+    fx.running_slices_batch(&["busy-1", "busy-2", "busy-3"], 2, full)
+        .await;
+    let blocked = fx.waiting_slice("alpha", full).await;
+    let open = fx.waiting_slice("beta", other).await;
+    fs::write(fx.sub("show-started-run"), "").expect("show the started run");
+    fx.write_queue(&[&blocked, &open]);
 
-        fx.write_board("busy-4", 0, "none");
-        fx.wait_submitted(&second).await;
-        assert_eq!(
-            fx.started_requests(),
-            BTreeSet::from([first.request_id, second.request_id])
-        );
-    }
+    fx.wait_submitted(&open).await;
+    fx.write_queue(&[&blocked]);
+    fx.wait_three_rounds().await;
+    assert_eq!(
+        fx.started_requests(),
+        BTreeSet::from([open.request_id.clone()])
+    );
+
+    fx.write_board("busy-1", 1, "none");
+    fx.wait_submitted(&blocked).await;
+    assert_eq!(
+        fx.started_requests(),
+        BTreeSet::from([open.request_id, blocked.request_id])
+    );
 }
 
 #[tokio::test]
 async fn queued_pm_start_waits_for_a_slot_of_its_provider_while_another_provider_starts() {
-    for (full, other) in [("claude", "codex"), ("codex", "claude")] {
-        let fx = Fx::start(&format!("queue-provider-{full}"), &[]).await;
-        fx.install_fakes();
-        for dir in ["busy-1", "busy-2", "busy-3"] {
-            fx.running_slices(dir, 2, full).await;
-        }
-        let blocked = fx.waiting_slice("alpha", full).await;
-        let open = fx.waiting_slice("beta", other).await;
-        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
-        fx.write_queue(&[&blocked, &open]);
-
-        fx.wait_submitted(&open).await;
-        fx.write_queue(&[&blocked]);
-        fx.wait_three_rounds().await;
-        assert_eq!(
-            fx.started_requests(),
-            BTreeSet::from([open.request_id.clone()])
-        );
-
-        fx.write_board("busy-1", 1, "none");
-        fx.wait_submitted(&blocked).await;
-        assert_eq!(
-            fx.started_requests(),
-            BTreeSet::from([open.request_id, blocked.request_id])
-        );
-    }
+    run_cases(vec![
+        (
+            "claude->codex",
+            check_queued_provider_case("claude", "codex"),
+        ),
+        (
+            "codex->claude",
+            check_queued_provider_case("codex", "claude"),
+        ),
+    ])
+    .await;
 }
 
 #[tokio::test]

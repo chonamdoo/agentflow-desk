@@ -534,7 +534,13 @@ async fn perform_owner_login(
             Some(start_body),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "start failed: {started}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "start failed ({}, {}): {started}",
+        spec.bot_id,
+        spec.account_id
+    );
     assert_eq!(started["state"], "handoff_pending");
     assert_eq!(started["accountId"], spec.account_id);
     assert_eq!(started["origin"], portal.origin());
@@ -553,7 +559,13 @@ async fn perform_owner_login(
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "claim failed: {claimed}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "claim failed ({}, {}): {claimed}",
+        spec.bot_id,
+        spec.account_id
+    );
     assert_eq!(claimed["state"], "owner_exclusive_control");
     let lease = claimed["controlLeaseToken"]
         .as_str()
@@ -574,7 +586,13 @@ async fn perform_owner_login(
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "submit failed ({}, {})",
+        spec.bot_id,
+        spec.account_id
+    );
 
     let (st, completed) = harness
         .req(
@@ -586,7 +604,13 @@ async fn perform_owner_login(
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "complete failed: {completed}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "complete failed ({}, {}): {completed}",
+        spec.bot_id,
+        spec.account_id
+    );
     completed
 }
 
@@ -984,20 +1008,34 @@ async fn strict_isolation_between_two_accounts_on_one_bot_and_two_bots_on_one_ac
     .await;
     let sess_a = comp_a["webSessionId"].as_str().unwrap().to_string();
 
-    let comp_b = perform_owner_login(
-        &harness,
-        &portal,
-        OwnerLoginSpec {
-            bot_id: "bot-one",
-            account_id: "acct-beta",
-            username: "acct-beta",
-            password: "beta-pass-2",
-            persistence_mode: "ephemeral",
-            ttl_secs: None,
-        },
-    )
-    .await;
+    let (comp_b, comp_bot2) = tokio::join!(
+        perform_owner_login(
+            &harness,
+            &portal,
+            OwnerLoginSpec {
+                bot_id: "bot-one",
+                account_id: "acct-beta",
+                username: "acct-beta",
+                password: "beta-pass-2",
+                persistence_mode: "ephemeral",
+                ttl_secs: None,
+            },
+        ),
+        perform_owner_login(
+            &harness,
+            &portal,
+            OwnerLoginSpec {
+                bot_id: "bot-two",
+                account_id: "acct-alpha",
+                username: "acct-alpha",
+                password: "alpha-pass-1",
+                persistence_mode: "ephemeral",
+                ttl_secs: None,
+            },
+        ),
+    );
     let sess_b = comp_b["webSessionId"].as_str().unwrap().to_string();
+    let sess_bot2 = comp_bot2["webSessionId"].as_str().unwrap().to_string();
 
     portal.take_seen_cookies();
 
@@ -1107,20 +1145,6 @@ async fn strict_isolation_between_two_accounts_on_one_bot_and_two_bots_on_one_ac
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{bot_shot_leak}");
 
-    let comp_bot2 = perform_owner_login(
-        &harness,
-        &portal,
-        OwnerLoginSpec {
-            bot_id: "bot-two",
-            account_id: "acct-alpha",
-            username: "acct-alpha",
-            password: "alpha-pass-1",
-            persistence_mode: "ephemeral",
-            ttl_secs: None,
-        },
-    )
-    .await;
-    let sess_bot2 = comp_bot2["webSessionId"].as_str().unwrap().to_string();
     assert_ne!(sess_bot2, sess_a);
 
     let (st, _) = harness
@@ -1183,6 +1207,12 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
         json!([portal_site_policy(&portal.origin(), false, 60, 1, None)]),
         false,
     );
+    configure_bot(
+        &harness.data_dir,
+        "bot-fail-2",
+        json!([portal_site_policy(&portal.origin(), false, 60, 120, None)]),
+        false,
+    );
 
     let (st, s_timeout) = harness
         .req(
@@ -1196,7 +1226,7 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "timeout start: {s_timeout}");
     let hid_t = s_timeout["handoffId"].as_str().unwrap().to_string();
     let (st, c_timeout) = harness
         .req(
@@ -1205,117 +1235,159 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
             Some(json!({ "handoffId": hid_t, "loginUrl": portal.url("/login") })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "timeout claim: {c_timeout}");
     let lease_t = c_timeout["controlLeaseToken"].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    let (st, timed_out) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/complete",
-            Some(json!({ "handoffId": hid_t, "controlLeaseToken": lease_t })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{timed_out}");
-    assert_eq!(timed_out["error"]["code"], "invalid_control_lease");
-    assert_eq!(timed_out["autoResumed"], false);
+    let timeout_deadline = tokio::time::Instant::now() + Duration::from_millis(1300);
 
-    let (st, restarted_after_watchdog) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/start",
-            Some(json!({
-                "botId": "bot-fail",
-                "siteId": "portal-site",
-                "accountId": "acct-alpha",
-                "url": portal.url("/portal/items"),
-            })),
-        )
-        .await;
-    assert_eq!(
-        st,
-        StatusCode::OK,
-        "watchdog must auto-release bot lock after timeout: {restarted_after_watchdog}"
-    );
-    let hid_t2 = restarted_after_watchdog["handoffId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (st, _) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/cancel",
-            Some(json!({ "handoffId": hid_t2 })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
+    let timeout_fut = async {
+        tokio::time::sleep_until(timeout_deadline).await;
+        let (st, timed_out) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/complete",
+                Some(json!({ "handoffId": hid_t, "controlLeaseToken": lease_t })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "timeout complete: {timed_out}");
+        assert_eq!(timed_out["error"]["code"], "invalid_control_lease");
+        assert_eq!(timed_out["autoResumed"], false);
 
-    configure_bot(
-        &harness.data_dir,
-        "bot-fail-2",
-        json!([portal_site_policy(&portal.origin(), false, 60, 120, None)]),
-        false,
-    );
+        let (st, restarted_after_watchdog) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/start",
+                Some(json!({
+                    "botId": "bot-fail",
+                    "siteId": "portal-site",
+                    "accountId": "acct-alpha",
+                    "url": portal.url("/portal/items"),
+                })),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "watchdog must auto-release bot lock after timeout: {restarted_after_watchdog}"
+        );
+        let hid_t2 = restarted_after_watchdog["handoffId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, _) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/cancel",
+                Some(json!({ "handoffId": hid_t2 })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "timeout cancel hid_t2");
+    };
 
-    let (st, s_mfa) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/start",
-            Some(json!({
-                "botId": "bot-fail-2",
-                "siteId": "portal-site",
-                "accountId": "acct-mfa",
-                "url": portal.url("/portal/items"),
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let hid_mfa = s_mfa["handoffId"].as_str().unwrap().to_string();
-    let (st, c_mfa) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/claim",
-            Some(json!({ "handoffId": hid_mfa, "loginUrl": portal.url("/login") })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let lease_mfa = c_mfa["controlLeaseToken"].as_str().unwrap().to_string();
-    owner_type_field(&harness, &hid_mfa, &lease_mfa, "#username", "acct-mfa").await;
-    let _ = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/input",
-            Some(json!({
-                "handoffId": hid_mfa,
-                "controlLeaseToken": lease_mfa,
-                "input": { "type": "selector.click", "selector": "#submit-btn" },
-            })),
-        )
-        .await;
-    let (st, mfa_resp) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/complete",
-            Some(json!({ "handoffId": hid_mfa, "controlLeaseToken": lease_mfa })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{mfa_resp}");
-    assert_eq!(mfa_resp["error"]["code"], "mfa_required");
-    assert_eq!(mfa_resp["autoResumed"], false);
-    assert_eq!(mfa_resp["leaseInvalidated"], true);
+    let mfa_and_origin_fut = async {
+        let (st, s_mfa) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/start",
+                Some(json!({
+                    "botId": "bot-fail-2",
+                    "siteId": "portal-site",
+                    "accountId": "acct-mfa",
+                    "url": portal.url("/portal/items"),
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "mfa start: {s_mfa}");
+        let hid_mfa = s_mfa["handoffId"].as_str().unwrap().to_string();
+        let (st, c_mfa) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/claim",
+                Some(json!({ "handoffId": hid_mfa, "loginUrl": portal.url("/login") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "mfa claim: {c_mfa}");
+        let lease_mfa = c_mfa["controlLeaseToken"].as_str().unwrap().to_string();
+        owner_type_field(&harness, &hid_mfa, &lease_mfa, "#username", "acct-mfa").await;
+        let _ = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/input",
+                Some(json!({
+                    "handoffId": hid_mfa,
+                    "controlLeaseToken": lease_mfa,
+                    "input": { "type": "selector.click", "selector": "#submit-btn" },
+                })),
+            )
+            .await;
+        let (st, mfa_resp) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/complete",
+                Some(json!({ "handoffId": hid_mfa, "controlLeaseToken": lease_mfa })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "mfa complete: {mfa_resp}");
+        assert_eq!(mfa_resp["error"]["code"], "mfa_required");
+        assert_eq!(mfa_resp["autoResumed"], false);
+        assert_eq!(mfa_resp["leaseInvalidated"], true);
 
-    let (st, old_lease_mfa) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/input",
-            Some(json!({
-                "handoffId": hid_mfa,
-                "controlLeaseToken": lease_mfa,
-                "input": { "type": "key.char", "text": "1" },
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(old_lease_mfa["error"]["code"], "invalid_control_lease");
+        let (st, old_lease_mfa) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/input",
+                Some(json!({
+                    "handoffId": hid_mfa,
+                    "controlLeaseToken": lease_mfa,
+                    "input": { "type": "key.char", "text": "1" },
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "mfa stale input: {old_lease_mfa}");
+        assert_eq!(old_lease_mfa["error"]["code"], "invalid_control_lease");
+
+        let (st, s_origin) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/start",
+                Some(json!({
+                    "botId": "bot-fail-2",
+                    "siteId": "portal-site",
+                    "accountId": "acct-cross-origin",
+                    "url": portal.url("/portal/items"),
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "origin start: {s_origin}");
+        let hid_o = s_origin["handoffId"].as_str().unwrap().to_string();
+        let (st, c_origin) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/claim",
+                Some(json!({ "handoffId": hid_o, "loginUrl": portal.url("/login") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "origin claim: {c_origin}");
+        let lease_o = c_origin["controlLeaseToken"].as_str().unwrap().to_string();
+        owner_type_field(&harness, &hid_o, &lease_o, "#username", "acct-cross-origin").await;
+        let (st, escaped) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/handoff/input",
+                Some(json!({
+                    "handoffId": hid_o,
+                    "controlLeaseToken": lease_o,
+                    "input": { "type": "selector.click", "selector": "#submit-btn" },
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "origin submit: {escaped}");
+        assert_eq!(escaped["error"]["code"], "origin_mismatch");
+        assert_eq!(escaped["autoResumed"], false);
+        assert_eq!(escaped["leaseInvalidated"], true);
+        assert!(foreign.hits.load(Ordering::SeqCst) >= 1, "origin hit count");
+    };
+
+    tokio::join!(timeout_fut, mfa_and_origin_fut);
 
     let (st, s_cancel) = harness
         .req(
@@ -1329,7 +1401,7 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "cancel start: {s_cancel}");
     let hid_c = s_cancel["handoffId"].as_str().unwrap().to_string();
     let (st, c_cancel) = harness
         .req(
@@ -1338,7 +1410,7 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
             Some(json!({ "handoffId": hid_c, "loginUrl": portal.url("/login") })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "cancel claim: {c_cancel}");
     let lease_c = c_cancel["controlLeaseToken"].as_str().unwrap().to_string();
 
     let (st, cancelled) = harness
@@ -1348,7 +1420,7 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
             Some(json!({ "handoffId": hid_c, "reason": "disconnect" })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "cancel: {cancelled}");
     assert_eq!(cancelled["state"], "disconnected");
     assert_eq!(cancelled["autoResumed"], false);
     assert_eq!(cancelled["leaseInvalidated"], true);
@@ -1360,49 +1432,12 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
             Some(json!({ "handoffId": hid_c, "controlLeaseToken": lease_c })),
         )
         .await;
-    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "cancel stale complete: {reuse_after_cancel}"
+    );
     assert_eq!(reuse_after_cancel["error"]["code"], "invalid_control_lease");
-
-    let (st, s_origin) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/start",
-            Some(json!({
-                "botId": "bot-fail-2",
-                "siteId": "portal-site",
-                "accountId": "acct-cross-origin",
-                "url": portal.url("/portal/items"),
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let hid_o = s_origin["handoffId"].as_str().unwrap().to_string();
-    let (st, c_origin) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/claim",
-            Some(json!({ "handoffId": hid_o, "loginUrl": portal.url("/login") })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let lease_o = c_origin["controlLeaseToken"].as_str().unwrap().to_string();
-    owner_type_field(&harness, &hid_o, &lease_o, "#username", "acct-cross-origin").await;
-    let (st, escaped) = harness
-        .req(
-            Method::POST,
-            "/api/personal-connections/handoff/input",
-            Some(json!({
-                "handoffId": hid_o,
-                "controlLeaseToken": lease_o,
-                "input": { "type": "selector.click", "selector": "#submit-btn" },
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{escaped}");
-    assert_eq!(escaped["error"]["code"], "origin_mismatch");
-    assert_eq!(escaped["autoResumed"], false);
-    assert_eq!(escaped["leaseInvalidated"], true);
-    assert!(foreign.hits.load(Ordering::SeqCst) >= 1);
 
     harness.shutdown().await;
 }
@@ -1455,6 +1490,27 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
     h1.server.set_test_web_session_keystore(
         Arc::clone(&shared_keystore) as Arc<dyn af_desk_server::vault::MasterKeyStore>
     );
+
+    let short_ttl = perform_owner_login(
+        &h1,
+        &portal,
+        OwnerLoginSpec {
+            bot_id: "bot-ret",
+            account_id: "acct-beta",
+            username: "acct-beta",
+            password: "beta-pass-2",
+            persistence_mode: "retain",
+            ttl_secs: Some(1),
+        },
+    )
+    .await;
+    let short_id = short_ttl["webSessionId"].as_str().unwrap().to_string();
+    let short_blob = h1
+        .data_dir
+        .join("personal-web-sessions")
+        .join(format!("{short_id}.vault"));
+    assert!(short_blob.exists());
+    let short_expires_at = tokio::time::Instant::now() + Duration::from_millis(1200);
 
     let eph = perform_owner_login(
         &h1,
@@ -1521,26 +1577,7 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
     assert!(!blob_text.contains(ALPHA_COOKIE));
     assert!(!blob_text.contains("alpha-pass-1"));
 
-    let short_ttl = perform_owner_login(
-        &h1,
-        &portal,
-        OwnerLoginSpec {
-            bot_id: "bot-ret",
-            account_id: "acct-beta",
-            username: "acct-beta",
-            password: "beta-pass-2",
-            persistence_mode: "retain",
-            ttl_secs: Some(1),
-        },
-    )
-    .await;
-    let short_id = short_ttl["webSessionId"].as_str().unwrap().to_string();
-    let short_blob = h1
-        .data_dir
-        .join("personal-web-sessions")
-        .join(format!("{short_id}.vault"));
-    assert!(short_blob.exists());
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep_until(short_expires_at).await;
 
     h1.shutdown().await;
 
@@ -1638,7 +1675,6 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
     assert_eq!(mfa_during_read["autoResumed"], false);
     assert!(!vault_blob.exists(), "MFA invalidation wipes retained blob");
 
-    tokio::time::sleep(Duration::from_millis(1200)).await;
     let (st, expired_read) = h2
         .req(
             Method::POST,

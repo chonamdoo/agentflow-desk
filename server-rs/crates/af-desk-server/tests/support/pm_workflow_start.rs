@@ -57,6 +57,11 @@ pub(super) async fn workflow_fixture(tag: &str, provider: &str) -> (Fx, Seeded) 
     let fx = Fx::start(tag, if provider == "agy" { &sandbox } else { &[] }).await;
     let seeded = fx.seed_provider(provider).await;
     fs::rename(fx.sub("fake-af.sh"), fx.sub("fake-af-base.sh")).expect("base af");
+    let base_af = fs::read_to_string(fx.sub("fake-af-base.sh")).expect("read base af");
+    let fast_base_af = base_af.replace("\n    sleep 0.3\n", "\n");
+    if fast_base_af != base_af {
+        write_exec(&fx.sub("fake-af-base.sh"), &fast_base_af);
+    }
     write_exec(
         &fx.sub("fake-af.sh"),
         &WORKFLOW_AF.replace("__ROOT__", &fx.root.display().to_string()),
@@ -193,30 +198,42 @@ async fn worker_and_effort_choices_without_a_workflow_keep_the_measured_argument
             "--exec-arg -m --exec-arg gpt-5.2-codex --exec-arg -c --exec-arg model_reasoning_effort=\"high\"",
         ),
     ];
-    let mut expected = Vec::new();
-    for (i, (provider, model, path, exec_args)) in workers.into_iter().enumerate() {
-        let request_id = format!("0190a1b2-c3d4-7e5f-8a9b-00000000123{i}");
-        let args = json!({
-            "requestId": request_id,
-            "provider": provider,
-            "model": model,
-            "effort": "high",
-            "ownedPaths": [path],
-            "prompt": "implement the change",
-        });
-        let record = pm_calls(
-            &fx,
-            &seeded,
-            &format!("start a {provider} worker"),
-            json!([["start", "start_session", args]]),
-        )
-        .await;
-        let start = assert_ok_envelope(pm_entry(&record, "start"), "afdesk.pm-start-session/1");
-        let slice_id = start["slice_id"].as_str().expect("slice id");
-        expected.push(format!(
-            "start --request-id {request_id} --origin card:{slice_id} --host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d {exec_args} --provider {provider} implement the change"
-        ));
-    }
+    let calls: Vec<Value> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, (provider, model, path, _))| {
+            let request_id = format!("0190a1b2-c3d4-7e5f-8a9b-00000000123{i}");
+            let args = json!({
+                "requestId": request_id,
+                "provider": provider,
+                "model": model,
+                "effort": "high",
+                "ownedPaths": [path],
+                "prompt": "implement the change",
+            });
+            json!([provider, "start_session", args])
+        })
+        .collect();
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "start claude and codex workers",
+        Value::Array(calls),
+    )
+    .await;
+    let expected: Vec<String> = workers
+        .into_iter()
+        .enumerate()
+        .map(|(i, (provider, _, _, exec_args))| {
+            let request_id = format!("0190a1b2-c3d4-7e5f-8a9b-00000000123{i}");
+            let start =
+                assert_ok_envelope(pm_entry(&record, provider), "afdesk.pm-start-session/1");
+            let slice_id = start["slice_id"].as_str().expect("slice id");
+            format!(
+                "start --request-id {request_id} --origin card:{slice_id} --host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d {exec_args} --provider {provider} implement the change"
+            )
+        })
+        .collect();
     assert_eq!(fx.af_start_lines(), expected);
 }
 
@@ -436,39 +453,32 @@ async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
         .await;
     assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&body));
 
-    let record = pm_calls(
-        &fx,
-        &seeded,
-        "start with an allowed worker model",
-        json!([[
-            "allowed",
-            "start_session",
-            start_args(FIXED_REQUEST, Some("bugfix"))
-        ]]),
-    )
-    .await;
-    assert_ok_envelope(pm_entry(&record, "allowed"), "afdesk.pm-start-session/1");
-    let starts = fx.af_start_lines();
-    assert_eq!(starts.len(), 1, "{starts:?}");
-    assert!(
-        starts[0].contains("--model plan=claude:claude-opus-5-5 --effort plan=high"),
-        "{}",
-        starts[0]
-    );
-
     let mut default_model = start_args("0190a1b2-c3d4-7e5f-8a9b-000000001236", Some("bugfix"));
     default_model["model"] = json!("default");
     default_model["ownedPaths"] = json!(["src/c.rs"]);
     let record = pm_calls(
         &fx,
         &seeded,
-        "start with the default worker model",
-        json!([["default", "start_session", default_model]]),
+        "start with allowed and default worker models",
+        json!([
+            [
+                "allowed",
+                "start_session",
+                start_args(FIXED_REQUEST, Some("bugfix"))
+            ],
+            ["default", "start_session", default_model],
+        ]),
     )
     .await;
+    assert_ok_envelope(pm_entry(&record, "allowed"), "afdesk.pm-start-session/1");
     assert_ok_envelope(pm_entry(&record, "default"), "afdesk.pm-start-session/1");
     let starts = fx.af_start_lines();
     assert_eq!(starts.len(), 2, "{starts:?}");
+    assert!(
+        starts[0].contains("--model plan=claude:claude-opus-5-5 --effort plan=high"),
+        "{}",
+        starts[0]
+    );
     assert!(
         starts[1].contains("--model plan=claude:claude-opus-5-5 --effort plan=high")
             && !starts[1].contains("worker="),
