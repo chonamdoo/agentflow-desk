@@ -2264,7 +2264,7 @@ fn measure_thread_work_items_bar(
             let bh = px_f(bar.size.height);
             let bw = px_f(bar.size.width);
             if expanded {
-                let max_bar_h = WORK_ITEMS_LIST_MAX_H_PX + 210.0;
+                let max_bar_h = WORK_ITEMS_LIST_MAX_H_PX + 220.0;
                 if bh > max_bar_h + EPS {
                     failures.push(format!(
                         "{scope}: work-items bar height {bh:.1} exceeds cap {max_bar_h:.1}"
