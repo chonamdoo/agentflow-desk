@@ -2022,11 +2022,8 @@ pub async fn handle(
             .collect();
         let keys: Vec<Value> = CONTRACT_SECRET_KEYS
             .iter()
-            .copied()
-            .map(|k| {
-                let set = map.get(k).is_some_and(|v| !v.trim().is_empty());
-                json!({ "key": k, "set": set })
-            })
+            .filter(|k| map.get(**k).is_some_and(|v| !v.trim().is_empty()))
+            .map(|k| json!({ "key": k, "set": true }))
             .collect();
         let provider_keys: Vec<Value> = map
             .iter()

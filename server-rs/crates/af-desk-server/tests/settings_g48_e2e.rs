@@ -140,6 +140,10 @@ async fn g48_image_engines_reports_real_availability_overrides_and_daily_usage()
         .expect("project id")
         .to_string();
 
+    let (st, fresh) = api_req(h.port(), Method::GET, "/api/secrets", None).await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["keys"], json!([]));
+
     let (st, initial) = api_req(h.port(), Method::GET, "/api/images/engines", None).await;
     assert_eq!(st, StatusCode::OK, "{initial}");
     let engines = initial["engines"].as_array().expect("engines array");
@@ -305,13 +309,6 @@ async fn g48_image_engines_reports_real_availability_overrides_and_daily_usage()
         "sk-test-openai-0001",
         "sk-fake-novel-never-echo",
     ];
-    let contract_keys = [
-        "elevenlabs.apiKey",
-        "openai.apiKey",
-        "gemini.apiKey",
-        "anthropic.apiKey",
-        "github.token",
-    ];
     let saved_secret_keys = [
         "gemini.apiKey",
         "openai.apiKey",
@@ -343,15 +340,13 @@ async fn g48_image_engines_reports_real_availability_overrides_and_daily_usage()
             "missing {k}: {saved}"
         );
     }
-    let saved_keys = saved["keys"].as_array().expect("keys");
-    assert_eq!(saved_keys.len(), contract_keys.len());
-    for k in contract_keys {
-        let entry = saved_keys
-            .iter()
-            .find(|item| item["key"] == k)
-            .expect("contract key");
-        assert_eq!(entry["set"], k == "gemini.apiKey" || k == "openai.apiKey");
-    }
+    assert_eq!(
+        saved["keys"],
+        json!([
+            { "key": "openai.apiKey", "set": true },
+            { "key": "gemini.apiKey", "set": true }
+        ])
+    );
     assert_eq!(
         saved["providerKeys"],
         json!([{ "key": "provider.novel-test-9.apiKey", "set": true }])
@@ -373,15 +368,7 @@ async fn g48_image_engines_reports_real_availability_overrides_and_daily_usage()
     for k in saved_secret_keys {
         assert!(!cleared_secrets.iter().any(|item| item["key"] == k));
     }
-    let cleared_keys = cleared["keys"].as_array().expect("keys");
-    assert_eq!(cleared_keys.len(), contract_keys.len());
-    for k in contract_keys {
-        let entry = cleared_keys
-            .iter()
-            .find(|item| item["key"] == k)
-            .expect("contract key");
-        assert_eq!(entry["set"], false);
-    }
+    assert_eq!(cleared["keys"], json!([]));
     assert_eq!(cleared["providerKeys"], json!([]));
 
     h.shutdown().await;
