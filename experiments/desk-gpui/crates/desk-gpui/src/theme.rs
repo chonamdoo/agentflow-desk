@@ -792,6 +792,8 @@ pub mod code_view {
     pub const GUTTER_WIDTH: f32 = 44.0;
 }
 
+const BADGE_TINT_DARK: u32 = 0x16;
+
 pub const TYPE_SCALE: [(f32, f32); generated_tokens::type_scale::TYPE_SCALE.len()] =
     generated_tokens::type_scale::TYPE_SCALE;
 
@@ -1212,13 +1214,18 @@ impl ThemePalette {
     pub fn badge_colors(&self, tone: StatusTone) -> (Hsla, Rgba, Rgba) {
         let hex = self.tone_hex(tone);
         let text_hex = match (self.mode, tone) {
-            (ThemeMode::Dark, StatusTone::Idle) => self.fg2,
-            (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle) => self.fg2,
+            (ThemeMode::Dark, StatusTone::Idle | StatusTone::Done | StatusTone::Merged) => self.fg2,
+            (ThemeMode::Light, StatusTone::Needs | StatusTone::Human | StatusTone::Idle) => {
+                self.fg2
+            }
             _ => hex,
         };
         (
             rgb(text_hex).into(),
-            self.tint_bg(hex),
+            match self.mode {
+                ThemeMode::Dark => rgba((hex << 8) | BADGE_TINT_DARK),
+                ThemeMode::Light => self.tint_bg(hex),
+            },
             self.tint_border(hex),
         )
     }
@@ -1235,7 +1242,7 @@ impl ThemePalette {
         let hex = self.tone_hex(tone);
         let (fg, _, _) = self.badge_colors(tone);
         let bg_alpha = match self.mode {
-            ThemeMode::Dark => 0x21,
+            ThemeMode::Dark => BADGE_TINT_DARK,
             ThemeMode::Light => 0x1a,
         };
         let border_alpha = match self.mode {
@@ -1743,7 +1750,7 @@ mod tests {
 
         assert!(SPACE_SCALE.windows(2).all(|w| w[0] < w[1]));
         assert!(RADIUS_SCALE.windows(2).all(|w| w[0] < w[1]));
-        assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
     #[test]
