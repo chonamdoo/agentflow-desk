@@ -13,6 +13,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let linkedCardState: CardState?
     public let archivedAt: String?
     public let createdAt: String?
+    public let isSideChat: Bool
 
     public var isArchived: Bool {
         if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
@@ -31,7 +32,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         afRun: String? = nil,
         linkedCardState: CardState? = nil,
         archivedAt: String? = nil,
-        createdAt: String? = nil
+        createdAt: String? = nil,
+        isSideChat: Bool = false
     ) {
         self.id = id
         self.projectId = projectId
@@ -45,6 +47,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.linkedCardState = linkedCardState
         self.archivedAt = archivedAt
         self.createdAt = createdAt
+        self.isSideChat = isSideChat
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -119,7 +122,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
-            createdAt: createdAt
+            createdAt: createdAt,
+            isSideChat: isSideChat
         )
     }
 
@@ -136,7 +140,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
-            createdAt: createdAt
+            createdAt: createdAt,
+            isSideChat: isSideChat
         )
     }
 }
@@ -567,6 +572,36 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     }
 }
 
+public struct SessionQueuedMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let text: String
+    public let sender: String?
+    public let createdAt: Date?
+    public let editable: Bool
+
+    public init(
+        id: String,
+        text: String,
+        sender: String? = nil,
+        createdAt: Date? = nil,
+        editable: Bool = true
+    ) {
+        self.id = id
+        self.text = text
+        self.sender = sender
+        self.createdAt = createdAt
+        self.editable = editable
+    }
+
+    public var isFromPerson: Bool {
+        guard let sender = sender?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !sender.isEmpty else {
+            return false
+        }
+        return sender == "user" || sender == "owner"
+    }
+}
+
 public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let session: ProjectSessionSummary
     public let messages: [ProjectSessionMessage]
@@ -574,6 +609,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let reportedTodoLists: [SessionReportedTodoList]
     public let observedSubagents: [SessionObservedSubagent]
     public let userQuestions: [SessionUserQuestion]
+    public let queuedMessages: [SessionQueuedMessage]
 
     public init(
         session: ProjectSessionSummary,
@@ -581,7 +617,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
         observedSubagents: [SessionObservedSubagent] = [],
-        userQuestions: [SessionUserQuestion] = []
+        userQuestions: [SessionUserQuestion] = [],
+        queuedMessages: [SessionQueuedMessage] = []
     ) {
         self.session = session
         self.messages = messages
@@ -589,6 +626,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
         self.userQuestions = userQuestions
+        self.queuedMessages = queuedMessages
     }
 }
 

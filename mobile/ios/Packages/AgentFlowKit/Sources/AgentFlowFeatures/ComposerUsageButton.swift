@@ -11,6 +11,7 @@ struct ComposerUsageSource: Sendable {
     let hostMode: HostMode?
     let workspace: WorkspaceClient?
     let generation: UInt64
+    let isConnected: Bool
 
     init(
         profile: RemoteHostProfile,
@@ -19,7 +20,8 @@ struct ComposerUsageSource: Sendable {
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         workspace: WorkspaceClient? = nil,
-        generation: UInt64 = 0
+        generation: UInt64 = 0,
+        isConnected: Bool = true
     ) {
         self.profile = profile
         self.repository = repository
@@ -28,6 +30,7 @@ struct ComposerUsageSource: Sendable {
         self.hostMode = hostMode
         self.workspace = workspace
         self.generation = generation
+        self.isConnected = isConnected
     }
 
     var canMutateCompaction: Bool {
@@ -35,7 +38,7 @@ struct ComposerUsageSource: Sendable {
             scope: profile.scope,
             estopActive: estopActive,
             hostMode: hostMode,
-            isConnected: true
+            isConnected: isConnected
         )
     }
 
@@ -44,7 +47,7 @@ struct ComposerUsageSource: Sendable {
             scope: profile.scope,
             estopActive: estopActive,
             hostMode: hostMode,
-            isConnected: true
+            isConnected: isConnected
         )
     }
 

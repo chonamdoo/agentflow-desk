@@ -182,6 +182,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let summary: ApprovalSummary?
     /// Structured external send details authored by the server when confirming an outbound message.
     public let sendPreview: OutboundSendPreview?
+    public let inboxSessionId: String?
+    public let inboxRequestId: String?
 
     public init(
         id: String,
@@ -204,7 +206,9 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         expiresAt: Date,
         summary: ApprovalSummary? = nil,
         sendPreview: OutboundSendPreview? = nil,
-        sessionTool: SessionToolBinding? = nil
+        sessionTool: SessionToolBinding? = nil,
+        inboxSessionId: String? = nil,
+        inboxRequestId: String? = nil
     ) {
         self.id = id
         self.cardId = cardId
@@ -227,6 +231,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.expiresAt = expiresAt
         self.summary = summary
         self.sendPreview = sendPreview
+        self.inboxSessionId = inboxSessionId
+        self.inboxRequestId = inboxRequestId
     }
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.

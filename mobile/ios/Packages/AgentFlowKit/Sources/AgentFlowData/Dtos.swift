@@ -464,11 +464,49 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let createdAt: FlexibleTimestamp?
         public let afRun: String?
         public let afRunSnake: String?
+        public let forkedFrom: JsonValue?
+
+        public var isSideChat: Bool {
+            forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
+        }
+
+        public init(
+            id: String,
+            projectId: String?,
+            title: String?,
+            purpose: String?,
+            status: String?,
+            role: String?,
+            provider: String?,
+            model: String?,
+            archivedAt: String?,
+            updatedAt: FlexibleTimestamp?,
+            createdAt: FlexibleTimestamp?,
+            afRun: String?,
+            afRunSnake: String?,
+            forkedFrom: JsonValue? = nil
+        ) {
+            self.id = id
+            self.projectId = projectId
+            self.title = title
+            self.purpose = purpose
+            self.status = status
+            self.role = role
+            self.provider = provider
+            self.model = model
+            self.archivedAt = archivedAt
+            self.updatedAt = updatedAt
+            self.createdAt = createdAt
+            self.afRun = afRun
+            self.afRunSnake = afRunSnake
+            self.forkedFrom = forkedFrom
+        }
 
         private enum CodingKeys: String, CodingKey {
             case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt
             case afRun
             case afRunSnake = "af_run"
+            case forkedFrom
         }
     }
 
@@ -509,9 +547,26 @@ public struct SessionItemDTO: Decodable, Sendable {
     }
 }
 
+public struct SessionTurnDTO: Decodable, Sendable {
+    public let id: String
+    public let status: String?
+    public let kind: String?
+}
+
+public struct SessionQueuedMessageDTO: Decodable, Sendable {
+    public let id: String
+    public let sessionId: String?
+    public let input: JsonValue?
+    public let sender: String?
+    public let createdAt: FlexibleTimestamp?
+    public let editable: Bool?
+}
+
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
+    public let turns: [SessionTurnDTO]?
     public let items: [SessionItemDTO]?
+    public let queuedMessages: [SessionQueuedMessageDTO]?
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -524,7 +579,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items)
+        return SessionDetailResponseDTO(session: session, turns: turns, items: items, queuedMessages: queuedMessages)
     }
 }
 
@@ -784,25 +839,31 @@ enum DtoMapper {
 
     static func mapInboxApproval(_ dto: InboxItemDTO) -> ApprovalRequest {
         let createdAt = dto.createdAt?.date ?? Date()
+        let rawSessionId = dto.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inboxSessionId = (rawSessionId?.isEmpty == false) ? rawSessionId : nil
+        let rawRequestId = dto.requestId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inboxRequestId = (rawRequestId?.isEmpty == false) ? rawRequestId : nil
         return ApprovalRequest(
             id: dto.id,
             cardId: nil,
             source: .decisionInbox,
             botId: dto.projectId ?? "desk",
             botName: "Desk Inbox",
-            runId: dto.sessionId ?? dto.id,
-            actionId: dto.requestId ?? dto.id,
+            runId: inboxSessionId ?? dto.id,
+            actionId: inboxRequestId ?? dto.id,
             actionClass: .writeLocal,
             title: dto.title,
             authorityTool: "inbox.approval",
-            authorityTarget: dto.sessionId ?? dto.projectId ?? dto.id,
-            payloadSha256: dto.requestId ?? dto.id,
+            authorityTarget: inboxSessionId ?? dto.projectId ?? dto.id,
+            payloadSha256: inboxRequestId ?? dto.id,
             botExplanation: dto.body ?? dto.title,
             reversible: true,
             tainted: false,
             policyEpoch: 1,
             createdAt: createdAt,
-            expiresAt: createdAt.addingTimeInterval(3600)
+            expiresAt: createdAt.addingTimeInterval(3600),
+            inboxSessionId: inboxSessionId,
+            inboxRequestId: inboxRequestId
         )
     }
 
@@ -1885,7 +1946,8 @@ extension DtoMapper {
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: dto.archivedAt,
-            createdAt: dto.createdAt?.text
+            createdAt: dto.createdAt?.text,
+            isSideChat: dto.isSideChat
         )
     }
 
@@ -1923,7 +1985,10 @@ extension DtoMapper {
         let activeSessions = (snapshot.sessions ?? []).filter { session in
             let archived = (session.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let projectId = (session.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty
+            return archived.isEmpty
+                && session.status?.lowercased() != "archived"
+                && !projectId.isEmpty
+                && !session.isSideChat
         }
         let sessionsByProject = Dictionary(grouping: activeSessions) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2007,7 +2072,24 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let messages = sortedItems.compactMap(mapSessionItem)
+        let queuedTurnIds = Set((dto.turns ?? []).compactMap { turn -> String? in
+            let status = turn.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return status == "queued" ? turn.id : nil
+        })
+        let visibleItems = sortedItems.filter { entry in
+            guard let obj = entry.item?.objectValue else { return false }
+            let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard kind == "user_message" else { return true }
+            if let turnId = entry.turnId, queuedTurnIds.contains(turnId) {
+                return false
+            }
+            if obj["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "cancelled" {
+                return false
+            }
+            return true
+        }
+        let messages = visibleItems.compactMap(mapSessionItem)
+        let queuedMessages = (dto.queuedMessages ?? []).map(mapQueuedMessage)
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
@@ -2018,7 +2100,26 @@ extension DtoMapper {
             messages: messages,
             reportedTodoLists: reportedTodoLists,
             observedSubagents: observedSubagents,
-            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id }
+            userQuestions: mapSessionUserQuestions(visibleItems) { mapSessionItem($0)?.id },
+            queuedMessages: queuedMessages
+        )
+    }
+
+    static func mapQueuedMessage(_ dto: SessionQueuedMessageDTO) -> SessionQueuedMessage {
+        let inputObj = dto.input?.objectValue
+        let text = [
+            inputObj?["text"]?.stringValue,
+            dto.input?.stringValue
+        ]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let content = formatSessionMessageContent(text, attachments: inputObj?["attachments"]) ?? ""
+        return SessionQueuedMessage(
+            id: dto.id,
+            text: content,
+            sender: dto.sender,
+            createdAt: dto.createdAt?.date,
+            editable: dto.editable ?? true
         )
     }
 

@@ -1,18 +1,41 @@
 import Foundation
 
-public enum AccountFailoverProvider: String, CaseIterable, Identifiable, Sendable, Equatable, Codable, Hashable {
-    case claude, codex, agy
+public struct AccountFailoverProvider: RawRepresentable, CaseIterable, Identifiable, Sendable, Equatable, Codable, Hashable {
+    public static let claude = AccountFailoverProvider(rawValue: "claude")
+    public static let codex = AccountFailoverProvider(rawValue: "codex")
+    public static let agy = AccountFailoverProvider(rawValue: "agy")
+    public static let allCases: [AccountFailoverProvider] = [.claude, .codex, .agy]
+
+    public let rawValue: String
     public var id: String { rawValue }
+
     public var displayName: String {
-        switch self { case .claude: return "Claude"; case .codex: return "Codex"; case .agy: return "AGY" }
+        self == .agy ? "AGY" : ReviewConfigContract.providerDisplayName(rawValue)
     }
+
+    public init(rawValue: String) {
+        self.rawValue = ReviewConfigContract.normalizeProvider(rawValue)
+    }
+
     public init?(wire: String?) {
-        switch wire?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "claude", "claude-code": self = .claude
-        case "codex": self = .codex
-        case "agy", "antigravity": self = .agy
-        default: return nil
+        guard let trimmed = wire?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
         }
+        self.init(rawValue: trimmed)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = AccountFailoverProvider(wire: raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Empty provider identifier")
+        }
+        self = parsed
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -310,7 +333,14 @@ public enum AccountFailoverProjection {
         savingProviders: Set<AccountFailoverProvider> = [],
         providerErrors: [AccountFailoverProvider: String] = [:]
     ) -> [ProviderFailoverSlice] {
-        AccountFailoverProvider.allCases.map { provider in
+        var providers = AccountFailoverProvider.allCases
+        var seen = Set(providers)
+        let extraProviders = snapshot.accounts
+            .map(\.provider)
+            .filter { !$0.rawValue.isEmpty && seen.insert($0).inserted }
+            .sorted { $0.rawValue < $1.rawValue }
+        providers.append(contentsOf: extraProviders)
+        return providers.map { provider in
             let providerAccounts = snapshot.accounts
                 .filter { $0.provider == provider }
                 .sorted { lhs, rhs in

@@ -661,6 +661,72 @@ final class MviReducersTests: XCTestCase {
         XCTAssertFalse(appliedFresh.state.isLoading)
         XCTAssertEqual(appliedFresh.state.messages.map(\.id), ["m1", "m2"])
     }
+
+    func testProjectSessionQueuedMessageDoubleTapAndFailurePreservation() {
+        let reducer = ProjectSessionReducer()
+        let queued = SessionQueuedMessage(id: "turn-q1", text: "먼저 처리해 줘", sender: "user")
+        var state = ProjectSessionState(sessionId: "sess-1", queuedMessages: [queued])
+
+        let first = reducer.reduce(state: state, intent: .sendQueuedMessageNow(messageId: "turn-q1"))
+        XCTAssertEqual(first.effects, [.sendQueuedMessageNow(sessionId: "sess-1", messageId: "turn-q1")])
+        let second = reducer.reduce(state: first.state, intent: .sendQueuedMessageNow(messageId: "turn-q1"))
+        XCTAssertTrue(second.effects.isEmpty)
+
+        state = reducer.reduce(
+            state: first.state,
+            intent: .queueActionFailed(sessionId: "sess-1", messageId: "turn-q1", message: "이미 전송됨")
+        ).state
+        XCTAssertEqual(state.queuedMessages, [queued])
+        XCTAssertTrue(state.pendingQueueActionIds.isEmpty)
+        XCTAssertEqual(state.queueError, "이미 전송됨")
+    }
+
+    func testNotificationsReducerDismissLockAndFailurePreservation() {
+        let reducer = NotificationsReducer()
+        let item = NotificationItem(id: "inb-1", title: "실패 알림", kind: .blocked, isError: true, createdAt: nil)
+        let first = reducer.reduce(state: NotificationsState(items: [item]), intent: .dismiss("inb-1"))
+        XCTAssertEqual(first.effects, [.dismissNotification(id: "inb-1")])
+        let duplicate = reducer.reduce(state: first.state, intent: .dismiss("inb-1"))
+        XCTAssertTrue(duplicate.effects.isEmpty)
+
+        let failed = reducer.reduce(state: first.state, intent: .actionFailed(id: "inb-1", message: "권한 없음")).state
+        XCTAssertEqual(failed.items, [item])
+        XCTAssertTrue(failed.mutatingIds.isEmpty)
+        XCTAssertEqual(failed.actionError, "권한 없음")
+    }
+
+    func testRoomReducerUpdateMembersSendsTurnSeqAndPreservesCoordinator() {
+        let reducer = RoomDetailReducer()
+        let room = RoomSummary(
+            id: "room-1",
+            name: "회의실",
+            mode: "coordinator",
+            state: "IDLE",
+            memberCount: 2,
+            maxHops: 4,
+            coordinatorBotId: "bot-2",
+            turnSeq: 7,
+            members: ["bot-1", "bot-2"]
+        )
+        let state = RoomDetailState(roomId: "room-1", room: room)
+        let kept = reducer.reduce(
+            state: state,
+            intent: .updateMembers(name: "새 이름", botIds: ["bot-1", "bot-2"], mode: "coordinator")
+        )
+        XCTAssertEqual(
+            kept.effects,
+            [.patchRoom(roomId: "room-1", name: "새 이름", botIds: ["bot-1", "bot-2"], mode: "coordinator", turnSeq: 7, coordinatorBotId: "bot-2")]
+        )
+
+        let replaced = reducer.reduce(
+            state: state,
+            intent: .updateMembers(name: "새 이름", botIds: ["bot-1", "bot-3"], mode: "coordinator")
+        )
+        XCTAssertEqual(
+            replaced.effects,
+            [.patchRoom(roomId: "room-1", name: "새 이름", botIds: ["bot-1", "bot-3"], mode: "coordinator", turnSeq: 7, coordinatorBotId: "bot-1")]
+        )
+    }
 }
 
 private final class RecordingAgUiStreamClient: AgUiStreamingClient, @unchecked Sendable {

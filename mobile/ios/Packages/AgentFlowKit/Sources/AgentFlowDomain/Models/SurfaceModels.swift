@@ -47,6 +47,8 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let isApproval: Bool
     public let sessionId: String?
     public let projectId: String?
+    public let requestId: String?
+    public let status: String?
 
     public init(
         id: String,
@@ -57,11 +59,15 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
         rawKind: String? = nil,
         isApproval: Bool = false,
         sessionId: String? = nil,
-        projectId: String? = nil
+        projectId: String? = nil,
+        requestId: String? = nil,
+        status: String? = nil
     ) {
         self.isApproval = isApproval
         self.sessionId = sessionId
         self.projectId = projectId
+        self.requestId = requestId
+        self.status = status
         self.rawKind = rawKind
         self.id = id
         self.title = title
@@ -91,6 +97,8 @@ public struct NotificationsState: Sendable, Equatable {
     public var filter: NotificationFilter
     public var isLoading: Bool
     public var errorMessage: String?
+    public var mutatingIds: Set<String>
+    public var actionError: String?
     public fileprivate(set) var loadGeneration = 0
 
     public init(
@@ -98,13 +106,17 @@ public struct NotificationsState: Sendable, Equatable {
         readIds: Set<String> = [],
         filter: NotificationFilter = .all,
         isLoading: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        mutatingIds: Set<String> = [],
+        actionError: String? = nil
     ) {
         self.items = items
         self.readIds = readIds
         self.filter = filter
         self.isLoading = isLoading
         self.errorMessage = errorMessage
+        self.mutatingIds = mutatingIds
+        self.actionError = actionError
     }
 
     public var unreadCount: Int { items.filter { !readIds.contains($0.id) }.count }
@@ -142,12 +154,21 @@ public enum NotificationsIntent: Sendable, Equatable {
     case select(NotificationFilter)
     case markRead(String)
     case markAllRead
+    case dismiss(String)
+    case resolve(String)
+    case retry(String)
+    case actionSucceeded(id: String)
+    case actionFailed(id: String, message: String)
+    case clearActionError
 }
 
 public enum NotificationsEffect: Sendable, Equatable {
     case restoreReadIds
     case fetchNotifications(generation: Int)
     case persistReadIds(Set<String>)
+    case dismissNotification(id: String)
+    case resolveNotification(id: String)
+    case retryNotification(id: String)
 }
 
 public struct NotificationsReducer: MviReducer {
@@ -206,6 +227,40 @@ public struct NotificationsReducer: MviReducer {
             next.readIds = Set(next.items.map(\.id))
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
+        case .dismiss(let id):
+            guard !next.mutatingIds.contains(id), next.items.contains(where: { $0.id == id }) else {
+                return ReduceResult(state: next)
+            }
+            next.mutatingIds.insert(id)
+            next.actionError = nil
+            return ReduceResult(state: next, effects: [.dismissNotification(id: id)])
+        case .resolve(let id):
+            guard !next.mutatingIds.contains(id), next.items.contains(where: { $0.id == id }) else {
+                return ReduceResult(state: next)
+            }
+            next.mutatingIds.insert(id)
+            next.actionError = nil
+            return ReduceResult(state: next, effects: [.resolveNotification(id: id)])
+        case .retry(let id):
+            guard !next.mutatingIds.contains(id), next.items.contains(where: { $0.id == id }) else {
+                return ReduceResult(state: next)
+            }
+            next.mutatingIds.insert(id)
+            next.actionError = nil
+            return ReduceResult(state: next, effects: [.retryNotification(id: id)])
+        case .actionSucceeded(let id):
+            next.mutatingIds.remove(id)
+            next.actionError = nil
+            next.isLoading = true
+            next.loadGeneration += 1
+            return ReduceResult(state: next, effects: [.fetchNotifications(generation: next.loadGeneration)])
+        case .actionFailed(let id, let message):
+            next.mutatingIds.remove(id)
+            next.actionError = message
+            return ReduceResult(state: next)
+        case .clearActionError:
+            next.actionError = nil
+            return ReduceResult(state: next)
         }
     }
 }

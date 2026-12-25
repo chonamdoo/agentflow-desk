@@ -284,7 +284,14 @@ public enum RoomDetailEffect: Sendable, Equatable {
         optionId: String?,
         params: [String: String]?
     )
-    case patchRoom(roomId: String, name: String?, botIds: [String], mode: String?)
+    case patchRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String],
+        mode: String?,
+        turnSeq: Int? = nil,
+        coordinatorBotId: String? = nil
+    )
 }
 
 extension RoomDetailState {
@@ -1181,11 +1188,26 @@ public struct RoomDetailReducer: MviReducer {
                 next.errorMessage = "그룹 대화에는 봇을 2명 이상 선택해야 합니다."
                 return ReduceResult(state: next)
             }
+            let nextCoordinator: String?
+            if let existing = next.room?.coordinatorBotId, uniqueBots.contains(existing) {
+                nextCoordinator = existing
+            } else {
+                nextCoordinator = uniqueBots.first
+            }
             next.isUpdatingMembers = true
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.patchRoom(roomId: roomId, name: name, botIds: uniqueBots, mode: mode)]
+                effects: [
+                    .patchRoom(
+                        roomId: roomId,
+                        name: name,
+                        botIds: uniqueBots,
+                        mode: mode,
+                        turnSeq: next.room?.turnSeq,
+                        coordinatorBotId: nextCoordinator
+                    )
+                ]
             )
 
         case .roomUpdated(let updatedRoom, let explicitRoomId):
