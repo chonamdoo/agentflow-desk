@@ -476,11 +476,17 @@ pub fn prepare_install_payload(
         .or_else(|| normalized.get("spec"))
         .cloned();
     if let Some(mut spec) = raw_spec {
+        let resolved_transport =
+            normalize_mcp_spec_with_transport(&mut spec, normalized.get("transport"))?;
         validate_spec_safety(&spec)?;
         extract_sensitive_spec_entries(&mut spec, &mut all_secrets)?;
         if let Some(obj) = normalized.as_object_mut() {
             obj.remove("spec");
             obj.insert("specWithoutSecrets".to_string(), spec);
+            obj.insert(
+                "transport".to_string(),
+                Value::String(resolved_transport.to_string()),
+            );
         }
     }
 
@@ -582,8 +588,10 @@ pub async fn run_preview_test(
     }
     let secrets = parse_string_map(body.get("secrets"), "secrets")?;
     let spec = if let Some(explicit_spec) = body.get("spec") {
-        validate_spec_safety(explicit_spec)?;
-        explicit_spec.clone()
+        let mut normalized = explicit_spec.clone();
+        normalize_mcp_spec_with_transport(&mut normalized, body.get("transport"))?;
+        validate_spec_safety(&normalized)?;
+        normalized
     } else {
         let catalog_id = body
             .get("catalogId")
@@ -621,7 +629,7 @@ pub struct McpProbeOutcome {
 
 /// Probes an installed MCP server using secrets resolved from `ServerVault`.
 pub async fn run_installed_test(install: &Value, vault: Option<&ServerVault>) -> McpProbeOutcome {
-    let spec = install
+    let mut spec = install
         .get("specWithoutSecrets")
         .cloned()
         .unwrap_or_else(|| json!({}));
@@ -650,6 +658,17 @@ pub async fn run_installed_test(install: &Value, vault: Option<&ServerVault>) ->
             };
             resolved_secrets.insert(env_or_header.clone(), secret_val.as_str().to_string());
         }
+    }
+
+    if let Err((_, _, msg)) = normalize_mcp_spec_with_transport(&mut spec, install.get("transport"))
+    {
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(msg.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(0, "config_validation", &msg, false, None),
+        };
     }
 
     if let Err((_, _, msg)) = validate_spec_safety(&spec) {
@@ -2461,6 +2480,78 @@ fn substitute_template(
     Ok(out)
 }
 
+fn canonical_mcp_transport(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "stdio" => Some("stdio"),
+        "http" | "streamable-http" => Some("streamable-http"),
+        "sse" => Some("sse"),
+        _ => None,
+    }
+}
+
+fn spec_type_for_transport(canonical_transport: &str) -> &'static str {
+    match canonical_transport {
+        "stdio" => "stdio",
+        "sse" => "sse",
+        _ => "http",
+    }
+}
+
+fn parse_optional_transport(
+    raw: Option<&Value>,
+    code: &'static str,
+    field: &str,
+) -> Result<Option<&'static str>, RouteErr> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = val.as_str() else {
+        return Err((400, code, format!("MCP {field} must be a string")));
+    };
+    let Some(canon) = canonical_mcp_transport(s) else {
+        return Err((400, code, format!("Unsupported MCP {field} '{s}'")));
+    };
+    Ok(Some(canon))
+}
+
+fn normalize_mcp_spec_with_transport(
+    spec: &mut Value,
+    top_level_transport: Option<&Value>,
+) -> Result<&'static str, RouteErr> {
+    let Some(obj) = spec.as_object_mut() else {
+        return Err((
+            400,
+            "invalid_spec",
+            "MCP spec must be an object".to_string(),
+        ));
+    };
+    let top_kind = parse_optional_transport(top_level_transport, "invalid_transport", "transport")?;
+    let spec_kind = parse_optional_transport(obj.get("type"), "invalid_spec", "spec.type")?;
+    let effective = match (top_kind, spec_kind) {
+        (Some(top), Some(st)) if top != st => {
+            return Err((
+                400,
+                "invalid_spec",
+                format!("MCP spec.type '{st}' does not match transport '{top}'"),
+            ));
+        }
+        (Some(top), _) => top,
+        (None, Some(st)) => st,
+        (None, None) => "stdio",
+    };
+    obj.insert(
+        "type".to_string(),
+        Value::String(spec_type_for_transport(effective).to_string()),
+    );
+    if effective == "stdio" && matches!(obj.get("args"), None | Some(Value::Null)) {
+        obj.insert("args".to_string(), json!([]));
+    }
+    Ok(effective)
+}
+
 fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)> {
     let Some(obj) = spec.as_object() else {
         return Err((
@@ -2483,7 +2574,16 @@ fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)>
                     .to_string(),
             ));
         }
-        if let Some(args) = obj.get("args").and_then(Value::as_array) {
+        if let Some(args_val) = obj.get("args")
+            && !args_val.is_null()
+        {
+            let Some(args) = args_val.as_array() else {
+                return Err((
+                    400,
+                    "invalid_arg",
+                    "MCP stdio args must be an array of strings".to_string(),
+                ));
+            };
             for arg in args {
                 let Some(s) = arg.as_str() else {
                     return Err((
@@ -2501,8 +2601,23 @@ fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)>
                 }
             }
         }
-    } else if let Some(url) = obj.get("url").and_then(Value::as_str) {
-        validate_mcp_http_url(url).map_err(|msg| (400, "invalid_url", msg))?;
+    } else if matches!(kind, "http" | "streamable-http" | "sse") {
+        if let Some(url_val) = obj.get("url") {
+            let Some(url) = url_val.as_str() else {
+                return Err((
+                    400,
+                    "invalid_url",
+                    "MCP HTTP url must be a string".to_string(),
+                ));
+            };
+            validate_mcp_http_url(url).map_err(|msg| (400, "invalid_url", msg))?;
+        }
+    } else {
+        return Err((
+            400,
+            "invalid_spec",
+            format!("Unsupported MCP transport '{kind}'"),
+        ));
     }
     Ok(())
 }
@@ -2891,7 +3006,10 @@ fn build_external_server_from_install(
         install.get("riskTier").and_then(Value::as_str),
     )
     .to_string();
-    let spec = install.get("specWithoutSecrets")?;
+    let mut normalized_spec = install.get("specWithoutSecrets")?.clone();
+    let spec_type =
+        normalize_mcp_spec_with_transport(&mut normalized_spec, install.get("transport")).ok()?;
+    let spec = &normalized_spec;
     if validate_spec_safety(spec).is_err() {
         return None;
     }
@@ -2908,11 +3026,6 @@ fn build_external_server_from_install(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect();
-    let spec_type = spec
-        .get("type")
-        .and_then(Value::as_str)
-        .or_else(|| install.get("transport").and_then(Value::as_str))
-        .unwrap_or("stdio");
     let server_name = derive_safe_external_server_name(&install_id, seen_names)?;
     let mut raw_keys = Vec::new();
 
@@ -2924,12 +3037,14 @@ fn build_external_server_from_install(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_string();
-            let args: Vec<String> = spec
-                .get("args")
-                .and_then(Value::as_array)?
-                .iter()
-                .map(|v| v.as_str().map(ToString::to_string))
-                .collect::<Option<Vec<String>>>()?;
+            let args: Vec<String> = match spec.get("args") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| v.as_str().map(ToString::to_string))
+                    .collect::<Option<Vec<String>>>()?,
+                Some(_) => return None,
+            };
             let mut env: BTreeMap<String, String> =
                 collect_spec_string_map(spec, "env", &mut raw_keys)
                     .into_iter()
@@ -3423,5 +3538,189 @@ mod tests {
             "env": { "TOKEN": "{{token}}" }
         });
         assert!(validate_remote_catalog_entry(&valid_stdio, &mut Default::default()).is_ok());
+    }
+
+    #[test]
+    fn custom_spec_normalization_fills_transport_rejects_mismatch_and_defaults_missing_args() {
+        let intents = McpInstallIntentStore::default();
+
+        let bad_url_err = prepare_install_payload(
+            &json!({
+                "installId": "custom-http-bad-url",
+                "catalogId": "custom",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": { "url": "http://example.com/mcp" }
+            }),
+            &intents,
+            None,
+        )
+        .expect_err("plain http url without spec.type must fail url validation");
+        assert_eq!(bad_url_err.0, 400);
+        assert_eq!(bad_url_err.1, "invalid_url");
+
+        for (transport, spec_type) in [
+            ("streamable-http", "stdio"),
+            ("stdio", "http"),
+            ("sse", "http"),
+        ] {
+            let mismatch = prepare_install_payload(
+                &json!({
+                    "installId": "custom-mismatch",
+                    "catalogId": "custom",
+                    "transport": transport,
+                    "confirmedByOwner": true,
+                    "spec": {
+                        "type": spec_type,
+                        "command": "/usr/bin/true",
+                        "url": "https://mcp.example.com/mcp"
+                    }
+                }),
+                &intents,
+                None,
+            )
+            .expect_err("mismatched transport and spec.type must fail");
+            assert_eq!(mismatch.0, 400);
+            assert_eq!(mismatch.1, "invalid_spec");
+        }
+
+        let (http_payload, _) = prepare_install_payload(
+            &json!({
+                "installId": "custom-http-filled",
+                "catalogId": "custom",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": { "url": "https://mcp.example.com/mcp" }
+            }),
+            &intents,
+            None,
+        )
+        .expect("https url with transport only must normalize");
+        assert_eq!(http_payload["transport"], "streamable-http");
+        assert_eq!(http_payload["specWithoutSecrets"]["type"], "http");
+
+        let (stdio_payload, _) = prepare_install_payload(
+            &json!({
+                "installId": "custom-stdio-no-args",
+                "catalogId": "custom",
+                "transport": "stdio",
+                "confirmedByOwner": true,
+                "spec": { "type": "stdio", "command": "/usr/bin/true" }
+            }),
+            &intents,
+            None,
+        )
+        .expect("stdio spec without args must default args");
+        assert_eq!(stdio_payload["specWithoutSecrets"]["args"], json!([]));
+
+        let mut seen = BTreeSet::new();
+        let built_stdio = build_external_server_from_install(
+            &json!({
+                "installId": "legacy-no-args",
+                "catalogId": "custom",
+                "name": "Legacy No Args",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true"
+                }
+            }),
+            None,
+            &mut seen,
+            false,
+        )
+        .expect("stdio install without args must attach");
+        match built_stdio.transport {
+            crate::providers::ExternalMcpTransport::Stdio { args, .. } => {
+                assert!(args.is_empty(), "{args:?}");
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
+
+        let built_http = build_external_server_from_install(
+            &json!({
+                "installId": "legacy-http-no-type",
+                "catalogId": "custom",
+                "name": "Legacy Http No Type",
+                "transport": "streamable-http",
+                "riskTier": "read_only",
+                "specWithoutSecrets": {
+                    "url": "https://mcp.example.com/mcp"
+                }
+            }),
+            None,
+            &mut seen,
+            false,
+        )
+        .expect("http install without spec.type must attach using transport");
+        match built_http.transport {
+            crate::providers::ExternalMcpTransport::Http {
+                transport_kind,
+                url,
+                ..
+            } => {
+                assert_eq!(
+                    transport_kind,
+                    crate::providers::ExternalMcpHttpKind::StreamableHttp
+                );
+                assert_eq!(url, "https://mcp.example.com/mcp");
+            }
+            other => panic!("expected http transport, got {other:?}"),
+        }
+
+        let blocked_http = build_external_server_from_install(
+            &json!({
+                "installId": "legacy-http-bad-url",
+                "catalogId": "custom",
+                "name": "Legacy Http Bad Url",
+                "transport": "streamable-http",
+                "riskTier": "read_only",
+                "specWithoutSecrets": {
+                    "url": "http://example.com/mcp"
+                }
+            }),
+            None,
+            &mut seen,
+            false,
+        );
+        assert!(blocked_http.is_none());
+    }
+
+    #[tokio::test]
+    async fn installed_test_uses_top_level_transport_when_spec_type_missing() {
+        let missing_url = run_installed_test(
+            &json!({
+                "installId": "legacy-http-empty",
+                "transport": "streamable-http",
+                "specWithoutSecrets": {}
+            }),
+            None,
+        )
+        .await;
+        assert!(!missing_url.ok);
+        assert_eq!(
+            missing_url.error.as_deref(),
+            Some("HTTP MCP spec requires a non-empty url")
+        );
+
+        let unsafe_url = run_installed_test(
+            &json!({
+                "installId": "legacy-http-plain",
+                "transport": "streamable-http",
+                "specWithoutSecrets": { "url": "http://example.com/mcp" }
+            }),
+            None,
+        )
+        .await;
+        assert!(!unsafe_url.ok);
+        assert!(
+            unsafe_url
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("https://")),
+            "{:?}",
+            unsafe_url.error
+        );
     }
 }

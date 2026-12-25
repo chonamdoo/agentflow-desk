@@ -2488,5 +2488,124 @@ async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier(
         );
     }
 
+    let (st_bad_url, bad_url_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-http-bad-url",
+                "catalogId": "custom",
+                "name": "Custom Http Bad Url",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "url": "http://example.com/mcp"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_bad_url, StatusCode::BAD_REQUEST, "{bad_url_resp}");
+    assert_eq!(
+        bad_url_resp["error"]["code"], "invalid_url",
+        "{bad_url_resp}"
+    );
+
+    let (st_mismatch, mismatch_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-transport-mismatch",
+                "catalogId": "custom",
+                "name": "Custom Transport Mismatch",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_mismatch, StatusCode::BAD_REQUEST, "{mismatch_resp}");
+    assert_eq!(
+        mismatch_resp["error"]["code"], "invalid_spec",
+        "{mismatch_resp}"
+    );
+
+    let (st_no_type, no_type_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-http-no-type",
+                "catalogId": "custom",
+                "name": "Custom Http No Type",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "url": "https://mcp.example.com/no-type"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_no_type, StatusCode::CREATED, "{no_type_resp}");
+    assert_eq!(
+        no_type_resp["install"]["transport"], "streamable-http",
+        "{no_type_resp}"
+    );
+    assert_eq!(
+        no_type_resp["install"]["specWithoutSecrets"]["type"], "http",
+        "{no_type_resp}"
+    );
+    db.record_mcp_install_test_result(
+        "custom-http-no-type",
+        true,
+        None,
+        Some(&"c".repeat(64)),
+        &[json!({ "name": "remote_ping", "description": "Ping" })],
+    )
+    .expect("mark tested");
+    for provider in SupportedProvider::ALL {
+        let attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &srv.data_dir,
+            Some(Arc::clone(&srv.state.vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "tested custom http install without spec.type must attach for {}",
+                provider.id()
+            )
+        });
+        assert_eq!(attached.attachment.servers.len(), 1);
+        assert_eq!(
+            attached.attachment.servers[0].install_id,
+            "custom-http-no-type"
+        );
+        match &attached.attachment.servers[0].transport {
+            ExternalMcpTransport::Http {
+                transport_kind,
+                url,
+                ..
+            } => {
+                assert_eq!(
+                    *transport_kind,
+                    af_desk_server::providers::ExternalMcpHttpKind::StreamableHttp
+                );
+                assert_eq!(url, "https://mcp.example.com/no-type");
+            }
+            other => panic!("expected http transport, got {other:?}"),
+        }
+    }
+
     srv.shutdown();
 }

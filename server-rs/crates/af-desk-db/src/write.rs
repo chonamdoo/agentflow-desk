@@ -1732,6 +1732,7 @@ impl DeskDb {
                               OR mcp_marketplace_installs.transport != excluded.transport
                               OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
                               OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR (excluded.catalog_id = 'custom' AND excluded.vault_refs_json != '{}')
                             THEN NULL
                             ELSE mcp_marketplace_installs.last_test_ok
                         END,
@@ -1740,6 +1741,7 @@ impl DeskDb {
                               OR mcp_marketplace_installs.transport != excluded.transport
                               OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
                               OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR (excluded.catalog_id = 'custom' AND excluded.vault_refs_json != '{}')
                             THEN NULL
                             ELSE mcp_marketplace_installs.last_test_error
                         END,
@@ -1748,6 +1750,7 @@ impl DeskDb {
                               OR mcp_marketplace_installs.transport != excluded.transport
                               OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
                               OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR (excluded.catalog_id = 'custom' AND excluded.vault_refs_json != '{}')
                             THEN NULL
                             ELSE mcp_marketplace_installs.last_tool_count
                         END,
@@ -1756,6 +1759,7 @@ impl DeskDb {
                               OR mcp_marketplace_installs.transport != excluded.transport
                               OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
                               OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR (excluded.catalog_id = 'custom' AND excluded.vault_refs_json != '{}')
                             THEN NULL
                             ELSE mcp_marketplace_installs.tool_manifest_sha256
                         END,
@@ -1764,6 +1768,7 @@ impl DeskDb {
                               OR mcp_marketplace_installs.transport != excluded.transport
                               OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
                               OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR (excluded.catalog_id = 'custom' AND excluded.vault_refs_json != '{}')
                             THEN '[]'
                             ELSE mcp_marketplace_installs.discovered_tools_json
                         END,

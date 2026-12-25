@@ -381,6 +381,140 @@ done
         );
     }
 
+    let (no_args_st, no_args_installed) = call(
+        srv.port(),
+        Method::POST,
+        "/api/mcp-marketplace/install",
+        json!({
+            "installId": "custom-unseen-gate",
+            "catalogId": "custom",
+            "name": "Custom Unseen Gate",
+            "transport": "stdio",
+            "confirmedByOwner": true,
+            "spec": {
+                "type": "stdio",
+                "command": mcp_script.display().to_string()
+            },
+            "secrets": { "API_TOKEN": "token-v1" }
+        }),
+    )
+    .await;
+    assert_eq!(no_args_st, StatusCode::CREATED, "{no_args_installed}");
+    assert_eq!(
+        no_args_installed["install"]["specWithoutSecrets"]["args"],
+        json!([]),
+        "{no_args_installed}"
+    );
+    assert_eq!(
+        no_args_installed["install"]["lastTestOk"],
+        Value::Null,
+        "{no_args_installed}"
+    );
+
+    let (test2_st, tested2) = call(
+        srv.port(),
+        Method::POST,
+        "/api/mcp-marketplace/installs/custom-unseen-gate/test",
+        json!({}),
+    )
+    .await;
+    assert_eq!(test2_st, StatusCode::OK, "{tested2}");
+    assert_eq!(tested2["install"]["lastTestOk"], true, "{tested2}");
+
+    for provider in SupportedProvider::ALL {
+        let attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &data_dir,
+            Some(std::sync::Arc::clone(&vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "tested custom MCP without args must attach for {}",
+                provider.id()
+            )
+        });
+        assert_eq!(attached.attachment.servers.len(), 1);
+        assert_eq!(
+            attached.attachment.servers[0].install_id,
+            "custom-unseen-gate"
+        );
+    }
+
+    let (secret_st, secret_reinstalled) = call(
+        srv.port(),
+        Method::POST,
+        "/api/mcp-marketplace/install",
+        json!({
+            "installId": "custom-unseen-gate",
+            "catalogId": "custom",
+            "name": "Custom Unseen Gate",
+            "transport": "stdio",
+            "confirmedByOwner": true,
+            "spec": {
+                "type": "stdio",
+                "command": mcp_script.display().to_string()
+            },
+            "secrets": { "API_TOKEN": "token-v2" }
+        }),
+    )
+    .await;
+    assert_eq!(secret_st, StatusCode::CREATED, "{secret_reinstalled}");
+    assert_eq!(
+        secret_reinstalled["install"]["lastTestOk"],
+        Value::Null,
+        "{secret_reinstalled}"
+    );
+    assert_eq!(
+        secret_reinstalled["install"]["lastToolCount"],
+        Value::Null,
+        "{secret_reinstalled}"
+    );
+    assert_eq!(
+        secret_reinstalled["install"]["toolManifestSha256"],
+        Value::Null,
+        "{secret_reinstalled}"
+    );
+    assert_eq!(
+        secret_reinstalled["install"]["discoveredTools"],
+        json!([]),
+        "{secret_reinstalled}"
+    );
+    assert_eq!(
+        vault
+            .get_secret("mcp.custom-unseen-gate.API_TOKEN")
+            .as_deref()
+            .map(String::as_str),
+        Some("token-v2")
+    );
+    for provider in SupportedProvider::ALL {
+        let after_secret_change = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &data_dir,
+            Some(std::sync::Arc::clone(&vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            after_secret_change.is_none(),
+            "secret rotation must require re-test for {}",
+            provider.id()
+        );
+    }
+
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&install.root);
 }
