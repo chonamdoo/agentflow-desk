@@ -21,10 +21,10 @@ pub(crate) struct PixelDiff {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct DecodedPng {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
+pub struct DecodedPng {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 pub(crate) fn compare_pngs(
@@ -81,7 +81,7 @@ pub(crate) fn compare_pngs(
     })
 }
 
-pub(crate) fn decode_png(bytes: &[u8]) -> QaResult<DecodedPng> {
+pub fn decode_png(bytes: &[u8]) -> QaResult<DecodedPng> {
     if !bytes.starts_with(PNG_MAGIC) {
         return Err(QaError::browser("Invalid PNG signature"));
     }
@@ -313,7 +313,7 @@ fn inflate_zlib(data: &[u8], max_out: usize) -> QaResult<Vec<u8>> {
     inflate_raw_deflate(&data[start..data.len() - 4], max_out)
 }
 
-pub(crate) fn inflate_raw_deflate(data: &[u8], max_out: usize) -> QaResult<Vec<u8>> {
+pub fn inflate_raw_deflate(data: &[u8], max_out: usize) -> QaResult<Vec<u8>> {
     let limit = max_out.min(MAX_INFLATE_BYTES);
     let mut reader = BitReader::new(data);
     let mut out = Vec::with_capacity(limit.min(65536));
@@ -348,7 +348,7 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             byte_pos: 0,
@@ -591,7 +591,7 @@ fn inflate_huffman(
     }
 }
 
-pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
         crc ^= u32::from(b);
@@ -623,7 +623,7 @@ fn png_push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
 }
 
-pub(crate) fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> QaResult<Vec<u8>> {
+pub fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> QaResult<Vec<u8>> {
     let row_bytes = (width as usize)
         .checked_mul(4)
         .ok_or_else(|| QaError::browser("PNG row stride overflow"))?;
@@ -807,7 +807,7 @@ mod tests {
     }
 
     impl BitWriter {
-        fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 bytes: Vec::new(),
                 cur: 0,
@@ -841,7 +841,7 @@ mod tests {
             }
         }
 
-        fn finish(mut self) -> Vec<u8> {
+        pub fn finish(mut self) -> Vec<u8> {
             if self.used > 0 {
                 self.bytes.push(self.cur);
             }

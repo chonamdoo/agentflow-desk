@@ -174,14 +174,14 @@ impl GlobalHoldGate {
             Some((epoch, was_active)) => (true, epoch, was_active),
             None => (false, 0, false),
         };
-        if super::hold_gate_scalars::should_record_estop_observation(
+        if crate::hold_gate_scalars::should_record_estop_observation(
             has_seen,
             seen_epoch,
             estop_epoch,
         ) {
             self.last_estop_observed = Some((estop_epoch, active));
         }
-        super::hold_gate_scalars::should_apply_estop_observation(
+        crate::hold_gate_scalars::should_apply_estop_observation(
             has_seen,
             seen_epoch,
             seen_active,
@@ -193,7 +193,7 @@ impl GlobalHoldGate {
 
     /// Activates a strictly monotonic Class A global hold generation in `mode`, clearing prior drain records.
     pub fn activate(&mut self, generation: u64, mode: HoldMode) -> Result<(), HoldGateError> {
-        if !super::hold_gate_scalars::can_activate_generation(self.last_generation, generation) {
+        if !crate::hold_gate_scalars::can_activate_generation(self.last_generation, generation) {
             return Err(HoldGateError::NonMonotonicGeneration {
                 last: self.last_generation,
                 got: generation,
@@ -204,7 +204,7 @@ impl GlobalHoldGate {
                 Some((epoch, _)) => (true, epoch),
                 None => (false, 0),
             };
-            if super::hold_gate_scalars::should_record_estop_observation(
+            if crate::hold_gate_scalars::should_record_estop_observation(
                 has_seen,
                 seen_epoch,
                 estop_epoch,
@@ -220,7 +220,7 @@ impl GlobalHoldGate {
     }
 
     /// Records `hold.drained` for `project_id` only when `generation` matches the active hold and the project is healthy.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_project_drained(
         &mut self,
         generation: u64,
@@ -300,23 +300,23 @@ impl GlobalHoldGate {
     /// Lifts the active `pause` hold without drain confirmation when `observed_estop_epoch` is newer than the epoch that raised it; `cancel` holds and stale releases are refused.
     pub fn release_pause(&mut self, observed_estop_epoch: u64) -> Result<(), HoldGateError> {
         let (mode_tag, hold_epoch) = match self.active_mode {
-            None => (super::hold_gate_scalars::HOLD_MODE_NONE, 0),
-            Some(HoldMode::Cancel) => (super::hold_gate_scalars::HOLD_MODE_CANCEL, 0),
+            None => (crate::hold_gate_scalars::HOLD_MODE_NONE, 0),
+            Some(HoldMode::Cancel) => (crate::hold_gate_scalars::HOLD_MODE_CANCEL, 0),
             Some(HoldMode::Pause { estop_epoch }) => {
-                (super::hold_gate_scalars::HOLD_MODE_PAUSE, estop_epoch)
+                (crate::hold_gate_scalars::HOLD_MODE_PAUSE, estop_epoch)
             }
         };
-        match super::hold_gate_scalars::classify_pause_release(
+        match crate::hold_gate_scalars::classify_pause_release(
             mode_tag,
             hold_epoch,
             observed_estop_epoch,
         ) {
-            super::hold_gate_scalars::PAUSE_RELEASE_OK => {
+            crate::hold_gate_scalars::PAUSE_RELEASE_OK => {
                 let (has_seen, seen_epoch) = match self.last_estop_observed {
                     Some((epoch, _)) => (true, epoch),
                     None => (false, 0),
                 };
-                if super::hold_gate_scalars::should_record_estop_observation(
+                if crate::hold_gate_scalars::should_record_estop_observation(
                     has_seen,
                     seen_epoch,
                     observed_estop_epoch,
@@ -328,10 +328,10 @@ impl GlobalHoldGate {
                 self.drained_projects.clear();
                 Ok(())
             }
-            super::hold_gate_scalars::PAUSE_RELEASE_ERR_CANCEL_NEEDS_DRAIN => {
+            crate::hold_gate_scalars::PAUSE_RELEASE_ERR_CANCEL_NEEDS_DRAIN => {
                 Err(HoldGateError::CancelHoldNeedsDrain)
             }
-            super::hold_gate_scalars::PAUSE_RELEASE_ERR_STALE_ESTOP => {
+            crate::hold_gate_scalars::PAUSE_RELEASE_ERR_STALE_ESTOP => {
                 Err(HoldGateError::StaleEstopRelease {
                     hold_epoch,
                     observed: observed_estop_epoch,
@@ -668,7 +668,7 @@ impl Drop for InFlightGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct ProjectorGuards {
     stuck_blocks_all: bool,
@@ -681,9 +681,9 @@ pub struct FleetProjector {
     config: FleetProjectorConfig,
     projects: BTreeMap<String, ProjectedProjectState>,
     hold_gate: GlobalHoldGate,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     watch_stream_errors: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     guards: ProjectorGuards,
 }
 
@@ -694,9 +694,9 @@ impl FleetProjector {
             config,
             projects: BTreeMap::new(),
             hold_gate: GlobalHoldGate::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             watch_stream_errors: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             guards: ProjectorGuards::default(),
         }
     }
@@ -712,7 +712,7 @@ impl FleetProjector {
     }
 
     /// Returns an authoritative map of registered project IDs to their current sync health.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn authoritative_project_health(&self) -> BTreeMap<String, ProjectSyncHealth> {
         self.projects
             .iter()
@@ -730,7 +730,7 @@ impl FleetProjector {
     }
 
     /// Records `hold.drained` for a registered project using its authoritative projector health (`G5`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_project_drained(
         &mut self,
         generation: u64,
@@ -746,7 +746,7 @@ impl FleetProjector {
     }
 
     /// Clears the active Class A global hold only after all registered projects are healthy and drained (`G5`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn clear_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
         let authoritative = self.authoritative_project_health();
         self.hold_gate.clear(generation, &authoritative)
@@ -797,7 +797,7 @@ impl FleetProjector {
     }
 
     /// Applies a global `--watch` event strictly as a per-project refresh hint without mutating snapshot truth.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_watch_hint(&mut self, hint: WatchRefreshHint) -> bool {
         let Some(entry) = self.projects.get_mut(&hint.project_id) else {
             return false;
@@ -810,13 +810,13 @@ impl FleetProjector {
     }
 
     /// Records a global watch stream disconnection/error without interrupting per-project baseline polling.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_watch_stream_error(&mut self) {
         self.watch_stream_errors = self.watch_stream_errors.saturating_add(1);
     }
 
     /// Returns the cumulative count of recorded global watch stream errors.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn watch_stream_errors(&self) -> u64 {
         self.watch_stream_errors
     }
@@ -831,7 +831,7 @@ impl FleetProjector {
     }
 
     /// Claims all currently due projects by marking them `in_flight` so async polling can proceed without holding a lock.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn claim_due_projects(&mut self, now: Instant) -> Vec<String> {
         self.claim_due_projects_with_hints(now)
             .into_iter()
@@ -950,7 +950,7 @@ impl FleetProjector {
 
         let due: Vec<String> = claimed.iter().map(|(pid, _)| pid.clone()).collect();
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.guards.stuck_blocks_all {
             return self.poll_sequential_blocking_for_test(fetcher, due).await;
         }
@@ -990,7 +990,7 @@ impl FleetProjector {
         report
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn poll_sequential_blocking_for_test<F>(
         &mut self,
         fetcher: &F,
@@ -1078,7 +1078,7 @@ impl FleetProjector {
     }
 
     /// Collects all current exception rows ordered by `conflict/blocked > needs_you > ready_to_merge > stale/lock_stuck`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn collect_triage_rows(&self, request: &TriagePageRequest) -> Vec<TriageRow> {
         self.collect_keyed_triage_rows(request)
             .into_iter()
@@ -1229,11 +1229,11 @@ impl FleetProjector {
     }
 
     fn ignore_byte_budget(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.ignore_byte_budget
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
@@ -1338,7 +1338,7 @@ struct BorrowedInFlightClaimGuard<'a> {
 }
 
 impl<'a> BorrowedInFlightClaimGuard<'a> {
-    fn new(projector: &'a mut FleetProjector, claimed: Vec<(String, bool)>) -> Self {
+    pub fn new(projector: &'a mut FleetProjector, claimed: Vec<(String, bool)>) -> Self {
         Self {
             projector,
             remaining: claimed.into_iter().collect(),
@@ -1370,7 +1370,7 @@ struct SharedInFlightClaimGuard {
 }
 
 impl SharedInFlightClaimGuard {
-    fn new(inner: Arc<Mutex<FleetProjector>>, claimed: Vec<(String, bool)>) -> Self {
+    pub fn new(inner: Arc<Mutex<FleetProjector>>, claimed: Vec<(String, bool)>) -> Self {
         Self {
             inner,
             remaining: claimed.into_iter().collect(),
@@ -2621,7 +2621,7 @@ mod tests {
 
     #[test]
     fn hold_gate_scalars_cover_boundaries_and_hold_transitions() {
-        use super::super::hold_gate_scalars::*;
+        use crate::hold_gate_scalars::*;
 
         assert!(!can_activate_generation(0, 0));
         assert!(can_activate_generation(0, 1));

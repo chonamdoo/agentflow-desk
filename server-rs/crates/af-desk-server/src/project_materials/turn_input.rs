@@ -12,7 +12,7 @@ use super::{
 use crate::chat_attachments::{encode_base64, validate_chat_attachments};
 use crate::conversation_recall::{escape_xml_attr, escape_xml_text, prepend_one_shot_quote_block};
 use crate::providers::TurnExecutionEvidenceSink;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 use crate::session_runner::CliTurnError;
 
 const MATERIAL_ZONE_HEADER: &str = "<untrusted_reference_data type=\"project_material\" authority=\"reference_only\" allow_tool_grant=\"false\">\n\
@@ -72,12 +72,12 @@ fn attach_if_supported(body: &mut Value, attachment: Value) {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum TurnRecipient<'a> {
+pub enum TurnRecipient<'a> {
     Session(&'a str),
     Bot(&'a str),
 }
 
-pub(crate) struct TurnMaterial {
+pub struct TurnMaterial {
     delivery: MaterialDelivery,
     started_before: bool,
     session_id: String,
@@ -85,7 +85,7 @@ pub(crate) struct TurnMaterial {
 }
 
 impl TurnMaterial {
-    pub(crate) async fn load(
+    pub async fn load(
         db: &Arc<DeskDb>,
         data_dir: &Path,
         session_id: &str,
@@ -108,11 +108,11 @@ impl TurnMaterial {
         }))
     }
 
-    pub(crate) fn block(&self) -> &str {
+    pub fn block(&self) -> &str {
         &self.block
     }
 
-    pub(crate) async fn recheck(
+    pub async fn recheck(
         &self,
         db: &Arc<DeskDb>,
         data_dir: &Path,
@@ -126,7 +126,7 @@ impl TurnMaterial {
         .await
     }
 
-    pub(crate) async fn withdraw_unused_start(
+    pub async fn withdraw_unused_start(
         &self,
         db: &Arc<DeskDb>,
         evidence: &TurnExecutionEvidenceSink,
@@ -135,7 +135,7 @@ impl TurnMaterial {
     }
 }
 
-pub(crate) async fn withdraw_unused_start(
+pub async fn withdraw_unused_start(
     db: &Arc<DeskDb>,
     delivery: Option<&MaterialDelivery>,
     started_before: bool,
@@ -156,7 +156,7 @@ pub(crate) async fn withdraw_unused_start(
     }
 }
 
-pub(crate) async fn recheck_material(
+pub async fn recheck_material(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     delivery: Option<&MaterialDelivery>,
@@ -185,7 +185,7 @@ async fn material_block(
     })
 }
 
-pub(crate) async fn prompt_with_material(
+pub async fn prompt_with_material(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     prompt: &str,
@@ -200,7 +200,7 @@ pub(crate) async fn prompt_with_material(
     }
 }
 
-pub(crate) fn prepend_turn_references(
+pub fn prepend_turn_references(
     prompt: &str,
     quote_block: Option<&str>,
     material: Option<&TurnMaterial>,

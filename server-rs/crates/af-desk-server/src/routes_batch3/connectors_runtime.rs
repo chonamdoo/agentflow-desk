@@ -17,7 +17,6 @@ use af_desk_db::{
 };
 use bytes::Bytes;
 use http::StatusCode;
-use http::header::{CACHE_CONTROL, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
@@ -26,9 +25,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use url::Url;
 
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
+use crate::http_primitives::run_db;
+use crate::http_primitives::validate_ssrf_remote_image_url;
 use crate::routes_batch3::channels_ops::{IncomingChannelText, hand_over_channel_text};
 use crate::routes_batch3::outbound_delivery::GATE_CLOSED;
 use crate::routes_batch3::{Batch3Context, Batch3State, messenger_rejection, outbound_delivery};
@@ -116,11 +116,7 @@ pub(super) struct HttpRequestSpec {
     pub(super) body: Option<String>,
 }
 
-pub fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
+pub use crate::http_primitives::with_no_store;
 
 pub fn connector_vault_key(connector_id: &str) -> Result<String, &'static str> {
     if !is_valid_connector_id(connector_id) {
@@ -3025,26 +3021,7 @@ pub async fn handle_connector_send_request(
     }
 }
 
-pub(crate) struct WorkSendShape {
-    pub(crate) recipients: usize,
-    pub(crate) subject: bool,
-    pub(crate) thread: bool,
-}
-
-pub(crate) fn work_send_shape(kind: &str) -> Option<WorkSendShape> {
-    let (recipients, subject, thread) = match kind {
-        "gmail" => (usize::MAX, true, true),
-        "slack" => (1, false, true),
-        "telegram" | "discord" | "whatsapp" | "linkedin" => (1, false, false),
-        "x" => (0, false, false),
-        _ => return None,
-    };
-    Some(WorkSendShape {
-        recipients,
-        subject,
-        thread,
-    })
-}
+pub use crate::mcp_contract::{WorkSendShape, work_send_shape};
 
 fn build_outbound_send_spec(
     rec: &ConnectorRuntimeRecord,

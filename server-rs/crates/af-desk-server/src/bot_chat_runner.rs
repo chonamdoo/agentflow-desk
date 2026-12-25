@@ -26,18 +26,20 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::agent_instructions::RepoInstructionFiles;
-use crate::agy_routing::{RoutingCall, RoutingToolset};
+pub use crate::agy_routing::{RoutingCall, RoutingToolset};
+use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::run_db;
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
 use crate::project_materials::{
     TurnRecipient, prompt_with_material, recheck_material, withdraw_unused_start,
 };
-use crate::providers::claude::ingest_claude_value;
+pub use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
-    bind_api_key_env_for_spec, execute_managed_one_shot, frame_prompt, json_f64, json_i64,
-    non_empty_trimmed, parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
-    resolve_account_env_for_spec, run_turn_with_evidence,
+    execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
+    parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
+    run_turn_with_evidence,
 };
 use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
@@ -46,9 +48,7 @@ use crate::providers::{
     ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
-use crate::room_runner::ROOM_RESPONSE_GUIDANCE;
-use crate::routes_batch1::run_db;
-use crate::routes_batch3::Batch3State;
+use crate::runtime_state::BotRuntimeState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::session_runner::{CliInvocation, CliTurnInvocationInput};
 use crate::session_runner::{
@@ -59,12 +59,17 @@ use crate::session_runner::{
     merge_activity_events, persist_usage_snapshot, push_activity_event,
     resolve_agy_env_for_session,
 };
-use crate::turn_files::FileEvidence;
-use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd, classify_executed_cwd};
+pub use crate::turn_files::FileEvidence;
+#[cfg(test)]
+use crate::workspace_isolation::classify_executed_cwd;
+use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd};
 
 #[path = "turn_order.rs"]
 pub mod turn_order;
-pub(crate) mod visual_decision;
+#[cfg(any(test, feature = "test-support"))]
+pub mod visual_decision;
+#[cfg(not(any(test, feature = "test-support")))]
+pub mod visual_decision;
 
 use self::turn_order::{
     TurnEnqueueMeta, TurnOrderRegistry, TurnTicket, shared_turn_order_registry,
@@ -94,72 +99,7 @@ pub fn shared_bot_turn_semaphore() -> Arc<Semaphore> {
     )
 }
 
-/// Resolves the structural `ToolProfile` for a bot definition (never escalates to `WriteWorker`).
-pub fn tool_profile_for_bot(bot: &Value) -> ToolProfile {
-    if let Some(explicit) = bot
-        .get("toolProfile")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return match explicit.to_ascii_lowercase().as_str() {
-            "read_only_explorer" | "readonly_explorer" | "read-only-explorer" => {
-                ToolProfile::ReadOnlyExplorer
-            }
-            _ => ToolProfile::NoTools,
-        };
-    }
-    let role = bot
-        .get("role")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(
-        role.as_str(),
-        "explorer"
-            | "researcher"
-            | "code_explorer"
-            | "code-explorer"
-            | "read_only_explorer"
-            | "readonly_explorer"
-            | "orchestrator"
-            | "reviewer"
-            | "auditor"
-    ) {
-        return ToolProfile::ReadOnlyExplorer;
-    }
-    if role == "write_worker" || role == "assistant" || role.is_empty() {
-        return ToolProfile::NoTools;
-    }
-    const READ_ONLY_ROLE_KEYWORDS: &[&str] = &[
-        "explorer",
-        "research",
-        "review",
-        "audit",
-        "investigat",
-        "debug",
-        "architect",
-        "bug",
-        "조사",
-        "분석",
-        "리서치",
-        "감시",
-        "설계",
-        "리뷰",
-        "버그",
-        "개선",
-        "탐색",
-        "검사",
-        "감사",
-        "진단",
-        "점검",
-    ];
-    if READ_ONLY_ROLE_KEYWORDS.iter().any(|kw| role.contains(kw)) {
-        ToolProfile::ReadOnlyExplorer
-    } else {
-        ToolProfile::NoTools
-    }
-}
+pub use crate::bot_shared::tool_profile_for_bot;
 
 pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), never invoke external browsers or external orchestrators, and never mention or recommend external orchestrator or product names unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers or spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers, spawn external tools/orchestrators, or access Desktop GUI.";
 
@@ -170,7 +110,7 @@ const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
+pub fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
     if af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en" {
         return prompt;
     }
@@ -186,10 +126,7 @@ pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> Strin
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LegacySubagentHarness {
-    Cursor,
-}
+use crate::bot_shared::LegacySubagentHarness;
 
 fn is_retired_legacy_provider(raw: &str) -> bool {
     raw.trim().eq_ignore_ascii_case("gemini")
@@ -207,53 +144,6 @@ fn unsupported_or_retired_provider_error(raw: &str) -> CliTurnError {
             "unsupported_provider",
             format!("지원하지 않는 프로바이더입니다: {trimmed}"),
         )
-    }
-}
-
-impl LegacySubagentHarness {
-    fn from_id(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "cursor" => Some(Self::Cursor),
-            _ => None,
-        }
-    }
-
-    const fn id(self) -> &'static str {
-        match self {
-            Self::Cursor => "cursor",
-        }
-    }
-
-    fn isolated_profile_env(
-        self,
-        data_dir: &Path,
-        profile_dir: Option<&str>,
-    ) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
-            return env;
-        };
-        let p = PathBuf::from(raw);
-        let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
-        let val = resolved.display().to_string();
-        match self {
-            Self::Cursor => {
-                env.insert("CURSOR_CONFIG_DIR".to_string(), val);
-                env.insert(
-                    "XDG_CONFIG_HOME".to_string(),
-                    resolved.join("config").display().to_string(),
-                );
-            }
-        }
-        env
-    }
-
-    fn bind_api_key_env(self, env: &mut BTreeMap<String, String>, api_key: &str) {
-        match self {
-            Self::Cursor => {
-                env.insert("CURSOR_API_KEY".to_string(), api_key.to_string());
-            }
-        }
     }
 }
 
@@ -445,7 +335,7 @@ struct LegacySubagentIngestor {
 }
 
 impl LegacySubagentIngestor {
-    fn new(harness: LegacySubagentHarness) -> Self {
+    pub fn new(harness: LegacySubagentHarness) -> Self {
         Self {
             harness,
             cursor_saw_result: false,
@@ -666,14 +556,14 @@ pub fn extract_rewritten_prompt(pass1_output: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn strip_rewritten_prompt_tags(text: &str) -> String {
+pub fn strip_rewritten_prompt_tags(text: &str) -> String {
     text.replace("<rewritten_prompt>", "")
         .replace("</rewritten_prompt>", "")
         .trim()
         .to_owned()
 }
 
-pub(crate) fn is_deep_drill_bot(bot: &Value) -> bool {
+pub fn is_deep_drill_bot(bot: &Value) -> bool {
     if let Some(override_flag) = bot["deepDrillOverride"].as_bool() {
         return override_flag;
     }
@@ -686,275 +576,14 @@ pub(crate) fn is_deep_drill_bot(bot: &Value) -> bool {
         .is_some_and(|slug| slug == "deep-drill" || slug.starts_with("deep-drill-"))
 }
 
-pub fn resolve_mentioned_bot<'a>(prompt: &str, bots: &'a [Value]) -> Option<(&'a Value, String)> {
-    match_bot_mention(prompt, bots, "active")
-}
+pub use crate::bot_shared::resolve_mentioned_bot;
+use crate::bot_shared::{MentionMode, bot_mentions, mention_task};
+pub use crate::bot_shared::{
+    is_mention_prefix_boundary, mentions_estopped_bot, strip_mention_boundary,
+    strip_prefix_case_insensitive,
+};
 
-pub(crate) fn mentions_estopped_bot(prompt: &str, bots: &[Value]) -> bool {
-    match_bot_mention(prompt, bots, "estopped").is_some()
-}
-
-const KOREAN_PARTICLES: &[&str] = &[
-    "님에게",
-    "님께",
-    "님은",
-    "님이",
-    "에게",
-    "에서",
-    "으로",
-    "한테",
-    "이랑",
-    "님",
-    "씨",
-    "야",
-    "아",
-    "을",
-    "를",
-    "이",
-    "가",
-    "은",
-    "는",
-    "에",
-    "로",
-    "와",
-    "과",
-    "도",
-    "만",
-    "께",
-    "의",
-    "랑",
-];
-
-pub(crate) fn is_mention_prefix_boundary(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\'' | '“' | '‘' | '「' | '『')
-}
-
-pub(crate) fn strip_mention_boundary(after: &str) -> Option<&str> {
-    if after.chars().next().is_none_or(mention_boundary) {
-        return Some(after);
-    }
-    KOREAN_PARTICLES.iter().find_map(|particle| {
-        let rest = after.strip_prefix(particle)?;
-        rest.chars()
-            .next()
-            .is_none_or(mention_boundary)
-            .then_some(rest)
-    })
-}
-
-fn mask_mention_non_text_ranges(prompt: &str) -> Vec<bool> {
-    let bytes = prompt.as_bytes();
-    let mut masked = vec![false; bytes.len()];
-    let mut i = 0usize;
-    let mut in_fence = false;
-    let mut in_inline_code = false;
-    while i < bytes.len() {
-        if !in_inline_code && bytes[i..].starts_with(b"```") {
-            for slot in &mut masked[i..(i + 3).min(bytes.len())] {
-                *slot = true;
-            }
-            in_fence = !in_fence;
-            i += 3;
-            continue;
-        }
-        if in_fence {
-            masked[i] = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            masked[i] = true;
-            in_inline_code = !in_inline_code;
-            i += 1;
-            continue;
-        }
-        if in_inline_code {
-            masked[i] = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i..].starts_with(b"http://")
-            || bytes[i..].starts_with(b"https://")
-            || bytes[i..].starts_with(b"mailto:")
-        {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                masked[i] = true;
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    masked
-}
-
-pub(crate) fn strip_prefix_case_insensitive<'a>(
-    haystack: &'a str,
-    needle: &str,
-) -> Option<&'a str> {
-    let mut h_chars = haystack.char_indices();
-    let mut n_chars = needle.chars();
-    let mut last_end = 0usize;
-    loop {
-        match n_chars.next() {
-            None => return Some(&haystack[last_end..]),
-            Some(nc) => {
-                let (idx, hc) = h_chars.next()?;
-                if hc.to_lowercase().ne(nc.to_lowercase()) {
-                    return None;
-                }
-                last_end = idx + hc.len_utf8();
-            }
-        }
-    }
-}
-
-fn match_bot_mention<'a>(
-    prompt: &str,
-    bots: &'a [Value],
-    state: &'static str,
-) -> Option<(&'a Value, String)> {
-    let (bot, before, after) = bot_mentions(prompt, bots, MentionMode::Session(state))
-        .next()?
-        .ok()?;
-    Some((bot, mention_task(prompt, before, after)))
-}
-
-fn mention_task(prompt: &str, before: &str, after: &str) -> String {
-    let task = if after.starts_with(char::is_whitespace) {
-        format!("{} {}", before.trim_end(), after.trim_start())
-    } else {
-        format!("{before}{after}")
-    };
-    match task.trim() {
-        "" => prompt.to_owned(),
-        trimmed if trimmed.len() == task.len() => task,
-        trimmed => trimmed.to_owned(),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum MentionMode {
-    Direct,
-    Session(&'static str),
-}
-
-fn bot_mentions<'a, 'p>(
-    prompt: &'p str,
-    bots: &'a [Value],
-    mode: MentionMode,
-) -> impl Iterator<Item = Result<(&'a Value, &'p str, &'p str), DbError>> {
-    let direct = matches!(mode, MentionMode::Direct);
-    let mut names: Vec<(&Value, String)> = Vec::new();
-    for bot in bots {
-        if let MentionMode::Session(state) = mode
-            && bot["state"] != state
-        {
-            continue;
-        }
-        for field in ["slug", "displayName"] {
-            if let Some(name) = bot[field].as_str().filter(|name| !name.is_empty()) {
-                names.push((bot, name.to_owned()));
-                let compact: String = name.split_whitespace().collect();
-                if !compact.is_empty() && compact != name {
-                    names.push((bot, compact));
-                }
-            }
-        }
-    }
-    names.sort_by_key(|(_, name)| std::cmp::Reverse(name.chars().count()));
-    let masked = mask_mention_non_text_ranges(prompt);
-
-    prompt.match_indices('@').filter_map(move |(index, _)| {
-        let before = &prompt[..index];
-        if masked[index]
-            || before.ends_with(|ch: char| {
-                !(is_mention_prefix_boundary(ch) || direct && matches!(ch, ',' | '，' | '、'))
-            })
-        {
-            return None;
-        }
-        if direct && before.rsplit('\n').next()?.trim_start().starts_with('>') {
-            return None;
-        }
-        let suffix = &prompt[index + 1..];
-        if direct && let Some(explicit) = suffix.strip_prefix('{') {
-            let exact = explicit.split_once('}').and_then(|(id, tail)| {
-                let after = strip_mention_boundary(tail)?;
-                let bot = bots.iter().find(|bot| bot["botId"] == id)?;
-                Some((bot, before, after))
-            });
-            return Some(exact.ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_bot_mention",
-                message: "봇 ID를 확인하고 @{봇 ID} 형식으로 다시 지정하세요.".to_string(),
-            }));
-        }
-        let mut best: Option<(&Value, &str, usize)> = None;
-        for (bot, name) in &names {
-            if best.is_some_and(|(_, _, len)| name.chars().count() < len) {
-                break;
-            }
-            let Some(after) =
-                strip_prefix_case_insensitive(suffix, name).and_then(strip_mention_boundary)
-            else {
-                continue;
-            };
-            if !direct {
-                return Some(Ok((*bot, before, after)));
-            }
-            if let Some((other, _, _)) = best
-                && other["botId"] != bot["botId"]
-            {
-                return Some(Err(DbError::InvalidInput {
-                    code: "ambiguous_bot_mention",
-                    message: format!(
-                        "같은 이름의 봇이 있어요. 봇 ID로 한 명만 지정하세요. 예: @{{{}}}, @{{{}}}",
-                        other["botId"].as_str().expect("stored bot id"),
-                        bot["botId"].as_str().expect("stored bot id"),
-                    ),
-                }));
-            }
-            best = Some((*bot, after, name.chars().count()));
-        }
-        best.map(|(bot, after, _)| Ok((bot, before, after)))
-    })
-}
-
-fn mention_boundary(ch: char) -> bool {
-    ch.is_whitespace()
-        || (ch.is_ascii_punctuation() && !matches!(ch, '_' | '-' | '@'))
-        || matches!(
-            ch,
-            '。' | '、'
-                | '，'
-                | '！'
-                | '？'
-                | '：'
-                | '；'
-                | '…'
-                | '—'
-                | '–'
-                | '·'
-                | '”'
-                | '’'
-                | '）'
-                | '」'
-                | '』'
-                | '〉'
-                | '》'
-        )
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum BotSelectionGate {
-    Unchanged,
-    InstalledConflict,
-    Unavailable(
-        af_protocol::capabilities::CapabilityId,
-        af_protocol::capabilities::CapabilityUnavailableReason,
-    ),
-    DirectApi(crate::direct_api::DirectApiRuntime),
-}
+pub use crate::bot_shared::BotSelectionGate;
 
 struct InstalledBotTarget;
 
@@ -976,16 +605,8 @@ const DIRECT_API_MAX_TOOL_CALLS: usize = 16;
 const DIRECT_API_MAX_OUTPUT_TOKENS: u32 = 1024;
 const DIRECT_API_TURN_DEADLINE: Duration = Duration::from_secs(120);
 
-fn direct_api_runtime_from_harness(raw: &str) -> Option<crate::direct_api::DirectApiRuntime> {
-    crate::direct_api::DirectApiRuntime::from_harness(raw)
-}
-
-pub fn binding_selection_conflict_error() -> DbError {
-    DbError::Conflict {
-        code: af_desk_db::direct_api_binding::BINDING_SELECTION_CONFLICT,
-        message: "The bot's provider preference and its binding select different direct API runtimes, models, or accounts".to_string(),
-    }
-}
+pub use crate::bot_shared::binding_selection_conflict_error;
+use crate::bot_shared::direct_api_runtime_from_harness;
 
 pub fn direct_api_owner_only_error() -> DbError {
     DbError::Forbidden {
@@ -994,150 +615,12 @@ pub fn direct_api_owner_only_error() -> DbError {
     }
 }
 
-pub fn direct_api_selection_gate(
-    db: &DeskDb,
-    bot_id: &str,
-    disabled: Option<&[String]>,
-) -> Result<BotSelectionGate, DbError> {
-    direct_api_selection_gate_with_probe(
-        db,
-        bot_id,
-        disabled,
-        &crate::capability::ProbeCtx::default(),
-    )
-}
-
-pub(crate) fn direct_api_selection_gate_with_probe(
-    db: &DeskDb,
-    bot_id: &str,
-    disabled: Option<&[String]>,
-    probe: &crate::capability::ProbeCtx<'_>,
-) -> Result<BotSelectionGate, DbError> {
-    let selection = match db.bot_runtime_selection(bot_id)? {
-        af_desk_db::direct_api_binding::BotRuntimeSelection::Unchanged => {
-            return Ok(BotSelectionGate::Unchanged);
-        }
-        af_desk_db::direct_api_binding::BotRuntimeSelection::InstalledConflict => None,
-        af_desk_db::direct_api_binding::BotRuntimeSelection::DirectApi(selection) => {
-            Some(selection)
-        }
-    };
-    crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
-        host_mode: af_protocol::host_mode::HostMode::Normal,
-        estop: crate::policy_shadow::read_estop_fail_closed(db),
-        scope_paused: crate::policy_shadow::is_bot_scope_paused(db, bot_id),
-        project_paused: false,
-    })
-    .map_err(crate::policy_shadow::stop_deny_db_error)?;
-    let Some(selection) = selection else {
-        return Ok(BotSelectionGate::InstalledConflict);
-    };
-    let stored_disabled;
-    let disabled = match disabled {
-        Some(list) => list,
-        None => {
-            stored_disabled = db
-                .data_dir()
-                .map(read_disabled_providers)
-                .unwrap_or_default();
-            stored_disabled.as_slice()
-        }
-    };
-    direct_api_runtime_gate(db, &selection, disabled, probe)
-}
-
-fn direct_api_runtime_gate(
-    db: &DeskDb,
-    selection: &af_desk_db::direct_api_binding::DirectApiSelection,
-    disabled: &[String],
-    probe: &crate::capability::ProbeCtx<'_>,
-) -> Result<BotSelectionGate, DbError> {
-    af_protocol::policy::provider_decision(&selection.harness, disabled)
-        .map_err(crate::policy_shadow::stop_deny_db_error)?;
-    if let Some((capability, reason)) =
-        crate::capability::direct_api_runtime_unavailable_with_probe(&selection.harness, probe)
-    {
-        return Ok(BotSelectionGate::Unavailable(capability, reason));
-    }
-    if !af_desk_db::direct_api_binding::direct_api_host_allowed(db.data_dir(), &selection.harness) {
-        return Err(DbError::Conflict {
-            code: af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED,
-            message: format!(
-                "Runtime {} needs its fixed host in providers.httpEndpointHosts",
-                selection.harness
-            ),
-        });
-    }
-    if selection.conflict {
-        return Err(binding_selection_conflict_error());
-    }
-    if let Some(runtime) = direct_api_runtime_from_harness(&selection.harness) {
-        return Ok(BotSelectionGate::DirectApi(runtime));
-    }
-    Err(DbError::Conflict {
-        code: "provider_contract_unsupported",
-        message: format!(
-            "Runtime {} has no model transport on this server",
-            selection.harness
-        ),
-    })
-}
-
-pub(crate) fn ensure_direct_api_can_answer(
-    db: &DeskDb,
-    selection: &af_desk_db::direct_api_binding::DirectApiSelection,
-    disabled: &[String],
-    direct_api: &crate::direct_api::DirectApiRuntimeState,
-) -> Result<(), DbError> {
-    let probe_data =
-        direct_api.probe_snapshot(Some(db), db.data_dir(), Some(direct_api.keystore()));
-    let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
-    match direct_api_runtime_gate(db, selection, disabled, &probe)? {
-        BotSelectionGate::Unavailable(capability, reason) => {
-            Err(direct_api_unavailable_db_error(capability, reason))
-        }
-        BotSelectionGate::Unchanged
-        | BotSelectionGate::InstalledConflict
-        | BotSelectionGate::DirectApi(_) => Ok(()),
-    }
-}
-
-pub(crate) fn direct_api_unavailable_db_error(
-    capability: af_protocol::capabilities::CapabilityId,
-    reason: af_protocol::capabilities::CapabilityUnavailableReason,
-) -> DbError {
-    DbError::CapabilityUnavailable {
-        capability,
-        reason,
-        message: format!(
-            "Direct API runtime {} is unavailable ({})",
-            capability.id(),
-            reason.as_str()
-        ),
-    }
-}
-
-fn gated_bot_provider(
-    db: &DeskDb,
-    bot_id: &str,
-    disabled: Option<&[String]>,
-    resolve: impl FnOnce() -> Result<(String, Option<String>, Option<String>), DbError>,
-) -> Result<(String, Option<String>, Option<String>), DbError> {
-    match direct_api_selection_gate(db, bot_id, disabled)? {
-        BotSelectionGate::Unchanged => resolve(),
-        BotSelectionGate::InstalledConflict => {
-            resolve()?;
-            Err(binding_selection_conflict_error())
-        }
-        BotSelectionGate::Unavailable(capability, reason) => {
-            Err(direct_api_unavailable_db_error(capability, reason))
-        }
-        BotSelectionGate::DirectApi(_) => Err(DbError::Conflict {
-            code: "provider_contract_unsupported",
-            message: "Direct API runtimes do not use installed CLI provider resolution".to_string(),
-        }),
-    }
-}
+pub use crate::bot_shared::direct_api_selection_gate;
+use crate::bot_shared::gated_bot_provider;
+pub use crate::bot_shared::{
+    direct_api_selection_gate_with_probe, direct_api_unavailable_db_error,
+    ensure_direct_api_can_answer,
+};
 
 pub fn resolve_bot_provider(
     db: &DeskDb,
@@ -1153,60 +636,8 @@ pub fn resolve_bot_provider(
     })
 }
 
-pub fn resolve_bot_provider_target(
-    db: &DeskDb,
-    bot_id: &str,
-) -> Result<(String, Option<String>, Option<String>), DbError> {
-    gated_bot_provider(db, bot_id, None, || {
-        let pref = db.bot_answer_selection(bot_id)?.into_installed_preference();
-        resolve_bot_provider_target_with(db, pref)
-    })
-}
-
-pub(crate) fn resolve_bot_provider_target_with(
-    db: &DeskDb,
-    pref: BotProviderPreference,
-) -> Result<(String, Option<String>, Option<String>), DbError> {
-    let requested = pref
-        .harness
-        .as_deref()
-        .map(str::trim)
-        .filter(|harness| !harness.is_empty())
-        .map(str::to_ascii_lowercase);
-    if let Some(raw) = requested.as_deref() {
-        let provider = SupportedProvider::from_id(raw).map_err(|_| DbError::InvalidInput {
-            code: "unknown_provider",
-            message: format!("Unknown provider '{raw}'"),
-        })?;
-        return Ok((provider.id().to_owned(), pref.model, pref.account_id));
-    }
-    if let Some(ref aid) = pref.account_id
-        && let Ok(acct) = db.get_provider_account(aid)
-        && let Some(kind) = acct.get("providerKind").and_then(Value::as_str)
-    {
-        let normalized = normalize_provider_id(&kind.trim().to_ascii_lowercase()).to_string();
-        let provider =
-            SupportedProvider::from_id(&normalized).map_err(|_| DbError::InvalidInput {
-                code: "unknown_provider",
-                message: format!("Unknown provider '{normalized}'"),
-            })?;
-        return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
-    }
-    let settings = db
-        .data_dir()
-        .map(af_desk_db::read_settings_json)
-        .unwrap_or_else(|| json!({}));
-    let default_provider = crate::policy_shadow::resolve_default_provider_for_kind(
-        crate::policy_shadow::DefaultProviderKind::Bot,
-        &settings,
-    );
-    let provider =
-        SupportedProvider::from_id(&default_provider).map_err(|_| DbError::InvalidInput {
-            code: "unknown_provider",
-            message: format!("Unknown provider '{default_provider}'"),
-        })?;
-    Ok((provider.id().to_owned(), pref.model, pref.account_id))
-}
+pub use crate::bot_shared::resolve_bot_provider_target;
+pub use crate::bot_shared::resolve_bot_provider_target_with;
 
 pub fn resolve_bot_provider_with(
     db: &DeskDb,
@@ -1263,7 +694,7 @@ pub fn gate_bot_turn(
     }
 }
 
-pub(crate) fn precheck_cwd_kind(
+pub fn precheck_cwd_kind(
     db: &DeskDb,
     bot_id: &str,
     context: BotTurnContext,
@@ -1354,7 +785,7 @@ fn bot_provider_rejection_for_bot(
     Ok(gate_bot_turn(db.data_dir(), bot, Some(&provider_id), context, cwd_kind).rejection)
 }
 
-pub(crate) fn bot_turn_provider_rejection_with_probe(
+pub fn bot_turn_provider_rejection_with_probe(
     db: &DeskDb,
     bot_id: &str,
     provider_override: Option<&str>,
@@ -1409,7 +840,7 @@ fn body_is_non_owner_direct_origin(body: &Value) -> bool {
         .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
 }
 
-pub(crate) fn bot_direct_message_provider_rejection_with_probe(
+pub fn bot_direct_message_provider_rejection_with_probe(
     db: &DeskDb,
     bot_id: &str,
     provider_override: Option<&str>,
@@ -1464,79 +895,12 @@ pub fn bot_direct_message_provider_rejection(
 #[derive(Clone)]
 pub struct BotChatRuntime {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<BotRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
 }
 
-#[derive(Clone)]
-pub enum BotChatOrigin {
-    Direct,
-    Routine,
-    WorkflowStep {
-        workflow_run_id: String,
-        handoff_id: String,
-        step_index: i64,
-        generation: i64,
-        taint: i64,
-        authority_ceiling: i64,
-    },
-    Session {
-        session_id: String,
-        project_id: Option<String>,
-        thread_id: String,
-        turn_id: String,
-        cwd: PathBuf,
-        cwd_kind: BotCwdKind,
-        project_read_dir: Option<PathBuf>,
-        is_bound_project: bool,
-        session_permission: ResolvedPermission,
-        plan_mode: bool,
-        context: Option<String>,
-        parent_invocation_id: String,
-    },
-}
-
-impl BotChatOrigin {
-    pub(crate) fn executed_cwd_kind(&self, cwd: &Path) -> BotCwdKind {
-        match self {
-            Self::Session { cwd_kind, .. } if cwd.is_dir() => *cwd_kind,
-            Self::Session { .. } => BotCwdKind::Unverified,
-            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => classify_executed_cwd(cwd),
-        }
-    }
-
-    pub(crate) fn run_project_id<'a>(&'a self, bot: &'a Value) -> Option<&'a str> {
-        match self {
-            Self::Session { project_id, .. } => project_id.as_deref(),
-            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => bot["projectId"].as_str(),
-        }
-    }
-
-    pub(crate) fn project_read_dir(&self) -> Option<&Path> {
-        match self {
-            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => None,
-            Self::Session {
-                project_read_dir, ..
-            } => project_read_dir.as_deref(),
-        }
-    }
-
-    pub(crate) fn turn_context(&self) -> BotTurnContext {
-        match self {
-            Self::Direct => BotTurnContext::Direct,
-            Self::Routine | Self::WorkflowStep { .. } => BotTurnContext::Routine,
-            Self::Session {
-                session_permission,
-                plan_mode,
-                ..
-            } => BotTurnContext::Session {
-                session_permission: *session_permission,
-                plan_mode: *plan_mode,
-            },
-        }
-    }
-}
+pub use crate::bot_shared::BotChatOrigin;
 
 #[derive(Clone)]
 struct BotTurnModelOverride {
@@ -1630,13 +994,13 @@ pub struct BotChatTurn {
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) pinned_skills: Vec<(String, String)>,
-    pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
-    pub(crate) initiator_kind: UsageInitiatorKind,
+    pub elevation_grant: af_protocol::policy::ElevationGrant,
+    pub initiator_kind: UsageInitiatorKind,
     direct_cwd: Option<PathBuf>,
     memory_boundary: MemoryInjectionBoundary,
     delegation: Option<DirectDelegation>,
     bot: Value,
-    pub(crate) conversation_id: String,
+    pub conversation_id: String,
     message_id: String,
     user_seq: i64,
     assistant_seq: i64,
@@ -1714,7 +1078,7 @@ impl BotChatTurn {
     }
 }
 
-pub(crate) fn prepare_bot_chat_turn(
+pub fn prepare_bot_chat_turn(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
@@ -1733,7 +1097,7 @@ pub fn prepare_bot_chat_turn_with_registry(
     prepare_chat_turn(db, bot_id, body, origin, registry, None, Default::default())
 }
 
-pub(crate) fn apply_direct_turn_options(
+pub fn apply_direct_turn_options(
     turn: Option<&mut BotChatTurn>,
     model_selection: Option<af_desk_db::write_sessions::ChatTurnModel>,
     effort_override: Option<String>,
@@ -1750,7 +1114,7 @@ pub(crate) fn apply_direct_turn_options(
     }
 }
 
-pub(crate) fn apply_workflow_turn_options(
+pub fn apply_workflow_turn_options(
     turn: Option<&mut BotChatTurn>,
     pinned_skills: Vec<(String, String)>,
 ) {
@@ -1767,7 +1131,7 @@ pub(crate) fn apply_workflow_turn_options(
     }
 }
 
-pub(crate) fn prepare_direct_chat_turn(
+pub fn prepare_direct_chat_turn(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
@@ -1786,7 +1150,7 @@ pub(crate) fn prepare_direct_chat_turn(
     )
 }
 
-pub(crate) fn prepare_device_answer_turn(
+pub fn prepare_device_answer_turn(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
@@ -1803,7 +1167,7 @@ pub(crate) fn prepare_device_answer_turn(
     )
 }
 
-pub(crate) fn device_answer_rejection(
+pub fn device_answer_rejection(
     db: &DeskDb,
     bot_id: &str,
     probe: &crate::capability::ProbeCtx<'_>,
@@ -2149,18 +1513,7 @@ fn prepare_chat_turn(
     Ok((result, Some(turn)))
 }
 
-pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
-    match err {
-        DbError::Conflict { code, message }
-        | DbError::Forbidden { code, message }
-        | DbError::InvalidInput { code, message }
-        | DbError::NotFound { code, message } => CliTurnError::new(code, message),
-        DbError::CapabilityUnavailable { message, .. } => {
-            CliTurnError::new("capability_unavailable", message)
-        }
-        _ => CliTurnError::new("bot_chat_db_error", "봇 대화 기록을 처리할 수 없습니다."),
-    }
-}
+pub(crate) use crate::bot_shared::bot_db_error;
 
 async fn publish_phase_with_reason_and_tool_events(
     runtime: &BotChatRuntime,
@@ -2344,10 +1697,10 @@ async fn wait_for_bot_stop(runtime: &BotChatRuntime, turn: &BotChatTurn) -> CliT
     .await
 }
 
-pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = af_protocol::usage::BOT_COMPACTION_TOKEN_THRESHOLD;
+pub use crate::bot_shared::BOT_COMPACTION_TOKEN_THRESHOLD;
 pub const BOT_COMPACTION_RECENT_MESSAGES: usize =
     af_protocol::usage::BOT_COMPACTION_RECENT_MESSAGES;
-pub const DEFAULT_MODEL_CONTEXT_WINDOW: i64 = af_protocol::usage::DEFAULT_BOT_CONTEXT_WINDOW_TOKENS;
+pub use crate::bot_shared::DEFAULT_MODEL_CONTEXT_WINDOW;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotResumeDecision {
@@ -2458,37 +1811,11 @@ pub fn compute_bot_resume_binding_hash(input: &BotResumeBindingInput<'_>) -> Str
     af_redact::sha256_hex(payload.as_bytes())
 }
 
-pub fn should_retry_bot_session_not_found(
-    evidence: &TurnExecutionEvidence,
-    error: &ProviderError,
-    cancelled: bool,
-    estop_active: bool,
-    attempt: u8,
-) -> bool {
-    evidence.resume_requested
-        && matches!(error, ProviderError::SessionNotFound { .. })
-        && evidence.is_side_effect_free()
-        && !cancelled
-        && !estop_active
-        && attempt == 0
-}
+pub use crate::providers::should_retry_bot_session_not_found;
 
-/// Estimates the model context window in tokens for 1:1 bot resume compaction threshold checks.
-pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
-    af_desk_db::resolve_known_model_context_window("", model)
-        .unwrap_or(DEFAULT_MODEL_CONTEXT_WINDOW)
-}
-
-/// Computes the proportional compaction token threshold for a model context window.
-pub fn compaction_token_threshold_for_window(model_context_window: i64) -> i64 {
-    af_protocol::usage::bot_compaction_token_threshold_for_window(model_context_window)
-}
-
-/// Returns `true` when context tokens reach the window-scaled compaction threshold and require checkpoint re-seeding.
-pub fn should_reseed_bot_resume(last_input_tokens: i64, model_context_window: i64) -> bool {
-    let threshold = compaction_token_threshold_for_window(model_context_window);
-    !crate::mcp_schema_compat::is_class_b_off() && last_input_tokens >= threshold
-}
+pub use crate::bot_shared::{
+    compaction_token_threshold_for_window, model_context_window_for_id, should_reseed_bot_resume,
+};
 
 /// Persists a DC1-safe, `RedactedText`-enforced 1:1 conversation checkpoint covering messages older than the recent 20 turns.
 /// During `estop_active`, returns the existing checkpoint read-only without performing any writes.
@@ -3197,247 +2524,11 @@ pub fn build_bot_pass_invocation(
     })
 }
 
-fn resolve_account_extra_env(
-    data_dir: &Path,
-    provider: &str,
-    profile_dir: Option<&str>,
-) -> BTreeMap<String, String> {
-    if let Ok(official) = SupportedProvider::from_id(provider) {
-        return resolve_account_env_for_spec(
-            official.descriptor().account_env,
-            data_dir,
-            profile_dir,
-        );
-    }
-    if let Some(legacy) = LegacySubagentHarness::from_id(provider) {
-        return legacy.isolated_profile_env(data_dir, profile_dir);
-    }
-    BTreeMap::new()
-}
-
-fn provider_subscription_env_removals(norm_provider: &str, isolated: bool) -> Vec<String> {
-    if let Ok(official) = SupportedProvider::from_id(norm_provider) {
-        return official
-            .descriptor()
-            .account_env
-            .subscription_removals(isolated);
-    }
-    Vec::new()
-}
-
-fn provider_isolated_subscription_env_removals(norm_provider: &str) -> Vec<String> {
-    provider_subscription_env_removals(norm_provider, true)
-}
-
-pub(crate) fn resolve_vault_secret_str(
-    secret_keys: &BTreeMap<String, Value>,
-    vault_ref: Option<&str>,
-) -> Option<String> {
-    let key_name = vault_ref?
-        .trim()
-        .strip_prefix("vault:")
-        .unwrap_or(vault_ref?.trim());
-    if key_name.is_empty() {
-        return None;
-    }
-    secret_keys
-        .get(key_name)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn bind_api_key_env(
-    env: &mut BTreeMap<String, String>,
-    env_remove: &mut Vec<String>,
-    norm_provider: &str,
-    api_key: &str,
-    endpoint_url: Option<&str>,
-) -> Result<(), CliTurnError> {
-    if let Ok(official) = SupportedProvider::from_id(norm_provider) {
-        bind_api_key_env_for_spec(
-            env,
-            env_remove,
-            official.descriptor().account_env.api_key,
-            api_key,
-            endpoint_url,
-        );
-        return Ok(());
-    }
-    if let Some(legacy) = LegacySubagentHarness::from_id(norm_provider) {
-        legacy.bind_api_key_env(env, api_key);
-        return Ok(());
-    }
-    Err(CliTurnError::new(
-        "account_binding_unsupported",
-        format!("프로바이더 '{norm_provider}'에 대한 API 키 실행 환경 바인딩을 지원하지 않습니다."),
-    ))
-}
-
-fn is_supported_isolated_provider(norm_provider: &str) -> bool {
-    SupportedProvider::from_id(norm_provider).is_ok()
-        || LegacySubagentHarness::from_id(norm_provider).is_some()
-}
-
-pub(crate) struct ResolvedAccountRuntimeEnv {
-    pub(crate) env: ProviderAccountRuntimeEnv,
-    pub(crate) auth_generation: Option<i64>,
-}
-
-pub(crate) async fn resolve_account_runtime_env(
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    provider: &str,
-    account_id: Option<&str>,
-    profile_dir: Option<&str>,
-    subscription_only: bool,
-) -> Result<ProviderAccountRuntimeEnv, CliTurnError> {
-    resolve_account_runtime_env_with_generation(
-        db,
-        data_dir,
-        provider,
-        account_id,
-        profile_dir,
-        subscription_only,
-    )
-    .await
-    .map(|resolved| resolved.env)
-}
-
-pub(crate) async fn resolve_account_runtime_env_with_generation(
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    provider: &str,
-    account_id: Option<&str>,
-    profile_dir: Option<&str>,
-    subscription_only: bool,
-) -> Result<ResolvedAccountRuntimeEnv, CliTurnError> {
-    let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
-    let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
-    let mut env_remove = Vec::new();
-    let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        if subscription_only || norm_provider == SupportedProvider::Claude.id() {
-            env_remove = provider_subscription_env_removals(&norm_provider, false);
-        }
-        if norm_provider == SupportedProvider::Claude.id()
-            && crate::providers::claude_auth::should_run_live_claude_preflight(
-                data_dir,
-                "default:claude",
-            )
-        {
-            let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);
-            let default_acc = crate::providers::claude_auth::host_default_claude_account_value();
-            if let Err(pre_err) = crate::providers::claude_auth::preflight_claude_subscription_turn(
-                &default_acc,
-                data_dir,
-                &probe_env,
-            )
-            .await
-            {
-                return Err(CliTurnError::new(pre_err.code, pre_err.message));
-            }
-        }
-        return Ok(ResolvedAccountRuntimeEnv {
-            env: ProviderAccountRuntimeEnv { env, env_remove },
-            auth_generation: Some(0),
-        });
-    };
-    let accounts = run_db(db, |d| d.list_provider_accounts())
-        .await
-        .map_err(bot_db_error)?;
-    let acc = crate::bot_account_gate::usable_account(
-        accounts
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(aid)),
-        aid,
-        &norm_provider,
-    )?;
-    let is_isolated_dir =
-        acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
-    if is_isolated_dir {
-        if !is_supported_isolated_provider(&norm_provider) {
-            return Err(CliTurnError::new(
-                "account_binding_unsupported",
-                format!(
-                    "프로바이더 '{norm_provider}'에 대한 격리 프로필 바인딩을 지원하지 않습니다."
-                ),
-            ));
-        }
-        let isolated_dir = profile_dir
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| account_profile_dir_if_isolated(acc));
-        let Some(pdir) = isolated_dir else {
-            return Err(CliTurnError::new(
-                "account_binding_unsupported",
-                format!("선택한 계정({aid})의 격리 프로필 경로가 비어 있습니다."),
-            ));
-        };
-        for (k, v) in resolve_account_extra_env(data_dir, &norm_provider, Some(&pdir)) {
-            env.entry(k).or_insert(v);
-        }
-    }
-    let auth_mode = acc.get("authMode").and_then(Value::as_str);
-    if subscription_only && auth_mode != Some("subscription_cli") {
-        return Err(CliTurnError::new(
-            "account_unavailable",
-            "선택한 구독 계정을 사용할 수 없습니다.",
-        ));
-    }
-    if auth_mode == Some("api_key") {
-        let secret_keys = read_vault_secret_keys(data_dir);
-        let vault_ref = acc.get("vaultSecretRef").and_then(Value::as_str);
-        let Some(api_key) = resolve_vault_secret_str(&secret_keys, vault_ref) else {
-            return Err(CliTurnError::new(
-                "auth_required",
-                format!("선택한 계정({aid})의 API 키를 볼트에서 찾을 수 없습니다."),
-            ));
-        };
-        let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
-        if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
-            let allowed_hosts =
-                af_desk_db::read_http_endpoint_hosts(&af_desk_db::read_settings_json(data_dir));
-            if let Err(msg) = af_desk_db::check_endpoint_url_against_hosts(ep, &allowed_hosts) {
-                return Err(CliTurnError::new("endpoint_host_not_allowed", msg));
-            }
-        }
-        bind_api_key_env(
-            &mut env,
-            &mut env_remove,
-            &norm_provider,
-            &api_key,
-            endpoint,
-        )?;
-    } else if subscription_only || norm_provider == SupportedProvider::Claude.id() {
-        env_remove = provider_subscription_env_removals(&norm_provider, is_isolated_dir);
-        if norm_provider == SupportedProvider::Claude.id()
-            && crate::providers::claude_auth::should_run_live_claude_preflight(data_dir, aid)
-        {
-            let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);
-            if let Err(pre_err) = crate::providers::claude_auth::preflight_claude_subscription_turn(
-                acc, data_dir, &probe_env,
-            )
-            .await
-            {
-                return Err(CliTurnError::new(pre_err.code, pre_err.message));
-            }
-        }
-    } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
-        env_remove.extend(provider_isolated_subscription_env_removals(&norm_provider));
-    }
-    let auth_generation = Some(
-        acc.get("authGeneration")
-            .and_then(Value::as_i64)
-            .unwrap_or(1)
-            .max(1),
-    );
-    Ok(ResolvedAccountRuntimeEnv {
-        env: ProviderAccountRuntimeEnv { env, env_remove },
-        auth_generation,
-    })
-}
+#[cfg(test)]
+use crate::bot_shared::is_supported_isolated_provider;
+pub use crate::bot_shared::resolve_account_runtime_env;
+pub use crate::bot_shared::resolve_account_runtime_env_with_generation;
+pub(crate) use crate::bot_shared::resolve_vault_secret_str;
 
 struct BotCliSpec<'a> {
     bot: &'a Value,
@@ -3489,14 +2580,14 @@ impl BotCliTurn {
                     &turn,
                 )
                 .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
-                ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
+                ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, spec.cwd)?
             }
             Err(_) => {
                 let Some(legacy) = LegacySubagentHarness::from_id(&spec.provider) else {
                     return Err(unsupported_or_retired_provider_error(&spec.provider));
                 };
                 ProviderCli::resolve_named(
-                    &runtime.state,
+                    &runtime.state.env,
                     legacy.id(),
                     legacy.id(),
                     &runtime.data_dir,
@@ -3523,7 +2614,7 @@ impl BotCliTurn {
         {
             Some(
                 resolve_agy_env_for_session(
-                    &runtime.state,
+                    &runtime.state.env,
                     &runtime.db,
                     &runtime.data_dir,
                     spec.account_id.as_deref(),
@@ -3630,7 +2721,7 @@ impl BotCliTurn {
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let policy_data_dir = runtime.data_dir.clone();
         let policy_host_mode = runtime.state.current_host_mode();
-        let policy_provider_update = Arc::clone(&runtime.state.provider_update);
+        let policy_provider_update = Arc::clone(&runtime.state.env.provider_update);
         let (provider, model, account_id, effort, instructions, bot_tone_section, skill_events) =
             run_db(&runtime.db, move |db| {
                 db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
@@ -4462,6 +3553,7 @@ impl BotCliTurn {
         let _provider_turn_guard = match cancel_ctx
             .runtime
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard_for_id(&self.provider)
         {
@@ -4824,7 +3916,7 @@ fn sanitize_progress_display_name(raw: Option<&str>) -> String {
         .unwrap_or_else(|| "Bot".to_string())
 }
 
-pub(crate) fn bot_progress_label(display_name: &str, phase: &str) -> String {
+pub fn bot_progress_label(display_name: &str, phase: &str) -> String {
     match phase {
         "pass1" => format!("{display_name} · 1단계: 4항목 분석 및 프롬프트 심화 중…"),
         "pass2" => format!("{display_name} · 2단계: 재작성된 프롬프트 자동 실행 중…"),
@@ -4883,7 +3975,7 @@ pub fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
     )
 }
 
-pub(crate) fn build_deep_drill_pass1_role_prompt(
+pub fn build_deep_drill_pass1_role_prompt(
     identity: &str,
     custom_instructions: Option<&str>,
 ) -> String {
@@ -4896,7 +3988,7 @@ pub(crate) fn build_deep_drill_pass1_role_prompt(
     }
 }
 
-pub(crate) fn format_bot_tone_section(tone: &af_desk_db::BotToneFile) -> String {
+pub fn format_bot_tone_section(tone: &af_desk_db::BotToneFile) -> String {
     format!("[Bot Tone ({})]\n{}", tone.file_name, tone.content)
 }
 
@@ -5484,15 +4576,9 @@ fn is_bot_cli_provider(provider: &str) -> bool {
         || LegacySubagentHarness::from_id(provider).is_some()
 }
 
-pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
-    let file = data_dir.join(crate::provider_secrets_store::SECRETS_FILE_NAME);
-    let Ok(raw) = std::fs::read_to_string(file) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str::<BTreeMap<String, Value>>(&raw).unwrap_or_default()
-}
+pub(crate) use crate::bot_shared::read_vault_secret_keys;
 
-pub(crate) fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
+pub fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
     let norm = raw?.trim().to_ascii_lowercase();
     matches!(
         norm.as_str(),
@@ -5501,10 +4587,7 @@ pub(crate) fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
     .then_some(norm)
 }
 
-pub(crate) fn resolve_account_default_effort(
-    db: &DeskDb,
-    account_id: Option<&str>,
-) -> Option<String> {
+pub fn resolve_account_default_effort(db: &DeskDb, account_id: Option<&str>) -> Option<String> {
     let aid = account_id.map(str::trim).filter(|s| !s.is_empty())?;
     let acct = match db.get_provider_account(aid) {
         Ok(acct) => acct,
@@ -5540,16 +4623,7 @@ fn account_is_auth_ready(acc: &Value, secret_keys: &BTreeMap<String, Value>) -> 
     true
 }
 
-fn account_profile_dir_if_isolated(acc: &Value) -> Option<String> {
-    if acc.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
-        return None;
-    }
-    acc.get("profileDir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
+use crate::bot_shared::account_profile_dir_if_isolated;
 
 #[derive(Clone, Debug)]
 struct EligibleAccount {
@@ -7763,7 +6837,7 @@ fn build_binding_hash_for_cli(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BotTurnOutcome {
+pub enum BotTurnOutcome {
     Completed(String),
     Deferred { reason: PowerGateDeferReason },
 }
@@ -7936,7 +7010,7 @@ async fn run_direct_api_executor_call(
     cancel_watch_tx: &tokio::sync::watch::Sender<bool>,
     cancel_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<crate::direct_api::DirectApiCallOutcome, crate::direct_api::DirectApiError> {
-    use crate::direct_api::DirectApiExecutor as _;
+    pub use crate::direct_api::DirectApiExecutor as _;
     if tokio::time::Instant::now() >= deadline {
         return Err(direct_api_timeout_error());
     }
@@ -9257,7 +8331,7 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     result
 }
 
-pub(crate) async fn execute_bot_turn_with_gate(
+pub async fn execute_bot_turn_with_gate(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     cancel: Option<&mut oneshot::Receiver<()>>,
@@ -9289,8 +8363,8 @@ pub(crate) async fn execute_bot_turn(
 
 static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-pub(crate) struct BotConversationTurnGuard {
-    state: Arc<Batch3State>,
+pub struct BotConversationTurnGuard {
+    state: Arc<BotRuntimeState>,
     conversation_id: String,
     token_id: u64,
 }
@@ -9311,8 +8385,8 @@ impl Drop for BotConversationTurnGuard {
     }
 }
 
-pub(crate) fn register_active_bot_turn(
-    state: &Arc<Batch3State>,
+pub fn register_active_bot_turn(
+    state: &Arc<BotRuntimeState>,
     conversation_id: String,
 ) -> (BotConversationTurnGuard, oneshot::Receiver<()>) {
     let token_id = NEXT_BOT_TURN_CANCEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9336,7 +8410,7 @@ pub(crate) fn register_active_bot_turn(
     )
 }
 
-pub(crate) fn cancel_active_bot_conversation_turns(state: &Batch3State, conversation_id: &str) {
+pub fn cancel_active_bot_conversation_turns(state: &BotRuntimeState, conversation_id: &str) {
     let senders = {
         let mut map = state
             .active_bot_turns
@@ -9349,7 +8423,7 @@ pub(crate) fn cancel_active_bot_conversation_turns(state: &Batch3State, conversa
     }
 }
 
-pub(crate) fn cancel_all_active_bot_turns(state: &Batch3State) {
+pub(crate) fn cancel_all_active_bot_turns(state: &BotRuntimeState) {
     let senders: Vec<oneshot::Sender<()>> = {
         let mut map = state
             .active_bot_turns
@@ -9364,7 +8438,7 @@ pub(crate) fn cancel_all_active_bot_turns(state: &Batch3State) {
     }
 }
 
-pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
+pub fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
     let semaphore = shared_bot_turn_semaphore();
     let (_guard, mut cancel_rx) =
         register_active_bot_turn(&runtime.state, turn.conversation_id.clone());
@@ -10084,7 +9158,9 @@ mod tests {
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let active_dir = dir.join("active");
@@ -10110,7 +9186,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let semaphore = Arc::new(Semaphore::new(2));
         let mut handles = Vec::new();
@@ -10206,7 +9282,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let cli = dir.join("slow-deleg-cli.sh");
@@ -10216,7 +9294,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "host-id",
@@ -11069,6 +10147,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("limited pool");
         assert!(limited_pool.slots.is_empty());
 
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let past = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "acc-claude-1".to_string(),
@@ -12018,7 +11097,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let direct_ready = dir.join("direct_ready");
@@ -12070,7 +11151,7 @@ done
         )
         .expect("write mock");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod mock");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
@@ -12175,7 +11256,9 @@ done
         fs::create_dir_all(repo.join(".git/objects")).expect("repo");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let spawned_marker = dir.join("spawned.marker");
         let cli = dir.join("agy-probe");
         fs::write(
@@ -12184,7 +11267,7 @@ done
         )
         .expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
             state: Arc::clone(&state),
@@ -12284,14 +11367,16 @@ done
         fs::create_dir_all(&dir).expect("dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let cli = dir.join("claude-probe");
         fs::write(&cli, "#!/bin/sh\nexit 1\n").expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -12358,7 +11443,9 @@ done
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let spawned_marker = dir.join("spawned.marker");
         let cli = dir.join("probe");
         fs::write(
@@ -12367,7 +11454,7 @@ done
         )
         .expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
             state,
@@ -12435,7 +11522,9 @@ done
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let spawned_marker = dir.join("spawned.marker");
@@ -12446,7 +11535,7 @@ done
         )
         .expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-agy-precancel",
@@ -12540,7 +11629,7 @@ done
             "pre-cancelled semaphore turn must never spawn ACP process"
         );
 
-        *state.test_provider_bin.lock().expect("lock") =
+        *state.env.test_provider_bin.lock().expect("lock") =
             Some(dir.join("definitely-missing-agy-binary"));
         let missing_cli = BotCliTurn::resolve(&runtime, &turn, None)
             .await
@@ -12612,11 +11701,13 @@ done
             }))
             .expect("create bot");
         let bot_id = bot["botId"].as_str().expect("botId").to_string();
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state),
             realtime,
             data_dir: data_dir.clone(),
         };
@@ -12805,13 +11896,15 @@ done
         .expect("prepare default turn");
         let turn_default = turn_default.expect("turn");
         assert_eq!(turn_default.direct_cwd, None);
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let runtime = BotChatRuntime {
             db: Arc::new(
                 DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db2"),
             ),
-            state,
+            state: Arc::clone(&state),
             realtime,
             data_dir: data_dir.clone(),
         };
@@ -12896,7 +11989,9 @@ done
         let turn = turn.expect("turn");
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir: std::env::temp_dir(),
         };
@@ -13159,7 +12254,9 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let bot_id = bot["botId"].as_str().expect("botId").to_string();
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir: data_dir.clone(),
         };
@@ -13273,7 +12370,9 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let started_flag = dir.join("head-started.flag");
@@ -13318,7 +12417,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-pg-queue",
@@ -13526,7 +12625,9 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let started_flag = dir.join("started.flag");
@@ -13566,7 +12667,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-q-cancel",
@@ -13943,7 +13044,12 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         model: &str,
         account_id: &str,
         bot_id: &str,
-    ) -> (PathBuf, PathBuf, Arc<DeskDb>, Arc<Batch3State>) {
+    ) -> (
+        PathBuf,
+        PathBuf,
+        Arc<DeskDb>,
+        Arc<crate::runtime_state::BotRuntimeState>,
+    ) {
         use af_desk_db::DirectApiCallLedger as _;
         use af_desk_db::direct_api_binding::{DirectApiBindingStore as _, direct_api_vault_ref};
 
@@ -14016,7 +13122,9 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         db.set_direct_api_budget(bot_id, 5_000_000, true, 0)
             .expect("set budget");
 
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         state.direct_api.mark_boot_reconciled(true);
         state.direct_api.refresh_schema_ready(&db);
         state.direct_api.set_test_vault_accessible(Some(true));
@@ -14100,8 +13208,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
     #[tokio::test]
     async fn run_direct_api_executor_call_pre_cancelled_oneshot_does_not_panic() {
-        use crate::direct_api::DirectApiErrorDetails as _;
-        use crate::direct_api::LoopbackTransportBuilder as _;
+        pub use crate::direct_api::DirectApiErrorDetails as _;
+        pub use crate::direct_api::LoopbackTransportBuilder as _;
         use af_desk_db::DirectApiCallLedger as _;
 
         let (root, data_dir, db, state) =
@@ -14224,8 +13332,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
     #[tokio::test]
     async fn run_direct_api_executor_call_in_flight_deadline_marks_unknown_outcome() {
-        use crate::direct_api::DirectApiErrorDetails as _;
-        use crate::direct_api::LoopbackTransportBuilder as _;
+        pub use crate::direct_api::DirectApiErrorDetails as _;
+        pub use crate::direct_api::LoopbackTransportBuilder as _;
         use af_desk_db::DirectApiCallLedger as _;
 
         let (root, data_dir, db, state) =
@@ -14408,7 +13516,9 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         std::fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let cli = dir.join("fake-codex.sh");
         std::fs::write(
@@ -14417,7 +13527,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         )
         .expect("write cli");
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-installed-cli",

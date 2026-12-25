@@ -221,7 +221,7 @@ impl Latch {
     }
 }
 
-pub(crate) struct ReleaseGate {
+pub struct ReleaseGate {
     evidence: Option<ReleaseEvidence>,
     session: String,
     latch: Mutex<Latch>,
@@ -233,14 +233,14 @@ impl Default for ReleaseGate {
     }
 }
 
-pub(crate) fn unavailable() -> DbError {
+pub fn unavailable() -> DbError {
     DbError::Conflict {
         code: "capability_unavailable",
         message: "Personal assist unavailable".into(),
     }
 }
 
-pub(crate) struct ShutdownPlan {
+pub struct ShutdownPlan {
     pub(crate) clean_disarm: bool,
     pub(crate) mark_clean_enabled: bool,
     pub(crate) armed: bool,
@@ -248,7 +248,7 @@ pub(crate) struct ShutdownPlan {
 }
 
 impl ReleaseGate {
-    pub(crate) fn from_manifest(raw: &str) -> Self {
+    pub fn from_manifest(raw: &str) -> Self {
         Self {
             evidence: proven_release(raw),
             session: uuid::Uuid::new_v4().to_string(),
@@ -256,11 +256,11 @@ impl ReleaseGate {
         }
     }
 
-    pub(crate) fn evidence(&self) -> Option<&ReleaseEvidence> {
+    pub fn evidence(&self) -> Option<&ReleaseEvidence> {
         self.evidence.as_ref()
     }
 
-    pub(crate) fn session(&self) -> &str {
+    pub fn session(&self) -> &str {
         &self.session
     }
 
@@ -276,11 +276,11 @@ impl ReleaseGate {
             .ok_or_else(unavailable)
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.evidence.is_some() && self.open_latch().is_ok()
     }
 
-    pub(crate) fn verify_live(&self, db: &DeskDb) -> Result<SafetyAccessVerdict, DbError> {
+    pub fn verify_live(&self, db: &DeskDb) -> Result<SafetyAccessVerdict, DbError> {
         let evidence = self.evidence.as_ref().ok_or_else(unavailable)?;
         let armed = self.open_latch()?.armed;
         let verdict = if armed {
@@ -299,15 +299,15 @@ impl ReleaseGate {
         Ok(verdict)
     }
 
-    #[cfg(test)]
-    pub(crate) fn check(&self, db: &DeskDb) -> Result<(), DbError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn check(&self, db: &DeskDb) -> Result<(), DbError> {
         match self.check_live(db)? {
             SafetyAccessVerdict::Allowed => Ok(()),
             SafetyAccessVerdict::Blocked(_) => Err(unavailable()),
         }
     }
 
-    pub(crate) fn check_live(&self, db: &DeskDb) -> Result<SafetyAccessVerdict, DbError> {
+    pub fn check_live(&self, db: &DeskDb) -> Result<SafetyAccessVerdict, DbError> {
         let Some(evidence) = self.evidence.as_ref() else {
             self.trip(None);
             return Err(unavailable());
@@ -357,35 +357,35 @@ impl ReleaseGate {
         }
     }
 
-    pub(crate) fn mark_armed_on_boot(&self) {
+    pub fn mark_armed_on_boot(&self) {
         self.latch().armed = true;
     }
 
-    pub(crate) fn mark_unsaved_disable(&self) {
+    pub fn mark_unsaved_disable(&self) {
         self.latch().unsaved_disable = true;
     }
 
-    pub(crate) fn clear_unsaved_disable(&self) {
+    pub fn clear_unsaved_disable(&self) {
         self.latch().unsaved_disable = false;
     }
 
-    pub(crate) fn has_unsaved_disable(&self) -> bool {
+    pub fn has_unsaved_disable(&self) -> bool {
         self.latch().unsaved_disable
     }
 
-    pub(crate) fn mark_cleanup_due(&self) {
+    pub fn mark_cleanup_due(&self) {
         self.latch().cleanup_due = true;
     }
 
-    pub(crate) fn clear_cleanup_due(&self) {
+    pub fn clear_cleanup_due(&self) {
         self.latch().cleanup_due = false;
     }
 
-    pub(crate) fn has_cleanup_due(&self) -> bool {
+    pub fn has_cleanup_due(&self) -> bool {
         self.latch().cleanup_due
     }
 
-    pub(crate) fn trip(&self, violation: Option<PersonalViolation>) {
+    pub fn trip(&self, violation: Option<PersonalViolation>) {
         let mut latch = self.latch();
         latch.close();
         latch.unsaved_disable = true;
@@ -393,7 +393,7 @@ impl ReleaseGate {
         latch.unsaved.extend(violation);
     }
 
-    pub(crate) fn settle(&self, db: &DeskDb) {
+    pub fn settle(&self, db: &DeskDb) {
         self.save_stops(db);
         let needs_disable = self.latch().unsaved_disable;
         if needs_disable && db.disable_personal_feature_state_only().is_ok() {
@@ -434,7 +434,7 @@ impl ReleaseGate {
         self.latch().unsaved.extend(failed);
     }
 
-    pub(crate) fn begin_shutdown_with_state(&self, was_enabled: bool) -> ShutdownPlan {
+    pub fn begin_shutdown_with_state(&self, was_enabled: bool) -> ShutdownPlan {
         let (mut latch, intact) = match self.latch.lock() {
             Ok(latch) => (latch, true),
             Err(poisoned) => (poisoned.into_inner(), false),
@@ -466,7 +466,7 @@ impl ReleaseGate {
         self.begin_shutdown_with_state(false).clean_disarm
     }
 
-    pub(crate) fn finish_shutdown_with_settings(
+    pub fn finish_shutdown_with_settings(
         &self,
         db: &DeskDb,
         data_dir: Option<&Path>,
@@ -556,5 +556,8 @@ impl ReleaseGate {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 pub(crate) mod tests;

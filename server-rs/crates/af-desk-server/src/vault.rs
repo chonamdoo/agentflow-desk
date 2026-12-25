@@ -58,15 +58,15 @@ impl ServerVault {
         self.inner.load_persisted()
     }
 
-    pub(crate) fn personal_cleanup_available(&self) -> bool {
+    pub fn personal_cleanup_available(&self) -> bool {
         self.check_vault_file().is_ok()
     }
 
-    pub(crate) fn check_vault_file(&self) -> Result<(), VaultError> {
+    pub fn check_vault_file(&self) -> Result<(), VaultError> {
         self.inner.check_vault_file()
     }
 
-    pub(crate) fn check_remember_available(&self) -> Result<(), VaultError> {
+    pub fn check_remember_available(&self) -> Result<(), VaultError> {
         self.inner.check_remember_available()
     }
 
@@ -80,38 +80,27 @@ impl ServerVault {
         self.inner.set_secret(key, value, mode)
     }
 
-    pub(crate) fn is_persisted(&self, key: &str) -> bool {
+    pub fn is_persisted(&self, key: &str) -> bool {
         self.inner.is_persisted(key)
     }
 
-    pub(crate) fn update_persisted(
-        &self,
-        key: &str,
-        value: &str,
-    ) -> Result<SecretUndo, VaultError> {
+    pub fn update_persisted(&self, key: &str, value: &str) -> Result<SecretUndo, VaultError> {
         self.inner.update_persisted(key, value)
     }
 
-    pub(crate) fn replace_in_memory(
-        &self,
-        key: &str,
-        value: &str,
-    ) -> Result<SecretUndo, VaultError> {
+    pub fn replace_in_memory(&self, key: &str, value: &str) -> Result<SecretUndo, VaultError> {
         self.inner.replace_in_memory(key, value)
     }
 
-    pub(crate) fn forget_persisted(
-        &self,
-        key: &str,
-    ) -> Result<Option<ForgottenSecret>, VaultError> {
+    pub fn forget_persisted(&self, key: &str) -> Result<Option<ForgottenSecret>, VaultError> {
         self.inner.forget_persisted(key)
     }
 
-    pub(crate) fn restore_persisted(&self, forgotten: ForgottenSecret) -> Result<(), VaultError> {
+    pub fn restore_persisted(&self, forgotten: ForgottenSecret) -> Result<(), VaultError> {
         self.inner.restore_persisted(forgotten)
     }
 
-    pub(crate) fn set_secret_with_undo(
+    pub fn set_secret_with_undo(
         &self,
         key: &str,
         value: &str,
@@ -120,11 +109,11 @@ impl ServerVault {
         self.inner.set_secret_with_undo(key, value, mode)
     }
 
-    pub(crate) fn undo_write(&self, undo: SecretUndo) {
+    pub fn undo_write(&self, undo: SecretUndo) {
         self.inner.undo_write(undo);
     }
 
-    pub(crate) fn store_personal_grant(
+    pub fn store_personal_grant(
         &self,
         id: &str,
         value: &str,

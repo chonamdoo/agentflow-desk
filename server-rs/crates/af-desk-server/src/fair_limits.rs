@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use super::fleet_projector::{GlobalHoldGate, ProjectSyncHealth};
+use crate::fleet_projector::{GlobalHoldGate, ProjectSyncHealth};
 pub use crate::mcp_schema_compat::{
     is_class_b_off as is_class_b_disabled, is_class_b_off_value as is_class_b_disabled_value,
 };
@@ -109,7 +109,7 @@ impl FairLimitsConfig {
     }
 
     /// Builds configuration from an explicit optional `AFDESK_B_OFF` string value.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_env_value(raw: Option<&str>) -> Self {
         Self {
             class_b_off: is_class_b_disabled_value(raw),
@@ -118,7 +118,7 @@ impl FairLimitsConfig {
     }
 
     /// Returns a copy with `class_b_off` set to `off`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_passthrough(mut self, off: bool) -> Self {
         self.class_b_off = off;
         self
@@ -156,7 +156,7 @@ impl FairLimitsConfig {
     }
 
     /// Returns the monopoly-prevention Burst Cap `max(1, global_cap / 2)`, or `None` when unlimited.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn burst_cap(&self) -> Option<usize> {
         self.effective_global_cap().map(|cap| (cap / 2).max(1))
     }
@@ -358,7 +358,7 @@ pub struct FleetCapacitySummary {
     pub active_reservations: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct PolicyGuards {
     no_global_cap: bool,
@@ -378,10 +378,10 @@ struct PolicyGuards {
 pub struct FairScheduler {
     config: FairLimitsConfig,
     next_admit_seq: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     last_admitted_seq: BTreeMap<String, u64>,
     in_flight_reservations: BTreeMap<StartKey, InFlightReservation>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     guards: PolicyGuards,
 }
 
@@ -391,10 +391,10 @@ impl FairScheduler {
         Self {
             config,
             next_admit_seq: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             last_admitted_seq: BTreeMap::new(),
             in_flight_reservations: BTreeMap::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             guards: PolicyGuards::default(),
         }
     }
@@ -410,19 +410,19 @@ impl FairScheduler {
     }
 
     /// Returns the last monotonic admission sequence recorded for `project_id`, or `0` if never admitted.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn last_admitted_seq(&self, project_id: &str) -> u64 {
         self.last_admitted_seq.get(project_id).copied().unwrap_or(0)
     }
 
     /// Returns all currently active in-flight admission reservations keyed by project and request id.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn in_flight_reservations(&self) -> &BTreeMap<(String, String), InFlightReservation> {
         &self.in_flight_reservations
     }
 
     /// Releases an in-flight admission reservation when `af start` fails, cancels, or completes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn release_reservation(
         &mut self,
         project_id: &str,
@@ -433,7 +433,7 @@ impl FairScheduler {
     }
 
     /// Drops in-flight reservations that are now reflected as live runs in healthy project snapshots.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reconcile_reservations(&mut self, snapshots: &[ProjectCapacitySnapshot]) -> usize {
         let observed = observed_healthy_starts(snapshots);
         let before = self.in_flight_reservations.len();
@@ -510,7 +510,7 @@ impl FairScheduler {
     }
 
     /// Selects and reserves the next fair admission across all projects (`G1`–`G5`, `FL-L1`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn select_next_admission(
         &mut self,
         hold_gate: &GlobalHoldGate,
@@ -924,7 +924,7 @@ impl FairScheduler {
         ended && self.in_flight_reservations.remove(&key).is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn unreflected_reservations_by_project(
         &self,
         observed: &BTreeSet<StartKey>,
@@ -987,114 +987,114 @@ impl FairScheduler {
     }
 
     fn guard_no_global_cap(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.no_global_cap
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
     fn guard_attach_unchecked(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.attach_unchecked
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
     fn guard_stale_counts_as_zero(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.stale_counts_as_zero
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
     fn guard_stale_snapshot_counted(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.stale_snapshot_counted
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn guard_fifo_order(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.fifo_order
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn guard_no_burst_cap(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.no_burst_cap
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn guard_no_last_seq_tiebreak(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.no_last_seq_tiebreak
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
     fn guard_waiting_non_occupying_holds_slot(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.waiting_non_occupying_holds_slot
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn guard_admit_ignores_hold(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.admit_ignores_hold
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
     fn guard_no_inflight_reservation(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.no_inflight_reservation
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
@@ -1168,8 +1168,8 @@ impl Drop for StartPermit {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fleet_projector::{HoldGateError, HoldMode};
     use super::*;
+    use crate::fleet_projector::{HoldGateError, HoldMode};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_run(id: &str, provider: &str, attached: bool, waiting: WaitingKind) -> LiveRunSlot {

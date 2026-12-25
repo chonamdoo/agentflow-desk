@@ -971,7 +971,7 @@ async fn active_update_blocks_same_provider_turns_and_automations_but_allows_oth
     let srv_state = fx.server().state();
     let rt = AutomationRuntime {
         db: Arc::clone(srv_state.db.as_ref().expect("db")),
-        state: Arc::clone(&srv_state.batch3_state),
+        state: Arc::clone(&srv_state.batch3_state.session),
         realtime: Arc::clone(&srv_state.batch4_state),
         data_dir: srv_state.data_dir.clone().expect("data_dir"),
     };
@@ -1081,7 +1081,7 @@ async fn active_update_defers_pr_feedback_events_but_records_other_event_runs_as
     let srv_state = fx.server().state();
     let rt = AutomationRuntime {
         db: Arc::clone(srv_state.db.as_ref().expect("db")),
-        state: Arc::clone(&srv_state.batch3_state),
+        state: Arc::clone(&srv_state.batch3_state.session),
         realtime: Arc::clone(&srv_state.batch4_state),
         data_dir: srv_state.data_dir.clone().expect("data_dir"),
     };

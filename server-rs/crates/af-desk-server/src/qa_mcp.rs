@@ -12,6 +12,8 @@ use std::io::{self, BufRead, Read, Write};
 
 pub(crate) const NAME: &str = "afdesk_qa";
 
+pub const UNSHIP_TRIGGER: &str = "Remove qa_mcp.rs and its attachment call in mcp_marketplace_runtime.rs once all provider CLIs expose native QA recording MCP hooks or when AFDESK_B_OFF/AFDESK_QA_MCP_OFF is retired.";
+
 static STDIO_HOST: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 pub async fn stdio_entry() -> Option<std::process::ExitCode> {
@@ -34,10 +36,7 @@ fn disabled() -> bool {
         || std::env::var("AFDESK_QA_MCP_OFF").as_deref() == Ok("1")
 }
 
-pub(crate) fn attachment(
-    scope: &ExternalMcpScope<'_>,
-    class_b_off: bool,
-) -> Option<ExternalMcpServer> {
+pub fn attachment(scope: &ExternalMcpScope<'_>, class_b_off: bool) -> Option<ExternalMcpServer> {
     if class_b_off
         || disabled()
         || scope.isolation != IsolationScope::Session
@@ -84,7 +83,7 @@ fn surface_env() -> std::collections::BTreeMap<String, String> {
     env
 }
 
-fn snapshot(s: CompactSnapshot) -> Value {
+pub fn snapshot(s: CompactSnapshot) -> Value {
     json!({"snapshot":s.snapshot,"nodeCount":s.node_count,"foldedCount":s.folded_count})
 }
 
@@ -185,7 +184,7 @@ async fn dispatch(state: &mut Option<UiRecording>, request: &Value) -> Option<Va
     let params = &request["params"];
     let result = match request["method"].as_str() {
         Some("initialize") => {
-            use crate::readonly_brief_mcp::{LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS};
+            pub use crate::readonly_brief_mcp::{LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS};
             let version = params["protocolVersion"]
                 .as_str()
                 .filter(|v| PROTOCOL_VERSIONS.contains(v))

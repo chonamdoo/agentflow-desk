@@ -20,8 +20,8 @@ use crate::factory::loop_task::parse_github_remote_url;
 use crate::factory::ports::{
     BoardRunDesired, BoardSnapshot, GithubPort, PortError, PrState, RepoRef, RunId,
 };
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::Batch2Context;
+use super::context::AfHttpContext;
+use crate::http_primitives::run_db;
 use crate::routes_wave0::json_error_opts;
 use crate::worktree_retirement::{git_stdout, has_history_only_commits};
 
@@ -58,7 +58,7 @@ fn refuse(refusal: Refusal, csp_host: Option<&str>, skip_csp: bool) -> Response<
     )
 }
 
-pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
+pub(super) async fn handle(ctx: &AfHttpContext<'_>, body: &Value) -> Response<Full<Bytes>> {
     let invalid = |message: &str| {
         json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -109,10 +109,7 @@ pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Fu
     if out
         .as_ref()
         .is_ok_and(|out| !out.timed_out && out.code == Some(0))
-        && let Some(projector) = ctx
-            .server_state
-            .as_deref()
-            .and_then(|state| state.af_projector.as_ref())
+        && let Some(projector) = ctx.af_projector.as_deref()
     {
         projector.notify_refresh();
     }
@@ -120,7 +117,7 @@ pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Fu
 }
 
 async fn invoke(
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
     root: &Path,
     argv: &[String],
     kind: AfCallKind,
@@ -139,16 +136,15 @@ async fn invoke(
     .await
 }
 
-async fn core_support(ctx: &Batch2Context<'_>, root: &Path) -> FeatureSupport {
+async fn core_support(ctx: &AfHttpContext<'_>, root: &Path) -> FeatureSupport {
     let isolation = ctx_publish_credential(ctx).is_some();
-    let (Some(state), Ok((exe, state_root))) = (
-        ctx.server_state.as_deref(),
+    let (Some(af_cli_probe), Ok((exe, state_root))) = (
+        ctx.af_cli_probe.as_deref(),
         resolve_af_launch_for_probe(ctx.data_dir, root, None, isolation).await,
     ) else {
         return FeatureSupport::ProbeFailed;
     };
-    let caps = state
-        .af_cli_probe
+    let caps = af_cli_probe
         .probe_or_cached_with_launch(ctx.data_dir, root, &exe, state_root.as_deref(), isolation)
         .await;
     if caps.executable_path == exe {
@@ -178,7 +174,7 @@ fn common_git_dir(root: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Refusal> {
+async fn check(ctx: &AfHttpContext<'_>, root: &Path, run: &str) -> Result<(), Refusal> {
     let (board, folders) = read_board(ctx, root).await?;
     let Some(entry) = board.find_run(Some(&RunId::new(run)), None, None) else {
         return Err(Refusal {
@@ -244,7 +240,7 @@ async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Re
 }
 
 async fn refuse_if_in_use(
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
     run: &str,
     folder: String,
 ) -> Result<(), Refusal> {
@@ -261,12 +257,10 @@ async fn refuse_if_in_use(
             "이 폴더를 쓰는 세션이 있어 지우지 않았습니다. 세션을 보관한 뒤 다시 시도해 주세요.",
         ));
     }
-    let live_terminal = ctx.server_state.as_deref().map(|state| {
-        state
-            .batch4_state
-            .pty_sessions
-            .has_live_terminal_under(Path::new(&folder))
-    });
+    let live_terminal = ctx
+        .pty_sessions
+        .as_deref()
+        .map(|pty| pty.has_live_terminal_under(Path::new(&folder)));
     match live_terminal {
         Some(false) => Ok(()),
         Some(true) => Err(conflict(
@@ -320,7 +314,7 @@ async fn inspect_folder(folder: &str) -> Result<Option<String>, Refusal> {
 }
 
 async fn read_board(
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
     root: &Path,
 ) -> Result<(BoardSnapshot, BTreeMap<String, String>), Refusal> {
     let argv = ["status", "--board"].map(str::to_string);

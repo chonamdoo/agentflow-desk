@@ -185,7 +185,7 @@ pub(super) fn add_to_plan(mut stored: Vec<Value>, slices: &[PmPlanSlice]) -> Vec
     stored
 }
 
-pub(crate) fn sent_choice<'de, D: Deserializer<'de>>(
+pub fn sent_choice<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<String>>, D::Error> {
     Option::deserialize(deserializer).map(Some)

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
+pub use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
 use crate::publish_credential::strip_publish_credential_env_with_isolation;
 
 use super::cli::{default_xdg_af_state_root_if_locked_from, resolve_af_executable_with_env};
@@ -55,7 +55,7 @@ pub(crate) struct AfCliCapabilities {
 }
 
 impl AfCliCapabilities {
-    pub(crate) fn summary(&self) -> AfCliCapabilitySummary {
+    pub fn summary(&self) -> AfCliCapabilitySummary {
         AfCliCapabilitySummary {
             stage_models: self.stage_models,
             parallel_review: self.parallel_review,
@@ -270,7 +270,7 @@ impl Drop for RefreshGuard {
     }
 }
 
-pub(crate) struct AfCliCapabilityProbe {
+pub struct AfCliCapabilityProbe {
     data_dir: Option<PathBuf>,
     publish_isolation: bool,
     runner: Arc<dyn AfProbeRunner>,
@@ -295,7 +295,7 @@ pub(crate) struct ProbeRequest<'a> {
 }
 
 impl AfCliCapabilityProbe {
-    pub(crate) fn new(data_dir: Option<PathBuf>) -> Self {
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
         Self::with_runner(data_dir, Arc::new(ProcessAfProbeRunner))
     }
 
@@ -315,7 +315,7 @@ impl AfCliCapabilityProbe {
         }
     }
 
-    pub(crate) fn with_publish_isolation(mut self, active: bool) -> Self {
+    pub fn with_publish_isolation(mut self, active: bool) -> Self {
         self.publish_isolation = active;
         self
     }
@@ -356,7 +356,7 @@ impl AfCliCapabilityProbe {
         Some(entry.caps.clone())
     }
 
-    pub(crate) fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
+    pub fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
         let summary = self.cached_capabilities().map(|caps| caps.summary());
         if summary.is_none() {
             self.spawn_refresh();
@@ -364,7 +364,7 @@ impl AfCliCapabilityProbe {
         summary
     }
 
-    pub(crate) fn spawn_refresh(self: &Arc<Self>) {
+    pub fn spawn_refresh(self: &Arc<Self>) {
         let Some(data_dir) = self.data_dir.clone() else {
             return;
         };
@@ -386,7 +386,7 @@ impl AfCliCapabilityProbe {
         });
     }
 
-    pub(crate) async fn refresh(&self) {
+    pub async fn refresh(&self) {
         if let Some(data_dir) = self.data_dir.clone() {
             self.refresh_from(&data_dir).await;
         }

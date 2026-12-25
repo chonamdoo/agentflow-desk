@@ -6,11 +6,17 @@ use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 use uuid::Uuid;
 
-pub const AGY_PM_SANDBOX_OPT_IN_ENV: &str = "AFDESK_AGY_PM_SANDBOX";
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::agy_sandbox_support::agy_pm_sandbox_effective_support;
+pub use crate::agy_sandbox_support::agy_pm_sandbox_support_for_opt_in;
+pub use crate::agy_sandbox_support::{
+    AGY_PM_SANDBOX_OPT_IN_ENV, AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason,
+    MACOS_SANDBOX_EXEC_BIN, agy_pm_sandbox_effective_support_with, agy_pm_sandbox_support_for_desk,
+    is_agy_pm_sandbox_opted_in_value, probe_agy_pm_sandbox_support,
+    probe_agy_pm_sandbox_support_with,
+};
 
 pub const AGY_PM_SANDBOX_UNAVAILABLE_CODE: &str = "agy_pm_sandbox_unavailable";
-
-pub const MACOS_SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
 pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs, its export in server-rs/crates/af-desk-server/src/providers/mod.rs, its host-context wiring in server-rs/crates/af-desk-server/src/routes_batch3/mod.rs, server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs, server-rs/crates/af-desk-server/src/server.rs, and server-rs/crates/af-desk-server/src/providers/drivers.rs, agy_routing::RoutingMcpServer::port in server-rs/crates/af-desk-server/src/agy_routing.rs, its spawn wrapping in server-rs/crates/af-desk-server/src/agy_acp.rs (restoring the fail-closed CAPABILITY_UNAVAILABLE_CODE reject), its probe in server-rs/crates/af-desk-server/src/capability/misc.rs, server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs, and its CI entry in tools/check-adr-ci.sh and tools/test-check-adr-ci-ssot.sh when upstream agy CLI ships a native read-only permission lock that enforces filesystem and network isolation without an OS Seatbelt wrapper.";
 
@@ -125,51 +131,6 @@ impl AgyPmSandboxSession {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgyPmSandboxUnsupportedReason {
-    OptInDisabled,
-    ClassBDisabled,
-    UnsupportedPlatform,
-    SandboxExecMissing,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgyPmSandboxSupport {
-    Supported,
-    Unsupported(AgyPmSandboxUnsupportedReason),
-}
-
-impl AgyPmSandboxSupport {
-    pub const fn is_supported(self) -> bool {
-        matches!(self, Self::Supported)
-    }
-
-    pub const fn unsupported_reason(self) -> Option<AgyPmSandboxUnsupportedReason> {
-        match self {
-            Self::Supported => None,
-            Self::Unsupported(reason) => Some(reason),
-        }
-    }
-
-    pub const fn diagnostic_message(self) -> &'static str {
-        match self {
-            Self::Supported => "Antigravity PM OS sandbox is supported on this host.",
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled) => {
-                "Antigravity PM OS sandbox requires providers.agyReadOnlySandbox or AFDESK_AGY_PM_SANDBOX=1."
-            }
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::ClassBDisabled) => {
-                "Antigravity PM OS sandbox is disabled because Class B workarounds are turned off (AFDESK_B_OFF=1 or AF_B_OFF=1)."
-            }
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::UnsupportedPlatform) => {
-                "Antigravity PM OS sandbox requires macOS Seatbelt (/usr/bin/sandbox-exec) and is not supported on this platform."
-            }
-            Self::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing) => {
-                "Antigravity PM OS sandbox requires an executable /usr/bin/sandbox-exec binary on this host."
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyPmNetworkPolicy {
     StrictLoopbackOnly {
@@ -213,111 +174,6 @@ impl AgyPmSandboxError {
     pub const fn code(&self) -> &'static str {
         AGY_PM_SANDBOX_UNAVAILABLE_CODE
     }
-}
-
-fn is_workaround_disabled_values(afdesk_b_off: Option<&str>, af_b_off: Option<&str>) -> bool {
-    crate::mcp_schema_compat::is_class_b_off_value(afdesk_b_off)
-        || crate::mcp_schema_compat::is_class_b_off_value(af_b_off)
-}
-
-pub fn is_agy_pm_sandbox_opted_in_value(raw: Option<&str>) -> bool {
-    raw.is_some_and(|val| val.trim() == "1")
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-pub fn probe_agy_pm_sandbox_support_with(
-    is_macos: bool,
-    sandbox_exec_path: &Path,
-    afdesk_b_off: Option<&str>,
-    af_b_off: Option<&str>,
-) -> AgyPmSandboxSupport {
-    if is_workaround_disabled_values(afdesk_b_off, af_b_off) {
-        return AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::ClassBDisabled);
-    }
-    if !is_macos {
-        return AgyPmSandboxSupport::Unsupported(
-            AgyPmSandboxUnsupportedReason::UnsupportedPlatform,
-        );
-    }
-    if !is_executable_file(sandbox_exec_path) {
-        return AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing);
-    }
-    AgyPmSandboxSupport::Supported
-}
-
-pub fn probe_agy_pm_sandbox_support() -> AgyPmSandboxSupport {
-    probe_agy_pm_sandbox_support_with(
-        cfg!(target_os = "macos"),
-        Path::new(MACOS_SANDBOX_EXEC_BIN),
-        std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV)
-            .ok()
-            .as_deref(),
-        std::env::var("AF_B_OFF").ok().as_deref(),
-    )
-}
-
-pub fn agy_pm_sandbox_effective_support_with(
-    opt_in_env: Option<&str>,
-    host_support: AgyPmSandboxSupport,
-) -> AgyPmSandboxSupport {
-    if !is_agy_pm_sandbox_opted_in_value(opt_in_env) {
-        return AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled);
-    }
-    host_support
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn agy_pm_sandbox_effective_support() -> AgyPmSandboxSupport {
-    agy_pm_sandbox_support_for_desk(None)
-}
-
-pub fn agy_pm_sandbox_support_for_desk(data_dir: Option<&Path>) -> AgyPmSandboxSupport {
-    let settings = data_dir.map(af_desk_db::read_settings_json);
-    agy_pm_sandbox_support_for_settings(settings.as_ref())
-}
-
-pub(crate) fn agy_pm_sandbox_support_for_settings(
-    settings: Option<&serde_json::Value>,
-) -> AgyPmSandboxSupport {
-    let opted_in = settings
-        .and_then(|s| s.pointer("/providers/agyReadOnlySandbox"))
-        .and_then(serde_json::Value::as_bool);
-    agy_pm_sandbox_support_for_opt_in(opted_in)
-}
-
-pub(crate) fn agy_pm_sandbox_support_for_opt_in_with(
-    opted_in: Option<bool>,
-    env_raw: Option<&str>,
-) -> AgyPmSandboxSupport {
-    match opted_in {
-        Some(false) => {
-            AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled)
-        }
-        Some(true) => probe_agy_pm_sandbox_support(),
-        None => agy_pm_sandbox_effective_support_with(env_raw, probe_agy_pm_sandbox_support()),
-    }
-}
-
-pub(crate) fn agy_pm_sandbox_support_for_opt_in(opted_in: Option<bool>) -> AgyPmSandboxSupport {
-    let env_raw = std::env::var(AGY_PM_SANDBOX_OPT_IN_ENV).ok();
-    agy_pm_sandbox_support_for_opt_in_with(opted_in, env_raw.as_deref())
 }
 
 pub fn parse_token_file_arg_from<I, S>(args: I) -> Option<PathBuf>

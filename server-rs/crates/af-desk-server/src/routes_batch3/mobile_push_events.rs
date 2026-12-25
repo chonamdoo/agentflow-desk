@@ -9,10 +9,10 @@ use tokio::sync::{Semaphore, watch};
 
 use super::mobile_parity::{MobileParityState, PushMessage, clean_push_name};
 use crate::approved_recall::RecallProjectScope;
+use crate::batch2_state::Batch2State;
 use crate::event_hub::{Batch4State, RealtimeEvent};
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::{Batch2State, is_valid_mobile_scope};
+use crate::http_primitives::{is_valid_mobile_scope, run_db};
 
 const MAX_PARALLEL_NOTICES: usize = 4;
 const DELIVERY_ID_MAX_CHARS: usize = 200;
@@ -282,7 +282,7 @@ mod tests {
 
     use super::*;
     use crate::event_hub::sync_db_events_and_notify;
-    use crate::routes_batch2::PairExchangeInput;
+    use crate::batch2_state::PairExchangeInput;
     use crate::routes_batch3::mobile_parity::{
         ApnsConfig, PushConfig, PushDispatcher, PushHttpClient, PushHttpFuture,
     };

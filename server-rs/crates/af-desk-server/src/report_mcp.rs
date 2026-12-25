@@ -8,14 +8,17 @@ use tokio::task::JoinHandle;
 
 use crate::event_hub::Batch4State;
 use crate::features::realtime::mcp_endpoint;
-use crate::readonly_brief_mcp::{MCP_PATH, accept_connections, handle_mcp_request};
+pub use crate::readonly_brief_mcp::{MCP_PATH, accept_connections, handle_mcp_request};
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::Batch4HttpContext;
+use crate::session_state::ReportServerStarter;
+use crate::work_items::{ReportServerFuture, ReportServerGuard};
 
 pub(crate) struct ReportMcpHost {
     pub(crate) realtime: Arc<Batch4State>,
     pub(crate) install_token: String,
     pub(crate) version: String,
+    pub(crate) batch3: std::sync::OnceLock<std::sync::Weak<Batch3State>>,
 }
 
 pub(crate) struct ReportMcpServer {
@@ -38,13 +41,27 @@ struct ReportTurn {
     port: u16,
 }
 
+impl ReportServerStarter for ReportMcpHost {
+    fn start_report_server(self: Arc<Self>, db: Arc<DeskDb>, token: String) -> ReportServerFuture {
+        Box::pin(async move {
+            let server = ReportMcpServer::start(db, self, &token).await.ok()?;
+            let url = server.url.clone();
+            Some((url, Box::new(server) as ReportServerGuard))
+        })
+    }
+}
+
 impl ReportMcpServer {
-    pub(crate) async fn start(
+    pub async fn start(
         db: Arc<DeskDb>,
-        batch3: Arc<Batch3State>,
         host: Arc<ReportMcpHost>,
         token: &str,
     ) -> std::io::Result<Self> {
+        let batch3 = host
+            .batch3
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| std::io::Error::other("host state is gone"))?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let mut headers = HeaderMap::new();

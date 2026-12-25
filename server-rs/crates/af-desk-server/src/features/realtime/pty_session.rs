@@ -46,7 +46,7 @@ mod unix_pty {
 
     use crate::config::TOKEN_ENV_VAR;
     use crate::event_hub::Batch4State;
-    use crate::providers::drivers::reap_child_process_group;
+    pub use crate::providers::drivers::reap_child_process_group;
     use crate::pty_registry::{
         AttachOutcome, AttachedClient, CLIENT_EVENT_QUEUE_CAP, MAX_SCROLLBACK_BYTES,
         ManagedPtyEntry, PtyOutboundEvent, PtySessionCommand, PtySessionRegistry,
@@ -107,7 +107,7 @@ mod unix_pty {
     }
 
     impl WsAttachGuard {
-        fn new(registry: Arc<PtySessionRegistry>, pty_id: String, client_id: u64) -> Self {
+        pub fn new(registry: Arc<PtySessionRegistry>, pty_id: String, client_id: u64) -> Self {
             Self {
                 registry,
                 pty_id,
@@ -116,7 +116,7 @@ mod unix_pty {
             }
         }
 
-        fn disarm(&mut self) {
+        pub fn disarm(&mut self) {
             self.armed = false;
         }
     }
@@ -136,7 +136,7 @@ mod unix_pty {
     }
 
     impl PtySessionGuard {
-        fn new(pid: u32, tty: Option<String>) -> Self {
+        pub fn new(pid: u32, tty: Option<String>) -> Self {
             Self {
                 pid,
                 tty,
@@ -144,7 +144,7 @@ mod unix_pty {
             }
         }
 
-        fn disarm(&mut self) {
+        pub fn disarm(&mut self) {
             self.armed = false;
         }
     }

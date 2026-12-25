@@ -11,7 +11,7 @@ use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderError, ResolvedPermission, SupportedProvider,
     TurnInstructions, TurnRequest, TurnTransport,
 };
-use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
 const REFERENCE: &str = "chat-text-marker-7f3a";
 

@@ -10,9 +10,9 @@ use serde_json::json;
 
 use crate::approved_recall::{RecallProjectScope, RecallScope, recall_scope_for_bearer};
 use crate::auth::IngressMode;
+use crate::batch2_state::Batch2State;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::Batch2State;
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
@@ -28,7 +28,7 @@ struct StopRequest {
     control_id: String,
 }
 
-pub(crate) fn parent_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+pub fn parent_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
     let id = path
         .strip_prefix("/api/sessions/")?
         .strip_suffix("/subagents/stop")?;
@@ -211,7 +211,7 @@ struct CallerCredentials {
 }
 
 impl CallerCredentials {
-    fn resolve(&self) -> Result<LiveCallerAuth, Box<Response<Full<Bytes>>>> {
+    pub fn resolve(&self) -> Result<LiveCallerAuth, Box<Response<Full<Bytes>>>> {
         let scope =
             match recall_scope_for_bearer(&self.actor, self.bearer_token.as_deref(), |token| {
                 self.b2.verify_cds_token(token)
@@ -223,12 +223,12 @@ impl CallerCredentials {
                     ));
                 }
             };
-        if self.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+        if self.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD {
             let Some(verified) = self
                 .bearer_token
                 .as_deref()
                 .and_then(|token| self.b2.verify_cds_token(token))
-                .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
+                .filter(|sess| sess.scope == crate::http_primitives::SCOPE_MOBILE_STANDARD)
             else {
                 return Err(Box::new(error_response(
                     UNAUTHORIZED.0,
@@ -243,7 +243,7 @@ impl CallerCredentials {
                 writable: true,
             });
         }
-        if self.actor == crate::routes_batch2::SCOPE_MOBILE_READONLY {
+        if self.actor == crate::http_primitives::SCOPE_MOBILE_READONLY {
             return Ok(LiveCallerAuth {
                 principal: None,
                 scope,
@@ -279,7 +279,7 @@ impl CallerCredentials {
                 writable: true,
             });
         }
-        if crate::oncall_repro::is_owner_approval_actor(&self.actor) {
+        if crate::http_primitives::is_owner_approval_actor(&self.actor) {
             return Ok(LiveCallerAuth {
                 principal: Some(PrincipalKey::Local),
                 scope,
@@ -608,7 +608,7 @@ async fn read_settled_stop_state(
 pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let creds = CallerCredentials {
         b2: Arc::clone(ctx.b2),
-        attach: ctx.state.room_attach.get().cloned(),
+        attach: ctx.state.bot.room_attach.get().cloned(),
         ingress_mode: ctx.ingress_mode.clone(),
         actor: ctx.actor.to_string(),
         bearer_token: ctx.bearer_token.map(ToString::to_string),
@@ -638,7 +638,7 @@ pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Fu
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let db = Arc::clone(ctx.db);
-    let coordinator = Arc::clone(&ctx.state.subagent_control);
+    let coordinator = Arc::clone(&ctx.state.session.subagent_control);
     let owned_parent = parent.to_owned();
     let owned_item_id = intake.binding.item_id;
     let owned_body = ctx.body.to_vec();
@@ -670,7 +670,7 @@ pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     }
 }
 
-pub(crate) async fn reject(
+pub async fn reject(
     db: &Arc<DeskDb>,
     parent: &str,
     scope: RecallScope,

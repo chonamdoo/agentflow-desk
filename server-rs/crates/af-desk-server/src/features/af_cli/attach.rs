@@ -247,7 +247,7 @@ struct StderrTailBuffer {
 }
 
 impl StderrTailBuffer {
-    fn new(max_chars: usize) -> Self {
+    pub fn new(max_chars: usize) -> Self {
         Self {
             buf: String::new(),
             max_chars,
@@ -274,7 +274,7 @@ impl StderrTailBuffer {
         }
     }
 
-    fn snapshot(&self) -> Option<String> {
+    pub fn snapshot(&self) -> Option<String> {
         let trimmed = self.buf.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
@@ -2050,11 +2050,17 @@ impl AfAttachSupervisor {
     }
 }
 
+impl crate::session_extensions::AfAttachNotifier for AfAttachSupervisor {
+    fn notify_start(&self, cwd: Option<&Path>, host_id: Option<&str>) {
+        AfAttachSupervisor::notify_start(self, cwd, host_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::providers::claude::CLAUDE_AF_WORKER_ISOLATION_ARGS;
-    use crate::providers::codex::CODEX_AF_WORKER_ISOLATION_ARGS;
+    pub use crate::providers::codex::CODEX_AF_WORKER_ISOLATION_ARGS;
 
     #[test]
     fn build_headless_worker_argv_places_codex_exec_args_before_exec_and_keeps_host_skill_isolation()

@@ -11,7 +11,7 @@ use crate::providers::SupportedProvider;
 
 const BOT_MODEL_UNREADABLE: &str = "bot_model_unreadable";
 
-pub(crate) enum BotAnswer {
+pub enum BotAnswer {
     Selected(BotAnswerSelection),
     CannotAnswer {
         source: BotAnswerSource,
@@ -20,7 +20,7 @@ pub(crate) enum BotAnswer {
     },
 }
 
-pub(crate) fn answer_of_bot(db: &DeskDb, bot: &Value) -> Result<BotAnswer, DbError> {
+pub fn answer_of_bot(db: &DeskDb, bot: &Value) -> Result<BotAnswer, DbError> {
     let bot_id = bot["botId"].as_str().unwrap_or_default();
     match db.bot_answer_selection(bot_id) {
         Ok(selection) => Ok(BotAnswer::Selected(selection)),
@@ -111,7 +111,7 @@ fn answers_with_the_same_model(before: &Value, after: &Value) -> bool {
         .all(|key| before[key] == after[key])
 }
 
-pub(crate) fn describe_changes(
+pub fn describe_changes(
     db: &DeskDb,
     direct_api: &DirectApiRuntimeState,
     changes: Vec<BotAnswerChange>,
