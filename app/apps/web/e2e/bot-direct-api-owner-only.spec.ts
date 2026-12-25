@@ -39,6 +39,16 @@ function channelBindingRows(dbPath: string, botId: string): number {
   }
 }
 
+function openChannelBinding(dbPath: string, botId: string) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.prepare("UPDATE bot_channel_bindings SET owner_only_chat = 0 WHERE bot_id = ?").run(botId);
+  } finally {
+    db.close();
+  }
+}
+
 test.beforeAll(async () => {
   test.setTimeout(120_000);
   server = await startE2eServer({ pinPath: true });
@@ -59,6 +69,12 @@ test("saving an open channel binding for a bot on a direct API account is refuse
     data: {},
   });
   expect(setup.status()).toBeLessThan(300);
+  const language = await page.request.fetch(`${server.url}/api/settings`, {
+    method: "PATCH",
+    headers: auth(),
+    data: { appearance: { language: "ko" } },
+  });
+  expect(language.status()).toBe(200);
 
   const connector = await page.request.fetch(`${server.url}/api/connectors`, {
     method: "POST",
@@ -108,6 +124,11 @@ test("saving an open channel binding for a bot on a direct API account is refuse
   await expect(section).toBeVisible();
   await expect(section.getByTestId("binding-connector-select")).toHaveValue(CONNECTOR);
 
+  await expect(
+    section.getByTestId("binding-mode-select").locator('option[value="owner_chat"]'),
+  ).toHaveText("대화와 답장");
+  await expect(section.getByLabel("나만 말을 걸 수 있게")).toBeChecked();
+
   const toggle = section.getByTestId("binding-owner-only-toggle");
   await expect(toggle).toBeChecked();
   await toggle.uncheck();
@@ -125,7 +146,7 @@ test("saving an open channel binding for a bot on a direct API account is refuse
   expect(body.error.botId).toBe(botId);
 
   await expect(section.getByTestId("binding-error-banner")).toHaveText(
-    "직접 API를 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.",
+    "직접 API를 쓰는 봇은 “나만 말을 걸 수 있게”를 끌 수 없습니다.",
   );
 
   const listed = await page.request.fetch(`${server.url}/api/connectors/bots/${botId}/bindings`, {
@@ -134,4 +155,18 @@ test("saving an open channel binding for a bot on a direct API account is refuse
   expect(listed.status()).toBe(200);
   expect(((await listed.json()) as { bindings: unknown[] }).bindings).toEqual([]);
   expect(channelBindingRows(dbPath, botId)).toBe(0);
+
+  await toggle.check();
+  await section.getByTestId("binding-mode-select").selectOption("owner_chat");
+  await section.getByTestId("binding-save-btn").click();
+  await expect(
+    section.getByText(`${CONNECTOR} · 대화와 답장 · 나만 말을 걸 수 있음`),
+  ).toBeVisible();
+
+  openChannelBinding(dbPath, botId);
+  await page.reload();
+  await page.getByTestId("toggle-inspector-btn").click();
+  await expect(
+    section.getByText(`${CONNECTOR} · 대화와 답장 · 다른 사람도 말을 걸 수 있음`),
+  ).toBeVisible();
 });
