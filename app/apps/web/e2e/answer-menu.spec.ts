@@ -118,6 +118,14 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       return pm ? JSON.stringify(await api("GET", `/sessions/${pm.id}`)) : "";
     };
     const draft = await box.inputValue();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const sheet = page.getByRole("dialog");
+    await sheet.getByRole("button", { name: "본 대화에 넣기" }).click();
+    await expect(sheet).toHaveCount(0);
+    await expect(box).toHaveValue(`${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
+    await expect(box).toBeFocused();
+    await box.fill(draft);
+    await page.setViewportSize({ width: 1280, height: 800 });
     await side.getByRole("button", { name: "본 대화에 넣기" }).click();
     await expect(box).toHaveValue(`${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
     await expect(box).toBeFocused();

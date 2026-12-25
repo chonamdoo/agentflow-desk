@@ -1,15 +1,15 @@
 import type { Session } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight, TextCursorInput } from "lucide-react";
-import { useId } from "react";
+import { type MouseEvent, useId } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSessionLookup } from "@/lib/queries";
+import { returnToParentComposer } from "@/lib/side-chat";
 import { lastFinishedAnswer } from "@/lib/tell-pm";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { getDraft, useComposerStore } from "@/stores/composer";
-import { useLayoutStore } from "@/stores/layout";
 import { SideChatTellPm } from "./side-chat-tell-pm";
 
 function appendToDraft(sessionId: string, added: string): boolean {
@@ -33,10 +33,9 @@ function SideChatToParent({ parentId, answer }: { parentId: string; answer: stri
     return projectArchived ? t("sideChat.parentProjectArchived") : null;
   };
   const blocked = reason();
-  const add = () => {
+  const add = (event: MouseEvent<HTMLButtonElement>) => {
     if (!appendToDraft(parentId, answer)) return;
-    useLayoutStore.setState({ rightSheetOpen: false });
-    useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+    returnToParentComposer(parentId, event.currentTarget);
     toast.success(t("sideChat.addedToParent"));
   };
 
