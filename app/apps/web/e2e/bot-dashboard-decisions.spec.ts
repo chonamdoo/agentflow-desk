@@ -257,3 +257,67 @@ test("confirming a decision keeps concurrent items and evidence links and blocks
     await server.stop();
   }
 });
+
+test("confirming a dashboard on one page updates another open page without reload", async ({
+  page,
+  browser,
+}) => {
+  const server = await startE2eServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const post = async (path: string, data: object) => {
+      const response = await page.request.post(`${server.url}/api${path}`, { headers, data });
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json();
+    };
+    await post("/setup/complete", {});
+    const { bot } = (await post("/bots", {
+      displayName: "Live dashboard bot",
+      slug: "live-dashboard-bot",
+      role: "Tracks live goal",
+    })) as { bot: { botId: string } };
+    const dashboardPath = `/bots/${encodeURIComponent(bot.botId)}/dashboard`;
+    const previewRes = (await post(`${dashboardPath}/preview`, {
+      goal: "Ship live dashboard sync",
+      milestones: [{ title: "First check", status: "planned" }],
+    })) as { preview: { previewSha256: string } };
+
+    const otherContext = await browser.newContext();
+    try {
+      const otherPage = await otherContext.newPage();
+      await page.goto(server.launchUrl);
+      await page.goto(`${server.url}/bots`);
+      await page.getByText("Live dashboard bot").first().click();
+      await page
+        .getByRole("button", { name: /^설정( 열기)?$/ })
+        .first()
+        .click();
+
+      await otherPage.goto(server.launchUrl);
+      await otherPage.goto(`${server.url}/bots`);
+      await otherPage.getByText("Live dashboard bot").first().click();
+      await otherPage
+        .getByRole("button", { name: /^설정( 열기)?$/ })
+        .first()
+        .click();
+
+      await expect(page.getByTestId("bot-dashboard-state")).toHaveText("preview");
+      await expect(otherPage.getByTestId("bot-dashboard-state")).toHaveText("preview");
+
+      await post(`${dashboardPath}/confirm`, {
+        confirm: true,
+        previewSha256: previewRes.preview.previewSha256,
+        requestId: "req-live-sync-1",
+      });
+
+      await expect(otherPage.getByTestId("bot-dashboard-state")).toHaveText("confirmed");
+      await expect(otherPage.getByTestId("bot-dashboard-goal")).toContainText(
+        "Ship live dashboard sync",
+      );
+    } finally {
+      await otherContext.close();
+    }
+  } finally {
+    await server.stop();
+  }
+});

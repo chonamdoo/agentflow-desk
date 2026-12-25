@@ -208,7 +208,7 @@ function ConfirmRaise({
           ))}
         </ul>
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
           <AlertDialogAction onClick={() => changes && onConfirm(changes)}>
             Apply to {sessions(changes?.length ?? 0)}
           </AlertDialogAction>

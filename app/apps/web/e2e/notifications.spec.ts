@@ -482,9 +482,9 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
           "data-item-id",
           `tool-approval:${toolApproval.approvalId}`,
         );
-        await expect(toast).toContainText("Approval needed");
+        await expect(toast).toContainText(/Approval needed|승인 필요/);
         await expect(toast).toContainText(`${toolApproval.toolName} (${toolApproval.riskLevel})`);
-        await expect(toast.getByRole("button", { name: "Open" })).toBeVisible();
+        await expect(toast.getByRole("button", { name: /^(Open|열기)$/ })).toBeVisible();
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
         await expect.poll(() => chimeNotes(page)).toBe(2);
@@ -496,7 +496,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
           document.hasFocus = () => false;
           window.dispatchEvent(new Event("blur"));
         });
-        await expect(page).toHaveTitle(/^\(\d+\) ⏳ Waiting on you · AgentFlow$/);
+        await expect(page).toHaveTitle(/^\(\d+\) ⏳ (Waiting on you|확인 대기 중) · AgentFlow$/);
         await expect(page).toHaveTitle(/^\(\d+\) AgentFlow$/);
         await page.evaluate(() => {
           document.hasFocus = () => true;
@@ -532,7 +532,7 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
   request,
 }) => {
   test.setTimeout(120_000);
-  await withIsolatedServer(page, request, async ({ server, projectId }) => {
+  await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${server.url}/projects/${projectId}`);
     const sidebar = page.getByTestId("app-sidebar");
@@ -596,8 +596,11 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
       });
 
       await test.step("deciding each one lowers every count", async () => {
-        await approveTool(request, server, sessionId, toolApproval);
+        const card = page.getByTestId(`approval-card-${toolApproval.requestId}`);
+        await card.getByTestId("approval-allow-once-btn").first().click();
+        await page.getByTestId("approval-confirm-once-btn").click();
         await expect(tab).toHaveText("1");
+        await expect.poll(() => existsSync(join(markerDir, "count.marker"))).toBe(true);
         await expect(heading(1)).toBeAttached();
         await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
         await expect(tab).toHaveCount(0);
@@ -776,7 +779,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
           "data-item-id",
           `tool-approval:${second.toolApproval.approvalId}`,
         );
-        await expect(toast).toContainText("Approval needed");
+        await expect(toast).toContainText(/Approval needed|승인 필요/);
         await expect(toast).toContainText(
           `${second.toolApproval.toolName} (${second.toolApproval.riskLevel})`,
         );

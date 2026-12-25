@@ -37,6 +37,28 @@ describe("stop all dialog", () => {
     await waitFor(() => expect(reported).toHaveBeenCalledWith(expect.stringContaining("boom")));
   });
 
+  it("stays open with the reason when stopping fails and stops on the next press", async () => {
+    let fail = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (!url.endsWith("/api/bots/estop")) return Response.json({ bots: [] });
+        return fail
+          ? Response.json({ error: "estop_boom" }, { status: 500 })
+          : Response.json({ estop: true });
+      }),
+    );
+    useUiStore.setState({ stopAllOpen: true });
+    renderWithClient(<StopAllDialog live={false} />);
+
+    fireEvent.click(await screen.findByTestId("ambient-estop-confirm"));
+    const dialog = screen.getByTestId("ambient-estop-dialog");
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("estop_boom");
+    fail = false;
+    fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("ambient-estop-dialog")).toBeNull());
+  });
+
   it("says the state could not be read and reads it again on request", async () => {
     let down = true;
     vi.stubGlobal(

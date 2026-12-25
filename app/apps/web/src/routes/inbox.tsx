@@ -1,9 +1,4 @@
-import type {
-  ApprovalDecision,
-  InboxItem,
-  InboxItemKind,
-  SessionToolApprovalRecord,
-} from "@codeden/contracts";
+import type { ApprovalDecision, InboxItem, InboxItemKind } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, ArrowLeft, ShieldCheck } from "lucide-react";
@@ -51,12 +46,11 @@ import {
   recentInboxItems,
   splitForDismiss,
 } from "@/lib/inbox";
-import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
+import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
-  decideSessionToolApproval,
   fetchSessionToolApprovals,
-  invalidatePendingToolApprovals,
   sessionToolApprovalsKey,
+  submitSessionToolApprovalDecision,
   toApprovalRequestItem,
 } from "@/lib/tool-approvals";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
@@ -170,33 +164,8 @@ function InboxApprovalInspectorDetail({
 
   const handleDecide =
     matchedToolApproval && targetSessionId
-      ? async (decision: ApprovalDecision) => {
-          const mapped = decision === "deny" ? "deny" : "approve";
-          try {
-            const updated = await decideSessionToolApproval(
-              targetSessionId,
-              matchedToolApproval.approvalId,
-              {
-                decision: mapped,
-                actionHash: matchedToolApproval.actionHash,
-              },
-            );
-            queryClient.setQueryData<SessionToolApprovalRecord[]>(
-              sessionToolApprovalsKey(targetSessionId),
-              (prev) =>
-                prev
-                  ? prev.map((entry) => (entry.approvalId === updated.approvalId ? updated : entry))
-                  : [updated],
-            );
-            return updated;
-          } finally {
-            void queryClient.invalidateQueries({
-              queryKey: sessionToolApprovalsKey(targetSessionId),
-            });
-            invalidatePendingToolApprovals(queryClient);
-            void queryClient.invalidateQueries({ queryKey: snapshotKey });
-          }
-        }
+      ? (decision: ApprovalDecision) =>
+          submitSessionToolApprovalDecision(queryClient, matchedToolApproval, decision)
       : undefined;
 
   return (

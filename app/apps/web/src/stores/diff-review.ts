@@ -44,6 +44,7 @@ interface DiffReviewState {
   comments: Record<string, ReviewComment[]>;
   /** The review in flight per session, if any. Lives here so leaving the panel keeps it. */
   sending: Record<string, SendingReview>;
+  pendingKeys: Record<string, { text: string; id: string }>;
   /** Start a comment with its editor open. */
   start: (sessionId: string, comment: Omit<ReviewComment, "id" | "body" | "draft">) => void;
   setDraft: (sessionId: string, id: string, text: string) => void;
@@ -72,12 +73,16 @@ interface DiffReviewState {
    */
   sendReview: (
     sessionId: string,
-    deliver: (text: string) => Promise<void>,
+    deliver: (text: string, clientMessageId: string) => Promise<void>,
   ) => Promise<SendReviewResult>;
 }
 
 let n = 0;
 const nextId = () => `rc-${Date.now().toString(36)}-${n++}`;
+const nextClientMessageId = () =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? `review-${crypto.randomUUID()}`
+    : `review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${n++}`;
 
 const none: ReviewComment[] = [];
 
@@ -157,6 +162,7 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
   return {
     comments: {},
     sending: {},
+    pendingKeys: {},
     start: (sessionId, comment) =>
       change(sessionId, (list) => [...list, { ...comment, id: nextId(), body: "", draft: "" }]),
     setDraft: (sessionId, id, text) => patch(sessionId, id, (c) => ({ ...c, draft: text })),
@@ -195,7 +201,13 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
       );
     },
     clear: (sessionId) =>
-      change(sessionId, (list) => list.filter((c) => isSending(get(), sessionId, c.id))),
+      set((s) => ({
+        comments: {
+          ...s.comments,
+          [sessionId]: sessionComments(s, sessionId).filter((c) => isSending(s, sessionId, c.id)),
+        },
+        pendingKeys: s.sending[sessionId] ? s.pendingKeys : without(s.pendingKeys, sessionId),
+      })),
     sendReview: async (sessionId, deliver) => {
       const state = get();
       if (state.sending[sessionId]) return "busy";
@@ -207,15 +219,22 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
         sent: Object.fromEntries(saved.map((c) => [c.id, c.body])),
         empty: list.filter(isBlank).map((c) => c.id),
       };
-      set((s) => ({ sending: { ...s.sending, [sessionId]: review } }));
+      const text = formatReviewMessage(saved.map((c) => ({ ...c, range: currentRange(c) })));
+      const existingKey = state.pendingKeys[sessionId];
+      const clientMessageId = existingKey?.text === text ? existingKey.id : nextClientMessageId();
+      set((s) => ({
+        sending: { ...s.sending, [sessionId]: review },
+        pendingKeys: { ...s.pendingKeys, [sessionId]: { text, id: clientMessageId } },
+      }));
       try {
-        await deliver(formatReviewMessage(saved.map((c) => ({ ...c, range: currentRange(c) }))));
+        await deliver(text, clientMessageId);
       } catch (error) {
         set((s) => ({ sending: without(s.sending, sessionId) }));
         throw error;
       }
       set((s) => ({
         sending: without(s.sending, sessionId),
+        pendingKeys: without(s.pendingKeys, sessionId),
         comments: {
           ...s.comments,
           [sessionId]: sessionComments(s, sessionId).filter((c) => !landed(c, review)),
