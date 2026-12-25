@@ -1,9 +1,11 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalCursorBlinkEnabled
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onAllNodesWithText
@@ -123,39 +125,41 @@ class VisionRefusalServerTest : WiringServerCase() {
         var conflict by mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null)
         compose.setContent {
             val scope = rememberCoroutineScope()
-            AgentFlowTheme {
-                ProjectEditor(
-                    form = ProjectForm.ADD,
-                    project = null,
-                    session = null,
-                    writable = true,
-                    busy = busy,
-                    error = error,
-                    onModels = { Result.success(emptyList()) },
-                    loadVision = { Result.success("") },
-                    onClose = {},
-                    submit = {},
-                    onCreateEmptyProject = { name ->
-                        busy = true
-                        error = null
-                        conflict = null
-                        scope.launch {
-                            try {
-                                afRepo.createEmptyProject(owner.host, name).onSuccess { outcome ->
-                                    if (outcome is EmptyProjectOutcome.AlreadyExists) {
-                                        conflict = outcome
-                                        error = outcome.message
-                                    }
-                                }.onFailure { error = it.message }
-                            } finally {
-                                busy = false
+            CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                AgentFlowTheme {
+                    ProjectEditor(
+                        form = ProjectForm.ADD,
+                        project = null,
+                        session = null,
+                        writable = true,
+                        busy = busy,
+                        error = error,
+                        onModels = { Result.success(emptyList()) },
+                        loadVision = { Result.success("") },
+                        onClose = {},
+                        submit = {},
+                        onCreateEmptyProject = { name ->
+                            busy = true
+                            error = null
+                            conflict = null
+                            scope.launch {
+                                try {
+                                    afRepo.createEmptyProject(owner.host, name).onSuccess { outcome ->
+                                        if (outcome is EmptyProjectOutcome.AlreadyExists) {
+                                            conflict = outcome
+                                            error = outcome.message
+                                        }
+                                    }.onFailure { error = it.message }
+                                } finally {
+                                    busy = false
+                                }
                             }
-                        }
-                    },
-                    emptyProjectConflict = conflict,
-                    onEmptyNameChange = { conflict = null },
-                    busyEmptyProject = busy,
-                )
+                        },
+                        emptyProjectConflict = conflict,
+                        onEmptyNameChange = { conflict = null },
+                        busyEmptyProject = busy,
+                    )
+                }
             }
         }
         compose.onNodeWithTag("empty-project-name-input").performScrollTo()
