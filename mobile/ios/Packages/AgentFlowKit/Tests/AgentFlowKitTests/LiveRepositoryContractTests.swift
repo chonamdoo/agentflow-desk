@@ -1088,11 +1088,10 @@ final class LiveRepositoryContractTests: XCTestCase {
             }
 
             func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws {
-                let next: Result<Void, Error>
-                lock.lock()
-                _calls.append(Call(token: token, quietHours: quietHours))
-                next = _results.isEmpty ? .success(()) : _results.removeFirst()
-                lock.unlock()
+                let next: Result<Void, Error> = lock.withLock {
+                    _calls.append(Call(token: token, quietHours: quietHours))
+                    return _results.isEmpty ? .success(()) : _results.removeFirst()
+                }
                 try next.get()
             }
         }
