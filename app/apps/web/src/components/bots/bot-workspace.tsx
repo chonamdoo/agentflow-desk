@@ -244,6 +244,9 @@ interface ChecklistServerState {
   readonly failure: ChecklistFailure | null;
 }
 
+const BOT_CAPABILITIES_CHANGED_MESSAGE =
+  "다른 화면에서 이 봇의 권한이 바뀌어 저장하지 않았어요. 최신 값을 다시 불러와요. 확인한 뒤 다시 눌러 주세요.";
+
 let nextChecklistScope = 0;
 
 const botResultChecklistKey = (scope: number, botId: string, blockId: string) =>
@@ -353,7 +356,7 @@ export interface BotRosterItem {
     expiresAt?: string;
   }>;
   guards: Array<{ actionClass: string; mode: string }>;
-  capabilities: Array<{ capability: string; granted: boolean }>;
+  capabilities: Array<{ capability: string; granted: boolean; scopeJson?: string }>;
   routines: Array<{
     routineId: string;
     name: string;
@@ -469,6 +472,7 @@ export interface BotWorkspaceProps {
   studios: WorkspaceLinkItem[];
   afProjects: WorkspaceLinkItem[];
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
+  readonly settlingApprovalIds?: readonly string[];
   onTakeControl?: (botId: string) => void;
   onHandBackControl?: (botId: string) => void;
   onAutonomyChange?: (botId: string, level: 0 | 1 | 2 | 3) => void;
@@ -603,12 +607,7 @@ const ROOM_STATE_ORDER: readonly RoomState[] = [
   "ESTOPPED",
 ];
 
-const ENDED_RUN_STATES: ReadonlySet<string> = new Set([
-  "DONE",
-  "FAILED",
-  "CANCELLED",
-  "ESTOPPED",
-]);
+const ENDED_RUN_STATES: ReadonlySet<string> = new Set(["DONE", "FAILED", "CANCELLED", "ESTOPPED"]);
 
 function mapComputerStateToFsm(state: BotRosterItem["computerState"]): BotComputerState {
   if (state === "bot_control") return "AUTONOMOUS";
@@ -1317,6 +1316,7 @@ export function BotWorkspace({
   needsYouCards,
   afProjects,
   onDispatchTicket,
+  settlingApprovalIds,
   onTakeControl,
   onHandBackControl,
   onAutonomyChange,
@@ -1505,13 +1505,24 @@ export function BotWorkspace({
   >({});
   const [browserWallBusyByBotId, setBrowserWallBusyByBotId] = useState<Record<string, boolean>>({});
   const [optimisticCapabilitiesByBotId, setOptimisticCapabilitiesByBotId] = useState<
-    Record<string, ReadonlyArray<{ readonly capability: string; readonly granted: boolean }>>
+    Record<
+      string,
+      ReadonlyArray<{
+        readonly capability: string;
+        readonly granted: boolean;
+        readonly scopeJson?: string;
+      }>
+    >
   >({});
   const [optimisticWriteModeByBotId, setOptimisticWriteModeByBotId] = useState<
     Record<string, BotWriteMode>
   >({});
+  const browserCapInFlightRef = useRef<Set<string>>(new Set());
   const [browserCapBusyByBotId, setBrowserCapBusyByBotId] = useState<Record<string, boolean>>({});
-  const [browserCapError, setBrowserCapError] = useState<string | null>(null);
+  const [browserCapError, setBrowserCapError] = useState<{
+    readonly botId: string;
+    readonly message: string;
+  } | null>(null);
   const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const [boardProjection, setBoardProjection] = useState(() =>
     boardSnapshot
@@ -1885,7 +1896,7 @@ export function BotWorkspace({
     const nextMap = new Map<string, string>();
     for (const bot of bots) {
       const sig = bot.capabilities
-        .map((c) => `${c.capability}:${c.granted ? 1 : 0}`)
+        .map((c) => `${c.capability}:${c.granted ? 1 : 0}:${c.scopeJson ?? ""}`)
         .sort()
         .join(",");
       nextMap.set(bot.botId, sig);
@@ -1972,10 +1983,8 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const readOnlyProviders = (
-    useOptionalSnapshotData((s) => s.providers, undefined) ?? []
-  ).flatMap((p) =>
-    p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : [],
+  const readOnlyProviders = (useOptionalSnapshotData((s) => s.providers, undefined) ?? []).flatMap(
+    (p) => (p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : []),
   );
   const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
@@ -2004,26 +2013,69 @@ export function BotWorkspace({
 
   const handleSetBrowserCapabilities = useCallback(
     async (botId: string, readEnabled: boolean, interactEnabled: boolean) => {
-      if (estopActive || bootHold || browserCapBusyByBotId[botId]) return;
+      if (
+        changesLocked ||
+        bootHold ||
+        browserCapBusyByBotId[botId] ||
+        browserCapInFlightRef.current.has(botId)
+      ) {
+        return;
+      }
       const targetBot = bots.find((b) => b.botId === botId);
       const baseCaps = optimisticCapabilitiesByBotId[botId] ?? targetBot?.capabilities ?? [];
-      const preserved = baseCaps.filter(
+      const grantedBaseCaps = baseCaps.filter((c) => c.granted);
+      const preserved = grantedBaseCaps.filter(
         (c) =>
           c.capability !== BOT_BROWSER_READ_CAPABILITY &&
           c.capability !== BOT_BROWSER_INTERACT_CAPABILITY,
       );
+      const existingRead = grantedBaseCaps.find(
+        (c) => c.capability === BOT_BROWSER_READ_CAPABILITY,
+      );
+      const existingInteract = grantedBaseCaps.find(
+        (c) => c.capability === BOT_BROWSER_INTERACT_CAPABILITY,
+      );
       const nextCapsRoster = [
         ...preserved,
-        ...(readEnabled ? [{ capability: BOT_BROWSER_READ_CAPABILITY, granted: true }] : []),
+        ...(readEnabled
+          ? [
+              {
+                capability: BOT_BROWSER_READ_CAPABILITY,
+                granted: true,
+                scopeJson: existingRead?.scopeJson ?? '{"enabled":true}',
+              },
+            ]
+          : []),
         ...(readEnabled && interactEnabled
-          ? [{ capability: BOT_BROWSER_INTERACT_CAPABILITY, granted: true }]
+          ? [
+              {
+                capability: BOT_BROWSER_INTERACT_CAPABILITY,
+                granted: true,
+                scopeJson: existingInteract?.scopeJson ?? "{}",
+              },
+            ]
           : []),
       ];
       const nextCapsPayload = nextCapsRoster.map((c) => ({
         capability: c.capability,
-        scopeJson: c.capability === BOT_BROWSER_READ_CAPABILITY ? '{"enabled":true}' : "{}",
+        scopeJson:
+          c.capability === BOT_BROWSER_READ_CAPABILITY
+            ? '{"enabled":true}'
+            : c.capability === BOT_BROWSER_INTERACT_CAPABILITY
+              ? "{}"
+              : (c.scopeJson ?? "{}"),
       }));
+      const expectedCapabilities: Array<{ capability: string; scopeJson: string }> = [];
+      let hasCompleteExpected = true;
+      for (const cap of grantedBaseCaps) {
+        if (typeof cap.scopeJson !== "string") {
+          hasCompleteExpected = false;
+          break;
+        }
+        expectedCapabilities.push({ capability: cap.capability, scopeJson: cap.scopeJson });
+      }
 
+      browserCapInFlightRef.current.add(botId);
       setBrowserCapError(null);
       setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: true }));
       setOptimisticCapabilitiesByBotId((prev) => ({ ...prev, [botId]: nextCapsRoster }));
@@ -2032,14 +2084,22 @@ export function BotWorkspace({
         if (onUpdateBotCapabilities) {
           await onUpdateBotCapabilities(botId, nextCapsPayload);
         } else {
-          const result = await patchBot(botId, { capabilities: nextCapsPayload });
+          const result = await patchBot(botId, {
+            capabilities: nextCapsPayload,
+            ...(hasCompleteExpected ? { expectedCapabilities } : {}),
+          });
           if (!result.ok) {
             setOptimisticCapabilitiesByBotId((prev) => {
               const next = { ...prev };
               delete next[botId];
               return next;
             });
-            setBrowserCapError(result.error);
+            if (result.code === "bot_capabilities_changed") {
+              setBrowserCapError({ botId, message: BOT_CAPABILITIES_CHANGED_MESSAGE });
+              onRefreshWorkspace?.();
+            } else {
+              setBrowserCapError({ botId, message: result.error });
+            }
             return;
           }
         }
@@ -2050,10 +2110,12 @@ export function BotWorkspace({
           delete next[botId];
           return next;
         });
-        setBrowserCapError(
-          err instanceof Error ? err.message : "브라우저 권한을 저장하지 못했습니다.",
-        );
+        setBrowserCapError({
+          botId,
+          message: err instanceof Error ? err.message : "브라우저 권한을 저장하지 못했습니다.",
+        });
       } finally {
+        browserCapInFlightRef.current.delete(botId);
         setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: false }));
       }
     },
@@ -2061,7 +2123,7 @@ export function BotWorkspace({
       bootHold,
       bots,
       browserCapBusyByBotId,
-      estopActive,
+      changesLocked,
       onRefreshWorkspace,
       onUpdateBotCapabilities,
       optimisticCapabilitiesByBotId,
@@ -3771,6 +3833,7 @@ export function BotWorkspace({
                     key={card.cardId}
                     card={card}
                     gateBlocked={estopActive}
+                    submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                     onDispatchTicket={onDispatchTicket}
                   />
                 ))}
@@ -4195,7 +4258,9 @@ export function BotWorkspace({
                         <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
                           사람 확인이 필요한 경우
                         </p>
-                        <p className="text-[length:var(--t-2xs)]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
+                        <p className="text-[length:var(--t-2xs)]">
+                          봇 실행을 멈추고 사람의 확인을 기다립니다.
+                        </p>
                       </div>
                     </div>
                   </div>
@@ -4719,6 +4784,7 @@ export function BotWorkspace({
                       key={card.cardId}
                       card={card}
                       gateBlocked={estopActive}
+                      submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                       onDispatchTicket={onDispatchTicket}
                     />
                   ))}
@@ -6707,9 +6773,12 @@ export function BotWorkspace({
                       전체 봇 멈춤 또는 시작 확인 중에는 브라우저 권한을 변경할 수 없습니다.
                     </p>
                   ) : null}
-                  {browserCapError ? (
-                    <p className="mt-1.5 text-[10.5px] text-[var(--failed,var(--status-failed))]">
-                      {browserCapError}
+                  {browserCapError && browserCapError.botId === activeBot.botId ? (
+                    <p
+                      role="alert"
+                      className="mt-1.5 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
+                    >
+                      {browserCapError.message}
                     </p>
                   ) : null}
                 </div>

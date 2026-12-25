@@ -86,6 +86,7 @@ export function ComposerBox({
   onKeyDown,
   onCaret,
   onOpenSuggestions,
+  onPrefetchSuggestions,
   textareaRef,
   focusOnMount,
   newConversation = false,
@@ -110,6 +111,7 @@ export function ComposerBox({
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   onCaret?: (caret: number) => void;
   onOpenSuggestions?: () => void;
+  onPrefetchSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   focusOnMount?: boolean;
   newConversation?: boolean;
@@ -137,6 +139,7 @@ export function ComposerBox({
   );
   const storageWarning = useComposerStore((s) => s.storageWarning);
   const locked = useConnectionStore(draftsLocked);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const epoch = useComposerDraftAuthEpoch();
   const { setText, addAttachments, removeAttachment, clearPendingFocus } =
     useComposerStore.getState();
@@ -186,6 +189,7 @@ export function ComposerBox({
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
   const initialFocusDoneRef = useRef(false);
+  const autoFocusingRef = useRef(false);
   const composingRef = useRef(false);
   const bindTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
@@ -217,7 +221,12 @@ export function ComposerBox({
         return;
       }
       initialFocusDoneRef.current = true;
-      node.focus({ preventScroll: true });
+      autoFocusingRef.current = true;
+      try {
+        node.focus({ preventScroll: true });
+      } finally {
+        autoFocusingRef.current = false;
+      }
     },
     [draftKey, focusOnMount, locked, newConversation, ref],
   );
@@ -276,7 +285,7 @@ export function ComposerBox({
     }
     if (!shouldFocus) return;
     const field = ref.current;
-    if (!isSafelyFocusable(field) || hasOpenModalDialog()) return;
+    if (!isSafelyFocusable(field) || hasOpenModalDialog(field)) return;
     field.focus();
     const end = field.value.length;
     field.setSelectionRange(end, end);
@@ -372,11 +381,20 @@ export function ComposerBox({
             ref={bindTextareaRef}
             value={draft.text}
             rows={1}
+            onPointerDown={() => {
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
+            }}
+            onClick={() => {
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
+            }}
             onFocus={() => {
               if (newConversation && isCoarsePointer()) {
                 forgetComposerFocus(draftKey);
               } else {
                 rememberComposerFocus(draftKey);
+              }
+              if (!autoFocusingRef.current && !locked && !viewOnly) {
+                onPrefetchSuggestions?.();
               }
             }}
             onBlur={() => forgetComposerFocus(draftKey)}

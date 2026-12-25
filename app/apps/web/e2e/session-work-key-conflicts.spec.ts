@@ -113,7 +113,8 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     };
     await expect.poll(pending, { timeout: 10_000 }).toBe(1);
 
-    await page.goto(`${server.url}/projects/${projectId}/new`);
+    await page.goto(`${server.url}/projects/${projectId}?newSession=true`);
+    await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/new$`));
     const draft = page.getByTestId("new-session");
     await draft.getByRole("button", { name: "Session options" }).click();
     await page.getByLabel(/Work key/).fill(workKey);

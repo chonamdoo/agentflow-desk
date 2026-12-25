@@ -22,6 +22,7 @@ import { LiveEffects } from "@/components/shell/live-effects";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { ClientProvider } from "@/lib/api";
 import type { Fetcher } from "@/lib/api/http";
+import { ApiRequestError } from "@/lib/api/http";
 import { httpSessionConflictApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
 import {
@@ -266,6 +267,88 @@ function setupQueryClient(snap: Snapshot) {
   queryClient.setQueryData(["snapshot"], snap);
   return queryClient;
 }
+
+describe("account order", () => {
+  function renderAccounts(accounts: ProviderAccountWithStatus[]) {
+    const client = createMockClient();
+    let served = accounts;
+    client.providerAccounts.list = vi.fn(async () => ({
+      accounts: served,
+      hostKind: "local_other" as const,
+      isBOff: false,
+    }));
+    const reorder = vi.fn(async (ids: string[]) => {
+      served = served.map((entry) => {
+        const priority = ids.indexOf(entry.account.id);
+        return priority < 0 ? entry : { ...entry, account: { ...entry.account, priority } };
+      });
+      return served;
+    });
+    client.providerAccounts.reorder = reorder;
+    render(
+      <QueryClientProvider client={setupQueryClient(snapshot(1, []))}>
+        <ClientProvider client={client}>
+          <ProviderAccountsSettings />
+          <Toaster />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    return { reorder };
+  }
+
+  const rowIds = (providerId: string) =>
+    within(screen.getByTestId(`provider-account-group-${providerId}`))
+      .getAllByRole("listitem")
+      .map((row) => row.getAttribute("data-testid")?.replace("provider-account-row-", ""));
+
+  it.each(["claude", "codex", "agy", "future-cli"])(
+    "moves an account of %s once, sends only that provider, and shows the saved order",
+    async (providerKind) => {
+      const { reorder } = renderAccounts([
+        makeAccount("first", providerKind, 1),
+        makeAccount("second", providerKind, 2),
+        makeAccount("elsewhere", "another-cli", 1),
+      ]);
+      await screen.findByTestId(`provider-account-group-${providerKind}`);
+      expect(rowIds(providerKind)).toEqual(["first", "second"]);
+      const group = within(screen.getByTestId(`provider-account-group-${providerKind}`));
+      const [upFirst, upSecond] = group.getAllByRole("button", { name: /위로|up$/ });
+      expect((upFirst as HTMLButtonElement).disabled).toBe(true);
+      const downs = group.getAllByRole("button", { name: /아래로|down$/ });
+      expect((downs[1] as HTMLButtonElement).disabled).toBe(true);
+
+      fireEvent.click(upSecond as HTMLButtonElement);
+
+      await waitFor(() => expect(rowIds(providerKind)).toEqual(["second", "first"]));
+      expect(reorder).toHaveBeenCalledTimes(1);
+      expect(reorder).toHaveBeenCalledWith(["second", "first"]);
+      expect(
+        within(screen.getByTestId("provider-account-group-another-cli")).queryByRole("button", {
+          name: /위로|up$/,
+        }),
+      ).toBeNull();
+    },
+  );
+
+  it.each([
+    [403, "owner_required", "Could not change the account order. Only the owner can do this."],
+    [500, "unseen_code", "Could not change the account order. The request didn't go through."],
+    [0, "network", "Could not change the account order. Couldn't reach the server."],
+  ])("keeps the saved order and reports a refused move (%s %s)", async (status, code, text) => {
+    const { reorder } = renderAccounts([
+      makeAccount("first", "codex", 1),
+      makeAccount("second", "codex", 2),
+    ]);
+    reorder.mockRejectedValueOnce(new ApiRequestError(status, code, "raw server text"));
+    const group = within(await screen.findByTestId("provider-account-group-codex"));
+    fireEvent.click(group.getAllByRole("button", { name: /아래로|down$/ })[0] as HTMLButtonElement);
+    const shown = await screen.findByText((content) => content.startsWith(text));
+    expect(shown.textContent?.includes(`(${code})`)).toBe(code === "unseen_code");
+    expect(screen.queryByText(/raw server text/)).toBeNull();
+    expect(reorder).toHaveBeenCalledTimes(1);
+    expect(rowIds("codex")).toEqual(["first", "second"]);
+  });
+});
 
 describe("Multi-account & session settings UI (#1989)", () => {
   it("validates display aliases: NFC, spaces, duplicates, reserved numbers, cross-service allowed", () => {

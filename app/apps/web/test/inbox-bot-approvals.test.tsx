@@ -10,6 +10,7 @@ import {
 } from "@/components/shell/sidebar/sidebar-bots";
 import { createMockClient } from "@/lib/api/mock";
 import { t } from "@/lib/i18n";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -281,4 +282,143 @@ it("drops a not sent yet warning once the card is handled elsewhere", async () =
   await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
   await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+const skillScriptCard = (
+  approvalId: string,
+  botId = "bot-script",
+  botName = "Script Bot",
+): BotCardItem => ({
+  cardId: `apr:${approvalId}`,
+  approvalId,
+  kind: "approval",
+  botId,
+  botName,
+  runId: `run-${approvalId}`,
+  descriptor: { tool: "skill_script", actionClass: "write_scoped", target: "Script Skill" },
+  payloadSha256: "b".repeat(64),
+  policyEpoch: 2,
+  expiresAt: "2099-01-01T00:00:00.000Z",
+  source: "bot_approval",
+  isAfItem: false,
+  actions: [
+    { id: "approve", action: "approve", label: "Approve", variant: "primary" },
+    { id: "deny", action: "deny", label: "Deny", variant: "danger" },
+  ],
+  skillScript: {
+    skillId: "sk-script",
+    skillName: "Script Skill",
+    treeSha256: "c".repeat(64),
+    files: [{ relPath: "scripts/run.sh", sha256: "d".repeat(64), bytes: 7 }],
+    keptUntil: "content_or_policy_change",
+  },
+});
+
+it("shows script files and size, hides buttons in view-only, and approves once without activating", async () => {
+  useLocaleStore.setState({ language: "ko" });
+  const initialViewOnly = useConnectionStore.getState().viewOnly;
+  let resolved = false;
+  const calls: string[] = [];
+  let releaseExecute = () => {};
+  const holdExecute = new Promise<void>((resolve) => {
+    releaseExecute = resolve;
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, "http://desk.test").pathname;
+      if (path === "/api/bots/approvals") {
+        return Response.json({ cards: resolved ? [] : [skillScriptCard("apr-script-1")] });
+      }
+      if (init?.method === "POST") {
+        calls.push(path);
+      }
+      if (path === "/api/bots/bot-script/approvals/apr-script-1/execute") {
+        await holdExecute;
+        resolved = true;
+        return Response.json({
+          ok: true,
+          approvalId: "apr-script-1",
+          botId: "bot-script",
+          runId: "run-apr-script-1",
+          actionId: "skill_script:sk-script",
+          status: "approved",
+        });
+      }
+      return Response.json({}, { status: 404 });
+    }),
+  );
+  try {
+    useConnectionStore.setState({ viewOnly: true });
+    renderWithClient(<Approvals />);
+    const cardView = await screen.findByTestId("bot-card-apr:apr-script-1");
+    expect(within(cardView).getByText("스크립트가 든 스킬을 쓸까요?")).toBeTruthy();
+    expect(within(cardView).getByTestId("skill-script-files-apr:apr-script-1")).toBeTruthy();
+    expect(within(cardView).getByText("scripts/run.sh")).toBeTruthy();
+    expect(within(cardView).getByText("7 B")).toBeTruthy();
+    expect(within(cardView).getByText("내용이 바뀌면 다시 물어봐요")).toBeTruthy();
+    expect(within(cardView).queryByText("할 수 있는 일")).toBeNull();
+    expect(within(cardView).queryAllByRole("button")).toHaveLength(0);
+
+    useConnectionStore.setState({ viewOnly: false });
+    const approveBtn = await within(cardView).findByRole("button", { name: "승인하고 쓰기" });
+    expect(within(cardView).getByRole("button", { name: "쓰지 않기" })).toBeTruthy();
+    fireEvent.click(approveBtn);
+    fireEvent.click(approveBtn);
+    releaseExecute();
+    await waitFor(() => expect(screen.queryByTestId("bot-card-apr:apr-script-1")).toBeNull());
+    expect(calls).toEqual(["/api/bots/bot-script/approvals/apr-script-1/execute"]);
+  } finally {
+    useConnectionStore.setState({ viewOnly: initialViewOnly });
+  }
+});
+
+it("denies a skill script card once and behaves the same for an unseen provider bot", async () => {
+  useLocaleStore.setState({ language: "ko" });
+  let resolved = false;
+  const calls: { path: string; body: unknown }[] = [];
+  let releaseIssue = () => {};
+  const holdIssue = new Promise<void>((resolve) => {
+    releaseIssue = resolve;
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, "http://desk.test").pathname;
+      if (path === "/api/bots/approvals") {
+        return Response.json({
+          cards: resolved
+            ? []
+            : [skillScriptCard("apr-unseen-1", "bot-unseen-provider", "Unseen Provider Bot")],
+        });
+      }
+      if (init?.method === "POST") {
+        calls.push({ path, body: init.body ? JSON.parse(String(init.body)) : null });
+      }
+      if (path === "/api/bots/tickets/issue") {
+        await holdIssue;
+        return Response.json({ ok: true, ticket: { ticketId: "btkt-1" } }, { status: 201 });
+      }
+      if (path === "/api/bots/tickets/dispatch") {
+        resolved = true;
+        return Response.json({ ok: true, status: "denied" });
+      }
+      return Response.json({}, { status: 404 });
+    }),
+  );
+  renderWithClient(<Approvals />);
+  const cardView = await screen.findByTestId("bot-card-apr:apr-unseen-1");
+  expect(within(cardView).getByText("Unseen Provider Bot · Script Skill")).toBeTruthy();
+  expect(within(cardView).getByText("scripts/run.sh")).toBeTruthy();
+  expect(within(cardView).getByText("7 B")).toBeTruthy();
+  const denyBtn = within(cardView).getByRole("button", { name: "쓰지 않기" });
+  fireEvent.click(denyBtn);
+  fireEvent.click(denyBtn);
+  releaseIssue();
+  await waitFor(() => expect(screen.queryByTestId("bot-card-apr:apr-unseen-1")).toBeNull());
+  expect(calls.map((c) => c.path)).toEqual([
+    "/api/bots/tickets/issue",
+    "/api/bots/tickets/dispatch",
+  ]);
+  expect(calls[0]?.body).toMatchObject({ approvalId: "apr-unseen-1", action: "deny" });
 });
