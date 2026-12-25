@@ -379,7 +379,7 @@ public struct EvidenceListView: View {
                                                 }
                                                 KindTag("대화")
                                                 if let provider = session.provider {
-                                                    KindTag(provider)
+                                                    KindTag(ComposerModelFormatters.providerDisplayName(provider))
                                                 }
                                                 if let model = session.model {
                                                     KindTag(model)
@@ -951,7 +951,7 @@ private struct EvidenceImageView: View {
                     phase = .failed("이미지를 해석하지 못했습니다.")
                 }
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(UserFacingCopy.errorMessageKo(error))
             }
         }
     }

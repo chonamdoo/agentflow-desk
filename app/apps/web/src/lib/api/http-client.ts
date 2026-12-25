@@ -85,6 +85,7 @@ import {
   parseSetupCompleteResponse,
   parseSetupStatus,
 } from "@/lib/setup-compat";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
@@ -211,10 +212,15 @@ function withoutSkipped(ids: readonly string[], skipped: readonly string[]): str
 
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
+  const fileCache = new Map<
+    string,
+    { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
+  >();
   const http = createFetcher(origin, {
     onUnauthorized: opts.onUnauthorized,
     getConnectionId: () => socket?.getConnectionId() ?? null,
     onAuthLoss: () => {
+      fileCache.clear();
       socket?.clearConnectionId();
       useTranscriptsStore.getState().clearSubagentControls();
     },
@@ -223,6 +229,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const wsBase = origin.replace(/^http/, "ws");
   socket = new RealtimeSocket(`${wsBase}/ws`, {
     onAuthRevoked: (reason) => {
+      fileCache.clear();
       useTranscriptsStore.getState().clearSubagentControls();
       if (opts.onUnauthorized) {
         opts.onUnauthorized(reason);
@@ -255,12 +262,32 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     }
     return SessionFileList.parse(raw);
   };
-  const fileCache = new Map<string, { at: number; list: SessionFileList }>();
-  const mentionsFrom = async (path: string, query: string) => {
+  const mentionsFrom = async (path: string, query: string, signal?: AbortSignal) => {
+    const epoch = getComposerDraftAuthEpoch();
+    const conn = useConnectionStore.getState();
+    const accountScope = conn.draftScope?.accountScope ?? conn.accountScope ?? null;
     const cached = fileCache.get(path);
-    const list =
-      cached && Date.now() - cached.at < 30_000 ? cached.list : await get(path, parseFileList);
-    fileCache.set(path, { at: cached?.list === list ? cached.at : Date.now(), list });
+    const cacheHit =
+      cached &&
+      cached.epoch === epoch &&
+      cached.accountScope === accountScope &&
+      Date.now() - cached.at < 30_000;
+    const list = cacheHit ? cached.list : await get(path, parseFileList, signal ? { signal } : {});
+    const latestConn = useConnectionStore.getState();
+    const latestAccountScope =
+      latestConn.draftScope?.accountScope ?? latestConn.accountScope ?? null;
+    if (
+      epoch === getComposerDraftAuthEpoch() &&
+      accountScope === latestAccountScope &&
+      latestConn.auth !== "unauthorized"
+    ) {
+      fileCache.set(path, {
+        at: cacheHit ? cached.at : Date.now(),
+        epoch,
+        accountScope,
+        list,
+      });
+    }
     return rankMentions(list, query);
   };
 
@@ -589,17 +616,27 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       get(`/sessions/${enc(id)}/files/content?path=${enc(path)}`, (v) =>
         SessionFileContent.parse(v),
       ),
-    searchMentions: (id, query) => mentionsFrom(`/sessions/${enc(id)}/files`, query),
-    listSlashCommands: (id) =>
-      get(`/sessions/${enc(id)}/commands`, (v) => SlashCommandList.parse(v)),
-    searchProjectMentions: (id, query) => mentionsFrom(`/projects/${enc(id)}/files`, query),
-    listProjectSlashCommands: (id, provider) =>
-      get(`/projects/${enc(id)}/commands?provider=${enc(provider)}`, (v) =>
-        SlashCommandList.parse(v),
+    searchMentions: (id, query, signal) =>
+      mentionsFrom(`/sessions/${enc(id)}/files`, query, signal),
+    listSlashCommands: (id, signal) =>
+      get(
+        `/sessions/${enc(id)}/commands`,
+        (v) => SlashCommandList.parse(v),
+        signal ? { signal } : {},
       ),
-    listGlobalSlashCommands: (provider) =>
-      get(`/commands${provider ? `?provider=${enc(provider)}` : ""}`, (v) =>
-        SlashCommandList.parse(v),
+    searchProjectMentions: (id, query, signal) =>
+      mentionsFrom(`/projects/${enc(id)}/files`, query, signal),
+    listProjectSlashCommands: (id, provider, signal) =>
+      get(
+        `/projects/${enc(id)}/commands?provider=${enc(provider)}`,
+        (v) => SlashCommandList.parse(v),
+        signal ? { signal } : {},
+      ),
+    listGlobalSlashCommands: (provider, signal) =>
+      get(
+        `/commands${provider ? `?provider=${enc(provider)}` : ""}`,
+        (v) => SlashCommandList.parse(v),
+        signal ? { signal } : {},
       ),
     getProjectReviewOutcomes: (id, signal) =>
       get(
@@ -670,6 +707,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       {
         onUnauthorized: opts.onUnauthorized,
         onAuthLoss: () => {
+          fileCache.clear();
           liveSocket.clearConnectionId();
           useTranscriptsStore.getState().clearSubagentControls();
         },

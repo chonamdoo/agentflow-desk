@@ -2134,7 +2134,7 @@ export const enPages = {
   "schedules.emptyBody":
     "Configure recurring automations in any project to see upcoming runs here.",
   "schedules.projectAutomations": "Project automations",
-  "workItems.loadingItems": "Loading work items...",
+  "workItems.loadingItems": "Loading to-dos...",
   "workItems.loadingHistory": "Loading history...",
   "botModel.loading": "Loading models...",
   "botModel.default": "Bot default",

@@ -1,7 +1,8 @@
-import type { SessionWorkItem } from "@codeden/contracts";
+import type { ItemOf, SessionWorkItem } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isTodoListActive, TodoCard } from "@/components/thread/cards/simple-cards";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { WorkItemsPanel } from "@/components/workbench/work-items-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
@@ -9,6 +10,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
 async function makeHttpTestClient(
@@ -43,6 +45,14 @@ const SECOND_SESSION = makeSession({
   workKey: "task:c52-b",
 });
 
+const UNKNOWN_LOCAL_SESSION = makeSession({
+  ...AGENT_SESSION,
+  id: "s-c52-local",
+  provider: "local-unknown",
+  accountId: null,
+  model: null,
+});
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -57,6 +67,20 @@ describe("WorkItemsPanel (#856 C52)", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    useConnectionStore.setState({
+      viewOnly: false,
+      viewOnlyPeriod: 0,
+      disconnected: false,
+      disconnectedAt: null,
+      missedHeartbeats: 0,
+    });
+    useTranscriptsStore.setState({
+      byId: {},
+      lruOrder: [],
+      activeSessionId: null,
+      evictedCount: 0,
+      subagentStopStatus: {},
+    });
   });
 
   it("renders authority separation, creates, withdraws, and shows history", async () => {
@@ -567,5 +591,602 @@ describe("WorkItemsPanel (#856 C52)", () => {
       SECOND_SESSION.id,
     ]);
     expect(cachedB?.workItems.map((item) => item.id)).toEqual(["wi-b-1"]);
+  });
+
+  it("reuses idempotencyKey on retry for identical draft, rotates on change or success, and blocks offline duplicate creates", async () => {
+    const postBodies: Array<Record<string, unknown>> = [];
+    let rejectFirst!: (err: unknown) => void;
+    let postAttempt = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/work-items") && method === "GET") {
+        return jsonResponse({
+          sessionId: AGENT_SESSION.id,
+          workItems: [],
+          completionAuthority: "af_run_done_only",
+          isRunDoneTruth: false,
+        });
+      }
+      if (url.endsWith("/work-items") && method === "POST") {
+        postAttempt += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        postBodies.push(body);
+        if (postAttempt === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectFirst = reject;
+          });
+        }
+        if (postAttempt === 2) {
+          throw new TypeError("network down");
+        }
+        const created: SessionWorkItem = {
+          id: `wi-idem-${postAttempt}`,
+          sessionId: AGENT_SESSION.id,
+          projectId: AGENT_SESSION.projectId,
+          originTurnSeq: postAttempt,
+          title: String(body.title ?? ""),
+          assignee: null,
+          dependsOn: [],
+          verbatimConstraint:
+            typeof body.verbatimConstraint === "string" ? body.verbatimConstraint : null,
+          status: "open",
+          evidenceRef: null,
+          revision: 1,
+          createdAt: "2026-12-25T07:00:00Z",
+          updatedAt: "2026-12-25T07:00:00Z",
+        };
+        return jsonResponse(
+          {
+            sessionId: AGENT_SESSION.id,
+            workItem: created,
+            workItems: [created],
+            seq: 30 + postAttempt,
+            deduplicated: false,
+            completionAuthority: "af_run_done_only",
+            isRunDoneTruth: false,
+          },
+          201,
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    await screen.findByTestId("work-items-empty");
+
+    const titleInput = screen.getByTestId("work-item-title-input") as HTMLInputElement;
+    const constraintInput = screen.getByTestId("work-item-constraint-input") as HTMLInputElement;
+    const createBtn = screen.getByTestId("work-item-create-btn");
+
+    fireEvent.change(titleInput, { target: { value: "중복 방지 할 일" } });
+    fireEvent.change(constraintInput, { target: { value: "원본 제약" } });
+    fireEvent.click(createBtn);
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(postBodies).toHaveLength(1));
+    const firstKey = postBodies[0]?.idempotencyKey;
+    expect(typeof firstKey).toBe("string");
+    expect(String(firstKey).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      rejectFirst(new TypeError("connection dropped"));
+    });
+    await screen.findByTestId("work-items-error");
+    expect(titleInput.value).toBe("중복 방지 할 일");
+    expect(constraintInput.value).toBe("원본 제약");
+
+    act(() => {
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    fireEvent.click(createBtn);
+    await waitFor(() =>
+      expect(screen.getByTestId("work-items-error-code").textContent).toBe("offline"),
+    );
+    expect(postBodies).toHaveLength(1);
+    expect(titleInput.value).toBe("중복 방지 할 일");
+
+    act(() => {
+      useConnectionStore.getState().markHealthy(Date.now());
+    });
+    await waitFor(() => expect((createBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(postBodies).toHaveLength(2));
+    expect(postBodies[1]?.idempotencyKey).toBe(firstKey);
+    await waitFor(() => expect((createBtn as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.change(constraintInput, { target: { value: "바뀐 제약" } });
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(postBodies).toHaveLength(3));
+    const thirdKey = postBodies[2]?.idempotencyKey;
+    expect(typeof thirdKey).toBe("string");
+    expect(thirdKey).not.toBe(firstKey);
+    await waitFor(() => expect(titleInput.value).toBe(""));
+
+    fireEvent.change(titleInput, { target: { value: "중복 방지 할 일" } });
+    fireEvent.change(constraintInput, { target: { value: "바뀐 제약" } });
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(postBodies).toHaveLength(4));
+    expect(postBodies[3]?.idempotencyKey).not.toBe(thirdKey);
+  });
+
+  it("renders distinct localized messages for each 409 conflict code and refreshes the list", async () => {
+    const item: SessionWorkItem = {
+      id: "wi-409",
+      sessionId: AGENT_SESSION.id,
+      projectId: AGENT_SESSION.projectId,
+      originTurnSeq: 1,
+      title: "충돌 구분 할 일",
+      assignee: null,
+      dependsOn: [],
+      verbatimConstraint: null,
+      status: "open",
+      evidenceRef: null,
+      revision: 1,
+      createdAt: "2026-12-25T07:00:00Z",
+      updatedAt: "2026-12-25T07:00:00Z",
+    };
+    const codes = [
+      "work_item_revision_conflict",
+      "work_item_unmet_dependencies",
+      "work_item_terminal_revival_blocked",
+      "work_item_idempotency_conflict",
+    ] as const;
+    let currentCode: string = codes[0];
+    let getCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/work-items") && method === "GET") {
+        getCount += 1;
+        return jsonResponse({
+          sessionId: AGENT_SESSION.id,
+          workItems: [item],
+          completionAuthority: "af_run_done_only",
+          isRunDoneTruth: false,
+        });
+      }
+      if (url.endsWith("/work-items/wi-409") && method === "PATCH") {
+        return jsonResponse(
+          { error: { code: currentCode, message: `conflict: ${currentCode}` } },
+          409,
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    await screen.findByTestId("work-item-row-wi-409");
+
+    const koMessages: string[] = [];
+    for (const code of codes) {
+      currentCode = code;
+      const beforeGets = getCount;
+      fireEvent.click(screen.getByTestId("work-item-start-wi-409"));
+      await waitFor(() =>
+        expect(screen.getByTestId("work-items-error-code").textContent).toBe(code),
+      );
+      await waitFor(() => expect(getCount).toBeGreaterThan(beforeGets));
+      await waitFor(() =>
+        expect((screen.getByTestId("work-item-start-wi-409") as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
+      );
+      koMessages.push(screen.getByTestId("work-items-error").querySelector("p")?.textContent ?? "");
+    }
+    expect(new Set(koMessages).size).toBe(codes.length);
+
+    act(() => {
+      useLocaleStore.getState().setLanguage("en");
+    });
+    const enMessages: string[] = [];
+    for (const code of codes) {
+      currentCode = code;
+      fireEvent.click(screen.getByTestId("work-item-start-wi-409"));
+      await waitFor(() =>
+        expect(screen.getByTestId("work-items-error-code").textContent).toBe(code),
+      );
+      await waitFor(() =>
+        expect((screen.getByTestId("work-item-start-wi-409") as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
+      );
+      const msg = screen.getByTestId("work-items-error").querySelector("p")?.textContent ?? "";
+      expect(msg).not.toMatch(/[가-힣]/);
+      enMessages.push(msg);
+    }
+    expect(new Set(enMessages).size).toBe(codes.length);
+  });
+
+  it.each([AGENT_SESSION, UNKNOWN_LOCAL_SESSION])(
+    "reopens finished and dropped items with allowReopen and hides reopen when readonly or archived ($provider)",
+    async (session) => {
+      const doneItem: SessionWorkItem = {
+        id: "wi-done",
+        sessionId: session.id,
+        projectId: session.projectId,
+        originTurnSeq: 1,
+        title: "끝난 할 일",
+        assignee: null,
+        dependsOn: [],
+        verbatimConstraint: null,
+        status: "verified_done",
+        evidenceRef: "ci:ok",
+        revision: 2,
+        createdAt: "2026-12-25T07:00:00Z",
+        updatedAt: "2026-12-25T07:01:00Z",
+      };
+      const droppedItem: SessionWorkItem = {
+        ...doneItem,
+        id: "wi-drop",
+        title: "뺀 할 일",
+        status: "dropped_by_user",
+        evidenceRef: null,
+        revision: 3,
+      };
+      let serverItems: SessionWorkItem[] = [doneItem, droppedItem];
+      const patchBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/work-items") && method === "GET") {
+          return jsonResponse({
+            sessionId: session.id,
+            workItems: serverItems,
+            completionAuthority: "af_run_done_only",
+            isRunDoneTruth: false,
+          });
+        }
+        if (method === "PATCH") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          patchBodies.push({ url, body });
+          const targetId = url.split("/").at(-1) ?? "";
+          const target = serverItems.find((entry) => entry.id === targetId);
+          if (!target) return jsonResponse({}, 404);
+          const updated: SessionWorkItem = {
+            ...target,
+            status: "open",
+            revision: target.revision + 1,
+          };
+          serverItems = serverItems.map((entry) => (entry.id === targetId ? updated : entry));
+          return jsonResponse({
+            sessionId: session.id,
+            workItem: updated,
+            workItems: serverItems,
+            seq: 40 + patchBodies.length,
+            deduplicated: false,
+            completionAuthority: "af_run_done_only",
+            isRunDoneTruth: false,
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+
+      const client = await makeHttpTestClient([session]);
+      const { unmount } = renderWithClient(<WorkItemsPanel sessionId={session.id} />, client);
+      await screen.findByTestId("work-item-reopen-wi-done");
+      expect(screen.queryByTestId("work-items-ai-todos")).toBeNull();
+
+      fireEvent.click(screen.getByTestId("work-item-reopen-wi-done"));
+      await waitFor(() =>
+        expect(screen.getByTestId("work-item-row-wi-done").getAttribute("data-status")).toBe(
+          "open",
+        ),
+      );
+      await waitFor(() =>
+        expect((screen.getByTestId("work-item-reopen-wi-drop") as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
+      );
+      fireEvent.click(screen.getByTestId("work-item-reopen-wi-drop"));
+      await waitFor(() =>
+        expect(screen.getByTestId("work-item-row-wi-drop").getAttribute("data-status")).toBe(
+          "open",
+        ),
+      );
+      expect(patchBodies).toHaveLength(2);
+      expect(patchBodies[0]?.body).toEqual({
+        status: "open",
+        expectedRevision: 2,
+        allowReopen: true,
+      });
+      expect(patchBodies[1]?.body).toEqual({
+        status: "open",
+        expectedRevision: 3,
+        allowReopen: true,
+      });
+      unmount();
+
+      serverItems = [doneItem, droppedItem];
+      act(() => {
+        useConnectionStore.setState({ viewOnly: true });
+      });
+      const viewOnlyRender = renderWithClient(<WorkItemsPanel sessionId={session.id} />, client);
+      await screen.findByTestId("work-item-row-wi-done");
+      expect(screen.queryByTestId("work-item-reopen-wi-done")).toBeNull();
+      expect(screen.queryByTestId("work-item-reopen-wi-drop")).toBeNull();
+      viewOnlyRender.unmount();
+
+      act(() => {
+        useConnectionStore.setState({ viewOnly: false });
+      });
+      const archivedSession = makeSession({
+        ...session,
+        archivedAt: "2026-12-25T07:05:00Z",
+      });
+      const archivedClient = await makeHttpTestClient([archivedSession]);
+      renderWithClient(<WorkItemsPanel sessionId={archivedSession.id} />, archivedClient);
+      await screen.findByTestId("work-item-row-wi-done");
+      expect(screen.getByTestId("work-items-readonly-banner")).toBeTruthy();
+      expect(screen.queryByTestId("work-item-reopen-wi-done")).toBeNull();
+      expect(screen.queryByTestId("work-item-reopen-wi-drop")).toBeNull();
+    },
+  );
+
+  it.each([AGENT_SESSION, UNKNOWN_LOCAL_SESSION])(
+    "shows latest root AI todo_list read-only without extra fetch, ignores subagent lists, and updates live ($provider)",
+    async (session) => {
+      const requestedUrls: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        requestedUrls.push(url);
+        if (url.endsWith("/work-items")) {
+          return jsonResponse({
+            sessionId: session.id,
+            workItems: [],
+            completionAuthority: "af_run_done_only",
+            isRunDoneTruth: false,
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+
+      const now = "2026-12-25T07:00:00Z";
+      const rootTodo: ItemOf<"todo_list"> = {
+        id: "todo-root-1",
+        kind: "todo_list",
+        status: "in_progress",
+        todos: [
+          { id: "r1", text: "루트 할 일 첫째", status: "completed" },
+          { id: "r2", text: "루트 할 일 둘째", status: "pending" },
+        ],
+      };
+      const childTodo: ItemOf<"todo_list"> = {
+        id: "todo-child-1",
+        kind: "todo_list",
+        status: "in_progress",
+        todos: [{ id: "c1", text: "하위 작업 할 일", status: "pending" }],
+      };
+
+      useTranscriptsStore.getState().load(
+        {
+          session: { ...session, rootThreadId: "th-root" },
+          seq: 1,
+          threads: [
+            {
+              id: "th-root",
+              sessionId: session.id,
+              parentThreadId: null,
+              parentItemId: null,
+              title: null,
+              agentType: null,
+              createdAt: now,
+            },
+            {
+              id: "th-child",
+              sessionId: session.id,
+              parentThreadId: "th-root",
+              parentItemId: "sub-1",
+              title: "sub",
+              agentType: "worker",
+              createdAt: now,
+            },
+          ],
+          turns: [
+            {
+              id: "turn-root-1",
+              threadId: "th-root",
+              sessionId: session.id,
+              status: "running",
+              startedAt: now,
+              completedAt: null,
+              error: null,
+            },
+            {
+              id: "turn-child-1",
+              threadId: "th-child",
+              sessionId: session.id,
+              status: "running",
+              startedAt: now,
+              completedAt: null,
+              error: null,
+            },
+          ],
+          items: [
+            {
+              sessionId: session.id,
+              threadId: "th-root",
+              turnId: "turn-root-1",
+              position: 0,
+              item: rootTodo,
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              sessionId: session.id,
+              threadId: "th-child",
+              turnId: "turn-child-1",
+              position: 0,
+              item: childTodo,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          earlierTurns: 0,
+        },
+        { replace: true },
+      );
+
+      const client = await makeHttpTestClient([session]);
+      renderWithClient(<WorkItemsPanel sessionId={session.id} />, client);
+      const aiCard = await screen.findByTestId("work-items-ai-todos");
+      expect(aiCard.textContent).toContain("AI가 적은 할 일 1/2");
+      expect(aiCard.textContent).toContain("루트 할 일 첫째");
+      expect(aiCard.textContent).not.toContain("하위 작업 할 일");
+      expect(screen.getByText("내 할 일")).toBeTruthy();
+      expect(requestedUrls.some((url) => url.includes("/snapshot"))).toBe(false);
+
+      act(() => {
+        useTranscriptsStore.getState().apply(
+          session.id,
+          {
+            type: "item.updated",
+            threadId: "th-root",
+            turnId: "turn-root-1",
+            item: {
+              ...rootTodo,
+              todos: [
+                { id: "r1", text: "루트 할 일 첫째", status: "completed" },
+                { id: "r2", text: "루트 할 일 둘째", status: "completed" },
+              ],
+            },
+          },
+          2,
+          now,
+        );
+      });
+      expect(screen.getByTestId("work-items-ai-todos").textContent).toContain(
+        "AI가 적은 할 일 2/2",
+      );
+
+      act(() => {
+        useTranscriptsStore.getState().apply(
+          session.id,
+          {
+            type: "item.updated",
+            threadId: "th-root",
+            turnId: "turn-root-1",
+            item: { ...rootTodo, status: "completed", todos: [] },
+          },
+          3,
+          now,
+        );
+      });
+      expect(screen.queryByTestId("work-items-ai-todos")).toBeNull();
+    },
+  );
+
+  it("spins in_progress todo rows only while their owning turn is running", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        sessionId: AGENT_SESSION.id,
+        workItems: [],
+        completionAuthority: "af_run_done_only",
+        isRunDoneTruth: false,
+      }),
+    );
+
+    const now = "2026-12-25T07:00:00Z";
+    const todoItem: ItemOf<"todo_list"> = {
+      id: "todo-spin-1",
+      kind: "todo_list",
+      status: "in_progress",
+      todos: [{ id: "s1", text: "진행 중 표시 확인", status: "in_progress" }],
+    };
+
+    useTranscriptsStore.getState().load(
+      {
+        session: { ...AGENT_SESSION, rootThreadId: "th-root" },
+        seq: 1,
+        threads: [
+          {
+            id: "th-root",
+            sessionId: AGENT_SESSION.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: now,
+          },
+        ],
+        turns: [
+          {
+            id: "turn-spin-1",
+            threadId: "th-root",
+            sessionId: AGENT_SESSION.id,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+            error: null,
+          },
+        ],
+        items: [
+          {
+            sessionId: AGENT_SESSION.id,
+            threadId: "th-root",
+            turnId: "turn-spin-1",
+            position: 0,
+            item: todoItem,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        earlierTurns: 0,
+      },
+      { replace: true },
+    );
+
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    const aiCard = await screen.findByTestId("work-items-ai-todos");
+    expect(aiCard.querySelector('[data-todo-icon="running"]')?.getAttribute("class")).toContain(
+      "animate-spin",
+    );
+
+    const runningCard = render(
+      <TodoCard
+        item={todoItem}
+        active={isTodoListActive(todoItem, useTranscriptsStore.getState().byId[AGENT_SESSION.id])}
+      />,
+    );
+    expect(
+      runningCard.container.querySelector('[data-todo-icon="running"]')?.getAttribute("class"),
+    ).toContain("animate-spin");
+
+    act(() => {
+      useTranscriptsStore.getState().apply(
+        AGENT_SESSION.id,
+        {
+          type: "turn.completed",
+          threadId: "th-root",
+          turnId: "turn-spin-1",
+        },
+        2,
+        now,
+      );
+    });
+    expect(
+      screen.getByTestId("work-items-ai-todos").querySelector('[data-todo-icon="running"]'),
+    ).toBeNull();
+    const panelStopped = screen
+      .getByTestId("work-items-ai-todos")
+      .querySelector('[data-todo-icon="stopped"]');
+    expect(panelStopped).not.toBeNull();
+    expect(panelStopped?.getAttribute("class") ?? "").not.toContain("animate-spin");
+
+    runningCard.rerender(
+      <TodoCard
+        item={todoItem}
+        active={isTodoListActive(todoItem, useTranscriptsStore.getState().byId[AGENT_SESSION.id])}
+      />,
+    );
+    expect(runningCard.container.querySelector('[data-todo-icon="running"]')).toBeNull();
+    const cardStopped = runningCard.container.querySelector('[data-todo-icon="stopped"]');
+    expect(cardStopped).not.toBeNull();
+    expect(cardStopped?.getAttribute("class") ?? "").not.toContain("animate-spin");
   });
 });
