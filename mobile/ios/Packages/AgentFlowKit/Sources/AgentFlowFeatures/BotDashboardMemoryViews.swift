@@ -102,6 +102,7 @@ public final class BotDashboardMemoryViewModel {
     private var memoryLoadGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
     private var pageBundleGeneration: UInt64 = 0
+    private var pageCheckSequence: UInt64 = 0
     private var confirmRequestIdByPreviewSha: [String: String] = [:]
 
     public init() {}
@@ -995,6 +996,33 @@ public final class BotDashboardMemoryViewModel {
             pageBundleError = BotDashboardMemoryPolicy.userFacingError(error)
             return false
         }
+    }
+
+    struct PageCheck {
+        let opening: UInt64
+        let sequence: UInt64
+    }
+
+    func beginPageCheck() -> PageCheck {
+        pageCheckSequence &+= 1
+        return PageCheck(opening: pageBundleGeneration, sequence: pageCheckSequence)
+    }
+
+    func isSameOpening(_ check: PageCheck) -> Bool {
+        check.opening == pageBundleGeneration
+    }
+
+    func refreshPageBundle(_ bundle: BotPageBundleResponse, for check: PageCheck) {
+        guard isSameOpening(check), check.sequence == pageCheckSequence,
+              selectedPageBundle?.page.pageId == bundle.page.pageId else { return }
+        selectedPageBundle = bundle
+    }
+
+    func hidePageBundle(pageId: String, reason: String) {
+        guard selectedPageBundle?.page.pageId == pageId else { return }
+        pageBundleGeneration &+= 1
+        selectedPageBundle = nil
+        pageBundleError = reason
     }
 
     @discardableResult
@@ -2755,6 +2783,9 @@ public struct BotPageBundleViewerSheet: View {
                 .padding(AgentFlowSpace.u4)
             }
             .screenBackground(palette)
+            .modifier(BotPageWatch(
+                pageId: pageSummary.pageId, viewModel: viewModel, client: client, onUnauthorized: onUnauthorized
+            ))
             .navigationTitle(pageSummary.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
