@@ -1075,9 +1075,25 @@ export type FactoryAllowLargeChangeRequest = z.infer<typeof FactoryAllowLargeCha
 
 /** Payloads of the factory's persisted events (projected into `factory_*` tables). */
 export const FACTORY_EVENT_PAYLOADS = {
-  "factory.loop.updated": z.object({ loop: FactoryLoop }),
-  "factory.item.updated": z.object({ item: FactoryItem }),
+  "factory.loop.updated": z.object({
+    projectId: Id,
+    state: z.string().min(1),
+    action: z.string().optional(),
+    executed: z.boolean().optional(),
+    executedCount: z.int().nonnegative().optional(),
+    queuedCount: z.int().nonnegative().optional(),
+    mode: AutonomyMode.optional(),
+    killSwitch: z.boolean().optional(),
+  }),
+  "factory.item.updated": z.object({
+    projectId: Id,
+    itemId: Id,
+    stage: z.string(),
+  }),
   "factory.digest.created": z.object({ projectId: Id, digestId: Id, day: z.string() }),
-  /** A lesson recorded, recorded again (`times`) or forgotten (`removedAt`); an upsert. */
-  "factory.lesson.updated": z.object({ lesson: FactoryLesson }),
+  "factory.lesson.updated": z.object({
+    projectId: Id,
+    lessonId: Id,
+    removed: z.boolean(),
+  }),
 } as const;

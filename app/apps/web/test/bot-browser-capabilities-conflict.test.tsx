@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -5,7 +6,9 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import { type BotDetailPayload, mergeBotDetailIntoRosterItem } from "@/components/bots/bots-api";
 import * as channelsApi from "@/components/channels/channels-api";
 import { createMockClient } from "@/lib/api/mock";
+import { startRealtime } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
+import { liveClient } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
 const INITIAL_BOT: BotRosterItem = {
@@ -262,5 +265,163 @@ describe("bot browser capability conflicts", () => {
         { capability: "browser.read", scopeJson: readScopeWithOrigins },
       ],
     });
+  });
+
+  it("refreshes connectors on channel events and reconnects without overlapping requests or leaking a previous bot response", async () => {
+    type ConnectorsPayload = Awaited<ReturnType<typeof channelsApi.fetchUnifiedConnectors>>;
+    const deferred = () => {
+      let resolve!: (value: ConnectorsPayload) => void;
+      const promise = new Promise<ConnectorsPayload>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+    const makeConnector = (id: string, label: string): channelsApi.ExternalConnectorStatus => ({
+      id,
+      kind: "slack",
+      label,
+      transportMode: "webhook",
+      state: "connected",
+      hasCredentials: true,
+      credentialFingerprint: "sha256:test",
+      accountLabel: null,
+      scopes: [],
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: [],
+        ownerOnlyChat: true,
+      },
+      boundBotCount: 0,
+      lastInboundAt: null,
+      lastOutboundAt: null,
+      lastError: null,
+      updatedAt: "2026-12-25T10:00:00.000Z",
+    });
+    const makeRes = (connectors: channelsApi.ExternalConnectorStatus[]): ConnectorsPayload => ({
+      connectors,
+      gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+      mcpConnectors: [],
+    });
+
+    const reqs = [deferred(), deferred(), deferred(), deferred()];
+    let callIndex = 0;
+    const fetchSpy = vi.spyOn(channelsApi, "fetchUnifiedConnectors").mockImplementation(() => {
+      const next = reqs[callIndex++];
+      return (next ?? deferred()).promise;
+    });
+
+    const secondBot: BotRosterItem = {
+      ...INITIAL_BOT,
+      botId: "bot-cap-2",
+      name: "둘째 봇",
+    };
+
+    function Switcher() {
+      const [selectedId, setSelectedId] = useState(INITIAL_BOT.botId);
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="switch-bot-btn"
+            onClick={() => setSelectedId(secondBot.botId)}
+          >
+            switch
+          </button>
+          <BotWorkspace
+            bots={[INITIAL_BOT, secondBot]}
+            rooms={[]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            boardSnapshot={null}
+            selectedBotId={selectedId}
+            onSelectBot={setSelectedId}
+            selectedRoomId={null}
+            onSelectRoom={() => {}}
+            estopActive={false}
+            onDispatchTicket={() => {}}
+            onRefreshWorkspace={() => {}}
+          />
+        </>
+      );
+    }
+
+    const { snapshot, client: rtClient, push } = await liveClient();
+    const subscribeSpy = vi.spyOn(rtClient, "subscribe");
+    const stopRealtime = startRealtime(rtClient, new QueryClient());
+    try {
+      await waitFor(() => expect(subscribeSpy).toHaveBeenCalledTimes(1));
+
+      renderWithClient(<Switcher />, createMockClient(), { withRouter: true });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+      fireEvent.click(screen.getByTestId("switch-bot-btn"));
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+
+      reqs[1]?.resolve(makeRes([makeConnector("c-bot2", "Bot 2 Slack")]));
+      fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
+      const select = await screen.findByTestId("binding-connector-select");
+      await waitFor(() => {
+        expect(select.textContent).toContain("Bot 2 Slack (slack)");
+      });
+
+      reqs[0]?.resolve(makeRes([makeConnector("c-stale-bot1", "Stale Bot 1 Slack")]));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(select.textContent).toContain("Bot 2 Slack (slack)");
+      expect(select.textContent).not.toContain("Stale Bot 1 Slack");
+
+      const now = snapshot.generatedAt;
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            sessionId: null,
+            ts: now,
+            type: "connector.upserted",
+            payload: { id: "c-mid", kind: "slack", state: "connected" },
+          },
+          {
+            seq: snapshot.seq + 2,
+            sessionId: null,
+            ts: now,
+            type: "connector.updated",
+            payload: { id: "c-mid", kind: "slack", state: "connected" },
+          },
+        ],
+      });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 3,
+            sessionId: null,
+            ts: now,
+            type: "connector.upserted",
+            payload: { id: "c-fresh", kind: "slack", state: "connected" },
+          },
+        ],
+      });
+      useConnectionStore.setState({ disconnected: true });
+      useConnectionStore.setState({ disconnected: false });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+      reqs[2]?.resolve(makeRes([makeConnector("c-mid", "Mid Slack")]));
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(4));
+
+      reqs[3]?.resolve(makeRes([makeConnector("c-fresh", "Fresh Slack")]));
+      await waitFor(() => {
+        expect(select.textContent).toContain("Fresh Slack (slack)");
+      });
+      expect(select.textContent).not.toContain("Mid Slack");
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      stopRealtime();
+    }
   });
 });
