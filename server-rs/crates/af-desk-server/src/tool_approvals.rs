@@ -24,7 +24,6 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::RouteRequest;
 use crate::http_primitives::db_error_response_opts;
 use crate::http_primitives::{parse_query_map, run_db};
-use crate::providers::SupportedProvider;
 use crate::routes_wave0::json_response_opts;
 pub use crate::turn_control_wire::{
     CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
@@ -492,15 +491,14 @@ impl TurnToolApprovalContext {
         tool_input: &Value,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> (Value, ToolApprovalVerdict) {
-        if !matches!(
-            SupportedProvider::from_id(&self.provider),
-            Ok(SupportedProvider::Claude)
-        ) {
+        if !crate::providers::feature_flags::asks_interactive_questions(&self.provider) {
             return (
                 json!({}),
                 ToolApprovalVerdict::Deny {
-                    message: "Interactive user questions are only supported for Claude sessions"
-                        .to_string(),
+                    message: format!(
+                        "{} sessions cannot ask the user an interactive question",
+                        self.provider
+                    ),
                 },
             );
         }
@@ -559,6 +557,8 @@ impl TurnToolApprovalContext {
                 title: &title_c,
                 body: &body_c,
                 questions: &questions_c,
+                provider_asks_questions:
+                    crate::providers::feature_flags::asks_interactive_questions,
             })
         })
         .await

@@ -88,6 +88,7 @@ impl<'a> Batch2Context<'a> {
             af_attach: server.and_then(|state| state.af_attach.clone()),
             af_projector: server.and_then(|state| state.af_projector.clone()),
             af_cli_probe: server.map(|state| Arc::clone(&state.af_cli_probe)),
+            pty_sessions: server.map(|state| Arc::clone(&state.batch4_state.pty_sessions)),
             publish_credential: server.and_then(|state| state.publish_credential.clone()),
             csp_host: self.csp_host,
             skip_csp: self.skip_csp,
@@ -265,11 +266,34 @@ pub async fn try_handle_batch2(
     if let Some(resp) = crate::starter_issues::handle(method, trimmed, ctx).await {
         return Some(resp);
     }
-    if let Some(resp) = crate::project_materials::handle(method, trimmed, &ctx.as_af()).await {
+    let material_ctx = crate::project_materials::MaterialRouteContext {
+        db: ctx.db,
+        actor: ctx.actor,
+        bearer_token: ctx.bearer_token,
+        data_dir: ctx.data_dir,
+        mobile_tokens: ctx.state.as_ref(),
+        csp_host: ctx.csp_host,
+        skip_csp: ctx.skip_csp,
+        raw_query: ctx.raw_query,
+    };
+    if let Some(resp) = crate::project_materials::handle(method, trimmed, &material_ctx).await {
         return Some(resp);
     }
     if trimmed == "/projects/empty" && *method == Method::POST {
         return Some(empty_project::create(ctx).await);
+    }
+    let cc_ctx = crate::completion_checks::CompletionChecksContext {
+        db: ctx.db,
+        data_dir: ctx.data_dir,
+        actor: ctx.actor,
+        body: ctx.body,
+        csp_host: ctx.csp_host,
+        skip_csp: ctx.skip_csp,
+        session_state: ctx.server_state.as_ref().map(|s| &s.batch3_state.session),
+        realtime: ctx.server_state.as_ref().map(|s| &s.batch4_state),
+    };
+    if let Some(resp) = crate::completion_checks::handle(method, trimmed, &cc_ctx).await {
+        return Some(resp);
     }
     if trimmed == "/projects"
         || trimmed.starts_with("/projects/")

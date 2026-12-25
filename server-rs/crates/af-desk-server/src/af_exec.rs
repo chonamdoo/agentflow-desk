@@ -943,6 +943,17 @@ pub fn is_in_flight(request_id: &str) -> bool {
         .contains_key(request_id)
 }
 
+pub fn claim_start(request_id: &str) -> Option<StartInFlight> {
+    let mut starts = STARTS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if starts.contains_key(request_id) {
+        return None;
+    }
+    starts.insert(request_id.to_string(), 1);
+    Some(StartInFlight(request_id.to_string()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeExecRole {
     Worker,

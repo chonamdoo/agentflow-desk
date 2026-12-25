@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::providers::drivers::isolated_bin_dir_from_env;
+use crate::providers::login_dirs::LoginDirs;
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderDescriptor, ProviderError, SupportedProvider,
     TurnRequest, private_home_dirs_of_other_providers, registered_descriptors,
@@ -593,6 +594,52 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
             "Failed to serialize Claude session isolation settings: {err}"
         ))
     })
+}
+
+fn extend_string_list(object: &mut Value, key: &str, items: impl IntoIterator<Item = String>) {
+    let list = &mut object[key];
+    if !list.is_array() {
+        *list = json!([]);
+    }
+    if let Some(list) = list.as_array_mut() {
+        list.extend(items.into_iter().map(Value::from));
+    }
+}
+
+pub(crate) fn deny_login_dirs(
+    args: &mut Vec<String>,
+    value_at: Option<usize>,
+    dirs: &LoginDirs,
+) -> bool {
+    let mut settings = match value_at {
+        Some(at) => match args.get(at).map(|raw| serde_json::from_str::<Value>(raw)) {
+            Some(Ok(settings)) if settings.is_object() => settings,
+            _ => return false,
+        },
+        None => json!({}),
+    };
+    let rules = dirs.closed().into_iter().flat_map(|dir| {
+        ["Read", "Edit"].into_iter().flat_map(move |tool| {
+            [true, false]
+                .into_iter()
+                .filter_map(|is_dir| format_abs_deny_rule(tool, &dir, is_dir))
+                .collect::<Vec<_>>()
+        })
+    });
+    extend_string_list(&mut settings["permissions"], "deny", rules);
+    if settings.get("sandbox").is_some() {
+        extend_string_list(
+            &mut settings["sandbox"]["filesystem"],
+            "denyRead",
+            dirs.closed().iter().map(|dir| dir.display().to_string()),
+        );
+    }
+    let settings = settings.to_string();
+    match value_at {
+        Some(at) => args[at] = settings,
+        None => args.extend(["--settings".to_string(), settings]),
+    }
+    true
 }
 
 #[cfg(any(test, feature = "test-support"))]

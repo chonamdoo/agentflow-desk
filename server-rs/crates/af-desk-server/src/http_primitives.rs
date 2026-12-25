@@ -7,6 +7,7 @@ use std::sync::Arc;
 use af_desk_db::{DbError, DeskDb, InboxItemRecord};
 use bytes::Bytes;
 use http::StatusCode;
+use http::header::{CACHE_CONTROL, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::Value;
@@ -43,6 +44,12 @@ pub fn is_valid_mobile_scope(scope: &str) -> bool {
 
 pub fn is_owner_approval_actor(actor: &str) -> bool {
     actor.starts_with("desktop_owner:") || actor.starts_with("ssh_attach:")
+}
+
+pub fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 pub fn parse_query_map(raw_query: Option<&str>) -> BTreeMap<String, String> {

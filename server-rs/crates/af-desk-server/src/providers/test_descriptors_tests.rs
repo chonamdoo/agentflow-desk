@@ -12,6 +12,7 @@ pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor 
     login_store: Some(LoginStoreSpec {
         home_dirs: &[".synthetic-store", ".config/synthetic"],
         files: &["synthetic-store.json"],
+        data_dirs: &["synthetic-gated"],
     }),
     account_env: AccountEnvSpec {
         profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
@@ -34,6 +35,7 @@ pub static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     cli_sync: None,
     config_root: None,
     login_store: None,
+    login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
     account_env: AccountEnvSpec {
         profile_dir: ProfileDirEnv::Custom(""),
         subscription_env_removals: &[],

@@ -13,7 +13,6 @@ use crate::auth::IngressMode;
 use crate::batch2_state::Batch2State;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
-use crate::providers::SupportedProvider;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
@@ -401,11 +400,11 @@ async fn execute_stop_critical_section(
                 }
             };
 
-            let provider_supported = SupportedProvider::from_id(&inspected.binding.provider)
-                == Ok(SupportedProvider::Claude)
-                && (atomic_coord
-                    .is_turn_version_supported(&atomic_parent, &inspected.binding.turn_id)
-                    || inspected.persisted_stop.is_some());
+            let provider_supported = crate::providers::feature_flags::supports_subagent_stop(
+                &inspected.binding.provider,
+            ) && (atomic_coord
+                .is_turn_version_supported(&atomic_parent, &inspected.binding.turn_id)
+                || inspected.persisted_stop.is_some());
             if !provider_supported {
                 return AtomicDecision::Immediate(Box::new(error_response(
                     NOT_CONTROLLABLE.0,

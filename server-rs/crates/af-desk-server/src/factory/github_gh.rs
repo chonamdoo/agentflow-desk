@@ -5,10 +5,12 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::factory::deployment_port::DeploymentPort;
 use crate::factory::ports::{
     GithubPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable, PrSnapshot, PrState,
     RepoRef,
 };
+use crate::factory::revert_port::RevertPort;
 pub use crate::github_gh::validate_safe_cli_value;
 #[cfg(test)]
 use crate::github_gh::{
@@ -17,6 +19,9 @@ use crate::github_gh::{
 
 pub use crate::github_gh::PullRequestHead;
 pub use crate::github_gh::{AFDESK_TEST_GH_BIN_ENV, GhCli, resolve_gh_binary_with_env};
+
+mod deployments;
+mod revert;
 
 const MAX_ISSUE_PAGES: usize = 100;
 const ISSUE_JSON_FIELDS: &str = "number,title,body,author,labels,state,createdAt,updatedAt,url";
@@ -481,6 +486,14 @@ impl GithubPort for GhCli {
             .map(str::to_string);
             parse_commit_runs(&self.run_gh(&args).await?, &clean_sha)
         })
+    }
+
+    fn deployments(&self) -> &dyn DeploymentPort {
+        self
+    }
+
+    fn reverts(&self) -> &dyn RevertPort {
+        self
     }
 }
 

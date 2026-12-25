@@ -13,6 +13,9 @@ use af_factory_core::{BoardRunCheck, PrObs};
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::factory::deployment_port::DeploymentPort;
+use crate::factory::revert_port::RevertPort;
+
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub use crate::github_remote::{PortError, RepoRef};
@@ -587,6 +590,10 @@ pub trait GithubPort: Send + Sync {
         sha: &'a str,
         limit: usize,
     ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>>;
+
+    fn deployments(&self) -> &dyn DeploymentPort;
+
+    fn reverts(&self) -> &dyn RevertPort;
 }
 
 pub trait AfPort: Send + Sync {
@@ -715,6 +722,8 @@ mod fakes {
         InboxNotice, InboxPort, IssueSnapshot, PortError, PortFuture, PrSnapshot, ProjectRef,
         PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest, local_date_start_timestamp,
     };
+    use crate::factory::deployment_port::{DeploymentPort, FakeDeployments};
+    use crate::factory::revert_port::{FakeReverts, RevertPort};
 
     #[derive(Debug, Clone)]
     struct FakeClockState {
@@ -851,6 +860,8 @@ mod fakes {
 
     pub struct FakeGithub {
         state: Mutex<FakeGithubState>,
+        pub deployment_data: FakeDeployments,
+        pub revert_data: FakeReverts,
     }
 
     impl FakeGithub {
@@ -867,6 +878,8 @@ mod fakes {
                     commit_runs_error: None,
                     calls: Vec::new(),
                 }),
+                deployment_data: FakeDeployments::default(),
+                revert_data: FakeReverts::default(),
             }
         }
 
@@ -1084,6 +1097,14 @@ mod fakes {
                     .cloned()
                     .unwrap_or_default())
             })
+        }
+
+        fn deployments(&self) -> &dyn DeploymentPort {
+            &self.deployment_data
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            &self.revert_data
         }
     }
 

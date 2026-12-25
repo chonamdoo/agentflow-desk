@@ -1,4 +1,7 @@
-use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, TokenCountsSummary, UsageBucket};
+use af_desk_db::{
+    AfRunUsageRow, AfTaskUsageRow, DbError, DeskDb, TokenCountsSummary, UsageBucket,
+    UsageReportResponse,
+};
 use bytes::Bytes;
 use chrono::{Duration, FixedOffset, Utc};
 use http::StatusCode;
@@ -7,8 +10,10 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use super::registry::Registry;
 use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::with_sandboxed_artifact_headers;
+use crate::budget_alerts::{budget_periods_in, budget_storage_ids};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -52,19 +57,24 @@ pub async fn handle(
             .map(ToString::to_string);
         let res = run_db(ctx.db, move |db| {
             let projects = ScopedUsageProjects::resolve(db, &scope, project_id.as_deref())?;
-            db.usage_report_with_filters(
+            let mut report = db.usage_report_with_filters(
                 &from,
                 &to,
                 tz_offset,
                 af_desk_db::read::UsageReportFilters {
-                    project_id: projects.requested,
+                    project_id: projects.requested.as_deref(),
                     allowed_project_ids: projects.allowed.as_deref(),
                     provider: provider.as_deref(),
                     model: model.as_deref(),
                     role: role.as_deref(),
                     source: source.as_deref(),
                 },
-            )
+            )?;
+            projects.publish_report(&mut report);
+            if report.query.project_id.is_some() {
+                report.query.project_id = project_id;
+            }
+            Ok(report)
         })
         .await;
         return Some(match res {
@@ -126,7 +136,7 @@ pub async fn handle(
             db.usage_csv_for_projects(
                 &from,
                 &to,
-                projects.requested,
+                projects.requested.as_deref(),
                 projects.allowed.as_deref(),
                 tz_offset,
             )
@@ -202,10 +212,12 @@ pub async fn handle(
         let pid = project_id.to_string();
         let res = run_db(ctx.db, move |db| {
             let projects = ScopedUsageProjects::resolve(db, &scope, Some(&pid))?;
-            match projects.allowed {
-                Some(ids) => db.usage_project_with_ids(&pid, &ids),
-                None => db.usage_project(&pid),
+            if let Some(ids) = projects.allowed {
+                return db.usage_project_with_ids(&pid, &ids);
             }
+            let mut summary = db.usage_project(projects.requested.as_deref().unwrap_or(&pid))?;
+            summary.project_id = pid;
+            Ok(summary)
         })
         .await;
         return Some(match res {
@@ -242,7 +254,7 @@ pub async fn handle(
                 .map(ToString::to_string);
             let data_dir_db = ctx.data_dir.to_owned();
             let res = run_db(ctx.db, move |db| {
-                let aliases = super::registry::Registry::aliases(db)?;
+                let aliases = Registry::aliases(db)?;
                 let storage_project_id = req_project_id.map(|mut id| {
                     aliases.storage_id(&mut id);
                     id
@@ -361,11 +373,20 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, ctx)),
         };
         let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+        let asked = q
+            .get("tzOffsetMinutes")
+            .is_some_and(|raw| !raw.trim().is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            let mut report = db.usage_budgets_with_tz(Some(&data_dir), tz_offset)?;
+            let storage_ids = budget_storage_ids(db, &data_dir)?;
+            let mut report = if asked {
+                db.usage_budgets_with_tz(Some(&data_dir), tz_offset, &storage_ids)?
+            } else {
+                let periods = budget_periods_in(&data_dir, Utc::now())?;
+                db.usage_budgets_in(Some(&data_dir), &periods, &storage_ids)?
+            };
             if scope.is_restricted() {
-                let aliases = super::registry::Registry::aliases(db)?;
+                let aliases = Registry::aliases(db)?;
                 report.budgets.retain(|entry| {
                     scope.allows_or_projectless(entry["budget"]["projectId"].as_str(), &aliases)
                 });
@@ -385,7 +406,7 @@ pub async fn handle(
         let res = run_db(ctx.db, move |db| {
             let mut usage = db.usage_settings(Some(&data_dir));
             if scope.is_restricted() {
-                let aliases = super::registry::Registry::aliases(db)?;
+                let aliases = Registry::aliases(db)?;
                 crate::mobile_project_scope::filter_settings_value(
                     &aliases,
                     &scope,
@@ -418,28 +439,57 @@ pub(crate) struct UsageBreakdownParams {
     pub tz_offset: i32,
 }
 
-struct ScopedUsageProjects<'a> {
-    requested: Option<&'a str>,
+struct ScopedUsageProjects {
+    requested: Option<String>,
     allowed: Option<Vec<String>>,
+    aliases: Registry,
 }
 
-impl<'a> ScopedUsageProjects<'a> {
+impl ScopedUsageProjects {
     pub fn resolve(
-        db: &af_desk_db::DeskDb,
+        db: &DeskDb,
         scope: &RecallProjectScope,
-        requested: Option<&'a str>,
+        requested: Option<&str>,
     ) -> Result<Self, DbError> {
-        if !scope.is_restricted() {
+        let names_a_project = requested
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty() && id != "unassigned");
+        let aliases = if !names_a_project && !scope.is_restricted() {
+            Registry::aliases(db).unwrap_or_default()
+        } else {
+            Registry::aliases(db)?
+        };
+        if scope.is_restricted() {
             return Ok(Self {
-                requested,
-                allowed: None,
+                requested: None,
+                allowed: scope.allowed_ids(requested, &aliases),
+                aliases,
             });
         }
-        let aliases = super::registry::Registry::aliases(db)?;
         Ok(Self {
-            requested: None,
-            allowed: scope.allowed_ids(requested, &aliases),
+            requested: requested.map(|id| {
+                let mut stored = id.to_string();
+                aliases.storage_id(&mut stored);
+                stored
+            }),
+            allowed: None,
+            aliases,
         })
+    }
+
+    fn publish_report(&self, report: &mut UsageReportResponse) {
+        self.aliases
+            .public_ids(report.by_project.iter_mut().map(|bucket| &mut bucket.key));
+        if let Some(projects) = report.series.get_mut("project") {
+            self.aliases
+                .public_ids(projects.iter_mut().map(|series| &mut series.key));
+        }
+        self.aliases.public_ids(
+            report
+                .top_sessions
+                .iter_mut()
+                .filter_map(|session| session.project_id.as_mut()),
+        );
     }
 }
 
@@ -462,15 +512,16 @@ pub(crate) async fn handle_usage_breakdown(
     let res = run_db(ctx.db, move |db| {
         let projects = ScopedUsageProjects::resolve(db, &scope, project_id.as_deref())?;
         let filters = af_desk_db::read::UsageReportFilters {
-            project_id: projects.requested,
+            project_id: projects.requested.as_deref(),
             allowed_project_ids: projects.allowed.as_deref(),
             provider: provider.as_deref(),
             model: model.as_deref(),
             role: role.as_deref(),
             source: source.as_deref(),
         };
-        let report = db.usage_report_with_filters(&from, &to, tz_offset, filters.clone())?;
+        let mut report = db.usage_report_with_filters(&from, &to, tz_offset, filters.clone())?;
         let af = db.usage_af_run_breakdown_with_filters(&from, &to, tz_offset, filters)?;
+        projects.publish_report(&mut report);
         Ok((report, af))
     })
     .await;

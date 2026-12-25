@@ -909,7 +909,7 @@ mod tests {
             let T::OneShotCli { spawn, dialect, .. } = t else {
                 panic!("{p:?}")
             };
-            let txt = spawn.args.join("\n");
+            let txt = [spawn.args.join("\n"), spawn.input.unwrap_or_default()].join("\n");
             assert!(dialect == d && !txt.contains(b) && !txt.contains("WebFetch"));
             assert!(r.iter().all(|x| txt.contains(x)) && txt.contains("KEEP_OPEN_RISK"));
             assert!(txt.contains("link:https://example.com/spec"));

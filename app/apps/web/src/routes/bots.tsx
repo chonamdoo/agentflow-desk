@@ -12,6 +12,7 @@ import type {
   PackInstallPreview,
   ScenarioPackV1,
 } from "@codeden/contracts/bots";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ChevronRight, MessagesSquare } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -36,6 +37,7 @@ import {
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import { syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
 import type { FindBotMessage } from "@/components/bots/bot-original-message";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
@@ -97,6 +99,7 @@ import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotP
 import { StoredPageNotice } from "@/components/bots/p45-pages/StoredPageNotice";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
@@ -251,6 +254,7 @@ function ScopedBotsPage({
   onTicketDispatched,
 }: BotsPageProps) {
   const { lang, t } = useI18n();
+  const queryClient = useQueryClient();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(
     routeBotId ?? initialBots[0]?.botId ?? "",
@@ -650,6 +654,8 @@ function ScopedBotsPage({
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
                     effectiveWriteScope: nextItem.effectiveWriteScope,
+                    answer: nextItem.answer,
+                    modelLabel: nextItem.answer ? nextItem.modelLabel : existing.modelLabel,
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;
@@ -986,12 +992,15 @@ function ScopedBotsPage({
         case "bot.memory.forgotten":
         case "bot.memory.expired": {
           const { botId } = event.payload;
-          if (event.type !== "bot.memory.changed") {
-            const removed = new Set(
-              event.type === "bot.memory.forgotten"
-                ? [event.payload.noteId]
-                : event.payload.expiredNoteIds,
-            );
+          const removed = new Set(
+            event.type === "bot.memory.forgotten"
+              ? [event.payload.noteId]
+              : event.type === "bot.memory.expired"
+                ? event.payload.expiredNoteIds
+                : [],
+          );
+          void syncRemoteBotMemory(queryClient, botId, removed);
+          if (removed.size > 0) {
             setBots((prev) =>
               prev.map((item) =>
                 item.botId === botId
@@ -1112,7 +1121,7 @@ function ScopedBotsPage({
 
       scheduleLiveRefresh();
     },
-    [commitTranscript, loadBotScope, pageChanged, scheduleLiveRefresh],
+    [commitTranscript, loadBotScope, pageChanged, queryClient, scheduleLiveRefresh],
   );
 
   const handleBotChatMessageEvent = useCallback(
@@ -1273,15 +1282,17 @@ function ScopedBotsPage({
           }
           setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
           onTicketDispatched?.(ticket);
+          void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
           triggerRefresh();
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
         setDispatchError(sendFailureText(t, preview, result));
+        void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
       });
     },
-    [onTicketDispatched, t, triggerRefresh],
+    [onTicketDispatched, queryClient, t, triggerRefresh],
   );
 
   const handleTakeControl = useCallback(

@@ -27,6 +27,7 @@ af-redact = { path = "../af-redact" }
 af-vault = { path = "../af-vault" }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 futures-util = { version = "0.3", features = ["sink", "std"] }
 getrandom = { version = "0.4", features = ["std"] }
 http = "1"

@@ -1274,6 +1274,7 @@ impl<'a> Batch2RequestContext<'a> {
                 |token| self.state.verify_cds_token(token),
             ),
             subagent_control: None,
+            work_tasks: None,
         }
     }
 }

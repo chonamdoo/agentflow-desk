@@ -1022,7 +1022,7 @@ pub(crate) fn validate_action_proposal_with_mode(
     })
 }
 
-pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
+pub fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();

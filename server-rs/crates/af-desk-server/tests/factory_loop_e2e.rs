@@ -13,6 +13,7 @@ use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::factory::af_port::AfInvokerPort;
+use af_desk_server::factory::deployment_port::DeploymentPort;
 use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::loop_task::{
     DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, DbInboxPort, FactoryLoopConfig,
@@ -24,6 +25,7 @@ use af_desk_server::factory::ports::{
     GithubPort, InboxPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable,
     PrSnapshot, PrState, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
+use af_desk_server::factory::revert_port::RevertPort;
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::routes_wave0::HostRuntimeState;
@@ -2316,6 +2318,10 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
     body.as_array().expect("inbox items").clone()
 }
 
+#[path = "support/regression_deploy.rs"]
+mod regression_deploy;
+#[path = "support/regression_revert.rs"]
+mod regression_revert;
 #[path = "support/regression_watch.rs"]
 mod regression_watch;
 #[path = "support/spot_check_cli.rs"]
@@ -3245,6 +3251,14 @@ impl GithubPort for EstopDuringGithubRead {
     ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
         self.stop_if_armed();
         self.inner.commit_runs(repo, sha, limit)
+    }
+
+    fn deployments(&self) -> &dyn DeploymentPort {
+        self.inner.deployments()
+    }
+
+    fn reverts(&self) -> &dyn RevertPort {
+        self.inner.reverts()
     }
 }
 
@@ -5710,6 +5724,7 @@ async fn factory_notice_summary_runs_the_utility_cli_and_falls_back() {
         &cli,
         format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 case "$*" in
   *"utility job 'noticeSummaries'"*)
     echo noticeSummaries >> "{root}/utility.log"

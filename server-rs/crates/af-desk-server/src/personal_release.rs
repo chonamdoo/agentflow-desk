@@ -283,16 +283,20 @@ impl ReleaseGate {
     pub fn verify_live(&self, db: &DeskDb) -> Result<SafetyAccessVerdict, DbError> {
         let evidence = self.evidence.as_ref().ok_or_else(unavailable)?;
         let armed = self.open_latch()?.armed;
-        if armed {
+        let verdict = if armed {
             db.require_armed_personal_safety_with_revision(
                 &evidence.deployment_id,
                 evidence.deployment_revision,
                 &self.session,
             )?;
-            Ok(SafetyAccessVerdict::Allowed)
+            SafetyAccessVerdict::Allowed
         } else {
-            db.probe_personal_safety_boot(&evidence.deployment_id, evidence.deployment_revision)
+            db.probe_personal_safety_boot(&evidence.deployment_id, evidence.deployment_revision)?
+        };
+        if verdict == SafetyAccessVerdict::Allowed {
+            drop(self.open_latch()?);
         }
+        Ok(verdict)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -327,6 +331,7 @@ impl ReleaseGate {
                 self.trip(None);
                 return Err(unavailable());
             }
+            drop(self.open_latch()?);
             return Ok(SafetyAccessVerdict::Allowed);
         }
         match db.arm_personal_safety_with_revision(

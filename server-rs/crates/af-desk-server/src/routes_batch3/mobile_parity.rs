@@ -7,28 +7,35 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
+use af_desk_db::mobile_push::MobilePushTokenRecord;
+use af_desk_db::personal_connections::actions::{
+    PERSONAL_APPROVAL_ID_PREFIX, PersonalActionActor, PersonalActionActorKind, device_scope_allows,
+};
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::Response;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
+use crate::approved_recall::RecallProjectScope;
 use crate::batch1_context::db_error_response;
 use crate::batch2_state::Batch2State;
 use crate::event_hub::Batch4State;
+use crate::features::read_api::registry::Registry;
 use crate::http_primitives::is_owner_approval_actor;
 use crate::http_primitives::run_db;
+use crate::mobile_project_scope::bot_in_scope;
 pub use crate::network_config_file::{read_network_json, sanitize_network_response};
-use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops::{BotTicketOp, handle_bot_ticket_route};
 use crate::routes_batch3::mobile_crypto::{
     is_valid_p256_spki_b64, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
 };
+use crate::routes_batch3::{Batch3Context, skill_script_approvals};
 use crate::routes_wave0::json_response_opts;
 
 pub mod crypto {
@@ -229,6 +236,11 @@ pub struct ApprovalPush {
     pub card_id: String,
 }
 
+pub struct PushMessage {
+    pub body: String,
+    pub data: Vec<(&'static str, String)>,
+}
+
 fn approval_kind_label_ko(action_class: &str) -> &'static str {
     match action_class {
         "financial" => "돈 쓰기",
@@ -243,15 +255,18 @@ fn approval_kind_label_ko(action_class: &str) -> &'static str {
     }
 }
 
-pub fn build_approval_push(bot_name: &str, action_class: &str, card_id: &str) -> ApprovalPush {
-    let clean_name: String = bot_name
-        .chars()
+pub(super) fn clean_push_name(name: &str) -> String {
+    name.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()
         .trim()
         .chars()
         .take(BOT_NAME_MAX_CHARS)
-        .collect();
+        .collect()
+}
+
+pub fn build_approval_push(bot_name: &str, action_class: &str, card_id: &str) -> ApprovalPush {
+    let clean_name = clean_push_name(bot_name);
     let display = if clean_name.is_empty() {
         "봇"
     } else {
@@ -513,7 +528,7 @@ impl PushDispatcher {
         &self,
         cfg: &ApnsConfig,
         token: &str,
-        push: &ApprovalPush,
+        push: &PushMessage,
     ) -> PushSendOutcome {
         let Ok(bearer) = self.cache.apns_bearer(cfg).await else {
             return PushSendOutcome::Failed;
@@ -528,14 +543,16 @@ impl PushDispatcher {
             origin.trim_end_matches('/'),
             encode_uri_component(token)
         );
-        let payload = json!({
+        let mut payload = json!({
             "aps": {
                 "alert": { "body": push.body },
                 "sound": "default",
             },
-            "cardId": push.card_id,
-        })
-        .to_string();
+        });
+        for (key, value) in &push.data {
+            payload[*key] = json!(value);
+        }
+        let payload = payload.to_string();
         let headers = vec![
             ("authorization", format!("bearer {bearer}")),
             ("apns-topic", cfg.topic.clone()),
@@ -575,7 +592,7 @@ impl PushDispatcher {
         &self,
         cfg: &FcmConfig,
         token: &str,
-        push: &ApprovalPush,
+        push: &PushMessage,
     ) -> PushSendOutcome {
         let Ok((project_id, access_token)) =
             self.cache.fcm_access_token(cfg, self.http.as_ref()).await
@@ -586,11 +603,16 @@ impl PushDispatcher {
             Some(override_url) => override_url.to_string(),
             None => format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"),
         };
+        let data: Map<String, Value> = push
+            .data
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), json!(value)))
+            .collect();
         let payload = json!({
             "message": {
                 "token": token,
                 "notification": { "body": push.body },
-                "data": { "cardId": push.card_id },
+                "data": data,
                 "android": { "priority": "HIGH" },
             }
         })
@@ -657,15 +679,29 @@ impl PushDispatcher {
             return 0;
         }
         let push = build_approval_push(&bot_name, &action_class, &format!("apr:{approval_id}"));
+        let message = PushMessage {
+            body: push.body,
+            data: vec![("cardId", push.card_id)],
+        };
+        self.deliver(db, cfg, targets, &message).await
+    }
+
+    pub(super) async fn deliver(
+        &self,
+        db: &Arc<DeskDb>,
+        cfg: &PushConfig,
+        targets: Vec<MobilePushTokenRecord>,
+        push: &PushMessage,
+    ) -> usize {
         let mut sent = 0usize;
         for entry in targets {
             let outcome = match entry.platform.as_str() {
                 "apns" => match cfg.apns.as_ref() {
-                    Some(apns_cfg) => self.send_apns(apns_cfg, &entry.token, &push).await,
+                    Some(apns_cfg) => self.send_apns(apns_cfg, &entry.token, push).await,
                     None => continue,
                 },
                 "fcm" => match cfg.fcm.as_ref() {
-                    Some(fcm_cfg) => self.send_fcm(fcm_cfg, &entry.token, &push).await,
+                    Some(fcm_cfg) => self.send_fcm(fcm_cfg, &entry.token, push).await,
                     None => continue,
                 },
                 _ => continue,
@@ -698,7 +734,7 @@ pub struct MobileParityState {
     ticket_owners: Mutex<TicketOwnerMap>,
     push_config_override: RwLock<Option<PushConfig>>,
     last_estop_cleared: Mutex<Option<EstopClearedInfo>>,
-    dispatcher: Arc<PushDispatcher>,
+    pub(super) dispatcher: Arc<PushDispatcher>,
 }
 
 impl Default for MobileParityState {
@@ -730,6 +766,72 @@ impl MobileParityState {
     }
 }
 
+async fn phones_for_approval(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    approval_id: &str,
+) -> HashSet<String> {
+    if !approval_id.starts_with(PERSONAL_APPROVAL_ID_PREFIX) {
+        return b2.live_mobile_device_ids();
+    }
+    let personal_id = approval_id.to_string();
+    let Ok(Some(scope)) = run_db(db, move |conn_db| {
+        conn_db.personal_approval_device_scope(&personal_id)
+    })
+    .await
+    else {
+        return HashSet::new();
+    };
+    b2.live_standard_mobile_device_ids()
+        .into_iter()
+        .filter(|session_id| {
+            let phone = PersonalActionActor {
+                kind: PersonalActionActorKind::MobileStandard,
+                actor: format!("mobile:standard:{session_id}"),
+                device_id: format!("mobile:{session_id}"),
+            };
+            device_scope_allows(&scope, &phone)
+        })
+        .collect()
+}
+
+async fn phones_allowed_for_bot(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    phones: HashSet<String>,
+    bot_id: Option<&str>,
+) -> HashSet<String> {
+    let mut allowed = HashSet::new();
+    let mut limited = Vec::new();
+    for id in phones {
+        let Some(phone) = b2.verified_mobile_session_by_id(&id) else {
+            continue;
+        };
+        let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
+        if scope.is_restricted() {
+            limited.push((id, scope));
+        } else {
+            allowed.insert(id);
+        }
+    }
+    let Some(bot_id) = bot_id.filter(|_| !limited.is_empty()).map(str::to_string) else {
+        return allowed;
+    };
+    let in_project = run_db(db, move |conn_db| {
+        let aliases = Registry::aliases(conn_db)?;
+        let mut ids = Vec::new();
+        for (id, scope) in limited {
+            if bot_in_scope(conn_db, &aliases, &scope, &bot_id)? {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    })
+    .await;
+    allowed.extend(in_project.unwrap_or_default());
+    allowed
+}
+
 pub fn spawn_push_dispatcher(
     db: Arc<DeskDb>,
     b2: Arc<Batch2State>,
@@ -737,6 +839,13 @@ pub fn spawn_push_dispatcher(
     parity: Arc<MobileParityState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    super::mobile_push_events::spawn(
+        Arc::clone(&db),
+        Arc::clone(&b2),
+        &realtime,
+        Arc::clone(&parity),
+        shutdown_rx.clone(),
+    );
     let mut rx = realtime.subscribe();
     tokio::spawn(async move {
         loop {
@@ -758,7 +867,20 @@ pub fn spawn_push_dispatcher(
                             {
                                 let cfg = parity.push_config();
                                 if cfg.is_any_configured() {
-                                    let live = b2.live_mobile_device_ids();
+                                    let in_scope = skill_script_approvals::phones_in_scope(
+                                        &db,
+                                        &b2,
+                                        approval_id,
+                                    )
+                                    .await;
+                                    let phones: HashSet<String> =
+                                        phones_for_approval(&db, &b2, approval_id)
+                                            .await
+                                            .intersection(&in_scope)
+                                            .cloned()
+                                            .collect();
+                                    let bot_id = event.bot_id.as_deref();
+                                    let live = phones_allowed_for_bot(&db, &b2, phones, bot_id).await;
                                     let action_class = event
                                         .payload
                                         .get("actionClass")

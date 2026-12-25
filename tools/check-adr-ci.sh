@@ -158,6 +158,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "batch3_sessions_bots"
   "batch4_realtime_cutover"
   "bot_approvals_g10_e2e"
+  "bot_browser_switch_e2e"
   "bot_tool_approval_execute_e2e"
   "bot_channel_owner_only"
   "bot_genui_g66_e2e"
@@ -180,10 +181,12 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "channels_connectors_p3_e2e"
   "channels_ops_tickets_inbound_g32_e2e"
   "claude_session_isolation"
+  "login_dirs_read_deny_e2e"
   "codebase_gardener_bot_e2e"
   "codeden_678_685_http"
   "codeden_679_provider_disable"
   "codeden_684_project_config_http"
+  "completion_checks_e2e"
   "combo_e2e_matrix"
   "dark_factory_integration"
   "decision_evidence_e2e"
@@ -279,10 +282,12 @@ SERVER_TEST_TARGETS=(
   "mcp_codemode_contract_e2e"
   "pm_swarm_home_routing_e2e"
   "pm_swarm_mcp_e2e"
+  "pm_work_tasks_e2e"
   "room_skill_mcp_e2e"
   "agy_pm_sandbox_e2e"
   "dc3_grounding_wiring_e2e"
   "dc4_session_turn_origin"
+  "project_agent_ci_env_e2e"
   "dc4_decision_metrics_e2e"
   "conversation_recall_cr1_e2e"
   "mobile_project_scope_e2e"
@@ -292,6 +297,7 @@ SERVER_TEST_TARGETS=(
   "policy_api_e2e"
   "policy_autonomy_enforce_e2e"
   "policy_reject_and_protected_path_e2e"
+  "session_git_permissions_e2e"
   "qa_lease_evidence_session_approver_e2e"
   "oncall_repro_class_b_off_claim_e2e"
   "qa_node_report_evidence_real_node_e2e"
@@ -299,6 +305,7 @@ SERVER_TEST_TARGETS=(
   "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
+  "chat_text_delivery_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
@@ -319,6 +326,7 @@ SERVER_TEST_TARGETS=(
   "c37_usage_unknown_vs_zero_e2e"
   "aborted_run_token_usage_e2e"
   "session_role_policy_e2e"
+  "session_delete_e2e"
   "provider_contract_n02_e2e"
   "provider_contract_execution_e2e"
   "room_n02_policy_order_e2e"
@@ -394,7 +402,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-factory|--lib"
   "af-desk-bots|--lib"
   "af-desk-routes|--lib"
-  "af-desk-db|--lib --test pm_swarm_db --test post_merge_watch_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind"
+  "af-desk-db|--lib --test pm_swarm_db --test post_merge_watch_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test bot_answer_source --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test completion_checks_db --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind"
   "af-vault|--test keychain_file --test vault_opt_a"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix"
@@ -495,7 +503,7 @@ CI_STAGE_INVENTORY=(
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
   "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
-  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${STAGE10_SERVER_ISOLATED_E2E_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
+  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${STAGE10_SERVER_ISOLATED_E2E_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app:vitest@codeden/web+@codeden/contracts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/e2e/bots-c55-memory-live.spec.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
   "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::lib+$(join_by '+' "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}")"
   "12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}+${DESK_SERVER_PKG},tests/journeys,tests/journeys-redlist"
 )
@@ -745,7 +753,7 @@ run_stage_10() {
 
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
-  pnpm --dir "$REPO_ROOT/app/apps/web" exec vitest run test/property-client.test.ts || return 1
+  pnpm --dir "$REPO_ROOT/app" exec vitest run --project @codeden/web --project @codeden/contracts || return 1
   cargo build --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --bin "$DESK_SERVER_PKG" || return 1
   local desk_server_bin="$(resolve_server_target_dir)/debug/$DESK_SERVER_PKG"
   if [ ! -x "$desk_server_bin" ]; then
@@ -754,6 +762,10 @@ run_stage_10() {
   fi
   AFDESK_SERVER_BIN="$desk_server_bin" \
     pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
+  pnpm --dir "$REPO_ROOT/app/apps/web" run build || return 1
+  pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || return 1
+  AFDESK_SERVER_BIN="$desk_server_bin" \
+    pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright test e2e/bots-c55-memory-live.spec.ts || return 1
   AFDESK_SERVER_BIN="$desk_server_bin" \
     cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
   desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1

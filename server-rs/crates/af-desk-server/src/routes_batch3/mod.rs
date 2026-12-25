@@ -1,5 +1,6 @@
 pub mod bot_approvals;
 pub mod bot_backups_onboarding;
+mod bot_binding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
 pub(crate) mod bot_local_import;
@@ -12,19 +13,25 @@ pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod derived_sessions;
+mod messenger_rejection;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+mod mobile_push_events;
+mod outbound_delivery;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
 pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 mod queued_turns;
 pub mod room_summary;
+pub mod session_delete;
 pub mod sessions_inbox_orch;
+mod skill_script_approvals;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
 pub mod subagent_stop;
 pub mod voice;
+pub mod work_tasks;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -87,16 +94,22 @@ pub struct Batch3State {
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
+    pub work_tasks: Arc<crate::orchestration::pm_work::WorkTasks>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
+    pub limit_resume_notify: Arc<tokio::sync::Notify>,
+    pub telegram_receive_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
+    pub completion_checks: Arc<crate::completion_checks::CompletionCheckRuntime>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_telegram_receive_interval: Mutex<Option<Duration>>,
 }
 
 impl Default for Batch3State {
@@ -112,6 +125,12 @@ impl Batch3State {
         session
             .pm_turn_starter
             .get_or_init(|| crate::routes_batch3::sessions_inbox_orch::start_boxed_pm_turn);
+        let work_tasks: Arc<crate::orchestration::pm_work::WorkTasks> = Default::default();
+        let _ = session
+            .work_tasks_host
+            .set(Arc::clone(&work_tasks) as Arc<dyn crate::session_state::WorkTasksHost>);
+        let limit_resume_notify = Arc::clone(&session.limit_resume_notify);
+        let completion_checks = Arc::clone(&session.completion_checks);
         Self {
             env: Arc::clone(&session.env),
             bot: Arc::clone(&session.bot),
@@ -144,20 +163,30 @@ impl Batch3State {
             disk_guard: Default::default(),
             voice_state: Default::default(),
             mobile_parity: Default::default(),
+            work_tasks,
             auth_checks: Default::default(),
             usage_cache: Default::default(),
             page_expiry_anchors: Default::default(),
+            limit_resume_notify,
+            telegram_receive_notify: Default::default(),
             webhook_rate_limiter: Default::default(),
+            completion_checks,
             #[cfg(any(test, feature = "test-support"))]
             test_workflow_step_runner: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_webhook_wake_runner: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_telegram_receive_interval: Default::default(),
         }
     }
 
     /// Returns the process-wide orchestration runtime (fair scheduler, wake coalescer, fleet projector).
     pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
         self.session.orchestration()
+    }
+
+    pub fn work_tasks(&self) -> &Arc<crate::orchestration::pm_work::WorkTasks> {
+        &self.work_tasks
     }
 
     /// Returns the per-session async mutex used to serialize turn state transitions and CLI spawn/cancel.
@@ -238,27 +267,20 @@ impl Batch3State {
         self.session.unregister_active_account_turn(session_id)
     }
 
+    pub fn rebind_active_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        turn_id: &str,
+        account_id: Option<&str>,
+    ) {
+        self.session
+            .rebind_active_account_turn(provider, session_id, turn_id, account_id)
+    }
+
     pub fn unregister_active_account_turn_if_idle(&self, session_id: &str) {
         self.session
             .unregister_active_account_turn_if_idle(session_id)
-    }
-
-    /// Increments and returns the auto-retry generation for `session_id`, cancelling pending scheduled limit retries.
-    pub fn bump_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        self.session.bump_session_limit_retry_epoch(session_id)
-    }
-
-    /// Returns the current auto-retry generation for `session_id`.
-    pub fn current_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        self.session.current_session_limit_retry_epoch(session_id)
-    }
-
-    pub fn register_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        self.session.register_session_limit_retry_epoch(session_id)
-    }
-
-    pub fn bump_non_af_limit_retry_epochs(&self, af_bound_ids: &std::collections::HashSet<String>) {
-        self.session.bump_non_af_limit_retry_epochs(af_bound_ids)
     }
 
     pub fn notify_estop_sweep(&self) {
@@ -618,6 +640,54 @@ impl crate::factory::FactoryHost for Batch3State {
 
     fn card_commit_lock(&self, room_id: &str, card_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Batch3State::card_commit_lock(self, room_id, card_id)
+    }
+
+    fn session_state(&self) -> &Arc<SessionRuntimeState> {
+        &self.session
+    }
+}
+
+pub struct RouteWorkTaskActions(pub Arc<Batch3State>);
+
+impl crate::orchestration::pm_work::WorkTaskActions for RouteWorkTaskActions {
+    fn inbox(&self) -> &'static dyn crate::orchestration::role_wake::SessionInboxHost {
+        &sessions_inbox_orch::RouteSessionInbox
+    }
+
+    fn deliver_work_message<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        message: &'a af_desk_db::WorkMessage,
+    ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
+        Box::pin(sessions_inbox_orch::deliver_work_message_to_session(
+            db, &self.0, realtime, data_dir, session_id, message,
+        ))
+    }
+
+    fn interrupt_work_session<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+    ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
+        Box::pin(sessions_inbox_orch::interrupt_work_session(
+            db, &self.0, realtime, data_dir, session_id,
+        ))
+    }
+
+    fn send_approved_work_message<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        data_dir: &'a Path,
+        request: &'a af_desk_db::WorkRequest,
+    ) -> crate::orchestration::pm_work::WorkSendFuture<'a> {
+        Box::pin(connectors_runtime::send_approved_work_message(
+            db, &self.0, data_dir, request,
+        ))
     }
 }
 
@@ -1322,6 +1392,9 @@ pub async fn try_handle_batch3_with_headers(
     if trimmed.starts_with("/sessions/")
         && let Some(resp) = derived_sessions::handle(method, trimmed, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = skill_script_approvals::refuse_out_of_scope(method, trimmed, ctx).await {
         return Some(resp);
     }
     if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {

@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::{
-    DbError, DeskDb, NewPmSwarmSlice, PmSwarmSlice, SliceMode, SliceProvenance, SliceState,
+    DbError, DeskDb, NewPmSwarmSlice, NewPmWorkTask, PmSwarmSlice, PmWorkPlanInput, SliceMode,
+    SliceProvenance, SliceState,
 };
 use bytes::Bytes;
 use http::Request;
@@ -23,7 +24,11 @@ use uuid::Uuid;
 use super::escalation::{
     EscalationDecision, EscalationSignals, EscalationStage, decide, record_escalation_decided,
 };
-use super::pm_workflow;
+use super::pm_work_plan::{
+    DEPENDENCY_REJECTED, PmWorkFields, WORK_FIELDS, check_dependencies, check_task_count,
+    extend_slice_schema, move_rejected_dependents, new_work_task, stored_slice_json,
+};
+use super::pm_workflow::{self, PlanComposition};
 use super::role_wake::{HomeWakePort, RoleTarget, WakeGrant};
 use crate::http_primitives::run_db;
 use crate::mcp_caller::redact_mcp_output;
@@ -76,7 +81,7 @@ const MAX_ID_LEN: usize = 128;
 const MAX_PROMPT_LEN: usize = 8000;
 const MAX_MESSAGE_LEN: usize = 4000;
 const MAX_ERROR_MESSAGE_LEN: usize = 512;
-pub(super) const INVALID_PARAMS_CODE: &str = "invalid_params";
+const INVALID_PARAMS_CODE: &str = "invalid_params";
 
 fn with_budget_meta(mut result: Value, meta: Value) -> Value {
     if let Some(obj) = result.as_object_mut() {
@@ -212,6 +217,9 @@ pub struct PmPlanSlice {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+    pub composition: Option<PlanComposition>,
+    #[serde(flatten)]
+    pub work: PmWorkFields,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,11 +283,11 @@ pub trait PmMcpBackend: Send + Sync {
         owned_paths: Vec<String>,
     ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>>;
 
-    fn start_workflow_check(
+    fn workflow_check(
         &self,
         _composition: String,
         _worker_provider: String,
-    ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
+    ) -> BoxBackendFuture<'_, Result<PlanComposition, PmToolError>> {
         Box::pin(async {
             Err(PmToolError::new(
                 "composition_not_found",
@@ -296,6 +304,10 @@ pub trait PmMcpBackend: Send + Sync {
         _state: &'static str,
     ) -> BoxBackendFuture<'a, ()> {
         Box::pin(async {})
+    }
+
+    fn work_tasks_enabled(&self) -> bool {
+        false
     }
 }
 
@@ -553,7 +565,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
         ToolAnnotations::read_only(),
         object_schema(
             json!({
-                "filter": string_schema("Optional state or kind filter. `workflow` lists the workflows that `start_session` accepts, including the ones made in this project. If `truncated` is true, read on with `next_cursor`.", 64),
+                "filter": string_schema("Optional state or kind filter. `workflow` lists the workflows that `start_session` and `plan_slices` accept, including the ones made in this project. If `truncated` is true, read on with `next_cursor`.", 64),
                 "cursor": string_schema("Opaque cursor returned by a previous page.", 16),
                 "card": string_schema("Optional card id to narrow the rows.", MAX_ID_LEN),
             }),
@@ -656,6 +668,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                             "provider": string_schema("Worker provider: claude or codex.", 32),
                             "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                             "effort": string_schema("Optional pinned reasoning effort.", 32),
+                            "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. The person who approves the plan sees it.", MAX_ID_LEN),
                         }),
                         &["ref", "task", "ownedPaths", "acceptanceCommand", "provider", "model"],
                     ),
@@ -998,6 +1011,14 @@ impl PmShared {
         }
     }
 
+    fn pm_definitions(&self) -> Vec<Value> {
+        let mut definitions = pm_tool_definitions();
+        if self.turn.backend.work_tasks_enabled() {
+            extend_slice_schema(&mut definitions, PM_TOOL_PLAN_SLICES);
+        }
+        definitions
+    }
+
     async fn respond(&self, body: &[u8]) -> McpResponse {
         respond_jsonrpc(body, |method, params| async move {
             self.dispatch(&method, &params).await
@@ -1010,7 +1031,7 @@ impl PmShared {
             "initialize" => Ok(initialize_result(params, self.server_name())),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(
-                json!({ "tools": if self.home.is_some() {home::definitions()} else {pm_tool_definitions()} }),
+                json!({ "tools": if self.home.is_some() {home::definitions()} else {self.pm_definitions()} }),
             ),
             "tools/call" => self.call_tool(params).await,
             other => Err((
@@ -1268,7 +1289,7 @@ impl PmShared {
         if let Some(composition) = composition.clone() {
             self.turn
                 .backend
-                .start_workflow_check(composition, provider.clone())
+                .workflow_check(composition, provider.clone())
                 .await?;
         }
 
@@ -1535,9 +1556,67 @@ impl PmShared {
         })))
     }
 
+    fn draft_plan(
+        &self,
+        plan_id: String,
+        base_oid: &str,
+        accepted: &[PmPlanSlice],
+        verdicts: &[PmSliceVerdict],
+        provenance: SliceProvenance,
+    ) -> PlanDraft {
+        let work_tasks = self.turn.backend.work_tasks_enabled();
+        let body = json!({
+            "baseOid": base_oid,
+            "slices": pm_workflow::add_to_plan(
+                accepted
+                    .iter()
+                    .map(|slice| {
+                        stored_slice_json(slice, &normalized_paths(verdicts, slice), work_tasks)
+                    })
+                    .collect(),
+                accepted,
+            ),
+        })
+        .to_string();
+        let plan_sha = af_redact::sha256_hex(body.as_bytes());
+        let tasks = accepted
+            .iter()
+            .map(|slice| {
+                new_work_task(
+                    slice,
+                    NewPmSwarmSlice {
+                        slice_id: Uuid::new_v4().to_string(),
+                        project_id: self.turn.project_id.clone(),
+                        mode: SliceMode::Plan,
+                        provenance,
+                        declared_owned_paths_json: json!(normalized_paths(verdicts, slice))
+                            .to_string(),
+                        plan_id: Some(plan_id.clone()),
+                        plan_sha: Some(plan_sha.clone()),
+                        authorized_estop_epoch: self.turn.grant.estop_epoch(),
+                        request_id: af_desk_db::plan_slice_request_id(
+                            &plan_id,
+                            &slice.slice_ref,
+                            0,
+                        ),
+                        pinned_provider: slice.provider.clone(),
+                        pinned_model: slice.model.clone(),
+                        pinned_effort: slice.effort.clone(),
+                    },
+                )
+            })
+            .collect();
+        PlanDraft {
+            plan_id,
+            plan_sha,
+            body,
+            tasks,
+        }
+    }
+
     async fn plan_slices(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
         reject_unknown_keys(args, &["baseOid", "slices", "planId", "expectedPlanSha"])?;
-        let base_oid = req_str(args, "baseOid", 64)?;
+        let work_tasks = self.turn.backend.work_tasks_enabled();
         let target_plan_id = opt_str(args, "planId", MAX_ID_LEN)?;
         let expected_plan_sha = opt_str(args, "expectedPlanSha", 64)?;
         if expected_plan_sha.is_some() && target_plan_id.is_none() {
@@ -1552,23 +1631,25 @@ impl PmShared {
             )));
         }
         let mut slices: Vec<PmPlanSlice> = Vec::with_capacity(raw_slices.len());
+        let mut chosen_workflows = Vec::with_capacity(raw_slices.len());
         for raw in raw_slices {
             let Some(slice) = raw.as_object() else {
                 return Err(PmToolError::invalid("each slice must be an object"));
             };
-            pm_workflow::refuse_in_plan(slice)?;
-            reject_unknown_keys(
-                slice,
-                &[
-                    "ref",
-                    "task",
-                    "ownedPaths",
-                    "acceptanceCommand",
-                    "provider",
-                    "model",
-                    "effort",
-                ],
-            )?;
+            let mut allowed = vec![
+                "ref",
+                "task",
+                "ownedPaths",
+                "acceptanceCommand",
+                "provider",
+                "model",
+                "effort",
+                "composition",
+            ];
+            if work_tasks {
+                allowed.extend(WORK_FIELDS);
+            }
+            reject_unknown_keys(slice, &allowed)?;
             let slice_ref = req_str(slice, "ref", 64)?;
             if slices.iter().any(|seen| seen.slice_ref == slice_ref) {
                 return Err(PmToolError::invalid("slice `ref` values must be unique"));
@@ -1579,16 +1660,41 @@ impl PmShared {
                     "`task` cannot start with a dash or contain NUL",
                 ));
             }
+            let work = PmWorkFields::from_args(slice)?;
+            if !work.uses_checks() && slice.contains_key("composition") {
+                return Err(PmToolError::invalid(pm_workflow::without_checks(
+                    &slice_ref,
+                )));
+            }
+            let (owned_paths, acceptance_command) = if work.uses_checks() {
+                (
+                    str_array(slice, "ownedPaths", MAX_OWNED_PATHS, 512)?,
+                    req_str(slice, "acceptanceCommand", 512)?,
+                )
+            } else {
+                reject_check_fields(slice)?;
+                (Vec::new(), String::new())
+            };
             slices.push(PmPlanSlice {
                 slice_ref,
                 task,
-                owned_paths: str_array(slice, "ownedPaths", MAX_OWNED_PATHS, 512)?,
-                acceptance_command: req_str(slice, "acceptanceCommand", 512)?,
+                owned_paths,
+                acceptance_command,
                 provider: require_supported_provider(&req_str(slice, "provider", 32)?)?,
                 model: req_str(slice, "model", MAX_ID_LEN)?,
                 effort: opt_str(slice, "effort", 32)?,
+                composition: None,
+                work,
             });
+            chosen_workflows.push(opt_str(slice, "composition", MAX_ID_LEN)?);
         }
+        let base_oid = if slices.iter().any(|slice| slice.work.uses_checks()) {
+            req_str(args, "baseOid", 64)?
+        } else {
+            opt_str(args, "baseOid", 64)?.unwrap_or_default()
+        };
+        check_dependencies(&slices)?;
+        check_task_count(&slices)?;
         let grant = &self.turn.grant;
         if !grant.may_start_sessions() {
             return Err(PmToolError::new(
@@ -1601,16 +1707,38 @@ impl PmShared {
         let estop_epoch = grant.estop_epoch();
         self.db(move |db| db.recheck_estop_epoch(estop_epoch))
             .await?;
+        for (slice, chosen) in slices.iter_mut().zip(chosen_workflows) {
+            if let Some(chosen) = chosen {
+                let check = self
+                    .turn
+                    .backend
+                    .workflow_check(chosen, slice.provider.clone());
+                slice.composition = Some(check.await?);
+            }
+        }
 
-        let verdicts = self
-            .turn
-            .backend
-            .plan_scope_check(PmPlanCheck {
-                project_id: self.turn.project_id.clone(),
-                base_oid: base_oid.clone(),
-                slices: slices.clone(),
-            })
-            .await?;
+        let (checked, free): (Vec<_>, Vec<_>) = slices
+            .iter()
+            .cloned()
+            .partition(|slice| slice.work.uses_checks());
+        let mut verdicts = if checked.is_empty() {
+            Vec::new()
+        } else {
+            self.turn
+                .backend
+                .plan_scope_check(PmPlanCheck {
+                    project_id: self.turn.project_id.clone(),
+                    base_oid: base_oid.clone(),
+                    slices: checked,
+                })
+                .await?
+        };
+        verdicts.extend(free.into_iter().map(|slice| PmSliceVerdict {
+            slice_ref: slice.slice_ref,
+            accepted: true,
+            reasons: Vec::new(),
+            normalized_owned_paths: Vec::new(),
+        }));
         if verdicts.len() != slices.len()
             || !slices
                 .iter()
@@ -1621,11 +1749,19 @@ impl PmShared {
                 "the scope check did not return one verdict per slice",
             ));
         }
-        let (accepted, rejected): (Vec<_>, Vec<_>) = slices.into_iter().partition(|slice| {
-            verdicts
-                .iter()
-                .any(|v| v.accepted && v.slice_ref == slice.slice_ref)
-        });
+        let (mut accepted, mut rejected): (Vec<_>, Vec<_>) =
+            slices.into_iter().partition(|slice| {
+                verdicts
+                    .iter()
+                    .any(|v| v.accepted && v.slice_ref == slice.slice_ref)
+            });
+        for moved in move_rejected_dependents(&mut accepted, &mut rejected) {
+            if let Some(verdict) = verdicts.iter_mut().find(|v| v.slice_ref == moved) {
+                verdict.accepted = false;
+                verdict.reasons = vec![DEPENDENCY_REJECTED.to_string()];
+            }
+        }
+        check_task_count(&accepted)?;
         let rejected_json: Vec<Value> = rejected
             .iter()
             .map(|slice| {
@@ -1682,9 +1818,9 @@ impl PmShared {
             frozen_untouched: !accepted_verdicts
                 .iter()
                 .any(|verdict| has_reason(verdict, &["frozen_path"])),
-            acceptance_per_slice: accepted
-                .iter()
-                .all(|slice| !slice.acceptance_command.trim().is_empty()),
+            acceptance_per_slice: accepted.iter().all(|slice| {
+                !slice.work.uses_checks() || !slice.acceptance_command.trim().is_empty()
+            }),
             capacity_available,
             ..EscalationSignals::default()
         });
@@ -1715,60 +1851,34 @@ impl PmShared {
                     "A revised batch requires at least two accepted slices",
                 ));
             }
-            let body = json!({
-                "baseOid": base_oid,
-                "slices": accepted.iter().map(|slice| json!({
-                    "ref": slice.slice_ref,
-                    "task": slice.task,
-                    "ownedPaths": normalized_paths(&verdicts, slice),
-                    "acceptanceCommand": slice.acceptance_command,
-                    "provider": slice.provider,
-                    "model": slice.model,
-                    "effort": slice.effort,
-                })).collect::<Vec<_>>(),
-            })
-            .to_string();
-            let plan_sha = af_redact::sha256_hex(body.as_bytes());
-            let project_id = self.turn.project_id.clone();
-            let stored_plan_id = existing_plan_id.clone();
-            let stored_sha = plan_sha.clone();
-            let expected_sha = expected_plan_sha;
-            let new_slices: Vec<NewPmSwarmSlice> = accepted
-                .iter()
-                .map(|slice| NewPmSwarmSlice {
-                    slice_id: Uuid::new_v4().to_string(),
-                    project_id: project_id.clone(),
-                    mode: SliceMode::Plan,
-                    provenance,
-                    declared_owned_paths_json: json!(normalized_paths(&verdicts, slice))
-                        .to_string(),
-                    plan_id: Some(stored_plan_id.clone()),
-                    plan_sha: Some(stored_sha.clone()),
-                    authorized_estop_epoch: estop_epoch,
-                    request_id: af_desk_db::plan_slice_request_id(
-                        &stored_plan_id,
-                        &slice.slice_ref,
-                        0,
-                    ),
-                    pinned_provider: slice.provider.clone(),
-                    pinned_model: slice.model.clone(),
-                    pinned_effort: slice.effort.clone(),
-                })
-                .collect();
+            let draft = self.draft_plan(
+                existing_plan_id.clone(),
+                &base_oid,
+                &accepted,
+                &verdicts,
+                provenance,
+            );
+            let plan_sha = draft.plan_sha.clone();
             let refs: Vec<String> = accepted
                 .iter()
                 .map(|slice| slice.slice_ref.clone())
                 .collect();
+            let project_id = self.turn.project_id.clone();
+            let parent = work_tasks.then(|| self.turn.session_id.clone());
             let (_, created) = self
-                .db(move |db| {
-                    db.revise_pm_plan_with_scoped_slices(
+                .db(move |db| match parent {
+                    Some(parent) => db.revise_pm_work_plan(
+                        &draft.input(&parent, &project_id),
+                        expected_plan_sha.as_deref(),
+                    ),
+                    None => db.revise_pm_plan_with_scoped_slices(
                         &project_id,
-                        &stored_plan_id,
-                        expected_sha.as_deref(),
-                        &stored_sha,
-                        &body,
-                        new_slices,
-                    )
+                        &draft.plan_id,
+                        expected_plan_sha.as_deref(),
+                        &draft.plan_sha,
+                        &draft.body,
+                        draft.slices(),
+                    ),
                 })
                 .await?;
             self.turn
@@ -1804,54 +1914,31 @@ impl PmShared {
             })));
         }
 
-        let body = json!({
-            "baseOid": base_oid,
-            "slices": accepted.iter().map(|slice| json!({
-                "ref": slice.slice_ref,
-                "task": slice.task,
-                "ownedPaths": normalized_paths(&verdicts, slice),
-                "acceptanceCommand": slice.acceptance_command,
-                "provider": slice.provider,
-                "model": slice.model,
-                "effort": slice.effort,
-            })).collect::<Vec<_>>(),
-        })
-        .to_string();
-        let plan_sha = af_redact::sha256_hex(body.as_bytes());
-        let plan_id = format!("plan-{}", Uuid::new_v4());
-        let project_id = self.turn.project_id.clone();
-        let stored_plan_id = plan_id.clone();
-        let stored_sha = plan_sha.clone();
-        let new_slices: Vec<NewPmSwarmSlice> = accepted
-            .iter()
-            .map(|slice| NewPmSwarmSlice {
-                slice_id: Uuid::new_v4().to_string(),
-                project_id: project_id.clone(),
-                mode: SliceMode::Plan,
-                provenance,
-                declared_owned_paths_json: json!(normalized_paths(&verdicts, slice)).to_string(),
-                plan_id: Some(stored_plan_id.clone()),
-                plan_sha: Some(stored_sha.clone()),
-                authorized_estop_epoch: estop_epoch,
-                request_id: af_desk_db::plan_slice_request_id(&stored_plan_id, &slice.slice_ref, 0),
-                pinned_provider: slice.provider.clone(),
-                pinned_model: slice.model.clone(),
-                pinned_effort: slice.effort.clone(),
-            })
-            .collect();
+        let draft = self.draft_plan(
+            format!("plan-{}", Uuid::new_v4()),
+            &base_oid,
+            &accepted,
+            &verdicts,
+            provenance,
+        );
+        let plan_id = draft.plan_id.clone();
+        let plan_sha = draft.plan_sha.clone();
         let refs: Vec<String> = accepted
             .iter()
             .map(|slice| slice.slice_ref.clone())
             .collect();
+        let project_id = self.turn.project_id.clone();
+        let parent = work_tasks.then(|| self.turn.session_id.clone());
         let created = self
-            .db(move |db| {
-                db.create_pm_plan_with_scoped_slices(
+            .db(move |db| match parent {
+                Some(parent) => db.create_pm_work_plan(&draft.input(&parent, &project_id)),
+                None => db.create_pm_plan_with_scoped_slices(
                     &project_id,
-                    &stored_plan_id,
-                    &stored_sha,
-                    &body,
-                    new_slices,
-                )
+                    &draft.plan_id,
+                    &draft.plan_sha,
+                    &draft.body,
+                    draft.slices(),
+                ),
             })
             .await?;
         if created.len() >= 2 {
@@ -1876,6 +1963,42 @@ impl PmShared {
             "started": false,
             "stage": decision.stage.as_str(),
         })))
+    }
+}
+
+struct PlanDraft {
+    plan_id: String,
+    plan_sha: String,
+    body: String,
+    tasks: Vec<NewPmWorkTask>,
+}
+
+impl PlanDraft {
+    fn input<'a>(&'a self, parent_session_id: &'a str, project_id: &'a str) -> PmWorkPlanInput<'a> {
+        PmWorkPlanInput {
+            parent_session_id,
+            project_id,
+            plan_id: &self.plan_id,
+            plan_sha: &self.plan_sha,
+            body_json: &self.body,
+            tasks: &self.tasks,
+        }
+    }
+
+    fn slices(&self) -> Vec<NewPmSwarmSlice> {
+        self.tasks.iter().map(|task| task.slice.clone()).collect()
+    }
+}
+
+fn reject_check_fields(slice: &Map<String, Value>) -> Result<(), PmToolError> {
+    match ["ownedPaths", "acceptanceCommand"]
+        .into_iter()
+        .find(|key| slice.contains_key(*key))
+    {
+        Some(key) => Err(PmToolError::invalid(format!(
+            "`{key}` belongs to a slice whose `completion` is checks"
+        ))),
+        None => Ok(()),
     }
 }
 

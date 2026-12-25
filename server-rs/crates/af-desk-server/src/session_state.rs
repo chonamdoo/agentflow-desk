@@ -28,19 +28,49 @@ pub trait ReportServerStarter: Send + Sync {
     ) -> crate::work_items::ReportServerFuture;
 }
 
+pub type WorkTasksViewFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<Option<(String, serde_json::Value)>, af_desk_db::DbError>,
+            > + Send
+            + 'a,
+    >,
+>;
+
+pub type WorkDigestFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>;
+
+pub trait WorkTasksHost: Send + Sync {
+    fn nudge(&self);
+    fn load_session_view<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        host_hold: bool,
+    ) -> WorkTasksViewFuture<'a>;
+    fn work_digest<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        host_hold: bool,
+    ) -> WorkDigestFuture<'a>;
+}
+
 pub struct SessionRuntimeState {
     pub env: Arc<ExecEnvState>,
     pub bot: Arc<BotRuntimeState>,
     pub automation_admission: Mutex<()>,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub session_auto_retry_delays: Mutex<Option<Vec<Duration>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     pub report_mcp_host: Option<Arc<dyn ReportServerStarter>>,
+    pub server_token: Option<String>,
     pub pm_turn_starter: std::sync::OnceLock<crate::session_runner::PmTurnStarter>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
@@ -51,6 +81,9 @@ pub struct SessionRuntimeState {
     pub queued_turn_wakes: Mutex<HashMap<String, HashMap<String, crate::turn_wake::TurnWake>>>,
     pub orchestration: crate::session_extensions::OrchestrationRuntime,
     pub af_attach: Mutex<Option<Arc<dyn crate::session_extensions::AfAttachNotifier>>>,
+    pub limit_resume_notify: Arc<tokio::sync::Notify>,
+    pub completion_checks: Arc<crate::completion_checks::CompletionCheckRuntime>,
+    pub work_tasks_host: std::sync::OnceLock<Arc<dyn WorkTasksHost>>,
 }
 
 impl SessionRuntimeState {
@@ -61,13 +94,13 @@ impl SessionRuntimeState {
             automation_admission: Mutex::default(),
             active_turns: Mutex::default(),
             session_locks: Mutex::default(),
-            session_limit_retry_epochs: Mutex::default(),
             shutdown_rx: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             session_auto_retry_delays: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_utility_executor: Mutex::default(),
             report_mcp_host: None,
+            server_token: None,
             pm_turn_starter: Default::default(),
             local_mcp_endpoint: Mutex::default(),
             tool_approvals: Arc::default(),
@@ -78,6 +111,15 @@ impl SessionRuntimeState {
             queued_turn_wakes: Mutex::default(),
             orchestration: Default::default(),
             af_attach: Mutex::default(),
+            limit_resume_notify: Arc::default(),
+            completion_checks: Arc::default(),
+            work_tasks_host: Default::default(),
+        }
+    }
+
+    pub fn nudge_work_tasks(&self) {
+        if let Some(host) = self.work_tasks_host.get() {
+            host.nudge();
         }
     }
 
@@ -285,6 +327,29 @@ impl SessionRuntimeState {
         }
     }
 
+    pub fn rebind_active_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        turn_id: &str,
+        account_id: Option<&str>,
+    ) {
+        let turns = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if turns
+            .get(session_id)
+            .is_none_or(|handle| handle.turn_id != turn_id)
+        {
+            return;
+        }
+        self.unregister_active_account_turn(session_id);
+        if let Some(account_id) = account_id {
+            self.register_active_account_turn(provider, session_id, account_id);
+        }
+    }
+
     pub fn unregister_active_account_turn_if_idle(&self, session_id: &str) {
         let has_active = self
             .active_turns
@@ -293,44 +358,6 @@ impl SessionRuntimeState {
             .unwrap_or(true);
         if !has_active {
             self.unregister_active_account_turn(session_id);
-        }
-    }
-
-    pub fn bump_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(session_id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
-    }
-
-    pub fn current_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(session_id).copied().unwrap_or(0)
-    }
-
-    pub fn register_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard.entry(session_id.to_string()).or_insert(0)
-    }
-
-    pub fn bump_non_af_limit_retry_epochs(&self, af_bound_ids: &HashSet<String>) {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (sid, epoch) in guard.iter_mut() {
-            if !af_bound_ids.contains(sid) {
-                *epoch = epoch.saturating_add(1);
-            }
         }
     }
 

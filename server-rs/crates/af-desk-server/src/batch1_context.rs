@@ -31,6 +31,7 @@ pub struct Batch1Context<'a> {
     pub capability_probe: ProbeCtx<'a>,
     pub recall_scope: crate::approved_recall::RecallScope,
     pub subagent_control: Option<crate::subagent_control::HttpSubagentControl>,
+    pub work_tasks: Option<Arc<dyn crate::session_state::WorkTasksHost>>,
 }
 
 pub fn db_error_response(err: DbError, ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {

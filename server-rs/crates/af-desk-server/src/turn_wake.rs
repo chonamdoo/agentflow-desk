@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use af_desk_db::pm_swarm::RoleTurnGuard;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::af_exec::{ScopeExecRole, resolve_af_executable_with_default_xdg, role_scope_exec_argv};
@@ -9,7 +10,7 @@ use crate::providers::drivers::ProviderCli;
 
 pub const GLOBAL_ROLE_PROJECT: &str = "global";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoleTarget {
     Orchestrator,
     Pm(String),
@@ -42,7 +43,7 @@ impl RoleTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeProvenance {
     User,
     TransitionNotice,
@@ -59,13 +60,23 @@ impl WakeProvenance {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnWake {
     pub grant: WakeGrant,
     pub user_turn_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl TurnWake {
+    pub fn encode(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeGrant {
     pub home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
     pub target: RoleTarget,
@@ -204,8 +215,10 @@ impl RoleScopeExec {
         )?;
         let mut wrapped_cli = cli.clone();
         wrapped_cli.binary = self.af_bin.clone();
+        let prefix = args.len() - spawn.args.len();
         let mut wrapped_spawn = spawn.clone();
         wrapped_spawn.args = args;
+        wrapped_spawn.settings_at = spawn.settings_at.map(|at| at + prefix);
         Some((
             wrapped_cli,
             TurnTransport::OneShotCli {

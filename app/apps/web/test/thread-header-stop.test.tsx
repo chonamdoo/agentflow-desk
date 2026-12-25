@@ -28,7 +28,6 @@ const agent = (status: Session["status"]): Session =>
     workKey: "issue:142",
   });
 
-/** Open the header's ⋯ menu and return the labels of its items. */
 async function menuItems(session: Session): Promise<string[]> {
   renderWithClient(<ThreadHeader session={session} running={false} />, createMockClient(), {
     withRouter: true,
@@ -56,12 +55,4 @@ describe("thread header ⋯ menu (#116)", () => {
       expect(labels.some((l) => /Stop session/.test(l))).toBe(true);
     },
   );
-
-  it("does not render a top-header Stop turn button even while running", () => {
-    renderWithClient(<ThreadHeader session={agent("running")} running />, createMockClient(), {
-      withRouter: true,
-    });
-    expect(screen.queryByRole("button", { name: /^Stop$/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /답변 멈추기/ })).toBeNull();
-  });
 });

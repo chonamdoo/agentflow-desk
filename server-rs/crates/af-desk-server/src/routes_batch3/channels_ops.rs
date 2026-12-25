@@ -5,7 +5,7 @@ use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     AnswerNeedsYouRunInput, CHANNEL_PROVIDERS, ChannelActionTicketRecord, ChannelPairingsList,
     ConnectorRuntimeRecord, CreateChannelTicketInput, DbError, DeskDb, IssueBotActionTicketInput,
-    ct_eq_hex_64, millis_to_iso_utc,
+    PairedChannelRecord, ct_eq_hex_64, millis_to_iso_utc,
 };
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
@@ -22,14 +22,17 @@ use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
-    WEBHOOK_SIGNING_NAMES, hydrate_connector_status, load_connector_secrets,
+    WEBHOOK_SIGNING_NAMES, hydrate_connector_status, load_connector_secrets, messenger_account,
     require_connector_gate_open, resolve_vault, safe_connector_http_request,
 };
 use crate::routes_wave0::json_response_opts;
+use crate::workflow_runtime::channel_text::{
+    ChannelAsk, ChannelHandoff, ChannelMessage, hand_channel_message_to_bots,
+};
 
 const MAX_INBOUND_BODY_BYTES: usize = 262_144;
 const MAX_WEBHOOK_REPLAY_SKEW_SECS: i64 = 300;
-const WEBHOOK_DEDUP_TTL_MS: i64 = (MAX_WEBHOOK_REPLAY_SKEW_SECS * 2 + 60) * 1_000;
+pub(crate) const WEBHOOK_DEDUP_TTL_MS: i64 = (MAX_WEBHOOK_REPLAY_SKEW_SECS * 2 + 60) * 1_000;
 const MAX_WEBHOOK_DELIVERY_ID_BYTES: usize = 160;
 const MESSENGER_PROVIDERS: [&str; 4] = ["telegram", "slack", "discord", "whatsapp"];
 
@@ -384,8 +387,20 @@ pub async fn handle_channel_tickets(
     None
 }
 
+fn without_bot_mention(text: &str) -> String {
+    let (word, rest) = match text.find(char::is_whitespace) {
+        Some(at) => text.split_at(at),
+        None => (text, ""),
+    };
+    match word.split_once('@') {
+        Some((command, _)) if command.starts_with('/') => format!("{command}{rest}"),
+        _ => text.to_string(),
+    }
+}
+
 fn parse_inbound_command(text: &str) -> (Value, Option<&'static str>, Option<String>) {
-    let trimmed = text.trim();
+    let command_text = without_bot_mention(text.trim());
+    let trimmed = command_text.as_str();
     if let Some(rest) = trimmed.strip_prefix("/board") {
         let project = rest.trim();
         let proj_opt = (!project.is_empty()).then(|| project.to_string());
@@ -474,10 +489,104 @@ fn parse_inbound_command(text: &str) -> (Value, Option<&'static str>, Option<Str
         );
     }
     (
-        json!({ "kind": "untrusted_text", "text": trimmed }),
+        json!({ "kind": "untrusted_text", "text": text.trim() }),
         None,
         None,
     )
+}
+
+fn channel_command_allowed(
+    sender: &PairedChannelRecord,
+    required_scope: Option<&str>,
+    target_project: Option<&str>,
+) -> bool {
+    let scope_ok = required_scope.is_none_or(|req| sender.scopes.iter().any(|s| s == req));
+    let project_ok = match (&sender.allowed_projects, target_project) {
+        (Some(allowed), Some(target)) if !allowed.is_empty() => allowed.iter().any(|p| p == target),
+        _ => true,
+    };
+    scope_ok && project_ok
+}
+
+pub(crate) struct IncomingChannelText<'a> {
+    pub provider: &'a str,
+    pub connector_id: Option<&'a str>,
+    pub channel_id: &'a str,
+    pub message_id: Option<&'a str>,
+    pub sender_name: Option<&'a str>,
+    pub text: &'a str,
+}
+
+pub(crate) async fn hand_over_channel_text(
+    ctx: &Batch3Context<'_>,
+    incoming: IncomingChannelText<'_>,
+    sender: PairedChannelRecord,
+) -> Result<ChannelHandoff, DbError> {
+    let (command, required_scope, target_project) = parse_inbound_command(incoming.text);
+    if !channel_command_allowed(&sender, required_scope, target_project.as_deref()) {
+        return Ok(ChannelHandoff::Refused(
+            "insufficient_channel_scope",
+            "Paired sender lacks required scope or project permission for this command",
+        ));
+    }
+    let ask = match command.get("kind").and_then(Value::as_str) {
+        Some("untrusted_text") if incoming.text.trim().is_empty() => {
+            return Ok(ChannelHandoff::NotRun("empty_text"));
+        }
+        Some("untrusted_text") => ChannelAsk::Talk {
+            text: incoming.text.trim().to_string(),
+        },
+        Some("board_status") => ChannelAsk::BoardStatus {
+            projects: target_project.map(|project| vec![project]).or_else(|| {
+                sender
+                    .allowed_projects
+                    .clone()
+                    .filter(|allowed| !allowed.is_empty())
+            }),
+        },
+        _ => return Ok(ChannelHandoff::NotRun("command_not_supported")),
+    };
+    if ctx.host_state.current_mode().as_str() != "normal" {
+        return Ok(ChannelHandoff::Waiting("host_boot_hold"));
+    }
+    let message = ChannelMessage {
+        provider: incoming.provider.to_string(),
+        connector_id: incoming.connector_id.map(str::to_string),
+        channel_id: incoming.channel_id.to_string(),
+        message_id: incoming.message_id.map(str::to_string),
+        raw_text: incoming.text.to_string(),
+        ask,
+        sender,
+        sender_name: incoming.sender_name.map(str::to_string),
+    };
+    let vault = resolve_vault(ctx);
+    let limiter = std::sync::Arc::clone(&ctx.state.webhook_rate_limiter);
+    let handoff = run_db(ctx.db, move |db| {
+        hand_channel_message_to_bots(db, &limiter, &message, &|connector| {
+            messenger_account(&vault, connector)
+        })
+    })
+    .await;
+    if matches!(handoff, Ok(ChannelHandoff::Queued(_))) {
+        ctx.state.bot.webhook_wake_notify.notify_one();
+    }
+    handoff
+}
+
+fn too_many_channel_messages(
+    ctx: &Batch3Context<'_>,
+    message: &str,
+    retry_after_secs: u64,
+) -> Response<Full<Bytes>> {
+    let mut resp = ctx.err(
+        StatusCode::TOO_MANY_REQUESTS,
+        "webhook_rate_limited",
+        message,
+    );
+    if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(http::header::RETRY_AFTER, hv);
+    }
+    resp
 }
 
 pub async fn handle_channel_inbound_routes(
@@ -653,33 +762,46 @@ pub async fn handle_channel_inbound_routes(
         let (parsed_cmd, required_scope, target_project) = parse_inbound_command(raw_text);
         let cmd_rejected = parsed_cmd.get("kind").and_then(Value::as_str) == Some("rejected");
         let sender_paired = paired_record.is_some();
-        let scope_ok = paired_record.as_ref().is_some_and(|rec| {
-            required_scope.is_none_or(|req| rec.scopes.iter().any(|s| s == req))
+        let command_allowed = paired_record.as_ref().is_some_and(|rec| {
+            channel_command_allowed(rec, required_scope, target_project.as_deref())
         });
-        let project_ok = paired_record.as_ref().is_some_and(|rec| {
-            match (&rec.allowed_projects, &target_project) {
-                (Some(allowed), Some(target)) if !allowed.is_empty() => {
-                    allowed.iter().any(|p| p == target)
-                }
-                _ => true,
-            }
-        });
-        let would_allow = sender_paired && !cmd_rejected && scope_ok && project_ok;
+        let would_allow = !cmd_rejected && command_allowed;
 
+        let mut delivery = None;
         if sub == "/inbound" {
-            if !sender_paired {
+            let Some(sender) = paired_record.clone() else {
                 return Some(ctx.err(
                     StatusCode::FORBIDDEN,
                     "sender_not_paired",
                     "Inbound sender does not have an active channel pairing",
                 ));
-            }
-            if !scope_ok || !project_ok {
-                return Some(ctx.err(
-                    StatusCode::FORBIDDEN,
-                    "insufficient_channel_scope",
-                    "Paired sender lacks required scope or project permission for this command",
-                ));
+            };
+            let message_id = body
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let incoming = IncomingChannelText {
+                provider: &provider,
+                connector_id: None,
+                channel_id,
+                message_id,
+                sender_name: None,
+                text: raw_text,
+            };
+            match hand_over_channel_text(ctx, incoming, sender).await {
+                Ok(ChannelHandoff::Refused(code, message)) => {
+                    return Some(ctx.err(StatusCode::FORBIDDEN, code, message));
+                }
+                Ok(ChannelHandoff::RateLimited(retry_after_secs)) => {
+                    return Some(too_many_channel_messages(
+                        ctx,
+                        "Too many channel messages; retry later",
+                        retry_after_secs,
+                    ));
+                }
+                Ok(handoff) => delivery = Some(handoff.to_json()),
+                Err(err) => return Some(db_error_response(err, &b1)),
             }
         }
 
@@ -700,17 +822,21 @@ pub async fn handle_channel_inbound_routes(
             .await
             .unwrap_or_default();
 
+        let mut received = json!({
+            "ok": true,
+            "taggedMessage": tagged_message,
+            "parsedCommand": parsed_cmd,
+            "senderPaired": sender_paired,
+            "pairedRecord": paired_record,
+            "wouldAllow": would_allow,
+            "tickets": active_tickets,
+        });
+        if let Some(delivery) = delivery {
+            received["delivery"] = delivery;
+        }
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({
-                "ok": true,
-                "taggedMessage": tagged_message,
-                "parsedCommand": parsed_cmd,
-                "senderPaired": sender_paired,
-                "pairedRecord": paired_record,
-                "wouldAllow": would_allow,
-                "tickets": active_tickets,
-            }),
+            &received,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1405,7 +1531,7 @@ async fn prepare_messenger_delivery_target_by_id(
     Ok(target)
 }
 
-fn is_pre_send_certain_failure(code: &str) -> bool {
+pub(crate) fn is_pre_send_certain_failure(code: &str) -> bool {
     matches!(
         code,
         "invalid_header_value"
@@ -1912,18 +2038,14 @@ async fn handle_signed_webhook(
             .webhook_rate_limiter
             .check_and_record(&connector_id, &allowed_bots, now_ms)
     {
-        let mut resp = ctx.err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "webhook_rate_limited",
+        return too_many_channel_messages(
+            ctx,
             &format!(
                 "Webhook {} rate limit exceeded; retry after {}s",
                 limit_err.scope, limit_err.retry_after_secs
             ),
+            limit_err.retry_after_secs,
         );
-        if let Ok(hv) = HeaderValue::from_str(&limit_err.retry_after_secs.to_string()) {
-            resp.headers_mut().insert(http::header::RETRY_AFTER, hv);
-        }
-        return resp;
     }
 
     let mut woken_bots = Vec::new();
@@ -1976,10 +2098,11 @@ async fn handle_signed_webhook(
             }
         }
     }
-    if !any_fresh && !any_dup {
-        if let Some(err) = last_err {
-            return db_error_response(err, &b1);
-        }
+    if !any_fresh
+        && !any_dup
+        && let Some(err) = last_err
+    {
+        return db_error_response(err, &b1);
     }
     if any_fresh {
         ctx.state.bot.webhook_wake_notify.notify_one();

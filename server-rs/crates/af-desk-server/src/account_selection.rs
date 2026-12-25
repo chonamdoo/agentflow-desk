@@ -39,7 +39,7 @@ pub fn normalize_account_provider_kind(raw: &str) -> &str {
     }
 }
 
-fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
+pub fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
     account.get("enabled").and_then(Value::as_bool) == Some(true)
         && account
             .get("providerKind")

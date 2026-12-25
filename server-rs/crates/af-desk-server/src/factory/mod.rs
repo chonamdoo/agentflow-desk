@@ -1,8 +1,11 @@
 pub mod af_port;
+pub mod deployment_port;
 pub mod follow_ups;
 pub mod github_gh;
+pub mod health_port;
 pub mod loop_task;
 pub mod ports;
+pub mod revert_port;
 mod signed_readiness;
 pub mod vision;
 
@@ -35,7 +38,9 @@ use http::{HeaderMap, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use url::Url;
 
+use crate::agy_routing::validate_readonly_web_url;
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
 use crate::capability::State;
 use crate::config::HostMode;
@@ -58,6 +63,7 @@ pub trait FactoryHost: Send + Sync {
         room_id: &str,
         card_id: &str,
     ) -> std::sync::Arc<tokio::sync::Mutex<()>>;
+    fn session_state(&self) -> &std::sync::Arc<crate::session_state::SessionRuntimeState>;
 }
 
 pub struct FactoryRouteContext<'a> {
@@ -147,6 +153,22 @@ pub fn limits_writer(actor: &str, supervisor: Option<&FactorySupervisor>) -> Lim
         is_owner: crate::http_primitives::is_owner_approval_actor(actor),
         watch_unavailable,
     }
+}
+
+pub(crate) fn health_address(raw: &str) -> Result<Url, String> {
+    let url = validate_readonly_web_url(raw)?;
+    if url.scheme() == "https" {
+        Ok(url)
+    } else {
+        Err("Only https URLs are allowed".to_string())
+    }
+}
+
+pub fn refused_health_address(limits: Option<&Value>) -> Option<String> {
+    let address = limits?.pointer("/postMergeWatch/healthUrl")?.as_str()?;
+    health_address(address)
+        .err()
+        .map(|reason| format!("Invalid limits.postMergeWatch.healthUrl: {reason}"))
 }
 
 fn resolve_effective_limits(
@@ -480,6 +502,9 @@ async fn handle_project_autonomy_put(
             "limits must be an object or null",
         );
     }
+    if let Some(reason) = refused_health_address(limits.as_ref()) {
+        return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &reason);
+    }
 
     if body
         .get("tuning")
@@ -634,6 +659,11 @@ async fn handle_project_kill_switch_post(
             if let Some(sup) = ctx.state.factory_supervisor() {
                 sup.set_project_kill_switch(&pid_notify, true);
             }
+            crate::completion_checks::abort_running_checks_if_stopped(
+                ctx.db,
+                ctx.state.session_state(),
+            )
+            .await;
             project_response(aliases, ctx, StatusCode::OK, v)
         }
         Err(err) => ctx.db_error(err),
@@ -2458,9 +2488,38 @@ mod tests {
     use af_desk_db::factory::FactoryRevertScan;
 
     use super::{
-        SCORECARD_GIT_LOG_LIMIT, parse_git_log_reverts, scan_local_git_reverts_for_merges,
-        scan_local_git_reverts_since,
+        SCORECARD_GIT_LOG_LIMIT, health_address, parse_git_log_reverts,
+        scan_local_git_reverts_for_merges, scan_local_git_reverts_since,
     };
+
+    #[test]
+    fn only_a_public_https_address_can_be_registered() {
+        for address in [
+            "https://shop.example.com/health",
+            "https://shop.example.com:8443/health?full=1",
+            "https://93.184.215.14/health",
+        ] {
+            assert!(health_address(address).is_ok(), "{address}");
+        }
+        for address in [
+            "",
+            "shop.example.com/health",
+            "http://shop.example.com/health",
+            "https://user:secret@shop.example.com/health",
+            "https://localhost/health",
+            "https://shop.local/health",
+            "https://shop.tail1234.ts.net/health",
+            "https://127.0.0.1/health",
+            "https://10.0.0.5/health",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/health",
+            "https://[::1]/health",
+            "https://[fd00::1]/health",
+            "https://[::ffff:192.168.0.1]/health",
+        ] {
+            assert!(health_address(address).is_err(), "{address}");
+        }
+    }
 
     async fn scan_local_git_reverts(
         repo_path: &Path,
@@ -2639,7 +2698,8 @@ mod tests {
     async fn merge_scan_accepts_landed_commit_and_rejects_stored_pr_head_for_every_merge_method() {
         let root = unique_temp_dir("merge-methods");
         let committer = [("GIT_COMMITTER_NAME", "Merge Button")];
-        let methods: [(&str, &[&[&str]], &[&str]); 3] = [
+        type MergeMethodCase<'a> = (&'a str, &'a [&'a [&'a str]], &'a [&'a str]);
+        let methods: [MergeMethodCase; 3] = [
             (
                 "squash",
                 &[

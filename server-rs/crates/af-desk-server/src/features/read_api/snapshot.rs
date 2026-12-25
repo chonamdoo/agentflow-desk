@@ -245,7 +245,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let res = run_db(ctx.db, move |db| {
                 if scope.is_restricted() {
                     let aliases = super::registry::Registry::aliases(db)?;
-                    db.activity_summary_scoped(|pid| scope.allows_or_projectless(pid, &aliases))
+                    db.activity_summary_scoped(
+                        |pid| scope.allows_or_projectless(pid, &aliases),
+                        |pid| scope.allows(pid, &aliases),
+                    )
                 } else {
                     db.activity_summary()
                 }

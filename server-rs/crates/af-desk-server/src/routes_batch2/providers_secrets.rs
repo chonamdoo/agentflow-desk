@@ -27,7 +27,9 @@ use url::Url;
 use crate::account_selection::{
     PROBE_CACHE_LOCK, normalize_account_provider_kind, write_private_json_file,
 };
-pub use crate::account_selection::{persist_probe_entry, select_active_account_for_provider};
+pub use crate::account_selection::{
+    account_matches_enabled_provider, persist_probe_entry, select_active_account_for_provider,
+};
 use crate::agy_account::{
     AgyDir, is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir,
     valid_isolated_agy_profile,
@@ -5053,6 +5055,9 @@ async fn handle_provider_account_logout(
                 continue;
             }
             if s.status.eq_ignore_ascii_case("running") || db.has_active_session_turn(&s.id)? {
+                if db.active_turns_carry_own_login(&s.id)? {
+                    continue;
+                }
                 return Ok(Some("turn_running"));
             }
             account_session_ids.push(s.id.clone());
@@ -5427,7 +5432,11 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
 
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
     let encoded = serde_json::to_vec_pretty(map).map_err(|_| ())?;
-    write_private_json_file(data_dir, "secrets.json", &encoded)
+    write_private_json_file(
+        data_dir,
+        crate::provider_secrets_store::SECRETS_FILE_NAME,
+        &encoded,
+    )
 }
 
 #[cfg(test)]

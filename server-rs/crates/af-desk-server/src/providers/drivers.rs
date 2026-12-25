@@ -34,7 +34,7 @@ pub use crate::process_group::is_process_group_alive;
 pub use crate::process_group::is_safe_child_pgid;
 #[cfg(unix)]
 pub use crate::process_group::reap_process_group_async;
-pub use crate::process_group::{ProcessGroupGuard, reap_child_process_group};
+pub use crate::process_group::{ProcessGroupGuard, reap_child_process_group, reap_held_process_group};
 #[cfg(unix)]
 pub use crate::process_group::{signal_process, signal_process_group};
 use crate::providers::agy::process_agy_auth_records;
@@ -51,6 +51,7 @@ use crate::providers::codex::{
 use crate::providers::live_progress::{
     LiveProgressParser, NormalizedProgressEvent, NormalizedTodoEntry,
 };
+use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirs};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
@@ -306,6 +307,7 @@ pub struct ProviderCli {
     pub cwd: PathBuf,
     pub sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
     pub clear_inherited_env: bool,
+    pub project_ci_env: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub test_exec_env: Option<TestProviderExecEnv>,
 }
@@ -375,14 +377,67 @@ impl ProviderCli {
             cwd: if cwd.is_dir() { cwd } else { data_dir }.to_path_buf(),
             sandbox_host,
             clear_inherited_env,
+            project_ci_env: false,
             #[cfg(any(test, feature = "test-support"))]
             test_exec_env,
         })
     }
 
+    fn guarded_program(&self, spec: &ProcessSpec) -> Command {
+        let mut args = spec.args.clone();
+        let mut wrapper = None;
+        if let Some(data_dir) = self.sandbox_host.data_dir.as_deref()
+            && spec.login_guard != LoginDirGuard::Unguarded
+        {
+            let dirs = LoginDirs::for_turn(data_dir, &spec.env);
+            let run = LoginDenyRun {
+                dirs: &dirs,
+                settings_at: spec.settings_at,
+                env: &spec.env,
+                env_remove: &spec.env_remove,
+                inherits_env: !self.clear_inherited_env,
+                cwd: &self.cwd,
+            };
+            let denied_by_cli = matches!(
+                spec.login_guard,
+                LoginDirGuard::Cli(provider)
+                    if provider.descriptor().login_dir_rule.closes(&mut args, &run)
+            );
+            if !denied_by_cli {
+                wrapper = dirs.wrapper_command();
+            }
+        }
+        let mut cmd = match wrapper {
+            Some((program, wrapper_args)) => {
+                let mut cmd = Command::new(program);
+                cmd.args(wrapper_args).arg(&self.binary);
+                cmd
+            }
+            None => Command::new(&self.binary),
+        };
+        cmd.args(args);
+        cmd
+    }
+
+    pub async fn with_project_ci_env(
+        mut self,
+        db: &Arc<af_desk_db::DeskDb>,
+        project_id: Option<&str>,
+    ) -> Self {
+        if let Some(id) = project_id.map(str::to_string) {
+            let db = Arc::clone(db);
+            self.project_ci_env = tokio::task::spawn_blocking(move || {
+                db.get_project(&id)
+                    .is_ok_and(|project| project.agent_ci_env)
+            })
+            .await
+            .unwrap_or(false);
+        }
+        self
+    }
+
     pub(crate) fn command_from_spec(&self, spec: &ProcessSpec) -> Command {
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(&spec.args);
+        let mut cmd = self.guarded_program(spec);
         #[cfg(any(test, feature = "test-support"))]
         let strip_prefixes: &[String] = match self.test_exec_env.as_ref() {
             Some(exec_env) => {
@@ -415,6 +470,17 @@ impl ProviderCli {
             }
         }
         crate::vault::scrub_child_command_env(&mut cmd);
+        if self.project_ci_env
+            && !cmd
+                .as_std()
+                .get_envs()
+                .any(|(key, value)| key == "CI" && value.is_some())
+        {
+            let inherited = (!self.clear_inherited_env)
+                .then(|| std::env::var_os("CI"))
+                .flatten();
+            cmd.env("CI", inherited.unwrap_or_else(|| "true".into()));
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -509,6 +575,7 @@ pub struct TurnExecutionControl {
     pub tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub live_progress: Option<LiveProgressStreamConfig>,
     pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub chat_id: Option<String>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -532,6 +599,7 @@ where
             tool_approval,
             live_progress,
             subagent_control: None,
+            chat_id: None,
         },
         on_progress,
     )
@@ -575,6 +643,7 @@ where
         tool_approval,
         live_progress,
         subagent_control,
+        chat_id,
     } = exec_control;
     match transport {
         TurnTransport::OneShotCli {
@@ -671,9 +740,11 @@ where
                     cancel_rx: handles.cancel_rx,
                     launch_gate: handles.launch_gate,
                     tool_approval,
+                    live_progress,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
                     auth_records,
+                    chat_id,
                 },
                 on_progress,
             )
@@ -769,17 +840,28 @@ where
             .or_else(|| std::env::current_dir().ok())
             .and_then(|path| std::path::absolute(path).ok());
     }
+    let spawn_failed = |err: std::io::Error| {
+        CliTurnError::new(
+            "cli_spawn_failed",
+            format!("Failed to start {}: {err}", cli.binary.display()),
+        )
+    };
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    let mut input_writer = tokio::task::JoinSet::new();
+    if let Some(input) = spawn.input.clone() {
+        let (mut sender, receiver) = tokio::net::unix::pipe::pipe().map_err(spawn_failed)?;
+        cmd.stdin(receiver.into_blocking_fd().map_err(spawn_failed)?);
+        input_writer.spawn(async move { sender.write_all(input.as_bytes()).await });
+    }
     let mut child = match handles.launch_gate {
         Some(launch) => launch(cmd).await?,
-        None => cmd.spawn().map_err(|err| {
-            CliTurnError::new(
-                "cli_spawn_failed",
-                format!("Failed to start {}: {err}", cli.binary.display()),
-            )
-        })?,
+        None => {
+            let spawned = cmd.spawn();
+            drop(cmd);
+            spawned.map_err(spawn_failed)?
+        }
     };
     if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
@@ -3449,12 +3531,16 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
+            settings_at: None,
         };
         let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
             TurnExecutionEvidence::for_turn(false),
@@ -3683,12 +3769,16 @@ done
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
+            settings_at: None,
         };
         let output = run_one_shot(
             &cli,
@@ -3999,6 +4089,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: true,
+            project_ci_env: false,
             test_exec_env: Some(TestProviderExecEnv {
                 bin_dir: dir.clone(),
                 home_dir: dir.clone(),
@@ -4025,9 +4116,12 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         spec_env.insert("AFDESK_TEST_ALLOWED".to_string(), "1".to_string());
         let spec = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: spec_env,
             env_remove: Vec::new(),
+            login_guard: Default::default(),
+            settings_at: None,
         };
         let out = cli.command_from_spec(&spec).output().await.expect("run");
         assert!(out.status.success());
@@ -4215,6 +4309,60 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn project_ci_env_keeps_the_server_value_for_a_provider_it_never_saw() {
+        const PROBE: &str = "AF_PROJECT_CI_ENV_PROBE";
+        const NAME: &str = "providers::drivers::stream_terminal_tests::project_ci_env_keeps_the_server_value_for_a_provider_it_never_saw";
+        if std::env::var_os(PROBE).is_none() {
+            for server_ci in [Some("owner-value"), None] {
+                let mut child =
+                    std::process::Command::new(std::env::current_exe().expect("test binary"));
+                child
+                    .args(["--exact", NAME])
+                    .env(PROBE, "1")
+                    .env_remove("CI");
+                if let Some(value) = server_ci {
+                    child.env("CI", value);
+                }
+                let out = child.output().expect("respawn test binary");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "server CI {server_ci:?}: {stdout}"
+                );
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("af-project-ci-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("brand-new-llm");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"${CI-__UNSET__}\"\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let server_ci = std::env::var("CI").ok();
+        let mut cli = test_cli_for_script(script, dir.clone());
+        for (project_on, expected) in [
+            (
+                true,
+                server_ci.clone().unwrap_or_else(|| "true".to_string()),
+            ),
+            (false, server_ci.unwrap_or_else(|| "__UNSET__".to_string())),
+        ] {
+            cli.project_ci_env = project_on;
+            let out = cli
+                .command_from_spec(&empty_process_spec())
+                .output()
+                .await
+                .expect("run");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected,
+                "project setting {project_on}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
     fn test_cli_for_script(script: PathBuf, cwd: PathBuf) -> ProviderCli {
         ProviderCli {
             binary: script,
@@ -4222,6 +4370,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             cwd,
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         }
     }
@@ -4229,9 +4378,12 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     #[cfg(unix)]
     fn empty_process_spec() -> ProcessSpec {
         ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
+            settings_at: None,
         }
     }
 

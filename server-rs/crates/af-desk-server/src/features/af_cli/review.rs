@@ -1161,12 +1161,18 @@ pub fn merge_start_preflight_into_payload(payload: &mut Value, preflight: Option
 }
 
 fn read_kit_from_disk(project_root: &Path) -> Option<Value> {
-    let kit_path = project_root
-        .join(".git")
-        .join("agent-flow")
-        .join("kit")
-        .join("kit.json");
+    read_kit_from_git_dir(&project_root.join(".git"))
+}
+
+fn read_kit_from_git_dir(git_dir: &Path) -> Option<Value> {
+    let kit_path = git_dir.join("agent-flow").join("kit").join("kit.json");
     let raw = fs::read_to_string(kit_path).ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
     val.is_object().then_some(val)
+}
+
+pub(super) fn kit_has_capability(git_dir: &Path, capability: &str) -> bool {
+    extract_kit_capabilities(read_kit_from_git_dir(git_dir).as_ref())
+        .iter()
+        .any(|item| item == capability)
 }

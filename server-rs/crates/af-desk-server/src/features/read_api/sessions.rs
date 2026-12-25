@@ -2,7 +2,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use af_desk_db::DbError;
+use af_desk_db::{DbError, DeskDb, SessionRecord};
+use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, HeaderValue};
@@ -19,6 +20,42 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use super::registry::Registry;
 
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
+
+fn with_limit_resume(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<Value, DbError> {
+    let mut detail = serde_json::to_value(session)?;
+    detail["limitResume"] = crate::limit_resume::view(db, data_dir, &session.id)?;
+    Ok(detail)
+}
+
+async fn work_tasks_view(
+    ctx: &Batch1Context<'_>,
+    session_id: &str,
+) -> Result<Option<Value>, DbError> {
+    let Some(work_tasks) = ctx.work_tasks.as_ref() else {
+        return Ok(None);
+    };
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
+        return Ok(None);
+    }
+    let Some((project_id, view)) = work_tasks
+        .load_session_view(
+            ctx.db,
+            ctx.data_dir,
+            session_id,
+            ctx.host_mode != HostMode::Normal,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+    let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
+    Ok(allowed.then_some(view))
+}
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
@@ -101,6 +138,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         None => {
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
+            let session_id = id.clone();
             let res = run_db(ctx.db, move |db| {
                 let mut detail = db.session_detail(&id)?;
                 let raw_project_id = detail.session.project_id.clone();
@@ -125,11 +163,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     )
                 });
                 aliases.session(&mut detail.session);
+                let session = with_limit_resume(db, &data_dir, &detail.session)?;
+                let mut detail = serde_json::to_value(&detail)?;
+                detail["session"] = session;
                 Ok((detail, attached_control))
             })
             .await;
             Some(match res {
-                Ok((detail, attached_control)) => {
+                Ok((mut detail, attached_control)) => {
+                    match work_tasks_view(ctx, &session_id).await {
+                        Ok(Some(view)) => detail["workTasks"] = view,
+                        Ok(None) => {}
+                        Err(err) => return Some(db_error_response(err, ctx)),
+                    }
                     let mut resp =
                         json_response_opts(StatusCode::OK, &detail, ctx.csp_host, ctx.skip_csp);
                     if attached_control {
@@ -224,7 +270,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                 }
                 aliases.session(&mut snapshot.session);
-                Ok((snapshot, attached_control))
+                let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let mut detail = serde_json::to_value(&snapshot)?;
+                detail["session"] = session;
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {
@@ -700,6 +749,7 @@ mod tests {
             capability_probe: crate::capability::ProbeCtx::default(),
             recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
             subagent_control: None,
+            work_tasks: None,
         };
         let resp = handle(path, &ctx).await.expect("session route");
         assert_eq!(resp.status(), StatusCode::OK, "{path}");

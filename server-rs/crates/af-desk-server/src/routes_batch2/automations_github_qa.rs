@@ -6,8 +6,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
-use af_desk_db::{AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb};
+use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex};
+use af_desk_db::{
+    AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb,
+    validate_usage_budget, validate_usage_percent, validate_usage_price,
+};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{Method, StatusCode};
@@ -664,21 +667,38 @@ pub async fn handle(
             ));
         }
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
-        let aliases = match run_db(ctx.db, Registry::aliases).await {
-            Ok(aliases) => aliases,
+        let write_dir = ctx.data_dir.to_path_buf();
+        let write_scope = scope.clone();
+        let state = std::sync::Arc::clone(ctx.state);
+        let written = run_db(ctx.db, move |db| {
+            let aliases = if write_scope.is_restricted() {
+                Registry::aliases(db)?
+            } else {
+                Registry::default()
+            };
+            let _held = crate::budget_store::one_save_at_a_time();
+            if write_scope.is_restricted() {
+                let mut stored = af_desk_db::settings::read_usage_settings_json(&write_dir);
+                if body["budgets"].is_null() {
+                    body["budgets"] = stored["budgets"].take();
+                } else {
+                    crate::mobile_project_scope::keep_hidden_budgets(
+                        &aliases,
+                        &write_scope,
+                        &stored,
+                        &mut body,
+                    );
+                }
+            }
+            let written = crate::budget_store::save_usage_settings(db, &state, &write_dir, &body);
+            Ok((aliases, written))
+        })
+        .await;
+        let (aliases, written) = match written {
+            Ok(done) => done,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        if scope.is_restricted() {
-            let mut stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
-            if body["budgets"].is_null() {
-                body["budgets"] = stored["budgets"].take();
-            } else {
-                crate::mobile_project_scope::keep_hidden_budgets(
-                    &aliases, &scope, &stored, &mut body,
-                );
-            }
-        }
-        if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
+        if let Err(err) = written {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "settings_write_failed",
@@ -687,6 +707,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        crate::budget_alerts::check(ctx.db).await;
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| Ok(db.usage_settings(Some(&data_dir)))).await;
         return Some(match res {
@@ -712,25 +733,6 @@ pub async fn handle(
     None
 }
 
-fn require_non_empty_str<'a>(
-    obj: &'a serde_json::Map<String, Value>,
-    key: &str,
-    ctx: &str,
-) -> Result<&'a str, String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("{ctx}.{key} must be a non-empty string"))
-}
-
-fn validate_percent_range(val: &Value, label: &str) -> Result<(), String> {
-    match val.as_i64() {
-        Some(pct) if (1..=100).contains(&pct) => Ok(()),
-        _ => Err(format!("{label} must be an integer between 1 and 100")),
-    }
-}
-
 fn validate_usage_settings_payload(body: &Value) -> Result<(), String> {
     let obj = body
         .as_object()
@@ -742,73 +744,23 @@ fn validate_usage_settings_payload(body: &Value) -> Result<(), String> {
         }
     }
     if let Some(rw) = obj.get("rateLimitWarnPercent").filter(|v| !v.is_null()) {
-        validate_percent_range(rw, "rateLimitWarnPercent")?;
+        validate_usage_percent(rw, "rateLimitWarnPercent")?;
     }
     if let Some(budgets_val) = obj.get("budgets").filter(|v| !v.is_null()) {
         let budgets = budgets_val.as_array().ok_or("budgets must be an array")?;
         let mut seen = std::collections::HashSet::new();
         for (ix, entry) in budgets.iter().enumerate() {
-            let ctx = format!("budgets[{ix}]");
-            let b = entry
-                .as_object()
-                .ok_or_else(|| format!("{ctx} must be an object"))?;
-            let id = require_non_empty_str(b, "id", &ctx)?;
-            if !seen.insert(id.to_string()) {
+            validate_usage_budget(entry, &format!("budgets[{ix}]"))?;
+            let id = entry["id"].as_str().map(str::trim).unwrap_or_default();
+            if !seen.insert(id) {
                 return Err(format!("duplicate budget id '{id}'"));
-            }
-            if let Some(pid) = b.get("projectId").filter(|v| !v.is_null())
-                && pid
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-            {
-                return Err(format!(
-                    "{ctx}.projectId must be a non-empty string or null"
-                ));
-            }
-            if !matches!(
-                b.get("period").and_then(Value::as_str),
-                Some("daily" | "monthly")
-            ) {
-                return Err(format!("{ctx}.period must be daily or monthly"));
-            }
-            let limit = b.get("limitUsd").and_then(Value::as_f64).unwrap_or(-1.0);
-            if !limit.is_finite() || limit <= 0.0 {
-                return Err(format!("{ctx}.limitUsd must be greater than 0"));
-            }
-            if let Some(warn) = b.get("warnAtPercent").filter(|v| !v.is_null()) {
-                validate_percent_range(warn, &format!("{ctx}.warnAtPercent"))?;
-            }
-            if let Some(en) = b.get("enabled").filter(|v| !v.is_null())
-                && !en.is_boolean()
-            {
-                return Err(format!("{ctx}.enabled must be a boolean"));
             }
         }
     }
     if let Some(prices_val) = obj.get("prices").filter(|v| !v.is_null()) {
         let prices = prices_val.as_array().ok_or("prices must be an array")?;
         for (ix, entry) in prices.iter().enumerate() {
-            let ctx = format!("prices[{ix}]");
-            let p = entry
-                .as_object()
-                .ok_or_else(|| format!("{ctx} must be an object"))?;
-            require_non_empty_str(p, "provider", &ctx)?;
-            require_non_empty_str(p, "model", &ctx)?;
-            for field in [
-                "inputPerMTok",
-                "outputPerMTok",
-                "cacheReadPerMTok",
-                "cacheWritePerMTok",
-            ] {
-                if let Some(val) = p.get(field).filter(|v| !v.is_null()) {
-                    let rate = val.as_f64().unwrap_or(-1.0);
-                    if !rate.is_finite() || rate < 0.0 {
-                        return Err(format!("{ctx}.{field} must be non-negative"));
-                    }
-                }
-            }
+            validate_usage_price(entry, &format!("prices[{ix}]"))?;
         }
     }
     Ok(())
@@ -848,6 +800,10 @@ async fn handle_triage_route(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    let checks_enabled = ctx
+        .server_state
+        .as_ref()
+        .is_some_and(|srv| crate::completion_checks::is_feature_enabled(&srv.batch3_state.session));
     if path == "/automations/triage/report" && *method == Method::POST {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
@@ -931,20 +887,26 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
                 resolved
             } else {
                 body
             };
-            let result = db.report_triage_ready(
+            let mut result = db.report_triage_ready(
                 &project_id,
                 issue_number,
                 &title,
                 &resolved_body,
                 report_initiator,
             )?;
+            crate::completion_checks::show_approved_commands_on_triage_start(
+                db,
+                checks_enabled,
+                &data_dir,
+                &mut result.0,
+            );
             Ok(public_triage_result(&aliases, result))
         })
         .await;
@@ -1009,13 +971,17 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
-                Ok(public_triage_result(
-                    &aliases,
-                    db.accept_triage_inbox_item(&id, &resolved, accept_initiator)?,
-                ))
+                let mut result = db.accept_triage_inbox_item(&id, &resolved, accept_initiator)?;
+                crate::completion_checks::show_approved_commands_on_triage_start(
+                    db,
+                    checks_enabled,
+                    &data_dir,
+                    &mut result.0,
+                );
+                Ok(public_triage_result(&aliases, result))
             })
             .await;
             return Some(match res {

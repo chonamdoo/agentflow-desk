@@ -1312,9 +1312,13 @@ mod c19_estop_hold_resume {
 
     use af_desk_db::bot_approvals::AttachPendingApprovalMetaInput;
     use af_desk_db::connectors::{CreateOutboundSendApprovalInput, OutboundSendPreviewData};
+    use af_desk_db::limit_resume::{
+        LimitFailure, LimitResumeAccount, LimitResumeRequest, LimitResumeTarget, USAGE_LIMIT_CODE,
+    };
     use af_desk_db::write::AutomationRunSpec;
     use af_desk_db::write::now_millis;
     use af_desk_db::write_bots::ConsumeBotApprovalInput;
+    use af_desk_db::write_sessions::{FailSessionTurnParams, TurnOrigin};
     use af_desk_db::{
         ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
         DecideSessionToolApprovalInput, DeskDb, TOOL_APPROVAL_DECISION_APPROVE,
@@ -1978,30 +1982,102 @@ mod c19_estop_hold_resume {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn store_limit_resume(db: &DeskDb) -> (String, String) {
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let turn = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "long task" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
+        let resume_at = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+        db.fail_session_turn_with_params(FailSessionTurnParams {
+            session_id: &session.id,
+            thread_id: turn["threadId"].as_str().expect("thread id"),
+            turn_id: &turn_id,
+            error_code: USAGE_LIMIT_CODE,
+            error_message: "usage limit reached",
+            file_evidence: None,
+            limit: LimitFailure {
+                resets_at: Some(resume_at.to_rfc3339()),
+                resume: Some(LimitResumeRequest {
+                    resume_at: Ok(resume_at),
+                    target: LimitResumeTarget::new(
+                        &session,
+                        LimitResumeAccount {
+                            id: None,
+                            auth_generation: Some(0),
+                        },
+                    ),
+                    provenance: "owner:1".to_string(),
+                    turn_wake: None,
+                }),
+            },
+        })
+        .expect("usage limit");
+        (session.id, turn_id)
+    }
+
+    async fn limit_resume_of(srv: &RunningServer, session_id: &str) -> Value {
+        let (st, detail) = srv
+            .owner("GET", &format!("/api/sessions/{session_id}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        detail["session"]["limitResume"].clone()
+    }
+
     #[tokio::test]
     async fn c19_estop_on_off_cancels_unregistered_session_usage_limit_retry_epoch() {
         let root = temp_dir("retry-epoch");
         let srv = RunningServer::start_in(&root, "retry-epoch", HostMode::Normal).await;
-        let state = &srv.state.batch3_state;
+        let db = srv.db();
+        let (plain, plain_turn) = store_limit_resume(&db);
+        let (af_bound, _) = store_limit_resume(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET af_run = 'run-limit' WHERE id = ?1",
+                [&af_bound],
+            )?;
+            Ok(())
+        })
+        .expect("bind af run");
+        for sid in [&plain, &af_bound] {
+            let resume = limit_resume_of(&srv, sid).await;
+            assert_eq!(resume["state"], "scheduled", "{sid}: {resume}");
+        }
 
-        let epoch_before = state.register_session_limit_retry_epoch("sess-fresh-limit");
-        assert_eq!(epoch_before, 0);
+        for is_active in [true, false] {
+            let (st, body) = srv
+                .owner(
+                    "POST",
+                    "/api/bots/estop",
+                    Some(&json!({ "active": is_active })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let resume = limit_resume_of(&srv, &plain).await;
+            assert_eq!(resume["state"], "not_scheduled", "{is_active}: {resume}");
+            assert_eq!(resume["reason"], "stopped", "{is_active}: {resume}");
+        }
 
-        let (st_on, _) = srv
-            .owner("POST", "/api/bots/estop", Some(&json!({ "active": true })))
-            .await;
-        assert_eq!(st_on, StatusCode::OK);
-        let (st_off, _) = srv
-            .owner("POST", "/api/bots/estop", Some(&json!({ "active": false })))
-            .await;
-        assert_eq!(st_off, StatusCode::OK);
-
-        let epoch_after = state.current_session_limit_retry_epoch("sess-fresh-limit");
+        let late_resume = db.append_limit_resume_turn(&plain, &plain_turn, "continue");
         assert!(
-            epoch_after > epoch_before,
-            "estop sweep must bump limit retry epoch even for a session that never bumped before (before={epoch_before}, after={epoch_after})"
+            late_resume.is_err(),
+            "lifting the emergency stop must not revive the resume of a chat with no live turn: {late_resume:?}"
         );
+        assert_eq!(db.list_turns(&plain).expect("turns").len(), 1);
+        let resume = limit_resume_of(&srv, &af_bound).await;
+        assert_eq!(resume["state"], "scheduled", "af run chat: {resume}");
 
+        drop(db);
         srv.stop().await;
         let _ = fs::remove_dir_all(&root);
     }

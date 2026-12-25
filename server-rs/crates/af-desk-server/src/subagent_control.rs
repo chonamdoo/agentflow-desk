@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
-use crate::providers::SupportedProvider;
+use crate::providers::feature_flags::supports_subagent_stop;
 pub use crate::turn_control_wire::{
     ClaudeControlChannelReceiver, ClaudeStopTaskCommand, StopTaskWireOutcome,
 };
@@ -546,9 +546,7 @@ impl SubagentControlCoordinator {
         mut binding: SubagentTargetBinding,
         channel: ClaudeControlChannelSender,
     ) -> bool {
-        if binding.task_id.trim().is_empty()
-            || SupportedProvider::from_id(&binding.provider) != Ok(SupportedProvider::Claude)
-        {
+        if binding.task_id.trim().is_empty() || !supports_subagent_stop(&binding.provider) {
             return false;
         }
         let mut guard = self
@@ -671,9 +669,7 @@ impl SubagentControlCoordinator {
         binding: &SubagentTargetBinding,
         already_stopped: bool,
     ) -> Option<String> {
-        if already_stopped
-            || SupportedProvider::from_id(&binding.provider) != Ok(SupportedProvider::Claude)
-        {
+        if already_stopped || !supports_subagent_stop(&binding.provider) {
             return None;
         }
         let mut guard = self
@@ -909,9 +905,7 @@ impl SubagentControlCoordinator {
             aliases,
             threads,
         } = *ctx;
-        if !caller.writable
-            || SupportedProvider::from_id(&session.provider) != Ok(SupportedProvider::Claude)
-        {
+        if !caller.writable || !supports_subagent_stop(&session.provider) {
             return false;
         }
         let Some(principal) = caller.principal.as_ref() else {
@@ -1077,7 +1071,7 @@ impl SubagentControlCoordinator {
             let Some(session) = session else {
                 continue;
             };
-            if SupportedProvider::from_id(&session.provider) != Ok(SupportedProvider::Claude) {
+            if !supports_subagent_stop(&session.provider) {
                 continue;
             }
             if !is_session_writable_for_stop(
@@ -1245,6 +1239,7 @@ fn is_child_thread_bound_on_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::SupportedProvider;
     use crate::providers::claude::claude_version_supports_subagent_stop;
     use serde_json::json;
 

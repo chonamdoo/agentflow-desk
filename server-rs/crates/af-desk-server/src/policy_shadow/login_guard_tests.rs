@@ -11,6 +11,7 @@ use super::{
 use crate::policy_shadow::is_forbidden_config_relative_path;
 use crate::providers::test_descriptors::LOCAL_DESCRIPTOR;
 pub use crate::providers::{ProviderDescriptor, registered_descriptors};
+use crate::session_runner::is_home_or_root_folder;
 
 #[test]
 fn config_api_filename_guard_covers_every_provider_credential_file() {
@@ -68,58 +69,16 @@ fn config_write_guard_blocks_every_provider_credential_file() {
     }
 }
 
-struct LinkCase {
-    link: &'static str,
-    inner: &'static str,
-    real_path_blocked: bool,
-}
-
-const LINK_CASES: &[LinkCase] = &[
-    LinkCase {
-        link: ".claude/.credentials.json",
-        inner: "",
-        real_path_blocked: true,
-    },
-    LinkCase {
-        link: ".codex/auth.json",
-        inner: "",
-        real_path_blocked: true,
-    },
-    LinkCase {
-        link: ".synthetic/synthetic-login.json",
-        inner: "",
-        real_path_blocked: true,
-    },
-    LinkCase {
-        link: ".claude",
-        inner: "/token",
-        real_path_blocked: true,
-    },
-    LinkCase {
-        link: ".codex",
-        inner: "/token",
-        real_path_blocked: true,
-    },
-    LinkCase {
-        link: ".synthetic",
-        inner: "/token",
-        real_path_blocked: true,
-    },
-    LinkCase {
-        link: ".synthetic-store/synthetic-store.json",
-        inner: "",
-        real_path_blocked: false,
-    },
-    LinkCase {
-        link: ".synthetic-store",
-        inner: "/token",
-        real_path_blocked: false,
-    },
-    LinkCase {
-        link: ".config",
-        inner: "/synthetic/token",
-        real_path_blocked: false,
-    },
+const LINK_CASES: &[(&str, &str)] = &[
+    (".claude/.credentials.json", ""),
+    (".codex/auth.json", ""),
+    (".synthetic/synthetic-login.json", ""),
+    (".claude", "/token"),
+    (".codex", "/token"),
+    (".synthetic", "/token"),
+    (".synthetic-store/synthetic-store.json", ""),
+    (".synthetic-store", "/token"),
+    (".config", "/synthetic/token"),
 ];
 
 fn blocked_by_every_guard(target: &Path, base: &Path, home: &str) -> bool {
@@ -144,16 +103,16 @@ fn blocked_by_every_guard(target: &Path, base: &Path, home: &str) -> bool {
 }
 
 #[test]
-fn linked_login_paths_stay_blocked_by_name_and_only_settings_links_are_followed() {
+fn linked_login_paths_are_blocked_by_name_and_at_their_real_location() {
     let root = std::env::temp_dir().join(format!("af-login-links-{}", uuid::Uuid::new_v4()));
-    for (index, case) in LINK_CASES.iter().enumerate() {
+    for (index, (link_rel, inner)) in LINK_CASES.iter().enumerate() {
         let base = root.join(index.to_string());
         let home = base.join("home");
         let data = base.join("data");
         let real = base.join("real");
-        let link = home.join(case.link);
+        let link = home.join(link_rel);
         fs::create_dir_all(link.parent().expect("link parent")).expect("mkdir link parent");
-        if case.inner.is_empty() {
+        if inner.is_empty() {
             fs::write(&real, CANARY).expect("real file");
         } else {
             fs::create_dir_all(&real).expect("real dir");
@@ -170,7 +129,7 @@ fn linked_login_paths_stay_blocked_by_name_and_only_settings_links_are_followed(
         ) {
             assert!(guard.resolved_dirs.contains(&shared), "{shared}");
         }
-        let rel = format!("{}{}", case.link, case.inner);
+        let rel = format!("{link_rel}{inner}");
         let blocked = |target: &str| blocked_by_every_guard(Path::new(target), &base, home_name);
         for name in [
             format!("{home_name}/{rel}"),
@@ -186,11 +145,114 @@ fn linked_login_paths_stay_blocked_by_name_and_only_settings_links_are_followed(
                 );
             }
         }
-        let real_path = format!("{}{}", real.display(), case.inner);
-        assert_eq!(blocked(&real_path), case.real_path_blocked, "{rel}");
+        for spelled in every_spelling(&resolved_folder(&base).join("real")) {
+            let spelled = spelled.display();
+            assert!(blocked(&format!("{spelled}{inner}")), "{rel} {spelled}");
+            assert!(
+                !blocked(&format!("{spelled}-notes/a.md")),
+                "{rel} {spelled}"
+            );
+        }
         assert!(!blocked(&format!("{home_name}/notes/{rel}.md")), "{rel}");
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_linked_login_folder_is_found_without_permission_to_open_it() {
+    use std::os::unix::fs::PermissionsExt;
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let real = root.join("real");
+        fs::create_dir_all(&real).expect("mkdir real");
+        std::os::unix::fs::symlink(&real, home.join(".synthetic-store")).expect("symlink");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o000)).expect("close real");
+        assert!(fs::read_dir(&real).is_err());
+        let blocked = is_protected_path_for_policy(&real, &root.join("data"), Some(home_name));
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).expect("reopen real");
+        assert!(blocked);
+    });
+}
+
+#[test]
+fn login_links_that_lead_to_a_shared_folder_or_nowhere_block_nothing_else() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let link = home.join(".synthetic-store");
+        let notes = home.join("repo/notes.md");
+        for (target, target_blocked) in [
+            (PathBuf::from("/"), false),
+            (root.to_path_buf(), false),
+            (home.clone(), false),
+            (link.clone(), false),
+            (root.join("missing"), true),
+        ] {
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(
+                blocked_by_every_guard(&link.join("token"), root, home_name),
+                "{}",
+                target.display()
+            );
+            assert!(
+                !blocked_by_every_guard(&notes, root, home_name),
+                "{}",
+                target.display()
+            );
+            let env_link = link.to_str().expect("utf-8 link");
+            for (home, env) in [(Some(home_name), &[][..]), (None, &[(env_link, false)][..])] {
+                let dirs = LoginGuard::for_home_and_env(root, home, env).into_dirs();
+                assert!(!dirs.contains(&"/".to_string()), "{}", target.display());
+            }
+            if target_blocked {
+                assert!(blocked_by_every_guard(
+                    &target.join("token"),
+                    root,
+                    home_name
+                ));
+            }
+            fs::remove_file(&link).expect("remove link");
+        }
+    });
+}
+
+#[test]
+fn a_login_link_to_a_folder_that_holds_a_settings_folder_blocks_only_the_login_files_there() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let shared = root.join("shared");
+        fs::create_dir_all(shared.join("claude")).expect("mkdir shared");
+        for (name, target) in [
+            (".claude", shared.join("claude")),
+            (".synthetic-store", shared.clone()),
+        ] {
+            std::os::unix::fs::symlink(target, home.join(name)).expect("symlink");
+        }
+        for (target, blocked) in [
+            (home.join(".synthetic-store/token"), true),
+            (shared.join("synthetic-store.json"), true),
+            (shared.join("claude/token"), true),
+            (shared.join("notes.md"), false),
+        ] {
+            assert_eq!(
+                blocked_by_every_guard(&target, root, home_name),
+                blocked,
+                "{}",
+                target.display()
+            );
+        }
+        let settings = home.join(".claude");
+        assert!(!is_protected_config_write_target_for_policy(
+            af_protocol::policy::ConfigWriteRoot::Claude,
+            &settings,
+            "settings.json",
+            &settings.join("settings.json"),
+            &root.join("data"),
+            Some(home_name),
+        ));
+    });
 }
 
 #[test]
@@ -300,9 +362,6 @@ fn without_private_prefix(path: &Path) -> Option<PathBuf> {
 fn check_profile_env_dir(root: &Path, key: &str) {
     let value = PathBuf::from(std::env::var_os(key).expect("profile dir"));
     let home = std::env::var("HOME").expect("HOME");
-    let follows_links = registered_descriptors().any(|descriptor| {
-        descriptor.account_env.profile_dir.env_var_name() == key && descriptor.login_store.is_none()
-    });
     let real = fs::canonicalize(&value).expect("canonicalize profile dir");
     let named = if value.starts_with(root) {
         value.clone()
@@ -312,13 +371,12 @@ fn check_profile_env_dir(root: &Path, key: &str) {
     let detour = root.join("detour");
     let _ = fs::remove_file(&detour);
     std::os::unix::fs::symlink(&value, &detour).expect("symlink detour");
-    let real_blocked = follows_links || real == named;
     let mut targets = vec![
         (value.join("token"), true),
         (value.join("./missing/../token"), true),
         (named.join("token"), true),
-        (real.join("token"), real_blocked),
-        (detour.join("token"), real_blocked),
+        (real.join("token"), true),
+        (detour.join("token"), true),
         (format!("{}-notes/a.md", value.display()).into(), false),
         (format!("{}-notes/a.md", named.display()).into(), false),
     ];
@@ -367,12 +425,263 @@ fn profile_env_dirs_stay_blocked_by_name_for_every_provider() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn resolved_folder(path: &Path) -> PathBuf {
+    fs::canonicalize(path).expect("canonicalize folder")
+}
+
 fn with_linked_home(run: impl FnOnce(&Path)) {
     let root = std::env::temp_dir().join(format!("af-linked-home-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(root.join("Home")).expect("mkdir home");
     std::os::unix::fs::symlink(root.join("Home"), root.join("Home-Link")).expect("symlink home");
     run(&root);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "macos")]
+fn other_spellings(path: &Path) -> Vec<PathBuf> {
+    [
+        "/System/Volumes/Data",
+        "/system/volumes/data",
+        "/.nofollow",
+        "/.resolve/1",
+        "/.nofollow/System/Volumes/Data",
+    ]
+    .map(|prefix| PathBuf::from(format!("{prefix}{}", path.display())))
+    .to_vec()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn other_spellings(_path: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn every_spelling(path: &Path) -> Vec<PathBuf> {
+    let mut names = other_spellings(path);
+    names.push(path.to_path_buf());
+    names
+}
+
+#[cfg(target_os = "macos")]
+fn spelled_by_inode(path: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).expect("metadata");
+    PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()))
+}
+
+fn with_plain_home(run: impl FnOnce(&Path)) {
+    let root = std::env::temp_dir().join(format!("af-spelled-home-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("home/repo")).expect("mkdir home");
+    let resolved = fs::canonicalize(&root).expect("canonicalize root");
+    run(&resolved);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn every_spelling_of_a_folder_gets_the_same_verdict() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let other_homes = other_spellings(&home);
+        let mut pairs = vec![(home.clone(), home.clone())];
+        pairs.extend(
+            other_homes
+                .iter()
+                .map(|other| (other.clone(), home.clone())),
+        );
+        pairs.extend(
+            other_homes
+                .iter()
+                .map(|other| (home.clone(), other.clone())),
+        );
+        pairs.extend(
+            other_homes
+                .iter()
+                .cloned()
+                .zip(other_homes.iter().rev().cloned()),
+        );
+        for (spelled_home, target_home) in pairs {
+            let home_name = spelled_home.to_str().expect("utf-8 home");
+            for (rels, blocked) in [
+                (DENIED_LOGIN_PATHS, true),
+                (ALLOWED_PATHS, false),
+                (&["repo/notes.md"][..], false),
+            ] {
+                for rel in rels {
+                    let target = target_home.join(rel);
+                    assert_eq!(
+                        blocked_by_every_guard(&target, root, home_name),
+                        blocked,
+                        "HOME={home_name} {}",
+                        target.display()
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn links_to_plain_folders_stay_open() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let links = root.join("links");
+        fs::create_dir_all(&links).expect("mkdir links");
+        let mut target = home.join("repo");
+        for name in ["first", "second", "third"] {
+            let link = links.join(name);
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            for spelled in every_spelling(&link) {
+                for inner in ["notes.md", "missing/notes.md"] {
+                    let path = spelled.join(inner);
+                    assert!(
+                        !blocked_by_every_guard(&path, root, home_name),
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+            target = link;
+        }
+        std::os::unix::fs::symlink(root.join("unplugged/repo"), links.join("gone"))
+            .expect("symlink");
+        assert!(!blocked_by_every_guard(
+            &links.join("gone/notes.md"),
+            root,
+            home_name
+        ));
+    });
+}
+
+#[test]
+fn home_and_root_folders_are_recognized_in_every_spelling() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let links = root.join("links");
+        fs::create_dir_all(&links).expect("mkdir links");
+        fs::create_dir_all(root.join("home-notes")).expect("mkdir sibling");
+        for (name, target) in [
+            ("home", home.clone()),
+            ("home-again", links.join("home")),
+            ("root", PathBuf::from("/")),
+            ("repo", home.join("repo")),
+            ("repo-again", links.join("repo")),
+        ] {
+            std::os::unix::fs::symlink(target, links.join(name)).expect("symlink");
+        }
+        let mut home_names = every_spelling(&home);
+        home_names.extend(every_spelling(&links.join("home")));
+        let mut home_folders = home_names.clone();
+        home_folders.extend([links.join("home-again"), home.join("repo/..")]);
+        #[cfg(target_os = "macos")]
+        home_folders.push(spelled_by_inode(&home));
+        let mut plain_folders = vec![root.join("home-notes"), root.join("missing/repo")];
+        for folder in [
+            home.join("repo"),
+            links.join("repo-again"),
+            links.join("home/repo"),
+        ] {
+            plain_folders.extend(every_spelling(&folder));
+        }
+        for home_name in &home_names {
+            for folder in &home_folders {
+                assert!(
+                    is_home_or_root_folder(folder, Some(home_name)),
+                    "HOME={} {}",
+                    home_name.display(),
+                    folder.display()
+                );
+            }
+            for folder in &plain_folders {
+                assert!(
+                    !is_home_or_root_folder(folder, Some(home_name)),
+                    "HOME={} {}",
+                    home_name.display(),
+                    folder.display()
+                );
+            }
+        }
+        for folder in [Path::new("/"), &links.join("root")] {
+            assert!(is_home_or_root_folder(folder, None), "{}", folder.display());
+        }
+        assert!(!is_home_or_root_folder(&home, None));
+    });
+}
+
+
+#[test]
+fn protected_folder_message_names_no_provider_folder() {
+    let message = super::stop_deny_message(af_protocol::policy::PolicyDenyReason::ProtectedPath);
+    for dir in registered_descriptors().flat_map(ProviderDescriptor::private_home_dirs) {
+        assert!(!message.contains(dir), "{dir}: {message}");
+    }
+    assert!(message.contains("실제 위치") && message.contains("다시 골라"));
+}
+
+#[test]
+fn every_spelling_of_a_profile_dir_gets_the_same_verdict() {
+    with_plain_home(|root| {
+        for (profile, spelled_profile) in [root, Path::new("/usr/local/af-login-name")]
+            .map(|base| base.join("profile"))
+            .iter()
+            .flat_map(|dir| every_spelling(dir).into_iter().map(move |name| (dir, name)))
+        {
+            let sibling = profile.with_file_name("profile-notes");
+            let value = spelled_profile.to_str().expect("utf-8 profile");
+            for follows_links in [true, false] {
+                let guard = || LoginGuard::for_home_and_env(root, None, &[(value, follows_links)]);
+                for target in every_spelling(&profile.join("token")) {
+                    let resolved = af_protocol::policy::resolve_path_for_policy(&target);
+                    assert!(
+                        af_protocol::policy::is_protected_write_target(
+                            &resolved,
+                            &guard().into_dirs()
+                        ),
+                        "{value} {}",
+                        target.display()
+                    );
+                    assert!(
+                        follows_links || guard().blocks_by_name(&target),
+                        "{value} {}",
+                        target.display()
+                    );
+                }
+                for target in every_spelling(&sibling.join("a.md")) {
+                    let resolved = af_protocol::policy::resolve_path_for_policy(&target);
+                    assert!(
+                        !guard().blocks_by_name(&target)
+                            && !af_protocol::policy::is_protected_write_target(
+                                &resolved,
+                                &guard().into_dirs()
+                            ),
+                        "{value} {}",
+                        target.display()
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_path_that_hides_its_folder_is_blocked_like_any_unresolved_path() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let hidden = spelled_by_inode(&home);
+        for target in [hidden.clone(), hidden.join("repo/notes.md")] {
+            assert!(
+                blocked_by_every_guard(&target, root, home_name),
+                "{}",
+                target.display()
+            );
+            assert!(
+                LoginGuard::for_home(root, Some(home_name)).blocks_by_name(&target),
+                "{}",
+                target.display()
+            );
+        }
+    });
 }
 
 const DEFAULT_LOGIN_DIR: &str = ".gemini/antigravity-cli";
@@ -413,7 +722,21 @@ fn default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_
             ("/private/tmp/af-default-login", "/TMP/AF-Default-Login"),
         ]
         .map(|(home, repeated_home)| (PathBuf::from(home), PathBuf::from(repeated_home)));
-        for (home, repeated_home) in linked_homes.iter().chain(&named_homes) {
+        let resolved_home = resolved_folder(&root.join("Home"));
+        let spelled_homes: Vec<_> = other_spellings(&resolved_home)
+            .into_iter()
+            .flat_map(|spelled| {
+                [
+                    (spelled.clone(), resolved_home.clone()),
+                    (resolved_home.clone(), spelled),
+                ]
+            })
+            .collect();
+        for (home, repeated_home) in linked_homes
+            .iter()
+            .chain(&named_homes)
+            .chain(&spelled_homes)
+        {
             for (key, _) in registered_provider_home_env_vars() {
                 run_profile_env_child(
                     "default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_dir",

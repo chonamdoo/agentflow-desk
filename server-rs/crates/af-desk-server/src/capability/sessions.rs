@@ -65,6 +65,46 @@ pub(crate) fn approved_recall_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return State::Unavailable(Reason::Disabled);
+    }
+    probe
+        .completion_checks_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
+fn session_delete_state(_: &ProbeCtx<'_>) -> State {
+    if std::env::var("AFDESK_SESSION_DELETE_OFF").is_ok_and(|raw| raw.trim() == "1") {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        State::Available
+    }
+}
+
+pub(crate) fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
+    settings
+        .and_then(|s| s.pointer("/sessions/pmWorkTasks"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn pm_work_tasks_enabled_for_data_dir(data_dir: Option<&std::path::Path>) -> bool {
+    pm_work_tasks_enabled(data_dir.map(af_desk_db::read_settings_json).as_ref())
+}
+
+fn pm_work_tasks_state(probe: &ProbeCtx<'_>) -> State {
+    let enabled = match probe.settings_value() {
+        Some(settings) => pm_work_tasks_enabled(Some(settings)),
+        None => pm_work_tasks_enabled_for_data_dir(probe.data_dir_path()),
+    };
+    if enabled {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
+}
+
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsSideChat,
@@ -93,6 +133,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/sessions/*/restore"),
         ],
         state: available,
+    },
+    Row {
+        capability: Capability::SessionsDelete,
+        routes: &[route(Verb::Delete, "/api/sessions/*")],
+        state: session_delete_state,
     },
     Row {
         capability: Capability::SessionsPrFeedback,
@@ -136,11 +181,40 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: available,
     },
+    Row {
+        capability: Capability::SessionsPmWorkTasks,
+        routes: &[
+            route(Verb::Get, "/api/sessions/*/work-tasks"),
+            route(Verb::Any, "/api/sessions/*/work-tasks/**"),
+        ],
+        state: pm_work_tasks_state,
+    },
+    Row {
+        capability: Capability::SessionsCompletionChecks,
+        routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
+        state: completion_checks_state,
+    },
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm_work_tasks_need_an_explicit_boolean_opt_in() {
+        let on = serde_json::json!({ "sessions": { "pmWorkTasks": true } });
+        assert!(pm_work_tasks_enabled(Some(&on)));
+        assert!(!pm_work_tasks_enabled(None));
+        for value in [
+            serde_json::json!(false),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let settings = serde_json::json!({ "sessions": { "pmWorkTasks": value } });
+            assert!(!pm_work_tasks_enabled(Some(&settings)));
+        }
+    }
 
     #[test]
     fn approved_recall_requires_explicit_boolean_opt_in() {

@@ -27,6 +27,7 @@ use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
     requested_start_model, select_start_model,
 };
+use super::worker_autonomy::capped_worker_preset;
 #[cfg(test)]
 use crate::af_exec::append_af_call_audit_with_limit;
 pub use crate::af_exec::resolve_af_launch_for_probe;
@@ -49,6 +50,7 @@ use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::http_primitives::{parse_json_body_opts, parse_json_body_or_empty_obj_opts};
 pub use crate::mobile_project_scope::ForeignOwners;
+use crate::policy_shadow::TurnProvenance;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -273,6 +275,9 @@ pub async fn handle(
         if op == "act" {
             return Some(handle_af_act(ctx, &body).await);
         }
+        if op == "gc" {
+            return Some(super::gc::handle(ctx, &body).await);
+        }
         let discovery = ctx.model_discovery.cloned();
         let data_dir = ctx.data_dir.to_path_buf();
         let resolve = move |provider: SupportedProvider, id: &str| {
@@ -382,6 +387,8 @@ pub async fn handle(
         } else {
             BTreeMap::new()
         };
+        let worker_model_before_step_models =
+            crate::policy_shadow::extract_explicit_worker_model(&argv);
         let worker_effort_is_max =
             (op == "start" || op == "pm-start") && requested_effort_is_max(&body, &argv);
         let stage_effort_is_max = stage_overrides
@@ -528,7 +535,12 @@ pub async fn handle(
             let project_arg = body.get("project").and_then(Value::as_str).unwrap_or("");
             let project_autonomy =
                 resolve_project_autonomy_for_af_start(ctx.db, project_arg, &cwd).await;
-            let preset = WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref());
+            let preset = capped_worker_preset(
+                ctx.data_dir,
+                WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref()),
+                TurnProvenance::for_actor(ctx.actor).attended,
+            )
+            .await;
             let provider = start_provider_from_argv(&argv);
             argv = with_exec_args(argv, preset.exec_args(provider));
             let pin = worker_pin_from_start_body(&body, &argv);
@@ -577,7 +589,7 @@ pub async fn handle(
                 .eq("start")
                 .then(|| requested_start_model(&body))
                 .flatten()
-                .or_else(|| crate::policy_shadow::extract_explicit_worker_model(&argv));
+                .or(worker_model_before_step_models);
             let start_explicit_model = requested_explicit_model.clone();
             let stage_policy_targets: Vec<(String, String)> = stage_overrides
                 .values()
@@ -1907,7 +1919,7 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
     Ok(Some((out, needs_project)))
 }
 
-pub(super) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
             .get(*key)
@@ -1964,7 +1976,7 @@ pub(crate) fn is_canonical_uuid(s: &str) -> bool {
         })
 }
 
-fn is_uuidv7(s: &str) -> bool {
+pub(super) fn is_uuidv7(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 36
         && bytes.iter().enumerate().all(|(i, b)| match i {
@@ -2066,7 +2078,7 @@ enum StartModelMode {
     Screen(Option<StartModelArgs>),
 }
 
-pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
+pub fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
     build_af_op_argv_with_mode(op, body, StartModelMode::Passthrough)
 }
 
@@ -2384,7 +2396,57 @@ fn build_af_op_argv_with_mode(
             }
         }
     }
+    if op == "merge"
+        && let Some(sha) = confirmed_merge_commit(body)?
+    {
+        args.push("--expect".to_string());
+        args.push(sha.to_string());
+    }
     Ok(Some((args, needs_project)))
+}
+
+fn confirmed_merge_commit(body: &Value) -> Result<Option<&str>, ScreenAfOpError> {
+    use crate::factory::af_port::is_valid_commit_sha;
+
+    let extra: Vec<&str> = body
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let named: Vec<usize> = extra
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| **arg == "--expect" || arg.starts_with("--expect="))
+        .map(|(index, _)| index)
+        .collect();
+    let conflicts = extra.iter().any(|arg| matches!(*arg, "--observed" | "--"));
+    let refusal = (
+        "invalid_request",
+        "merge needs the full commit SHA confirmed on screen in expect.".to_string(),
+    );
+    match (body.get("expect"), named.as_slice()) {
+        (Some(expect), []) if !conflicts => expect
+            .as_str()
+            .map(str::trim)
+            .filter(|sha| is_valid_commit_sha(sha))
+            .map(Some)
+            .ok_or(refusal),
+        (None, [index]) if !conflicts && extra[*index] == "--expect" => extra
+            .get(index + 1)
+            .filter(|sha| sha.trim() == **sha && is_valid_commit_sha(sha))
+            .map(|_| None)
+            .ok_or(refusal),
+        (None, []) => match extra.as_slice() {
+            ["--observed"] => Ok(None),
+            ["--run", run, "--observed"] | ["--observed", "--run", run]
+                if !run.starts_with('-') =>
+            {
+                Ok(None)
+            }
+            _ => Err(refusal),
+        },
+        _ => Err(refusal),
+    }
 }
 
 fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
@@ -3448,6 +3510,7 @@ pub struct AfSupervisedSpawn<'a> {
     pub stdout: Stdio,
     pub stderr: Stdio,
     pub publish_credential: Option<&'a PublishCredentialHandle>,
+    pub project_ci_env: bool,
 }
 
 #[derive(Debug)]
@@ -3491,6 +3554,9 @@ pub async fn spawn_af_supervised(
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
+    }
+    if spawn.project_ci_env && std::env::var_os("CI").is_none() {
+        cmd.env("CI", "true");
     }
     let mut child = cmd.spawn().map_err(|err| AfInvokeError {
         code: "af_invoke_failed",
@@ -3682,7 +3748,7 @@ fn af_start_result_response(
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
-fn af_result_response(
+pub(super) fn af_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
     ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
@@ -3901,7 +3967,7 @@ async fn project_add_result_response(
     }
 }
 
-pub(crate) fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Option<PathBuf> {
+pub fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Option<PathBuf> {
     if project_id.is_empty() {
         return None;
     }

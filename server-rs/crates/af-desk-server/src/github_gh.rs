@@ -497,7 +497,7 @@ impl GhCli {
         Ok(stdout)
     }
 
-    async fn run_gh_json(&self, args: &[&str], label: &str) -> Result<Value, PortError> {
+    pub async fn run_gh_json(&self, args: &[&str], label: &str) -> Result<Value, PortError> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let stdout = self.run_gh(&owned).await?;
         serde_json::from_str(stdout.trim())
@@ -630,6 +630,58 @@ impl GhCli {
             )));
         }
         listed.iter().map(PullRequestHead::parse).collect()
+    }
+
+    pub async fn open_pr_from_branch(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<Option<u64>, PortError> {
+        let branch = validate_safe_cli_value(branch, "branch")?;
+        let slug = repo.slug();
+        let args = [
+            "pr", "list", "--repo", &slug, "--state", "open", "--head", &branch, "--limit", "1",
+            "--json", "number",
+        ];
+        let raw = self.run_gh_json(&args, "gh pr list").await?;
+        let unreadable = || PortError::ParseError("gh pr list output was not readable".into());
+        match raw.as_array().ok_or_else(unreadable)?.first() {
+            None => Ok(None),
+            Some(row) => row["number"].as_u64().map(Some).ok_or_else(unreadable),
+        }
+    }
+
+    pub async fn commit_is_branch_head(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+    ) -> Result<bool, PortError> {
+        let unreadable = || PortError::ParseError("gh api output was not readable".into());
+        if sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(unreadable());
+        }
+        let path = format!("repos/{}/commits/{sha}/branches-where-head", repo.slug());
+        let raw = self.run_gh_json(&["api", &path], "gh api").await?;
+        Ok(!raw.as_array().ok_or_else(unreadable)?.is_empty())
+    }
+
+    pub async fn api_rows(&self, path: &str, label: &str) -> Result<Vec<Value>, PortError> {
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 100;
+        let joint = if path.contains('?') { '&' } else { '?' };
+        let mut rows = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = format!("{path}{joint}per_page={PAGE_SIZE}&page={page}");
+            let raw = self.run_gh_json(&["api", &path], label).await?;
+            let found = raw
+                .as_array()
+                .ok_or_else(|| PortError::ParseError(format!("gh returned an unreadable {label}")))?;
+            rows.extend(found.iter().cloned());
+            if found.len() < PAGE_SIZE {
+                return Ok(rows);
+            }
+        }
+        Err(PortError::ParseError(format!("incomplete {label}")))
     }
 
     pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {

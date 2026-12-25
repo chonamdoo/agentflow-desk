@@ -1,44 +1,170 @@
-use serde::Deserialize;
-use serde_json::Value;
+use af_desk_db::bot_answer_source::BotAnswerSelection;
+use af_desk_db::direct_api_binding::BotRuntimeSelection;
+use af_desk_db::{DbError, DeskDb};
+use af_protocol::policy::PolicyDenyReason;
+use serde_json::{Value, json};
+
+use crate::bot_account_gate::usable_account;
+use crate::bot_answer::{BotAnswer, answer_of_bot, describe_answer};
+use crate::bot_chat_runner::{
+    BotTurnGate, binding_selection_conflict_error, ensure_direct_api_can_answer,
+};
+use crate::direct_api::DirectApiRuntimeState;
+use crate::providers::CAPABILITY_UNAVAILABLE_CODE;
+
+fn turn_gate(db: &DeskDb, bot: &Value, provider_id: Option<&str>) -> Result<BotTurnGate, DbError> {
+    let context = crate::bot_chat_runner::bot_turn_context_for_direct_body(bot, &Value::Null);
+    let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
+    let cwd_kind = crate::bot_chat_runner::precheck_cwd_kind(db, bot_id, context, None)?;
+    Ok(crate::bot_chat_runner::gate_bot_turn(
+        db.data_dir(),
+        bot,
+        provider_id,
+        context,
+        cwd_kind,
+    ))
+}
+
+pub(crate) struct ProviderRules<'a> {
+    disabled: Vec<String>,
+    settings: Option<Value>,
+    direct_api: &'a DirectApiRuntimeState,
+}
+
+impl<'a> ProviderRules<'a> {
+    pub(crate) fn read(db: &DeskDb, direct_api: &'a DirectApiRuntimeState) -> Self {
+        Self {
+            direct_api,
+            disabled: db
+                .data_dir()
+                .map(af_desk_db::settings::read_disabled_providers)
+                .unwrap_or_default(),
+            settings: db.data_dir().map(af_desk_db::read_settings_json),
+        }
+    }
+}
+
+fn account_block(
+    db: &DeskDb,
+    provider: &str,
+    account_id: Option<&str>,
+) -> Result<Option<Value>, DbError> {
+    let Some(account_id) = account_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let account = match db.get_provider_account(account_id) {
+        Ok(account) => Some(account),
+        Err(DbError::NotFound { .. }) => None,
+        Err(err) => return Err(err),
+    };
+    Ok(usable_account(account.as_ref(), account_id, provider)
+        .err()
+        .map(|err| json!({ "code": err.code, "message": err.message })))
+}
+
+fn find_answer_block(
+    db: &DeskDb,
+    rules: &ProviderRules<'_>,
+    bot: &Value,
+    answer: &BotAnswerSelection,
+) -> Result<Option<Value>, DbError> {
+    if let BotRuntimeSelection::DirectApi(selection) = &answer.runtime_selection {
+        ensure_direct_api_can_answer(db, selection, &rules.disabled, rules.direct_api)?;
+        return account_block(db, &selection.harness, selection.account_id.as_deref());
+    }
+    let (provider, model, account_id) = crate::bot_chat_runner::resolve_bot_provider_with(
+        db,
+        answer.clone().into_installed_preference(),
+        &rules.disabled,
+    )?;
+    if answer.conflicts_with_its_binding() {
+        return Err(binding_selection_conflict_error());
+    }
+    if let Some(rejection) = turn_gate(db, bot, Some(&provider))?.rejection {
+        return Ok(Some(match rejection.capability() {
+            Some(capability) => json!({
+                "code": "read_only_unsupported",
+                "capability": capability.id(),
+                "message": "읽기 전용으로 실행하지 못하는 프로바이더라 이 봇의 대화에 답할 수 없습니다. 다른 프로바이더를 고르세요.",
+            }),
+            None => json!({ "code": rejection.code(), "message": rejection.message() }),
+        }));
+    }
+    if let Some(block) = account_block(db, &provider, account_id.as_deref())? {
+        return Ok(Some(block));
+    }
+    Ok(rules
+        .settings
+        .as_ref()
+        .filter(|settings| {
+            crate::policy_shadow::session_target_model_not_allowed(
+                settings,
+                &provider,
+                model.as_deref(),
+                account_id.as_deref(),
+            )
+        })
+        .map(|_| {
+            json!({
+                "code": PolicyDenyReason::ModelNotAllowed.as_str(),
+                "message": "허용 목록에 없는 모델입니다. 프로바이더 설정에서 모델을 켜세요.",
+            })
+        }))
+}
+
+pub(crate) fn answer_block(
+    db: &DeskDb,
+    rules: &ProviderRules<'_>,
+    bot: &Value,
+    answer: &BotAnswerSelection,
+) -> Result<Option<Value>, DbError> {
+    match find_answer_block(db, rules, bot, answer) {
+        Err(
+            DbError::Conflict { code, message }
+            | DbError::InvalidInput { code, message }
+            | DbError::Forbidden { code, message },
+        ) => Ok(Some(json!({ "code": code, "message": message }))),
+        Err(DbError::CapabilityUnavailable {
+            capability,
+            message,
+            ..
+        }) => Ok(Some(json!({
+            "code": CAPABILITY_UNAVAILABLE_CODE,
+            "capability": capability.id(),
+            "message": message,
+        }))),
+        found => found,
+    }
+}
 
 fn effective_write_scope_for_bot(
-    db: &af_desk_db::DeskDb,
+    db: &DeskDb,
     disabled: &[String],
     bot: &Value,
-) -> Result<af_protocol::bots::BotEffectiveWriteScope, af_desk_db::DbError> {
-    let context = crate::bot_chat_runner::bot_turn_context_for_direct_body(bot, &Value::Null);
-    let preference = bot
-        .get("providerPreference")
-        .and_then(|raw| {
-            <Option<af_desk_db::read_bots::BotProviderPreference> as Deserialize>::deserialize(raw)
-                .ok()
-        })
-        .flatten()
-        .unwrap_or_default();
-    let provider_id =
-        match crate::bot_chat_runner::resolve_bot_provider_with(db, preference, disabled) {
+    answer: &BotAnswer,
+) -> Result<af_protocol::bots::BotEffectiveWriteScope, DbError> {
+    let provider_id = match answer {
+        BotAnswer::Selected(selection) => match crate::bot_chat_runner::resolve_bot_provider_with(
+            db,
+            selection.clone().into_installed_preference(),
+            disabled,
+        ) {
             Ok((id, _, _)) => Some(id),
             Err(
-                af_desk_db::DbError::Conflict {
+                DbError::Conflict {
                     code: "provider_disabled",
                     ..
                 }
-                | af_desk_db::DbError::InvalidInput {
+                | DbError::InvalidInput {
                     code: "unknown_provider",
                     ..
                 },
             ) => None,
             Err(err) => return Err(err),
-        };
-    let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
-    let cwd_kind = crate::bot_chat_runner::precheck_cwd_kind(db, bot_id, context, None)?;
-    let gate = crate::bot_chat_runner::gate_bot_turn(
-        db.data_dir(),
-        bot,
-        provider_id.as_deref(),
-        context,
-        cwd_kind,
-    );
+        },
+        BotAnswer::CannotAnswer { .. } => None,
+    };
+    let gate = turn_gate(db, bot, provider_id.as_deref())?;
     let direct = match (gate.blocked_by, &gate.turn.write_scope) {
         (Some(capability), af_protocol::bots::BotDirectWriteScope::ReadOnly { reason }) => {
             af_protocol::bots::BotDirectWriteScope::unavailable(*reason, capability)
@@ -52,40 +178,39 @@ fn effective_write_scope_for_bot(
     Ok(af_protocol::bots::BotEffectiveWriteScope { direct })
 }
 
-fn disabled_providers_for(db: &af_desk_db::DeskDb) -> Vec<String> {
-    db.data_dir()
-        .map(af_desk_db::settings::read_disabled_providers)
-        .unwrap_or_default()
-}
-
 fn attach_effective_write_scope_with(
-    db: &af_desk_db::DeskDb,
-    disabled: &[String],
+    db: &DeskDb,
+    rules: &ProviderRules<'_>,
     bot: &mut Value,
-) -> Result<(), af_desk_db::DbError> {
-    let scope = effective_write_scope_for_bot(db, disabled, bot)?;
+) -> Result<(), DbError> {
+    let answer = answer_of_bot(db, bot)?;
+    let scope = effective_write_scope_for_bot(db, &rules.disabled, bot, &answer)?;
     let value = serde_json::to_value(scope)?;
+    let answered_by = describe_answer(db, rules, bot, &answer)?;
     if let Some(obj) = bot.as_object_mut() {
         obj.insert("effectiveWriteScope".to_string(), value);
+        obj.insert("answeredBy".to_string(), answered_by);
     }
     Ok(())
 }
 
 pub fn with_effective_write_scope(
-    db: &af_desk_db::DeskDb,
+    db: &DeskDb,
+    direct_api: &DirectApiRuntimeState,
     mut bot: Value,
-) -> Result<Value, af_desk_db::DbError> {
-    attach_effective_write_scope_with(db, &disabled_providers_for(db), &mut bot)?;
+) -> Result<Value, DbError> {
+    attach_effective_write_scope_with(db, &ProviderRules::read(db, direct_api), &mut bot)?;
     Ok(bot)
 }
 
 pub fn with_effective_write_scopes(
-    db: &af_desk_db::DeskDb,
+    db: &DeskDb,
+    direct_api: &DirectApiRuntimeState,
     mut bots: Vec<Value>,
-) -> Result<Vec<Value>, af_desk_db::DbError> {
-    let disabled = disabled_providers_for(db);
+) -> Result<Vec<Value>, DbError> {
+    let rules = ProviderRules::read(db, direct_api);
     for bot in &mut bots {
-        attach_effective_write_scope_with(db, &disabled, bot)?;
+        attach_effective_write_scope_with(db, &rules, bot)?;
     }
     Ok(bots)
 }

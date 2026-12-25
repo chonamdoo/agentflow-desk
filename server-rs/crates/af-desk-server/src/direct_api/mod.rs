@@ -456,6 +456,7 @@ pub mod test_helpers {
     }
 }
 pub mod transport;
+pub mod turn;
 pub mod types;
 
 pub use activation::DirectApiRuntimeState;

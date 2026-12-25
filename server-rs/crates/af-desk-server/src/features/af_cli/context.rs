@@ -50,6 +50,7 @@ pub struct AfHttpContext<'a> {
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub af_projector: Option<Arc<AfProjector>>,
     pub af_cli_probe: Option<Arc<AfCliCapabilityProbe>>,
+    pub pty_sessions: Option<Arc<crate::pty_registry::PtySessionRegistry>>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
@@ -84,6 +85,7 @@ impl<'a> AfHttpContext<'a> {
                 |token| self.mobile_tokens.verify_cds_token(token),
             ),
             subagent_control: None,
+            work_tasks: None,
         }
     }
 }

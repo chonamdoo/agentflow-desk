@@ -73,6 +73,14 @@ fn disable_non_test_providers(data_dir: &Path) {
 }
 
 async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> RunningServer {
+    spawn_test_server_in(root, isolate_setup_path, HostMode::Normal).await
+}
+
+async fn spawn_test_server_in(
+    root: &Path,
+    isolate_setup_path: Option<PathBuf>,
+    host_mode: HostMode,
+) -> RunningServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     let home_dir = root.join("home");
@@ -97,7 +105,7 @@ async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> 
         instance_id: format!("conformance-{}", TEMP_SEQ.fetch_add(1, Ordering::Relaxed)),
         attach_port: None,
         headless_host: true,
-        host_mode: HostMode::Normal,
+        host_mode,
         resume_cmd: None,
     };
     let discovery_bin = isolate_setup_path.clone().unwrap_or(empty_bin);
@@ -266,7 +274,7 @@ fn assert_instructions_delivered(
         }
         ExpectedInstructionDelivery::FirstTurnPromptOnly => {
             let spec = transport.spawn_spec();
-            let last_arg = spec.args.last().expect("codex prompt arg");
+            let last_arg = spec.input.as_deref().expect("codex prompt input");
             if is_resume {
                 assert!(
                     !last_arg.contains(needle),
@@ -1983,9 +1991,12 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         .position(|a| a == "--disable")
         .expect("--disable present");
     assert!(i_pos < disable_pos);
+    assert_eq!(codex_fresh_args.last().map(String::as_str), Some("-"));
     assert!(
-        codex_fresh_args
-            .last()
+        codex_fresh
+            .spawn_spec()
+            .input
+            .as_deref()
             .expect("prompt")
             .contains(&png_path.display().to_string())
     );
@@ -2082,11 +2093,12 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         }),
         "claude NoTools with attachments must not grant bare unscoped Read: {claude_args:?}"
     );
-    let claude_prompt = claude_args
-        .windows(2)
-        .find(|w| w[0] == "-p")
-        .map(|w| w[1].as_str())
-        .expect("-p prompt");
+    assert!(claude_args.iter().any(|arg| arg == "-p"));
+    let claude_prompt = claude_no_tools
+        .spawn_spec()
+        .input
+        .as_deref()
+        .expect("prompt");
     assert!(claude_prompt.contains("[Attached files]"));
     assert!(claude_prompt.contains(&png_path.display().to_string()));
 
@@ -2879,3 +2891,6 @@ fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
 
 #[path = "property/routes.rs"]
 mod property_routes;
+
+#[path = "support/limit_resume.rs"]
+mod limit_resume;

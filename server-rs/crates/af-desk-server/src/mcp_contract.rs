@@ -4,6 +4,27 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
+pub struct WorkSendShape {
+    pub recipients: usize,
+    pub subject: bool,
+    pub thread: bool,
+}
+
+pub fn work_send_shape(kind: &str) -> Option<WorkSendShape> {
+    let (recipients, subject, thread) = match kind {
+        "gmail" => (usize::MAX, true, true),
+        "slack" => (1, false, true),
+        "telegram" | "discord" | "whatsapp" | "linkedin" => (1, false, false),
+        "x" => (0, false, false),
+        _ => return None,
+    };
+    Some(WorkSendShape {
+        recipients,
+        subject,
+        thread,
+    })
+}
+
 const VALID_SCHEMA_TYPES: [&str; 7] = [
     "object", "array", "string", "boolean", "null", "integer", "number",
 ];
@@ -654,6 +675,14 @@ pub const SESSION_WORK_ITEMS_MCP_TOOLS: [&str; 3] = [
     MCP_TOOL_WORK_ITEMS_LIST,
     MCP_TOOL_WORK_ITEMS_UPSERT,
     MCP_TOOL_WORK_ITEMS_TRANSITION,
+];
+pub const MCP_TOOL_WORK_SUBMIT_RESULT: &str = "desk.session.work.submit_result";
+pub const MCP_TOOL_WORK_ASK_OWNER: &str = "desk.session.work.ask_owner";
+pub const MCP_TOOL_WORK_REQUEST_SEND: &str = "desk.session.work.request_send";
+pub const SESSION_WORK_TASK_MCP_TOOLS: [&str; 3] = [
+    MCP_TOOL_WORK_SUBMIT_RESULT,
+    MCP_TOOL_WORK_ASK_OWNER,
+    MCP_TOOL_WORK_REQUEST_SEND,
 ];
 
 #[cfg(test)]

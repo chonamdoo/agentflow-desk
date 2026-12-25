@@ -135,6 +135,69 @@ test("the confirm list shows every waiting bot approval its count includes", asy
   }
 });
 
+test("a run stopped by a move can only be cancelled", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const api = apiFor(page, server);
+    await api("POST", "/setup/complete", {});
+    await botWithRun(server, api);
+    writeDb(server, (db) => db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU'"));
+    await page.goto(server.launchUrl);
+    const cards = page.getByTestId("inbox-bot-approvals").getByRole("article");
+    for (const [language, label, notice] of [
+      ["en", "Cancel run", "This run stopped during a computer move or a backup restore."],
+      ["ko", "실행 취소", "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요."],
+    ] as const) {
+      for (const theme of ["dark", "light"]) {
+        await api("PATCH", "/settings", { appearance: { language, theme } });
+        for (const width of [390, 1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.goto(`${server.url}/inbox`);
+          await expect(cards).toHaveCount(1);
+          await expect(cards).toContainText(notice);
+          await expect(cards.getByRole("button")).toHaveText([label]);
+          expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+          const name = `stopped-run-${language}-${theme}-${width}.png`;
+          await page.screenshot({ path: info.outputPath(name), fullPage: true });
+        }
+      }
+    }
+    const badge = page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge");
+    await expect(badge).toHaveText("1");
+    await cards.getByRole("button", { name: "실행 취소", exact: true }).click();
+    await expect(cards).toHaveCount(0);
+    await expect(badge).toHaveCount(0);
+    writeDb(server, (db) => {
+      const run = db.prepare("SELECT state FROM bot_runs WHERE run_id = 'run-ask'").get();
+      expect(run?.state).toBe("CANCELLED");
+      db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU', finished_at = NULL");
+    });
+    const [waiting] = (await api("GET", "/bots/approvals")).cards;
+    const recorded = await api("POST", `/bots/${encodeURIComponent(waiting.botId)}/approvals`, {
+      runId: "run-ask",
+      stepId: "resume",
+      actionClass: "resume_run",
+      questionOptions: ["09:00", "14:00"],
+    });
+    const [card] = (await api("GET", "/bots/approvals")).cards;
+    expect(card.approvalId).toBe(recorded.approvalId);
+    await page.goto(`${server.url}/inbox`);
+    await expect(cards).toHaveCount(1);
+    await expect(cards).toContainText("컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요.");
+    await expect(cards.getByRole("radio")).toHaveCount(0);
+    await expect(cards.getByRole("button")).toHaveText(["실행 취소"]);
+    await cards.getByRole("button", { name: "실행 취소", exact: true }).click();
+    await expect(cards).toHaveCount(0);
+    writeDb(server, (db) => {
+      const run = db.prepare("SELECT state FROM bot_runs WHERE run_id = 'run-ask'").get();
+      expect(run?.state).toBe("CANCELLED");
+    });
+  } finally {
+    await server.stop();
+  }
+});
+
 test("the confirm list does not look empty when bot approvals fail to load", async ({
   page,
 }, info) => {
@@ -225,6 +288,32 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     await expect.poll(() => runs().length, { timeout: 15_000 }).toBe(1);
     expect(runs()[0]).toContain("- choice: opt-y");
     await expect(cards).toHaveCount(0);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("cancelling a stopped run on /bots clears the sidebar confirm badge without a reload", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const api = apiFor(page, server);
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    await botWithRun(server, api);
+    writeDb(server, (db) => db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU'"));
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/bots`);
+    const badge = page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge");
+    await expect(badge).toHaveText("1");
+    const cards = page.getByTestId("bot-inline-approvals").getByRole("article");
+    await expect(cards).toHaveCount(1);
+    await cards.getByRole("button", { name: "실행 취소", exact: true }).click();
+    await expect(badge).toHaveCount(0);
+    expect((await api("GET", "/bots/approvals")).cards).toHaveLength(0);
   } finally {
     await server.stop();
   }

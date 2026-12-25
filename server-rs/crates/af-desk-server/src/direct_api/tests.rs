@@ -1106,7 +1106,29 @@ async fn direct_api_policy_order_revocation_budget_and_parser_bounds() {
     };
     let parsed_ref = super::openai_responses::parse_response(&refusal_openai).expect("refusal ok");
     assert_eq!(parsed_ref.stop_reason, DirectApiStopReason::Refusal);
+    assert_eq!(parsed_ref.stop_reason_detail.as_deref(), Some("refusal"));
     assert_eq!(parsed_ref.text, "policy declined");
+
+    let filtered_openai = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "content_filter"},
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "half"}]
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 4}
+        }))
+        .expect("json"),
+    };
+    let parsed_filtered =
+        super::openai_responses::parse_response(&filtered_openai).expect("filtered settles");
+    assert_eq!(parsed_filtered.stop_reason, DirectApiStopReason::Safety);
+    assert_eq!(
+        parsed_filtered.stop_reason_detail.as_deref(),
+        Some("content_filter")
+    );
 
     let thought_google = DirectApiHttpResponse {
         status: 200,

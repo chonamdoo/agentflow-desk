@@ -27,6 +27,7 @@ use crate::providers::drivers::{
     extract_codex_item_text, frame_prompt, is_safe_effort_token, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
@@ -234,6 +235,7 @@ impl ProviderAdapter for CodexAdapter {
             blocked_files: &["auth.json"],
         }),
         login_store: None,
+        login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::CodexHome,
             subscription_env_removals: &[
@@ -263,6 +265,7 @@ impl ProviderAdapter for CodexAdapter {
             af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
@@ -274,6 +277,11 @@ impl ProviderAdapter for CodexAdapter {
             history_hide: true,
             hooks: false,
             skill_switches: true,
+            cli_memory: crate::providers::CliMemory::NeverSaves,
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: Some(super::SkillOverrideStore::ConfigToml),
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -655,7 +663,8 @@ impl TurnLauncher for CodexAdapter {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if let Some(wi) = &request.session_work_items_mcp
-                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
+                    && (wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp())
                 {
                     append_codex_mcp_server_args(
                         &mut args,
@@ -796,20 +805,24 @@ impl TurnLauncher for CodexAdapter {
         }
         let effective_prompt =
             append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
-        args.push(frame_prompt(
-            &effective_prompt,
-            prefixed_role_prompt,
-            handoff_context,
-        ));
+        args.push("-".to_string());
+        let input = frame_prompt(&effective_prompt, prefixed_role_prompt, handoff_context);
         if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
             env.insert(key.to_string(), value.to_string());
         }
 
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some(input),
                 args,
                 env,
                 env_remove: request.account_env.env_remove.clone(),
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Codex,
+                    request.isolation,
+                    request.permission.policy() != TurnPermissionPolicy::FullBypass,
+                ),
+                settings_at: None,
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -1790,9 +1803,12 @@ pub(crate) async fn unarchive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let ids = vec![thread_id.to_string()];
     if let Ok(outcome) =
@@ -1803,9 +1819,12 @@ pub(crate) async fn unarchive_codex_thread(
     }
 
     let mut unarchive_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["unarchive".to_string(), thread_id.to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let out = tokio::time::timeout(Duration::from_secs(10), unarchive_cmd.output())
         .await
@@ -1831,9 +1850,12 @@ pub(crate) async fn archive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let ids = vec![thread_id.to_string()];
     match set_codex_threads_archived(rpc_cmd, &ids, true, CODEX_ARCHIVE_RPC_TIMEOUT).await {
@@ -2140,6 +2162,7 @@ mod tests {
             cwd: root.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let env_spec = AccountRuntimeEnv::default();

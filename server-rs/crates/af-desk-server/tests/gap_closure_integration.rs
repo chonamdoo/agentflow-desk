@@ -1849,3 +1849,166 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     srv2.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn factory_digest_lists_newest_first_and_says_how_many_it_left_out() {
+    let temp = unique_temp_dir("digest-shape");
+    let data_dir = temp.join("data");
+    let lock_home = temp.join("lock");
+    let repo_dir = temp.join("repo");
+    for dir in [&data_dir, &lock_home, &repo_dir] {
+        fs::create_dir_all(dir).expect("dir");
+    }
+    let db_path = data_dir.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+    let project = db
+        .create_project(&json!({
+            "id": "proj-digest",
+            "name": "Digest Project",
+            "path": repo_dir.to_str().expect("repo path")
+        }))
+        .expect("create project")
+        .0;
+    let seed = |id: &str, stage: &str, item: &Value| {
+        db.upsert_factory_item(&project.id, Some(id), stage, id, item)
+            .expect("seed item");
+    };
+    seed("fi-m", "merged", &json!({ "title": "완료 글" }));
+    seed("fi-r", "rejected", &json!({ "title": "거절 글" }));
+    seed("fi-f", "failed", &json!({ "title": "실패 글" }));
+    seed("fi-a", "queued", &json!({ "title": "첫 대기 글" }));
+    seed("fi-b", "candidate", &json!({ "title": "둘째 대기 글" }));
+    drop(db);
+
+    let token = "gap-closure-test-token-0123456789abcdef";
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.10-test".to_string(),
+        instance_id: "digest-inst".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_without_af_projector(config, None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+    let digest_path = format!("/api/projects/{}/factory/digest", project.id);
+    let day = json!({ "day": "2026-12-23" });
+    let (st, mut response) =
+        http_req(port, token, Method::POST, &digest_path, Some(day.clone())).await;
+    assert_eq!(st, StatusCode::CREATED, "{response}");
+    for pointer in ["", "/digest"] {
+        let part = response.pointer_mut(pointer).expect("digest part");
+        part["id"] = json!("digest-id");
+        part["projectId"] = json!("project-id");
+        part["createdAt"] = json!("2026-12-23T00:00:00+00:00");
+    }
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/factory_digest_response.json"))
+            .expect("fixture");
+    assert_eq!(response, expected);
+
+    let digest_item = format!("inbox:factory-digest:{}:2026-12-23", project.id);
+    let (st, resolved) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/inbox/{digest_item}/resolve"),
+        Some(json!({ "status": "resolved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resolved}");
+    srv.state()
+        .db
+        .as_ref()
+        .expect("db")
+        .upsert_factory_item(
+            &project.id,
+            Some("fi-a"),
+            "building",
+            "fi-a",
+            &json!({ "title": "첫 대기 글" }),
+        )
+        .expect("move item");
+    let (st, again) = http_req(port, token, Method::POST, &digest_path, Some(day)).await;
+    assert_eq!(st, StatusCode::CREATED, "{again}");
+    let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let entry = inbox
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == digest_item.as_str()))
+        .expect("digest entry");
+    assert_eq!(entry["status"], "resolved", "{inbox}");
+
+    for n in 0..10 {
+        let id = format!("fi-w{n}");
+        srv.state()
+            .db
+            .as_ref()
+            .expect("db")
+            .upsert_factory_item(
+                &project.id,
+                Some(&id),
+                "queued",
+                &id,
+                &json!({ "title": format!("새 대기 {n}") }),
+            )
+            .expect("seed newer item");
+    }
+    let (st, newer) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": "2026-12-23" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{newer}");
+    let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let body = inbox
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == digest_item.as_str()))
+        .and_then(|item| item["body"].as_str())
+        .expect("digest body");
+    assert!(body.contains("새 대기 9"), "{body}");
+    assert!(!body.contains("첫 대기 글"), "{body}");
+    assert!(body.contains("- 대기: 외 2건"), "{body}");
+
+    let (st, blank) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": "   " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{blank}");
+    assert_eq!(blank["day"], blank["digest"]["day"], "{blank}");
+
+    let (st, short) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": "2026-1-5" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{short}");
+    assert_eq!(short["day"], "2026-01-05", "{short}");
+    assert_eq!(short["digest"]["day"], "2026-01-05", "{short}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}

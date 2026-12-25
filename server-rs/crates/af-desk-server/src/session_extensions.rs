@@ -1,8 +1,13 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use af_desk_db::DeskDb;
+use af_desk_db::limit_resume::{LimitResumeReason, LimitResumeRequest, LimitResumeTarget};
+use af_desk_db::{DbError, DeskDb, read_sessions_settings, read_settings_json};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::Value;
 
+use crate::account_failover::extract_reset_hint;
 use crate::fair_limits::{FairLimitsConfig, SharedFairScheduler};
 use crate::fleet_projector::{
     FleetProjector, FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, HoldMode,
@@ -10,7 +15,77 @@ use crate::fleet_projector::{
     truncate_utf8_with_ellipsis,
 };
 use crate::http_primitives::run_db;
+use crate::policy_shadow::TurnProvenance;
+use crate::turn_wake::TurnWake;
 use crate::wake_coalesce::{SharedWakeCoalescer, WakeCoalesceConfig};
+
+const LIMIT_RESUME_RESET_MARGIN: TimeDelta = TimeDelta::minutes(1);
+const LIMIT_RESUME_MAX_RESET_AGE: TimeDelta = TimeDelta::seconds(5);
+const LIMIT_RESUME_MAX_RESET_AHEAD: TimeDelta = TimeDelta::days(8);
+
+pub struct PendingLimitResume {
+    pub data_dir: PathBuf,
+    pub is_excluded: bool,
+    pub resets_at: Option<String>,
+    pub target: LimitResumeTarget,
+    pub provenance: TurnProvenance,
+    pub turn_wake: Option<TurnWake>,
+    pub test_delays: Option<Vec<Duration>>,
+}
+
+impl PendingLimitResume {
+    pub fn into_request(self) -> LimitResumeRequest {
+        LimitResumeRequest {
+            resume_at: self.resume_at(Utc::now()),
+            provenance: self.provenance.encode(),
+            turn_wake: self.turn_wake.as_ref().and_then(TurnWake::encode),
+            target: self.target,
+        }
+    }
+
+    fn resume_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, LimitResumeReason> {
+        if !is_auto_retry_on(&self.data_dir) {
+            return Err(LimitResumeReason::SettingOff);
+        }
+        if self.is_excluded {
+            return Err(LimitResumeReason::PolicyDenied);
+        }
+        let reset = self
+            .resets_at
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+            .map(|at| at.with_timezone(&Utc))
+            .filter(|at| {
+                *at >= now - LIMIT_RESUME_MAX_RESET_AGE && *at <= now + LIMIT_RESUME_MAX_RESET_AHEAD
+            })
+            .ok_or(LimitResumeReason::ResetUnknown)?;
+        match &self.test_delays {
+            None => Ok((reset + LIMIT_RESUME_RESET_MARGIN).max(now)),
+            Some(delays) => delays
+                .first()
+                .and_then(|delay| TimeDelta::from_std(*delay).ok())
+                .map(|delay| now + delay)
+                .ok_or(LimitResumeReason::SettingOff),
+        }
+    }
+}
+
+pub fn known_reset(resets_at: Option<&str>, message: &str) -> Option<String> {
+    extract_reset_hint(resets_at, message)
+        .filter(|reset| DateTime::parse_from_rfc3339(reset).is_ok())
+}
+
+pub fn limit_resume_view(db: &DeskDb, data_dir: &Path, session_id: &str) -> Result<Value, DbError> {
+    db.limit_resume_view(
+        session_id,
+        is_auto_retry_on(data_dir),
+        crate::session_runner::next_turn_account,
+    )
+}
+
+pub fn is_auto_retry_on(data_dir: &Path) -> bool {
+    read_sessions_settings(&read_settings_json(data_dir)).auto_retry
+}
 
 pub trait AfAttachNotifier: Send + Sync {
     fn notify_start(&self, cwd: Option<&Path>, host_id: Option<&str>);
@@ -25,6 +100,7 @@ pub struct OrchestrationRuntime {
     pub coalescer: SharedWakeCoalescer,
     /// Class A fleet projector that also owns the global hold gate.
     pub fleet: SharedFleetProjector,
+    pub work_slot_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OrchestrationRuntime {
@@ -38,6 +114,7 @@ impl OrchestrationRuntime {
             fair: SharedFairScheduler::new(fair),
             coalescer: SharedWakeCoalescer::new(coalesce),
             fleet: SharedFleetProjector::new(fleet),
+            work_slot_gate: Arc::default(),
         }
     }
 

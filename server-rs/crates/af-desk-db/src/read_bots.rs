@@ -233,7 +233,7 @@ pub const SUBAGENT_MODE_MANUAL: &str = "manual";
 pub const SUBAGENT_DEFAULT_MAX_CONCURRENCY: u8 = 2;
 pub const SUBAGENT_MAX_SLOTS: usize = 3;
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProviderPreference {
     pub harness: Option<String>,
@@ -1075,6 +1075,8 @@ impl DeskDb {
                 "subagentConfig": bot["subagentConfig"].clone(),
                 "subagentConfigStatus": bot["subagentConfigStatus"].clone(),
                 "routines": routines,
+                "capabilities":
+                    crate::bot_capability_switches::granted_capabilities_on_conn(conn, id)?,
             }))
         })
     }
