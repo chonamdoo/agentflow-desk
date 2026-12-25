@@ -181,8 +181,8 @@ export function PairingsPanel({
           className="flex flex-col gap-2 rounded-lg border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] p-3.5 text-xs"
           data-testid="pairing-confirmation-code-banner"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-[var(--needs)]">
+          <div className="flex items-start justify-between gap-2">
+            <span className="min-w-0 flex-1 font-semibold text-[var(--needs)]">
               {entry.displayName} 확인 코드는 지금 한 번만 보여 드려요. 아래 확인 코드 칸에 입력해
               연결을 확정해 주세요.
             </span>

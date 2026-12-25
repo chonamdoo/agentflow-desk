@@ -189,7 +189,7 @@
 | Web (사용량·예산) | `testid:settings-nav-usage` | 한국어 화면에서 `/settings/general` 열기 (`settings.tsx`) | 설정 검색에 ‘예산’을 입력하고 `testid:settings-nav-usage`를 선택한다. 주소가 `/settings/usage`로 바뀌고 사용량·예산 화면이 열린다. 계정에서 한도 정보를 제공하지 않으면 ‘한도 정보 미제공’을 표시하고 잔여 한도 막대를 그리지 않는다. |
 | Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`compaction-settings.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
 | Web (쉬는 대화 미리 압축) | `testid:idle-compaction-switch`, `testid:idle-compaction-min-input`, `testid:idle-compaction-min-apply` | 설정 일반 섹션(`compaction-settings.tsx`). 서버가 `idleCompactEnabled`를 줄 때만 보인다. | `testid:idle-compaction-switch`를 켜고 끄면 바로 저장한다. 켜면 `testid:idle-compaction-min-input`에 40–90% 정수를 입력하고 `testid:idle-compaction-min-apply`로 압축할 대화의 최소 사용량을 저장한다(범위 밖이면 비활성). |
-| Web (예약 일정 재시도) | `testid:schedules-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). |
+| Web (예약 일정 재시도) | `testid:schedules-retry`, `testid:schedules-bot-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). 봇 루틴을 읽지 못하면 `testid:schedules-bot-retry`로 봇 루틴만 다시 조회한다. |
 
 ### 6.1.1 초기 설정 저장과 채널 연결 관리
 

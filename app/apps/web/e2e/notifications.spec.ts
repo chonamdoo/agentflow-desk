@@ -597,7 +597,7 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
 
       await test.step("deciding each one lowers every count", async () => {
         const card = page.getByTestId(`approval-card-${toolApproval.requestId}`);
-        await card.getByTestId("approval-allow-once-btn").click();
+        await card.getByTestId("approval-allow-once-btn").first().click();
         await page.getByTestId("approval-confirm-once-btn").click();
         await expect(tab).toHaveText("1");
         await expect.poll(() => existsSync(join(markerDir, "count.marker"))).toBe(true);
