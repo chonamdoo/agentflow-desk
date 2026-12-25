@@ -149,15 +149,19 @@ async fn enforce_bot_checklist_access(
     if let Some(allowed) = allowed_projects
         && !allowed.is_empty()
         && let Some(ref pid) = bot_project_id
-        && !allowed.iter().any(|candidate| candidate == pid)
     {
-        return Err(Box::new(json_error_opts(
-            StatusCode::FORBIDDEN,
-            "project_forbidden",
-            "This session is not permitted to access this bot's project.",
-            ctx.csp_host,
-            ctx.skip_csp,
-        )));
+        let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(allowed));
+        let aliases =
+            crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+        if !scope.allows(Some(pid), &aliases) {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "project_forbidden",
+                "This session is not permitted to access this bot's project.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
     }
 
     Ok(())

@@ -8,7 +8,7 @@ import com.agentflow.mobile.NoOpPendingPairingDraftStore
 import com.agentflow.mobile.PendingPairingDraftStore
 import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.AccountFailoverProjection
-import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ProviderAccountItem
@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
@@ -77,8 +78,6 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.parseHomeProjectDirective
-import com.agentflow.mobile.domain.mvi.ActionButtonReducer
-import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
@@ -88,6 +87,9 @@ import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.mvi.NotificationsUiState
 import com.agentflow.mobile.domain.mvi.PairingFailure
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
+import com.agentflow.mobile.domain.mvi.WorkActionAttempt
+import com.agentflow.mobile.domain.mvi.WorkActionReducer
+import com.agentflow.mobile.domain.mvi.WorkActionWait
 import kotlinx.collections.immutable.toPersistentMap
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
@@ -109,6 +111,8 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
 import java.time.LocalTime
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiEvent
@@ -1879,13 +1883,6 @@ class BotLiveViewModel @Inject constructor(
 
     fun resolveBrowserWall(botId: String, action: String, runId: String?, wallKey: String) {
         if (mutableState.value.isResolvingBrowserWall) return
-        if (action == "later") {
-            mutableState.value = BotLiveReducer.reduce(
-                mutableState.value,
-                BotLiveUiIntent.BrowserWallResolved(wallKey),
-            ).state
-            return
-        }
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.BrowserWallResolveStarted,
@@ -1898,7 +1895,7 @@ class BotLiveViewModel @Inject constructor(
                         BotLiveUiIntent.BrowserWallResolved(wallKey),
                     ).state
                     submittedChannel.trySend("wall-$action")
-                    effectChannel.trySend("브라우저 작업을 마무리했습니다")
+                    effectChannel.trySend(if (action == "finish") "브라우저 작업을 마무리했습니다" else "브라우저 작업을 그만뒀어요")
                 }
                 .onFailure { error ->
                     val msg = error.message ?: "보안 확인 처리를 완료하지 못했습니다"
@@ -2415,6 +2412,10 @@ class GlobalHaltViewModel @Inject constructor(
         ).state
     }
 
+    private fun applyHaltAnswer(answer: EstopState) {
+        syncFromSnapshot(answer.copy(containmentGrade = answer.containmentGrade ?: mutableState.value.estop.containmentGrade))
+    }
+
     fun dispatchReset() {
         mutableState.value = GlobalHaltReducer.reduce(mutableState.value, GlobalHaltUiIntent.ResetReleaseFlow).state
     }
@@ -2430,7 +2431,7 @@ class GlobalHaltViewModel @Inject constructor(
         mutableState.value = GlobalHaltReducer.reduce(mutableState.value, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
             toggleGlobalHalt.engage("mobile_global_estop")
-                .onSuccess { next -> syncFromSnapshot(next) }
+                .onSuccess(::applyHaltAnswer)
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
@@ -2447,7 +2448,7 @@ class GlobalHaltViewModel @Inject constructor(
         mutableState.value = GlobalHaltReducer.reduce(current, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
             toggleGlobalHalt.release(current.releaseStepOneConfirmed, "전체 정지 해제 (2단계)", "mobile_estop_release")
-                .onSuccess { next -> syncFromSnapshot(next) }
+                .onSuccess(::applyHaltAnswer)
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
@@ -2491,9 +2492,10 @@ class EvidenceViewModel @Inject constructor(
     }
 
     data class State(
+        val runId: String? = null,
         val detail: Loadable<EvidenceDetail> = Loadable.Idle,
         val mode: DiffMode = DiffMode.UNIFIED,
-        val action: ActionButtonState = ActionButtonState.Idle,
+        val attempts: Map<String, WorkActionAttempt> = emptyMap(),
         /** Diff and evidence open only after a biometric check on this device. */
         val unlockedRunId: String? = null,
         val images: Map<String, ImageState> = emptyMap(),
@@ -2506,16 +2508,41 @@ class EvidenceViewModel @Inject constructor(
     val messages: Flow<String> = effectChannel.receiveAsFlow()
     private val imageLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
 
+    private val rereadChannel = Channel<Unit>(Channel.CONFLATED)
+    val rereads: Flow<Unit> = rereadChannel.receiveAsFlow()
+    private val snapshotsSeen = MutableStateFlow(0L)
+    private val actionJobs = mutableMapOf<String, Job>()
+    private var readGeneration = 0L
+
     fun unlock(runId: String) {
-        mutableState.value = mutableState.value.copy(unlockedRunId = runId)
+        val current = mutableState.value
+        if (current.runId == runId) {
+            mutableState.value = current.copy(unlockedRunId = runId)
+        } else {
+            readGeneration++
+            mutableState.value = current.copy(unlockedRunId = runId, detail = Loadable.Idle)
+        }
     }
 
     fun load(target: EvidenceTarget) {
-        mutableState.value = mutableState.value.copy(detail = Loadable.Loading, action = ActionButtonState.Idle)
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            runId = target.runId,
+            detail = Loadable.Loading,
+            attempts = WorkActionReducer.leave(current.attempts, current.runId),
+        )
+        read(target, keepShownOnFailure = false)
+    }
+
+    private fun read(target: EvidenceTarget, keepShownOnFailure: Boolean) {
+        val generation = ++readGeneration
         viewModelScope.launch {
-            evidenceRepository.loadEvidence(target)
+            val result = evidenceRepository.loadEvidence(target)
+            if (generation != readGeneration) return@launch
+            result
                 .onSuccess { mutableState.value = mutableState.value.copy(detail = Loadable.Loaded(it)) }
                 .onFailure {
+                    if (keepShownOnFailure) return@onFailure
                     mutableState.value = mutableState.value.copy(detail = Loadable.Failed(it.message ?: "증거를 불러오지 못했습니다"))
                 }
         }
@@ -2557,33 +2584,64 @@ class EvidenceViewModel @Inject constructor(
 
     private companion object {
         const val MAX_IMAGE_EDGE = 1600
+        const val CONFIRM_READS = 7
+        const val CONFIRM_INTERVAL_MS = 2_000L
+        const val CONFIRM_READ_TIMEOUT_MS = 4_000L
     }
 
     fun setMode(mode: DiffMode) {
         mutableState.value = mutableState.value.copy(mode = mode)
     }
 
-    fun onSnapshot() {
-        mutableState.value = mutableState.value.copy(action = ActionButtonReducer.onSnapshot(mutableState.value.action))
+    fun onSnapshot(evidence: List<EvidenceTarget>) {
+        val current = mutableState.value
+        mutableState.value = current.copy(attempts = WorkActionReducer.onSnapshot(current.attempts, evidence))
+        snapshotsSeen.value++
+        val shown = (current.detail as? Loadable.Loaded)?.value?.target ?: return
+        val latest = evidence.firstOrNull { it.runId == shown.runId } ?: return
+        if (latest.headSha == shown.headSha && latest.cardState != shown.cardState) read(latest, keepShownOnFailure = true)
     }
 
-    fun act(target: EvidenceTarget, action: AfActionRef) {
-        val current = mutableState.value.action
-        val next = ActionButtonReducer.submit(current)
-        if (next == current && current !is ActionButtonState.Idle) return
-        mutableState.value = mutableState.value.copy(action = next)
-        viewModelScope.launch {
-            afActionRepository.act(target, action)
+    fun reread(runId: String) {
+        mutableState.value = mutableState.value.let { it.copy(attempts = WorkActionReducer.asked(it.attempts, runId)) }
+        rereadChannel.trySend(Unit)
+    }
+
+    fun act(target: EvidenceTarget, action: AfActionRef, answer: AfActionAnswer) {
+        val runId = target.runId
+        val submitted = WorkActionReducer.submit(mutableState.value.attempts, target, action) ?: return
+        mutableState.value = mutableState.value.copy(attempts = submitted)
+        actionJobs.remove(runId)?.cancel()
+        actionJobs[runId] = viewModelScope.launch {
+            afActionRepository.act(target, action, answer)
                 .onSuccess { outcome ->
-                    mutableState.value = mutableState.value.copy(action = ActionButtonReducer.outcome(outcome))
+                    mutableState.value = mutableState.value.let {
+                        it.copy(attempts = WorkActionReducer.answered(it.attempts, runId, outcome))
+                    }
                     effectChannel.trySend(if (outcome.accepted) "접수했습니다" else outcome.detail)
                 }
-                .onFailure {
-                    val message = it.message ?: "전송 오류"
-                    mutableState.value = mutableState.value.copy(action = ActionButtonReducer.failure(message))
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.let {
+                        it.copy(attempts = WorkActionReducer.failed(it.attempts, runId, error.message ?: "전송 오류"))
+                    }
                 }
+            confirm(runId)
         }
     }
+
+    private suspend fun confirm(runId: String) {
+        repeat(CONFIRM_READS) { count ->
+            if (count > 0) delay(CONFIRM_INTERVAL_MS)
+            val seen = snapshotsSeen.value
+            rereadChannel.trySend(Unit)
+            if (!isConfirming(runId)) return
+            withTimeoutOrNull(CONFIRM_READ_TIMEOUT_MS) { snapshotsSeen.first { it != seen } }
+            if (!isConfirming(runId)) return
+        }
+        mutableState.value = mutableState.value.let { it.copy(attempts = WorkActionReducer.gaveUp(it.attempts, runId)) }
+    }
+
+    private fun isConfirming(runId: String) = mutableState.value.attempts[runId]?.wait == WorkActionWait.CONFIRMING
 }
 
 @HiltViewModel
@@ -3393,7 +3451,7 @@ class SettingsViewModel @Inject constructor(
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
-    private var providerErrors = emptyMap<AccountFailoverProvider, String?>()
+    private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
     private var loadJob: Job? = null
     private var loadGeneration = 0L

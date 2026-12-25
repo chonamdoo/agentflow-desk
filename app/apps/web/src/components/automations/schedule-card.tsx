@@ -94,7 +94,7 @@ export function ScheduleCard({
             <dt>Next run</dt>
             <dd className="text-right">
               {state?.nextRunAt ? (
-                <span className="tabular-nums" title={formatAt(state.nextRunAt)}>
+                <span className="tabular-nums" title={formatAt(state.nextRunAt, language)}>
                   {until(state.nextRunAt, language)}
                   {state.skipNextAt === state.nextRunAt && (
                     <span className="text-[var(--refusal)]" data-tone="refusal">

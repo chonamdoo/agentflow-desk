@@ -85,7 +85,7 @@ async function checkComposer(screen, selector, mentions, skills) {
   samples++;
 }
 const mentions = ["딥 드릴 @deep-drill", "PR 리뷰 @pr-review", "UI 디자인 @ui-design", "글 다듬기 @writing-editor", "일정 도우미 @schedule-helper", "@README.md", "@package.json", "@AGENTS.md", "@bot.json"];
-const skills = ["/skill:multi-platform-ui-design", "/skill:code-review", "/skill:bug-investigation", "/skill:schedule-helper", "/skill:write-for-work", "/skill:summary", "/side", "/btw", "/fork", "/mcp", "/model", "/effort"];
+const skills = ["/skill:multi-platform-ui-design", "/skill:code-review", "/skill:bug-investigation", "/skill:schedule-helper", "/skill:write-for-work", "/skill:summary", "/side", "/btw", "/fork", "/mcp", "/model", "/effort", "/swarm"];
 try {
   for (const device of ["Mac", "Web", "iOS", "Android"]) {
     const page = await openPage(1700, 1070);

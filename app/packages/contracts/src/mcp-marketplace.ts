@@ -54,7 +54,7 @@ export type McpMarketplaceHostCompat = z.infer<typeof McpMarketplaceHostCompat>;
 export const McpMarketplaceRiskTier = z.enum(["read_only", "mutating_requires_approval"]);
 export type McpMarketplaceRiskTier = z.infer<typeof McpMarketplaceRiskTier>;
 
-export const McpMarketplaceProviderTarget = z.enum(["claude", "codex", "agy"]);
+export const McpMarketplaceProviderTarget = z.string().min(1);
 export type McpMarketplaceProviderTarget = z.infer<typeof McpMarketplaceProviderTarget>;
 
 export const McpMarketplaceHostKind = z.enum(["local_mac", "cloud_vm"]);
@@ -240,7 +240,7 @@ export const McpMarketplacePreviewRequest = z
     catalogId: McpCatalogEntryId,
     installId: McpMarketplaceInstallId.optional(),
     configValues: z.record(z.string(), z.string().max(1000)).default({}),
-    targetProviders: z.array(McpMarketplaceProviderTarget).default(["claude", "codex", "agy"]),
+    targetProviders: z.array(McpMarketplaceProviderTarget).optional(),
     targetBotIds: z.array(z.string().min(1).max(128)).default([]),
   })
   .strict();
