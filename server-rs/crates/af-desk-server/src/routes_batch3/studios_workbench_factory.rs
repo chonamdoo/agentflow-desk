@@ -1085,9 +1085,16 @@ fn inspect_worktree_entry(repo_root: &Path, rel_path: &str) -> (WorktreeEntryKin
     }
 }
 
-fn scan_worktree_regular_file(repo_root: &Path, rel_path: &str) -> Option<StreamScanResult> {
-    use std::io::Read;
+fn read_retry_eintr(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match std::io::Read::read(file, buf) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
 
+fn scan_worktree_regular_file(repo_root: &Path, rel_path: &str) -> Option<StreamScanResult> {
     let (kind, full) = inspect_worktree_entry(repo_root, rel_path);
     if !matches!(kind, WorktreeEntryKind::RegularFile) {
         return None;
@@ -1101,7 +1108,7 @@ fn scan_worktree_regular_file(repo_root: &Path, rel_path: &str) -> Option<Stream
     let mut buf = [0u8; 8192];
     while remaining > 0 && !scanner.can_stop_early() {
         let to_read = buf.len().min(remaining as usize);
-        let n = file.read(&mut buf[..to_read]).ok()?;
+        let n = read_retry_eintr(&mut file, &mut buf[..to_read]).ok()?;
         if n == 0 {
             break;
         }
@@ -1110,7 +1117,7 @@ fn scan_worktree_regular_file(repo_root: &Path, rel_path: &str) -> Option<Stream
     }
     if remaining == 0 && !scanner.can_stop_early() {
         let mut extra = [0u8; 1];
-        if file.read(&mut extra).ok()? > 0 {
+        if read_retry_eintr(&mut file, &mut extra).ok()? > 0 {
             return None;
         }
     }
@@ -1361,6 +1368,12 @@ async fn fetch_cat_file_blobs(
                 }
                 let mut nl = [0u8; 1];
                 buf_reader.read_exact(&mut nl).await?;
+                if nl[0] != b'\n' {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "missing trailing newline after git cat-file blob",
+                    ));
+                }
                 blobs.insert(
                     expected_oid.clone(),
                     BlobInspection::Scanned(scanner.finish()),
@@ -1422,6 +1435,7 @@ async fn fetch_cat_file_blobs(
 fn parse_unsafe_attrs_z(
     raw: &[u8],
     merge_default_is_safe: bool,
+    merge_text_driver_is_safe: bool,
 ) -> Result<std::collections::BTreeSet<String>, String> {
     let mut unsafe_paths = std::collections::BTreeSet::new();
     if raw.is_empty() {
@@ -1444,7 +1458,8 @@ fn parse_unsafe_attrs_z(
         let forbidden = match attr.as_ref() {
             "merge" => match value.as_ref() {
                 "unspecified" => !merge_default_is_safe,
-                "set" | "text" => false,
+                "set" => false,
+                "text" => !merge_text_driver_is_safe,
                 _ => true,
             },
             "binary" => !matches!(value.as_ref(), "unspecified" | "unset"),
@@ -1465,11 +1480,23 @@ async fn find_unmerged_paths_with_unsafe_attrs(
     if paths.is_empty() {
         return Ok(std::collections::BTreeSet::new());
     }
+    let merge_text_driver_out =
+        run_git_readonly(repo_root, &["config", "--get", "merge.text.driver"])
+            .await
+            .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+    let merge_text_driver_is_safe = if merge_text_driver_out.status.success() {
+        false
+    } else if merge_text_driver_out.status.code() == Some(1) {
+        true
+    } else {
+        return Err(git_commit_output_error(&merge_text_driver_out));
+    };
     let merge_default_out = run_git_readonly(repo_root, &["config", "--get", "merge.default"])
         .await
         .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
     let merge_default_is_safe = if merge_default_out.status.success() {
-        String::from_utf8_lossy(&merge_default_out.stdout).trim() == "text"
+        merge_text_driver_is_safe
+            && String::from_utf8_lossy(&merge_default_out.stdout).trim() == "text"
     } else if merge_default_out.status.code() == Some(1) {
         true
     } else {
@@ -1499,8 +1526,12 @@ async fn find_unmerged_paths_with_unsafe_attrs(
     if !out.status.success() {
         return Err(git_commit_output_error(&out));
     }
-    parse_unsafe_attrs_z(&out.stdout, merge_default_is_safe)
-        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))
+    parse_unsafe_attrs_z(
+        &out.stdout,
+        merge_default_is_safe,
+        merge_text_driver_is_safe,
+    )
+    .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))
 }
 
 async fn find_staged_blobs_with_conflict_markers(
@@ -4568,7 +4599,11 @@ mod workbench_conflict_commit_tests {
 
     #[test]
     fn parse_unsafe_attrs_z_handles_merge_values_empty_attr_and_malformed_output() {
-        assert!(parse_unsafe_attrs_z(b"", true).expect("empty").is_empty());
+        assert!(
+            parse_unsafe_attrs_z(b"", true, true)
+                .expect("empty")
+                .is_empty()
+        );
 
         let raw = concat!(
             "unspec.txt\0merge\0unspecified\0",
@@ -4586,7 +4621,7 @@ mod workbench_conflict_commit_tests {
         )
         .as_bytes();
 
-        let safe_default = parse_unsafe_attrs_z(raw, true).expect("safe default");
+        let safe_default = parse_unsafe_attrs_z(raw, true, true).expect("safe default");
         let expected_safe: std::collections::BTreeSet<String> = [
             "unset.txt",
             "bin_driver.txt",
@@ -4601,16 +4636,22 @@ mod workbench_conflict_commit_tests {
         .collect();
         assert_eq!(safe_default, expected_safe);
 
-        let unsafe_default = parse_unsafe_attrs_z(raw, false).expect("unsafe default");
-        let mut expected_unsafe = expected_safe;
+        let unsafe_default = parse_unsafe_attrs_z(raw, false, true).expect("unsafe default");
+        let mut expected_unsafe = expected_safe.clone();
         expected_unsafe.insert("unspec.txt".to_string());
         assert_eq!(unsafe_default, expected_unsafe);
 
-        assert!(parse_unsafe_attrs_z(b"a.txt\0merge\0set", true).is_err());
-        assert!(parse_unsafe_attrs_z(b"a.txt\0merge\0", true).is_err());
-        assert!(parse_unsafe_attrs_z(b"\0merge\0set\0", true).is_err());
-        assert!(parse_unsafe_attrs_z(b"a.txt\0\0set\0", true).is_err());
-        assert!(parse_unsafe_attrs_z(b"\0", true).is_err());
+        let unsafe_text_driver =
+            parse_unsafe_attrs_z(raw, true, false).expect("unsafe text driver");
+        let mut expected_text_driver = expected_safe;
+        expected_text_driver.insert("text.txt".to_string());
+        assert_eq!(unsafe_text_driver, expected_text_driver);
+
+        assert!(parse_unsafe_attrs_z(b"a.txt\0merge\0set", true, true).is_err());
+        assert!(parse_unsafe_attrs_z(b"a.txt\0merge\0", true, true).is_err());
+        assert!(parse_unsafe_attrs_z(b"\0merge\0set\0", true, true).is_err());
+        assert!(parse_unsafe_attrs_z(b"a.txt\0\0set\0", true, true).is_err());
+        assert!(parse_unsafe_attrs_z(b"\0", true, true).is_err());
     }
 
     #[tokio::test]
@@ -4654,6 +4695,22 @@ mod workbench_conflict_commit_tests {
                 .map(String::from)
                 .collect();
         assert_eq!(flagged_text_default, expected_text_default);
+
+        tr.git_ok(&["config", "merge.text.driver", "false"]);
+        let flagged_custom_driver = find_unmerged_paths_with_unsafe_attrs(&tr.repo, &paths)
+            .await
+            .expect("check attrs with custom merge.text.driver");
+        let expected_custom_driver: std::collections::BTreeSet<String> = [
+            "text.txt",
+            "unset.txt",
+            "bindrv.txt",
+            "empty.txt",
+            "unspec.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(flagged_custom_driver, expected_custom_driver);
     }
 
     #[tokio::test]
