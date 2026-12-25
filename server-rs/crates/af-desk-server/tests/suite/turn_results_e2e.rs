@@ -25,8 +25,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TEST_TOKEN: &str = "turn-results-e2e-token-0123456789abcdef";
-const ALPHA_STD_TOKEN: &str = "tr_phone_alpha_std_token_0123456789";
-const ALPHA_RO_TOKEN: &str = "tr_phone_alpha_ro_token_0123456789";
+const ALPHA_STD_TOKEN: &str = "cds_tr_phone_alpha_std_token_0123456789";
+const ALPHA_RO_TOKEN: &str = "cds_tr_phone_alpha_ro_token_0123456789";
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -77,8 +77,13 @@ impl Harness {
         let mode_file = root.join("mode.txt");
         fs::write(&mode_file, "docs").expect("write mode");
 
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        write_mobile_devices(&data_dir, port);
+
         let config = Config {
-            port: 0,
+            port,
             host: "127.0.0.1".to_string(),
             token: TEST_TOKEN.to_string(),
             allowed_origins: Vec::new(),
@@ -99,8 +104,6 @@ impl Harness {
             spawn_server_with_isolated_discovery(config, home_dir.clone(), bin_dir.clone(), true)
                 .await
                 .expect("spawn server");
-        let port = server.port();
-        write_mobile_devices(&data_dir, port);
 
         let mut child_env = BTreeMap::new();
         child_env.insert("PATH".to_string(), bin_dir.display().to_string());
