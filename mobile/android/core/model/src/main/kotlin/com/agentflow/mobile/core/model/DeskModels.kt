@@ -518,7 +518,7 @@ data class RunDiffFile(
 @Serializable
 data class EstopState(
     val active: Boolean,
-    val containmentGrade: String = "D · seatbelt",
+    val containmentGrade: String? = null,
     val updatedAtEpochMs: Long = 0L,
 )
 
@@ -558,6 +558,7 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val providers: ProviderDirectory = ProviderDirectory(),
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -1059,6 +1060,7 @@ data class ProjectSessionDetail(
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
+    val reportedTodo: ReportedTodoList? = null,
 )
 
 @Immutable

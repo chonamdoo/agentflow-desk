@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 const QUESTION = "이번 주 점검할 항목을 정리해 줘.";
 const LONG = "앞에서 나눈 긴 이야기\n\n".repeat(60);
@@ -10,7 +10,7 @@ const ANSWER = "먼저 변경 파일을 확인하고 점검하겠습니다.";
 
 for (const harness of ["claude", "brand-new-cli"]) {
   test(`message menu runs existing chat actions on a ${harness} bot`, async ({ page, context }) => {
-    const server = await startE2eServer({
+    const server = await startProxiedServer({
       pinPath: true,
       env: (base, env) => {
         const provider = join(base, "menu-answer");
@@ -63,14 +63,11 @@ for (const harness of ["claude", "brand-new-cli"]) {
           request("POST", "bots/audit/messages", { content, clientMessageId }),
         ).toPass();
       if (harness !== "claude")
-        await page.route(/\/api\/bots(\/audit)?(\?.*)?$/, async (route) => {
-          const response = await route.fetch();
-          const body = (await response.text()).replaceAll(
-            '"harness":"claude"',
-            `"harness":"${harness}"`,
-          );
+        server.onPageRequest(/^\/api\/bots(\/audit)?$/, async (ctx) => {
+          const { status, headers, text } = await ctx.forward();
+          const body = text().replaceAll('"harness":"claude"', `"harness":"${harness}"`);
           expect(body).toContain(harness);
-          await route.fulfill({ response, body });
+          return { status, headers, body };
         });
       await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: server.url });
       await page.goto(server.launchUrl);
