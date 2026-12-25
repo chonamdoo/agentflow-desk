@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -157,6 +157,7 @@ struct MockUpstream {
     addr: SocketAddr,
     sent_messages: Arc<AtomicUsize>,
     seen_requests: Arc<Mutex<Vec<SeenRequest>>>,
+    later_stop_finished: Arc<AtomicBool>,
 }
 
 async fn spawn_mock_upstream() -> MockUpstream {
@@ -166,8 +167,10 @@ async fn spawn_mock_upstream() -> MockUpstream {
     let addr = listener.local_addr().expect("mock addr");
     let sent_messages = Arc::new(AtomicUsize::new(0));
     let seen_requests = Arc::new(Mutex::new(Vec::new()));
+    let later_stop_finished = Arc::new(AtomicBool::new(false));
     let sent_clone = Arc::clone(&sent_messages);
     let seen_clone = Arc::clone(&seen_requests);
+    let stop_clone = Arc::clone(&later_stop_finished);
 
     tokio::spawn(async move {
         loop {
@@ -176,6 +179,7 @@ async fn spawn_mock_upstream() -> MockUpstream {
             };
             let sent = Arc::clone(&sent_clone);
             let seen = Arc::clone(&seen_clone);
+            let stop_finished = Arc::clone(&stop_clone);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16384];
                 let mut raw = Vec::new();
@@ -336,9 +340,15 @@ async fn spawn_mock_upstream() -> MockUpstream {
                             .count();
                         let status = if p.starts_with("/v1.0/c_BROKEN") {
                             "ERROR"
-                        } else if p.starts_with("/v1.0/c_NEVER")
-                            || (p.starts_with("/v1.0/c_LATER") && checks == 1)
-                        {
+                        } else if p.starts_with("/v1.0/c_NEVER") {
+                            "IN_PROGRESS"
+                        } else if p.starts_with("/v1.0/c_LATER_STOP") {
+                            if stop_finished.load(Ordering::SeqCst) {
+                                "FINISHED"
+                            } else {
+                                "IN_PROGRESS"
+                            }
+                        } else if p.starts_with("/v1.0/c_LATER") && checks == 1 {
                             "IN_PROGRESS"
                         } else {
                             "FINISHED"
@@ -388,6 +398,7 @@ async fn spawn_mock_upstream() -> MockUpstream {
         addr,
         sent_messages,
         seen_requests,
+        later_stop_finished,
     }
 }
 
@@ -4248,6 +4259,9 @@ async fn a_threads_post_is_sent_only_when_it_is_published() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         rig.stop_everything().await;
+        rig.upstream
+            .later_stop_finished
+            .store(true, Ordering::SeqCst);
     });
     assert_eq!(
         stopped_answer.1["delivery"]["reasonCode"], "gate_closed_before_dispatch",
