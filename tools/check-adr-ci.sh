@@ -537,7 +537,7 @@ TOTAL_STAGES="${#CI_STAGE_INVENTORY[@]}"
 
 CODE_REF_SEARCH_DIRS=("server-rs/" "experiments/" "tools/" "tests/" ".agent-flow/" "design/model/")
 ALL_STAGE10_SUBSTEPS=(zero_python server_crates desk_protocol_unit web_unit web_build web_server_e2e server_e2e gen_ts_contracts gen_spacing_tokens gen_design_tokens gallery_tokens fixture_list contract_parity feature_map model_drift)
-STATIC_STAGE10_SUBSTEPS=(zero_python gen_ts_contracts gen_spacing_tokens gen_design_tokens gallery_tokens fixture_list contract_parity feature_map model_drift)
+STATIC_STAGE10_SUBSTEPS=(zero_python gen_ts_contracts gen_spacing_tokens gen_design_tokens gallery_tokens fixture_list contract_parity model_drift)
 
 has_token() {
   case "$1" in
@@ -602,7 +602,7 @@ parse_only_stage10_substeps() {
 
 classify_changed_path() {
   case "$1" in
-    *.rs|*/generated|*/generated/*|*/generated-*|*/Generated*) return 1 ;;
+    *.rs|*/generated|*/generated/*|*/generated-*|*/Generated*|docs/design/*|*.mjs|*.js|*.ts|*.sh|*.py|*.json|*.toml|*.yml|*.yaml) return 1 ;;
     docs/*|evidence/*) printf 'docs' ;;
     app/apps/web/src/*|app/apps/web/e2e/*) printf 'web' ;;
     mobile/android/*|mobile/ios/*) printf 'mobile' ;;
@@ -655,10 +655,20 @@ compute_changed_plan() {
     return 0
   fi
 
-  local changed_files_raw
+  local changed_files_raw deleted_files_raw
   if ! changed_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --no-renames "$merge_base" 2>/dev/null)"; then
     FULL_RUN=1
     FULL_RUN_REASON="git diff failed from merge-base $merge_base"
+    return 0
+  fi
+  if ! deleted_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --no-renames --diff-filter=D "$merge_base" 2>/dev/null)"; then
+    FULL_RUN=1
+    FULL_RUN_REASON="git diff delete check failed from merge-base $merge_base"
+    return 0
+  fi
+  if [ -n "$deleted_files_raw" ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="deleted file detected: ${deleted_files_raw%%$'\n'*}"
     return 0
   fi
 
@@ -714,15 +724,15 @@ EOF
     return 0
   fi
 
-  select_stages 2 7 10
-  select_stage10_substeps zero_python fixture_list feature_map
+  select_stages 2 7 9 10
+  select_stage10_substeps zero_python fixture_list
   if has_token "$CHANGED_CATEGORIES" web; then
-    select_stages 1 8 9 11
-    select_stage10_substeps web_unit web_build web_server_e2e contract_parity
+    select_stages 1 8 11
+    select_stage10_substeps web_unit web_build web_server_e2e contract_parity feature_map
   fi
   if has_token "$CHANGED_CATEGORIES" mobile; then
-    select_stages 9 11
-    select_stage10_substeps gen_spacing_tokens gen_design_tokens gallery_tokens
+    select_stages 11
+    select_stage10_substeps gen_spacing_tokens gen_design_tokens gallery_tokens feature_map
   fi
   if stage10_substep_is_selected web_server_e2e; then
     select_stage10_substeps web_build
@@ -738,8 +748,15 @@ print_changed_plan() {
   local run_fast_checks="false" run_clippy_gpui="false" run_rust_crates="false"
   local run_rust_test_build="false" run_rust_test_shard="false" run_web_e2e="false"
   local run_release_journeys="false" run_stage8="false" run_stage10_e2e="false"
-  local run_stage12="false"
-  local categories_out="all" stages_out="1,2,3,4,5,6,7,8,9,10,11,12"
+  local run_stage12="false" run_feature_map="false"
+  local -a all_stages=()
+  local entry stage_num _rest
+  for entry in "${CI_STAGE_INVENTORY[@]}"; do
+    IFS='|' read -r stage_num _rest <<< "$entry"
+    all_stages+=("$stage_num")
+  done
+  local categories_out="all" stages_out
+  stages_out="$(join_by ',' "${all_stages[@]}")"
   local substeps_out static_substeps_out
   substeps_out="$(join_by ',' "${ALL_STAGE10_SUBSTEPS[@]}")"
   static_substeps_out="$(join_by ',' "${STATIC_STAGE10_SUBSTEPS[@]}")"
@@ -761,6 +778,7 @@ print_changed_plan() {
     run_stage8="true"
     run_stage10_e2e="true"
     run_stage12="true"
+    run_feature_map="true"
   else
     local -a cats=() sel_stages=() sel_substeps=() sel_static_substeps=()
     local cat s sub
@@ -768,7 +786,7 @@ print_changed_plan() {
       if has_token "$CHANGED_CATEGORIES" "$cat"; then cats+=("$cat"); fi
     done
     categories_out="$(join_by ',' ${cats[@]+"${cats[@]}"})"
-    for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    for s in "${all_stages[@]}"; do
       if stage_is_selected "$s"; then sel_stages+=("$s"); fi
     done
     stages_out="$(join_by ',' ${sel_stages[@]+"${sel_stages[@]}"})"
@@ -801,7 +819,8 @@ print_changed_plan() {
     if stage10_substep_is_selected web_server_e2e; then
       run_rust_test_build="true"
     fi
-    if stage_is_selected 6 || stage_is_selected 11 || stage_is_selected 12; then
+    if stage10_substep_is_selected feature_map; then run_feature_map="true"; fi
+    if stage_is_selected 6 || stage_is_selected 11 || stage_is_selected 12 || [ "$run_feature_map" = "true" ]; then
       run_release_journeys="true"
     fi
     if stage_is_selected 12; then run_stage12="true"; fi
@@ -827,11 +846,11 @@ print_changed_plan() {
     done
   fi
 
-  printf 'full_run=%s\ncategories=%s\nstages=%s\nstage10_substeps=%s\nstatic_stage10_substeps=%s\nneed_rust_cache=%s\nneed_gpui_cache=%s\nneed_node=%s\nneed_pnpm=%s\nneed_bun=%s\nrun_fast_checks=%s\nrun_clippy_gpui=%s\nrun_rust_crates=%s\nrun_rust_test_build=%s\nrun_rust_test_shard=%s\nrun_web_e2e=%s\nrun_release_journeys=%s\nrun_stage8=%s\nrun_stage10_e2e=%s\nrun_stage12=%s\n' \
+  printf 'full_run=%s\ncategories=%s\nstages=%s\nstage10_substeps=%s\nstatic_stage10_substeps=%s\nneed_rust_cache=%s\nneed_gpui_cache=%s\nneed_node=%s\nneed_pnpm=%s\nneed_bun=%s\nrun_fast_checks=%s\nrun_clippy_gpui=%s\nrun_rust_crates=%s\nrun_rust_test_build=%s\nrun_rust_test_shard=%s\nrun_web_e2e=%s\nrun_release_journeys=%s\nrun_stage8=%s\nrun_stage10_e2e=%s\nrun_stage12=%s\nrun_feature_map=%s\n' \
     "$full_run_str" "$categories_out" "$stages_out" "$substeps_out" "$static_substeps_out" \
     "$need_rust_cache" "$need_gpui_cache" "$need_node" "$need_pnpm" "$need_bun" \
     "$run_fast_checks" "$run_clippy_gpui" "$run_rust_crates" "$run_rust_test_build" "$run_rust_test_shard" \
-    "$run_web_e2e" "$run_release_journeys" "$run_stage8" "$run_stage10_e2e" "$run_stage12"
+    "$run_web_e2e" "$run_release_journeys" "$run_stage8" "$run_stage10_e2e" "$run_stage12" "$run_feature_map"
 }
 
 require_nonempty_unique_list() {

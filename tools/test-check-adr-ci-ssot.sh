@@ -1204,4 +1204,244 @@ assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "r
 assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
 assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}"
+echo "==> [5/5] Workflow SSOT stage union & changed-only planner regression check"
+PLAN_JSON="$("$CI_SCRIPT" --print-plan)"
+WORKFLOW_ADR="$REPO_ROOT/.github/workflows/adr-dev-guide-ci.yml"
+WORKFLOW_SKILLS="$REPO_ROOT/.github/workflows/skills-overlap-ci.yml"
+node -e '
+  const fs = require("node:fs");
+  const ssotText = process.argv[1];
+  const planText = process.argv[2];
+  const adrYml = fs.readFileSync(process.argv[3], "utf8");
+  const skillsYml = fs.readFileSync(process.argv[4], "utf8");
+
+  const ssotStages = ssotText
+    .split("\n")
+    .filter((l) => l.startsWith("STAGE|"))
+    .map((l) => l.split("|")[1]);
+  const planMap = {};
+  for (const line of planText.split("\n")) {
+    const idx = line.indexOf("=");
+    if (idx > 0) planMap[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  const planStages = planMap.stages.split(",");
+  if (JSON.stringify(ssotStages) !== JSON.stringify(planStages)) {
+    console.error("FAIL: --print-plan stages mismatch SSOT:", ssotStages, planStages);
+    process.exit(1);
+  }
+
+  const covered = new Set();
+  for (const m of adrYml.matchAll(/for s in ([0-9 ]+); do/g)) {
+    for (const s of m[1].trim().split(/\s+/)) covered.add(s);
+  }
+  for (const m of adrYml.matchAll(/--stage ([0-9]+)/g)) {
+    covered.add(m[1]);
+  }
+  for (const m of adrYml.matchAll(/has_stage ([0-9]+)/g)) {
+    covered.add(m[1]);
+  }
+  if (adrYml.includes("RUN_STAGE8")) covered.add("8");
+  if (adrYml.includes("RUN_STAGE12")) covered.add("12");
+  for (const s of ssotStages) {
+    if (!covered.has(s)) {
+      console.error("FAIL: workflow does not cover SSOT stage", s);
+      process.exit(1);
+    }
+  }
+
+  const allSubsteps = planMap.stage10_substeps.split(",");
+  const staticSubsteps = planMap.static_stage10_substeps.split(",");
+  if (staticSubsteps.includes("feature_map")) {
+    console.error("FAIL: feature_map must not be in static_stage10_substeps");
+    process.exit(1);
+  }
+  const coveredSubsteps = new Set(staticSubsteps);
+  if (adrYml.includes("run_rust_crates")) coveredSubsteps.add("server_crates");
+  if (adrYml.includes("desk_protocol_unit")) coveredSubsteps.add("desk_protocol_unit");
+  if (adrYml.includes("web_unit,web_build,web_server_e2e")) {
+    coveredSubsteps.add("web_unit");
+    coveredSubsteps.add("web_build");
+    coveredSubsteps.add("web_server_e2e");
+  }
+  if (adrYml.includes("RUN_STAGE10_E2E")) coveredSubsteps.add("server_e2e");
+  if (adrYml.includes("RUN_FEATURE_MAP") && adrYml.includes("--stage10-substeps feature_map")) {
+    coveredSubsteps.add("feature_map");
+  }
+  for (const sub of allSubsteps) {
+    if (!coveredSubsteps.has(sub)) {
+      console.error("FAIL: workflow does not cover Stage 10 substep", sub);
+      process.exit(1);
+    }
+  }
+
+  if (adrYml.includes("property_routes::")) {
+    console.error("FAIL: dead property_routes:: branch still present");
+    process.exit(1);
+  }
+  const requiredAdrSnippets = [
+    "fs.mkdirSync(extractDir, { recursive: true })",
+    "--extract-to server-rs",
+    "--extract-overwrite",
+    "--no-tests fail",
+    "af-desk-server-default",
+    "filterset.txt is missing or empty",
+    "!cancelled()",
+  ];
+  for (const snippet of requiredAdrSnippets) {
+    if (!adrYml.includes(snippet)) {
+      console.error("FAIL: adr-dev-guide-ci.yml missing required safeguard:", snippet);
+      process.exit(1);
+    }
+  }
+  const shardSection = adrYml.split("rust-test-shard:")[1]?.split("web-and-e2e:")[0] || "";
+  if (!shardSection.includes("dtolnay/rust-toolchain@")) {
+    console.error("FAIL: rust-test-shard missing dtolnay/rust-toolchain");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("~/.local/share/uv/python")) {
+    console.error("FAIL: skills-overlap-ci.yml missing ~/.local/share/uv/python cache path");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("skillevaluator\" --version")) {
+    console.error("FAIL: skills-overlap-ci.yml missing skillevaluator --version guard");
+    process.exit(1);
+  }
+' "$EXPECTED_SSOT" "$PLAN_JSON" "$WORKFLOW_ADR" "$WORKFLOW_SKILLS"
+
+PLAN_BOX="$TMP_DIR/plan-box"
+mkdir -p \
+  "$PLAN_BOX/tools" \
+  "$PLAN_BOX/.github/workflows" \
+  "$PLAN_BOX/docs/handoff" \
+  "$PLAN_BOX/docs/design" \
+  "$PLAN_BOX/app/apps/web/src/components" \
+  "$PLAN_BOX/mobile/android/app" \
+  "$PLAN_BOX/server-rs/src" \
+  "$PLAN_BOX/experiments" \
+  "$PLAN_BOX/tests" \
+  "$PLAN_BOX/.agent-flow" \
+  "$PLAN_BOX/design/model"
+cp "$CI_SCRIPT" "$PLAN_BOX/tools/check-adr-ci.sh"
+echo "base" > "$PLAN_BOX/tools/helper.sh"
+echo "base" > "$PLAN_BOX/.github/workflows/adr-dev-guide-ci.yml"
+echo "base" > "$PLAN_BOX/docs/handoff/isolated-note-zz.md"
+echo "base" > "$PLAN_BOX/docs/handoff/ref-note-zz.md"
+echo "base" > "$PLAN_BOX/docs/design/sample.md"
+echo "base" > "$PLAN_BOX/app/apps/web/src/components/IsolatedZz.tsx"
+echo "base" > "$PLAN_BOX/mobile/android/app/IsolatedZz.kt"
+echo "fn main() { let _ = \"ref-note-zz.md\"; }" > "$PLAN_BOX/server-rs/src/main.rs"
+echo "ok" > "$PLAN_BOX/experiments/.keep"
+echo "ok" > "$PLAN_BOX/tests/.keep"
+echo "ok" > "$PLAN_BOX/.agent-flow/.keep"
+echo "ok" > "$PLAN_BOX/design/model/.keep"
+git -C "$PLAN_BOX" init -q -b main
+git -C "$PLAN_BOX" add -A
+git -C "$PLAN_BOX" -c user.email=t@t -c user.name=t commit -q -m init
+
+plan_val() {
+  local plan="$1" key="$2"
+  printf '%s\n' "$plan" | awk -F= -v k="$key" '$1 == k { print $2; exit }'
+}
+
+assert_plan_field() {
+  local label="$1" plan="$2" key="$3" expected="$4"
+  local actual
+  actual="$(plan_val "$plan" "$key")"
+  if [ "$actual" != "$expected" ]; then
+    echo "FAIL ($label): expected ${key}=${expected}, got '${actual}'" >&2
+    printf '%s\n' "$plan" >&2
+    exit 1
+  fi
+}
+
+reset_plan_box() {
+  git -C "$PLAN_BOX" reset --hard -q HEAD
+  git -C "$PLAN_BOX" clean -fdx -q
+}
+
+PLAN_CASES=0
+reset_plan_box
+echo "change" >> "$PLAN_BOX/docs/handoff/isolated-note-zz.md"
+DOCS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "docs_only" "$DOCS_PLAN" "full_run" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "categories" "docs"
+assert_plan_field "docs_only" "$DOCS_PLAN" "stages" "2,7,9,10"
+assert_plan_field "docs_only" "$DOCS_PLAN" "static_stage10_substeps" "zero_python,fixture_list"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_feature_map" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_release_journeys" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_test_build" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_test_shard" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_web_e2e" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_clippy_gpui" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_crates" "false"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+echo "change" >> "$PLAN_BOX/app/apps/web/src/components/IsolatedZz.tsx"
+WEB_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "web_only" "$WEB_PLAN" "full_run" "false"
+assert_plan_field "web_only" "$WEB_PLAN" "categories" "web"
+assert_plan_field "web_only" "$WEB_PLAN" "stages" "1,2,6,7,8,9,10,11"
+assert_plan_field "web_only" "$WEB_PLAN" "run_feature_map" "true"
+assert_plan_field "web_only" "$WEB_PLAN" "run_web_e2e" "true"
+assert_plan_field "web_only" "$WEB_PLAN" "run_stage8" "true"
+assert_plan_field "web_only" "$WEB_PLAN" "run_stage10_e2e" "false"
+assert_plan_field "web_only" "$WEB_PLAN" "run_stage12" "false"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+echo "change" >> "$PLAN_BOX/mobile/android/app/IsolatedZz.kt"
+MOBILE_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "full_run" "false"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "categories" "mobile"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "stages" "2,6,7,9,10,11"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_feature_map" "true"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_release_journeys" "true"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_web_e2e" "false"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_rust_test_build" "false"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+for fallback_path in \
+  "tools/helper.sh" \
+  ".github/workflows/adr-dev-guide-ci.yml" \
+  "docs/design/sample.md" \
+  "docs/handoff/new.mjs" \
+  "docs/handoff/new.js" \
+  "docs/handoff/new.ts" \
+  "docs/handoff/new.sh" \
+  "docs/handoff/new.py" \
+  "docs/handoff/new.json" \
+  "docs/handoff/new.toml" \
+  "docs/handoff/new.yml" \
+  "docs/handoff/new.yaml"; do
+  reset_plan_box
+  if [ -f "$PLAN_BOX/$fallback_path" ]; then
+    echo "change" >> "$PLAN_BOX/$fallback_path"
+  else
+    echo "new" > "$PLAN_BOX/$fallback_path"
+    git -C "$PLAN_BOX" add "$fallback_path"
+  fi
+  FB_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+  assert_plan_field "fallback_${fallback_path}" "$FB_PLAN" "full_run" "true"
+  PLAN_CASES=$((PLAN_CASES + 1))
+done
+
+reset_plan_box
+git -C "$PLAN_BOX" rm -q docs/handoff/isolated-note-zz.md
+DEL_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "fallback_delete" "$DEL_PLAN" "full_run" "true"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+git -C "$PLAN_BOX" mv docs/handoff/isolated-note-zz.md tools/moved-note-zz.md
+MV_TOOLS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "fallback_rename_to_tools" "$MV_TOOLS_PLAN" "full_run" "true"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+git -C "$PLAN_BOX" mv docs/handoff/ref-note-zz.md docs/handoff/moved-ref-note-zz.md
+MV_REF_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "fallback_rename_referenced_doc" "$MV_REF_PLAN" "full_run" "true"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"

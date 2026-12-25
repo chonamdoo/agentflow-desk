@@ -135,8 +135,9 @@ jobs:
         with:
           path: |
             ~/.local/share/uv/tools
+            ~/.local/share/uv/python
             ~/.local/bin/skillevaluator
-          key: skillevaluator-1.2.1-${{ runner.os }}-py3.13
+          key: skillevaluator-1.2.1-${{ runner.os }}-py3.13-v2
 
       - name: Install Gitleaks (SHA-256 verified) for SkillEvaluator Tier 1 secrets scan
         run: |
@@ -150,8 +151,8 @@ jobs:
 
       - name: Install pinned NVIDIA SkillEvaluator CLI
         run: |
-          if [ "${{ steps.skilleval-cache.outputs.cache-hit }}" != "true" ]; then
-            uv tool install --python 3.13 "skillevaluator==1.2.1"
+          if ! "${HOME}/.local/bin/skillevaluator" --version >/dev/null 2>&1; then
+            uv tool install --python 3.13 --force "skillevaluator==1.2.1"
           fi
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
