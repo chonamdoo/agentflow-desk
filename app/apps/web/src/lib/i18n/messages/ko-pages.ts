@@ -1735,6 +1735,21 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.dashboard.decisions": "결정 항목",
   "bots.dashboard.addDecision": "결정 기록",
   "bots.dashboard.decisionsFull": "결정 항목은 64개까지 저장할 수 있어요.",
+  "bots.dashboard.decisionOpen": "정하기 전",
+  "bots.dashboard.decisionResolved": "확정",
+  "bots.dashboard.decisionDismissed": "닫음",
+  "bots.dashboard.decisionUnknown": "상태를 알 수 없음",
+  "bots.dashboard.decisionConfirm": "확정하기",
+  "bots.dashboard.decisionDeleted": "삭제된 대시보드라 확정할 수 없어요. 목록을 새로 불러왔어요.",
+  "bots.dashboard.decisionMissing": "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요.",
+  "bots.dashboard.decisionAmbiguous":
+    "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요.",
+  "bots.dashboard.decisionStatusChanged":
+    "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요.",
+  "bots.dashboard.decisionContentChanged":
+    "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.",
+  "bots.dashboard.decisionConflict":
+    "다른 곳에서 결정 항목이 바뀌었어요. 최신 목록을 불러왔으니 다시 확인해 주세요.",
   "bots.forgotten.title": "백업에 남은 잊은 기억",
   "bots.forgotten.loading": "백업을 살펴보는 중이에요.",
   "bots.forgotten.loadFailed": "백업에 남은 기억을 불러오지 못했어요.",

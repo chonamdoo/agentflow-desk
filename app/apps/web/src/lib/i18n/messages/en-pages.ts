@@ -1745,6 +1745,23 @@ export const enPages = {
   "bots.dashboard.decisions": "Decisions",
   "bots.dashboard.addDecision": "Record decision",
   "bots.dashboard.decisionsFull": "You can save up to 64 decisions.",
+  "bots.dashboard.decisionOpen": "Pending",
+  "bots.dashboard.decisionResolved": "Confirmed",
+  "bots.dashboard.decisionDismissed": "Dismissed",
+  "bots.dashboard.decisionUnknown": "Unknown status",
+  "bots.dashboard.decisionConfirm": "Confirm",
+  "bots.dashboard.decisionDeleted":
+    "This dashboard was deleted, so the decision could not be confirmed. The list has been refreshed.",
+  "bots.dashboard.decisionMissing":
+    "This item was removed in the meantime. The list has been refreshed.",
+  "bots.dashboard.decisionAmbiguous":
+    "Two or more identical items exist, so this item was not changed.",
+  "bots.dashboard.decisionStatusChanged":
+    "This item's status changed in the meantime. The list has been refreshed.",
+  "bots.dashboard.decisionContentChanged":
+    "This item changed in the meantime. Review the new content and try again.",
+  "bots.dashboard.decisionConflict":
+    "Decisions were updated elsewhere. The latest list has been loaded; please check and try again.",
   "bots.forgotten.title": "Forgotten memory in backups",
   "bots.forgotten.loading": "Checking backups…",
   "bots.forgotten.loadFailed": "Could not load forgotten memory from backups.",
