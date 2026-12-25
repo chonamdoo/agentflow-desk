@@ -19,6 +19,7 @@ from contextlib import ExitStack
 ROOT = Path(__file__).resolve().parents[1]
 TASKS = {
     "server": ("rust", "server-rs", ["cargo", "test", "--locked"]),
+    "server-check": ("rust", "server-rs", ["cargo", "check", "--locked", "--tests"]),
     "gpui": ("rust", "experiments/desk-gpui", ["cargo", "test", "--locked"]),
     "build": ("rust", None, ["cargo", "build"]),
     "android": ("client", "mobile/android", ["./gradlew", "--no-daemon", "--max-workers=4"]),
@@ -40,6 +41,20 @@ READS = {
              GPUI_OBSERVE_SCRIPT, GPUI_OBSERVE_PATCH),
     "server": ("",),
 }
+
+CHANGED_READS = {
+    "web": ("app", "design", "docs"),
+    "web-shared": ("app", "design", "docs"),
+    "ios": ("mobile/ios", "design",
+            "server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json"),
+    "android": ("mobile/android", "design", "docs"),
+    "gpui": ("experiments/desk-gpui", "design", "tests", "skills",
+             GPUI_OBSERVE_SCRIPT, GPUI_OBSERVE_PATCH),
+}
+
+SUITE_MOD_RE = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*mod\s+([A-Za-z0-9_]+)\s*;')
+UNIT_TEST_RE = re.compile(r"#\[cfg\(test\)\]|#\[(?:tokio::)?test\]")
+MERGE_COMMAND = "python3 tools/dev-check.py changed-full"
 
 CHANGED_ARGS = {"android": ["testDebugUnitTest", ":core:agui:test", ":core:model:test", ":domain:test"]}
 
@@ -290,6 +305,211 @@ def select(files):
             if any(covers(prefix, path) for prefix in prefixes for path in files)]
 
 
+def parse_suite_mods(crate_dir):
+    suite = crate_dir / "tests" / "suite" / "all.rs"
+    if not suite.is_file():
+        return {}
+    mods = {}
+    for rel, mod_name in SUITE_MOD_RE.findall(suite.read_text(errors="ignore")):
+        target = os.path.normpath(suite.parent / rel)
+        mods[Path(os.path.relpath(target, crate_dir)).as_posix()] = mod_name
+    return mods
+
+
+def local_path_deps(manifest, crate_dir, dir_to_name):
+    deps = set()
+    sections = [manifest.get(key, {}) for key in ("dependencies", "dev-dependencies", "build-dependencies")]
+    for table in manifest.get("target", {}).values():
+        sections.extend(table.get(key, {}) for key in ("dependencies", "dev-dependencies", "build-dependencies"))
+    for section in sections:
+        for entry in section.values():
+            if not isinstance(entry, dict) or "path" not in entry:
+                continue
+            target = os.path.normpath(crate_dir / entry["path"])
+            dep = dir_to_name.get(target)
+            if dep:
+                deps.add(dep)
+    return deps
+
+
+def server_workspace():
+    ws_root = ROOT / "server-rs"
+    ws_manifest = ws_root / "Cargo.toml"
+    if not ws_manifest.is_file():
+        return {}
+    members = tomllib.loads(ws_manifest.read_text()).get("workspace", {}).get("members", [])
+    dirs = []
+    for member in members:
+        matched = sorted(path for path in ws_root.glob(member) if (path / "Cargo.toml").is_file())
+        dirs.extend(matched or ([ws_root / member] if (ws_root / member / "Cargo.toml").is_file() else []))
+    manifests = {}
+    dir_to_name = {}
+    for crate_dir in dirs:
+        data = tomllib.loads((crate_dir / "Cargo.toml").read_text())
+        name = data.get("package", {}).get("name")
+        if not name:
+            continue
+        manifests[name] = (crate_dir, data)
+        dir_to_name[os.path.normpath(crate_dir)] = name
+    crates = {}
+    for name, (crate_dir, data) in manifests.items():
+        suite_mods = parse_suite_mods(crate_dir)
+        suite_target = None
+        standalone = {}
+        for test in data.get("test", []):
+            target_name = test.get("name")
+            if not target_name:
+                continue
+            rel = Path(test.get("path") or f"tests/{target_name}.rs").as_posix()
+            if rel == "tests/suite/all.rs":
+                suite_target = target_name
+            else:
+                standalone[rel] = (target_name, tuple(test.get("required-features", [])))
+        if (crate_dir / "tests").is_dir():
+            for path in sorted((crate_dir / "tests").glob("*.rs")):
+                rel = path.relative_to(crate_dir).as_posix()
+                if rel not in suite_mods and rel not in standalone:
+                    standalone[rel] = (path.stem, ())
+        deps = local_path_deps(data, crate_dir, dir_to_name) - {name}
+        crates[name] = {
+            "dir": crate_dir,
+            "rel": crate_dir.relative_to(ROOT).as_posix(),
+            "deps": deps,
+            "rev_deps": set(),
+            "has_lib": (crate_dir / "src" / "lib.rs").is_file(),
+            "suite_target": suite_target,
+            "suite_mods": suite_mods,
+            "standalone": standalone,
+        }
+    for name, info in crates.items():
+        for dep in info["deps"]:
+            crates[dep]["rev_deps"].add(name)
+    return crates
+
+
+def reverse_dependents(crates, initial):
+    seen = set(initial)
+    queue = list(initial)
+    while queue:
+        current = queue.pop()
+        for parent in crates[current]["rev_deps"]:
+            if parent not in seen:
+                seen.add(parent)
+                queue.append(parent)
+    return seen
+
+
+def match_stem_tests(crates, candidates, stem):
+    suite_hits = []
+    standalone_hits = []
+    for name in sorted(candidates):
+        info = crates[name]
+        if info["suite_target"]:
+            for mod_name in sorted(set(info["suite_mods"].values())):
+                if mod_name == stem or mod_name.startswith(stem + "_"):
+                    suite_hits.append((name, mod_name))
+        for target_name, req_feats in sorted(set(info["standalone"].values())):
+            if target_name == stem or target_name.startswith(stem + "_"):
+                standalone_hits.append((name, target_name, req_feats))
+    return suite_hits, standalone_hits
+
+
+def select_server_steps(files):
+    server_files = [path for path in files if covers("server-rs", path)]
+    if not server_files:
+        return {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
+    crates = server_workspace()
+    by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
+    direct = set()
+    check_all = False
+    full_reasons = []
+    unmatched = []
+    lib_filters = {}
+    suite_filters = {}
+    standalone = set()
+    src_stems = []
+    for path in server_files:
+        owner = next(((rel, name) for rel, name in by_rel if path.startswith(rel + "/")), None)
+        if owner is None:
+            check_all = True
+            full_reasons.append(path)
+            continue
+        crate_rel, name = owner
+        info = crates[name]
+        rel = path[len(crate_rel) + 1:]
+        direct.add(name)
+        if rel in ("Cargo.toml", "build.rs", "tests/suite/all.rs") or rel.startswith("migrations/"):
+            full_reasons.append(path)
+            continue
+        if rel.startswith("tests/") and rel.endswith(".rs"):
+            if rel in info["suite_mods"] and info["suite_target"]:
+                suite_filters.setdefault(name, set()).add(info["suite_mods"][rel] + "::")
+            elif rel in info["standalone"]:
+                target_name, req_feats = info["standalone"][rel]
+                standalone.add((name, target_name, req_feats))
+            else:
+                unmatched.append(path)
+            continue
+        if rel.startswith("src/") and rel.endswith(".rs"):
+            parts = Path(rel).relative_to("src").with_suffix("").parts
+            if parts and parts[-1] == "mod":
+                parts = parts[:-1]
+            if not parts or parts in (("lib",), ("main",)):
+                full_reasons.append(path)
+                continue
+            matched_unit = False
+            if parts[0] != "bin" and info["has_lib"]:
+                source = info["dir"] / rel
+                if source.is_file() and UNIT_TEST_RE.search(source.read_text(errors="ignore")):
+                    lib_filters.setdefault(name, set()).add("::".join(parts) + "::")
+                    matched_unit = True
+            src_stems.append((path, name, parts[-1], matched_unit))
+            continue
+        unmatched.append(path)
+    check_crates = set(crates) if check_all else reverse_dependents(crates, direct)
+    for path, name, stem, matched_unit in src_stems:
+        candidates = reverse_dependents(crates, {name})
+        suite_hits, standalone_hits = match_stem_tests(crates, candidates, stem)
+        for target_crate, mod_name in suite_hits:
+            suite_filters.setdefault(target_crate, set()).add(mod_name + "::")
+        for target_crate, target_name, req_feats in standalone_hits:
+            standalone.add((target_crate, target_name, req_feats))
+        if not (matched_unit or suite_hits or standalone_hits):
+            unmatched.append(path)
+    if check_all or not check_crates:
+        check_args = ["--workspace"]
+    else:
+        check_args = [item for name in sorted(check_crates) for item in ("-p", name)]
+    steps = [("server-check", check_args)]
+    for name in sorted(lib_filters):
+        steps.append(("server", ["-p", name, "--lib", "--", *sorted(lib_filters[name])]))
+    for name in sorted(suite_filters):
+        steps.append(("server", ["-p", name, "--test", crates[name]["suite_target"], "--",
+                                 *sorted(suite_filters[name])]))
+    for name, target_name, req_feats in sorted(standalone):
+        args = ["-p", name, "--test", target_name]
+        if req_feats:
+            args += ["--features", ",".join(req_feats)]
+        steps.append(("server", args))
+    return {
+        "steps": steps,
+        "check_only": len(steps) == 1,
+        "unmatched": sorted(set(unmatched)),
+        "full_reasons": sorted(set(full_reasons)),
+    }
+
+
+def select_changed(files):
+    client_tasks = [task for task, prefixes in CHANGED_READS.items()
+                    if any(covers(prefix, path) for prefix in prefixes for path in files)]
+    server = select_server_steps(files)
+    steps = [(task, CHANGED_ARGS.get(task, [])) for task in client_tasks if task != "gpui"]
+    steps.extend(server["steps"])
+    if "gpui" in client_tasks:
+        steps.append(("gpui", CHANGED_ARGS.get("gpui", [])))
+    return steps, server
+
+
 def changed_files(base):
     code, merge_base = git("merge-base", base, "HEAD")
     if code:
@@ -465,7 +685,7 @@ def selects_package(name, args, folder):
 
 
 def server_test_features(task, args):
-    if task != "server" or not selects_package("af-desk-server", args, TASKS[task][1]):
+    if task not in ("server", "server-check") or not selects_package("af-desk-server", args, TASKS[task][1]):
         return []
     return ["--features", "af-desk-server/test-support"]
 
@@ -739,9 +959,43 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
 
 def run_changed(args, wait, force):
     files = changed_files(args[0] if args else "origin/main")
+    steps, server = select_changed(files)
+    tasks = list(dict.fromkeys(task for task, _ in steps))
+    print(json.dumps({
+        "event": "af-dev-check-plan",
+        "timestamp": int(time.time()),
+        "mode": "changed",
+        "scope": "targeted",
+        "files": len(files),
+        "tasks": tasks,
+        "steps": [{"task": task, "args": step_args} for task, step_args in steps],
+        "skipped_full_server": True,
+        "check_only": server["check_only"],
+        "unmatched_server_files": server["unmatched"],
+        "full_test_needed": bool(server["full_reasons"]),
+        "full_test_reasons": server["full_reasons"],
+        "merge_command": MERGE_COMMAND,
+    }), file=sys.stderr, flush=True)
+    spent = []
+    for task, step_args in steps:
+        code = run(task, step_args, max(0, wait - sum(spent)), False, force=force, spent=spent)
+        if code:
+            return code
+    return 0
+
+
+def run_changed_full(args, wait, force):
+    files = changed_files(args[0] if args else "origin/main")
     plan = select(files)
-    print(json.dumps({"event": "af-dev-check-plan", "timestamp": int(time.time()),
-                      "files": len(files), "tasks": plan}), file=sys.stderr, flush=True)
+    print(json.dumps({
+        "event": "af-dev-check-plan",
+        "timestamp": int(time.time()),
+        "mode": "changed-full",
+        "scope": "full",
+        "files": len(files),
+        "tasks": plan,
+        "skipped_full_server": False,
+    }), file=sys.stderr, flush=True)
     spent = []
     for task in plan:
         code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
@@ -751,11 +1005,12 @@ def run_changed(args, wait, force):
 
 
 def main():
+    commands = [*TASKS, "changed", "changed-full"]
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--wait", type=int, default=1800)
     parser.add_argument("--parallel", action="store_true")
     parser.add_argument("--force", action="store_true")
-    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join([*TASKS, "changed"]))
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join(commands))
     opts = parser.parse_args()
     if opts.command in (["sweep"], ["sweep", "--automatic"]):
         try:
@@ -764,18 +1019,19 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
-    if not opts.command or opts.command[0] not in [*TASKS, "changed"]:
-        parser.error("expected one of " + ", ".join([*TASKS, "changed"]))
+    if not opts.command or opts.command[0] not in commands:
+        parser.error("expected one of " + ", ".join(commands))
     task, *args = opts.command
     if opts.wait < 0:
         parser.error("--wait must not be negative")
-    if task == "changed":
+    if task in ("changed", "changed-full"):
         if opts.parallel or len(args) > 1:
-            parser.error("changed takes at most one base ref and runs full suites without --parallel")
+            parser.error(f"{task} takes at most one base ref and runs without --parallel")
         if args and args[0].startswith("-"):
-            parser.error("put options before changed; the base ref must not start with -")
+            parser.error(f"put options before {task}; the base ref must not start with -")
         try:
-            return run_changed(args, opts.wait, opts.force)
+            runner = run_changed if task == "changed" else run_changed_full
+            return runner(args, opts.wait, opts.force)
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
