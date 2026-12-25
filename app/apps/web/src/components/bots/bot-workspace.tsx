@@ -2152,6 +2152,14 @@ export function BotWorkspace({
 
   const activeBotConversationId =
     activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
+  const messageSearchKey = useMemo(
+    () => JSON.stringify([activeBot?.botId, activeBotConversationId]),
+    [activeBot?.botId, activeBotConversationId],
+  );
+  const avatarEditorKey = useMemo(
+    () => JSON.stringify([activeBot?.botId, draftEpoch]),
+    [activeBot?.botId, draftEpoch],
+  );
   const streamConversationId = streamingChatMessage?.conversationId?.trim() || null;
   const scopedStreamingChatMessage =
     streamingChatMessage &&
@@ -2718,7 +2726,10 @@ export function BotWorkspace({
     token: string;
   } | null>(null);
   const deliveryLocked = botSendLocked || promptLocked || disconnected || estopActive;
-  const deliveryOwner = JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]);
+  const deliveryOwner = useMemo(
+    () => JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]),
+    [effectiveRoomId, scope, draftEpoch, deliveryLocked],
+  );
   useLayoutEffect(() => {
     void deliveryOwner;
     setResumeOffer(null);
@@ -3801,7 +3812,7 @@ export function BotWorkspace({
                 </div>
                 <BotMessageSearch
                   ref={messageSearchRef}
-                  key={JSON.stringify([activeBot.botId, activeBotConversationId])}
+                  key={messageSearchKey}
                   botId={activeBot.botId}
                   conversationId={activeBotConversationId}
                   messages={chronologicalMessages}
@@ -6540,7 +6551,7 @@ export function BotWorkspace({
                     </div>
                   </div>
                   <BotAvatarEditor
-                    key={JSON.stringify([activeBot.botId, draftEpoch])}
+                    key={avatarEditorKey}
                     botId={activeBot.botId}
                     name={activeBot.name}
                     seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
@@ -6703,7 +6714,11 @@ export function BotWorkspace({
                   ) : null}
                 </div>
 
-                <BotConnectorBindings botId={activeBot.botId} connectors={availableConnectors} />
+                <BotConnectorBindings
+                  key={`connector-bindings-${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  connectors={availableConnectors}
+                />
 
                 <details
                   open={routinesDisclosureOpen}

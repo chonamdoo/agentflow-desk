@@ -352,7 +352,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.refresh": "새로고침",
   "channels.deviceAsk.title": "휴대폰에 한 번만 물어보기",
   "channels.deviceAsk.desc":
-    "휴대폰에서 허용할 때마다 한 번만 받아요. 답은 이 화면에만 보이고 저장하지 않아요. 봇에게도 보내지 않아요.",
+    "휴대폰에서 허용할 때마다 한 번만 받아요. 답은 이 화면에만 보이고 저장하지 않아요. “이 대화에 넣기”를 누를 때만 봇에게 보내요.",
   "channels.deviceAsk.noPhone": "연결된 휴대폰이 없어요. 휴대폰을 먼저 연결하세요.",
   "channels.deviceAsk.connectPhone": "휴대폰 연결하기",
   "channels.deviceAsk.noBot": "켜져 있는 봇이 없어요. 봇을 먼저 만드세요.",
@@ -370,6 +370,16 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.deviceAsk.ask": "물어보기",
   "channels.deviceAsk.cancel": "그만 물어보기",
   "channels.deviceAsk.clear": "지우기",
+  "channels.deviceAsk.insert": "이 대화에 넣기",
+  "channels.deviceAsk.insertHelp":
+    "누르면 고른 봇과의 대화에 넣어요. AI 회사로 전달되고 대화 기록에 남아요. 봇이 바로 한 번 답해요.",
+  "channels.deviceAsk.inserting": "넣는 중",
+  "channels.deviceAsk.inserted": "대화에 넣었어요. 봇의 답은 봇 화면에서 보세요.",
+  "channels.deviceAsk.insertFailed": "대화에 넣지 못했어요. 잠시 뒤 다시 하세요.",
+  "channels.deviceAsk.insertBlocked": "지금 이 봇의 AI에는 넣을 수 없어요. 다른 봇을 고르세요.",
+  "channels.deviceAsk.insertMemoryUnknown":
+    "넣지 않았어요. 이 봇의 AI가 휴대폰 글을 따로 기억하지 않게 막을 수 있는지 아직 확인되지 않았어요. 다른 봇을 골라 다시 물어보세요.",
+  "channels.deviceAsk.insertLost": "이 답은 더 넣을 수 없어서 지웠어요. 휴대폰에 다시 물어보세요.",
   "channels.deviceAsk.preparing": "휴대폰 준비 전",
   "channels.deviceAsk.waiting": "휴대폰에서 확인 중",
   "channels.deviceAsk.unsupported": "휴대폰 권한 필요",
@@ -445,6 +455,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.binding.error.subscription":
     "구독 로그인을 쓰는 봇은 “나만 말을 걸 수 있게”를 끌 수 없습니다.",
   "channels.binding.error.save": "바인딩 저장에 실패했습니다.",
+  "channels.binding.error.delete": "바인딩 삭제에 실패했습니다.",
   "search.dialogTitle": "전체 대화 기록 검색",
   "search.dialogLabel": "대화 · 도구 · 명령 · 파일",
   "search.dialogPlaceholder": "전체 대화·도구·명령·파일 검색…",
@@ -958,6 +969,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.holdStopped": "작업 종료를 요청하고 자동 작업을 잠갔어요.",
   "project.holdFailed": "자동 작업 잠금을 변경하지 못했어요.",
   "project.mergeUnconfirmed": "병합됐는지 확인하지 못했어요",
+  "project.gcCacheNote": "빌드 캐시도 함께 지워져요.",
+  "project.gcUnsupported":
+    "이 AgentFlow는 run 하나의 워크트리 정리를 지원하지 않아 아무것도 지우지 않았습니다. AgentFlow와 프로젝트 kit을 afdesk/11 지원 판으로 올린 뒤 다시 눌러 주세요.",
   "project.newSession": "새 작업 시작",
   "project.settingsBtn": "설정",
   "project.schedules": "예약",
@@ -1876,6 +1890,21 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.dashboard.decisions": "결정 항목",
   "bots.dashboard.addDecision": "결정 기록",
   "bots.dashboard.decisionsFull": "결정 항목은 64개까지 저장할 수 있어요.",
+  "bots.dashboard.decisionOpen": "정하기 전",
+  "bots.dashboard.decisionResolved": "확정",
+  "bots.dashboard.decisionDismissed": "닫음",
+  "bots.dashboard.decisionUnknown": "상태를 알 수 없음",
+  "bots.dashboard.decisionConfirm": "확정하기",
+  "bots.dashboard.decisionDeleted": "삭제된 대시보드라 확정할 수 없어요. 목록을 새로 불러왔어요.",
+  "bots.dashboard.decisionMissing": "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요.",
+  "bots.dashboard.decisionAmbiguous":
+    "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요.",
+  "bots.dashboard.decisionStatusChanged":
+    "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요.",
+  "bots.dashboard.decisionContentChanged":
+    "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.",
+  "bots.dashboard.decisionConflict":
+    "다른 곳에서 결정 항목이 바뀌었어요. 최신 목록을 불러왔으니 다시 확인해 주세요.",
   "bots.forgotten.title": "백업에 남은 잊은 기억",
   "bots.forgotten.loading": "백업을 살펴보는 중이에요.",
   "bots.forgotten.loadFailed": "백업에 남은 기억을 불러오지 못했어요.",

@@ -356,7 +356,7 @@ export const enPages = {
   "channels.refresh": "Refresh",
   "channels.deviceAsk.title": "Ask your phone once",
   "channels.deviceAsk.desc":
-    "You get an answer only when you allow it on the phone, one time each. The answer shows only here. It is not saved or sent to a bot.",
+    "You get an answer only when you allow it on the phone, one time each. The answer shows only here and is not saved. It goes to a bot only when you press “Add to this chat”.",
   "channels.deviceAsk.noPhone": "No phone is connected. Connect a phone first.",
   "channels.deviceAsk.connectPhone": "Connect a phone",
   "channels.deviceAsk.noBot": "No bot is active. Create a bot first.",
@@ -376,6 +376,17 @@ export const enPages = {
   "channels.deviceAsk.ask": "Ask",
   "channels.deviceAsk.cancel": "Stop asking",
   "channels.deviceAsk.clear": "Clear",
+  "channels.deviceAsk.insert": "Add to this chat",
+  "channels.deviceAsk.insertHelp":
+    "This adds the answer to your chat with the selected bot. It is sent to the AI company and stays in the chat history. The bot replies once right away.",
+  "channels.deviceAsk.inserting": "Adding",
+  "channels.deviceAsk.inserted": "Added to the chat. See the reply on the Bots screen.",
+  "channels.deviceAsk.insertFailed": "Could not add it to the chat. Try again later.",
+  "channels.deviceAsk.insertBlocked": "This bot's AI cannot take it right now. Pick another bot.",
+  "channels.deviceAsk.insertMemoryUnknown":
+    "Not added. It is not yet confirmed that this bot's AI can be kept from remembering what your phone sent. Pick another bot and ask again.",
+  "channels.deviceAsk.insertLost":
+    "This answer can no longer be added, so it was cleared. Ask your phone again.",
   "channels.deviceAsk.preparing": "Phone not ready",
   "channels.deviceAsk.waiting": "Check your phone",
   "channels.deviceAsk.unsupported": "Phone permission needed",
@@ -451,6 +462,7 @@ export const enPages = {
   "channels.binding.error.subscription":
     "A bot that uses a subscription login cannot turn off “Only I can message the bot”.",
   "channels.binding.error.save": "Could not save the link.",
+  "channels.binding.error.delete": "Could not remove the link.",
   "search.dialogTitle": "Search all conversations",
   "search.dialogLabel": "Conversations · Tools · Commands · Files",
   "search.dialogPlaceholder": "Search conversations, tools, commands and files…",
@@ -964,6 +976,9 @@ export const enPages = {
   "project.holdStopped": "Stop requested and automation locked.",
   "project.holdFailed": "Could not change the automation lock.",
   "project.mergeUnconfirmed": "Could not confirm whether it was merged",
+  "project.gcCacheNote": "The build cache is removed too.",
+  "project.gcUnsupported":
+    "This AgentFlow cannot clean up the worktree of one run, so nothing was removed. Update AgentFlow and the project kit to a version that supports afdesk/11, then try again.",
   "project.newSession": "New task",
   "project.settingsBtn": "Settings",
   "project.schedules": "Schedules",
@@ -1884,6 +1899,23 @@ export const enPages = {
   "bots.dashboard.decisions": "Decisions",
   "bots.dashboard.addDecision": "Record decision",
   "bots.dashboard.decisionsFull": "You can save up to 64 decisions.",
+  "bots.dashboard.decisionOpen": "Pending",
+  "bots.dashboard.decisionResolved": "Confirmed",
+  "bots.dashboard.decisionDismissed": "Dismissed",
+  "bots.dashboard.decisionUnknown": "Unknown status",
+  "bots.dashboard.decisionConfirm": "Confirm",
+  "bots.dashboard.decisionDeleted":
+    "This dashboard was deleted, so the decision could not be confirmed. The list has been refreshed.",
+  "bots.dashboard.decisionMissing":
+    "This item was removed in the meantime. The list has been refreshed.",
+  "bots.dashboard.decisionAmbiguous":
+    "Two or more identical items exist, so this item was not changed.",
+  "bots.dashboard.decisionStatusChanged":
+    "This item's status changed in the meantime. The list has been refreshed.",
+  "bots.dashboard.decisionContentChanged":
+    "This item changed in the meantime. Review the new content and try again.",
+  "bots.dashboard.decisionConflict":
+    "Decisions were updated elsewhere. The latest list has been loaded; please check and try again.",
   "bots.forgotten.title": "Forgotten memory in backups",
   "bots.forgotten.loading": "Checking backups…",
   "bots.forgotten.loadFailed": "Could not load forgotten memory from backups.",
