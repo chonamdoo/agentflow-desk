@@ -388,12 +388,13 @@ test("github-kind project reads only starter issues before sync and never posts 
 
     const reads = starterIssueCalls.length;
     const permissions = page.locator('[data-composer-picker="permissions"]');
-    const levels = page.getByTestId("permissions-menu").getByRole("menuitem");
+    const menu = page.getByTestId("permissions-menu");
     for (const index of [1, 2]) {
-      const before = await permissions.textContent();
+      const before = (await permissions.textContent()) ?? "";
       await permissions.click();
-      await levels.nth(index).click();
-      if (index === 2) await expect(permissions).not.toHaveText(before ?? "");
+      await menu.getByRole("menuitem").nth(index).click();
+      await expect(menu).toHaveCount(0);
+      await expect(permissions).not.toHaveText(before);
       await expect(status).toHaveAttribute("data-issue-status", "never_synced");
     }
 
