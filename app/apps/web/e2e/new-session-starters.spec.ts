@@ -271,6 +271,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
       await page.getByTestId("starter-card-guide").click();
       await expect(page.getByTestId("new-session-guide")).toBeVisible();
       await page.getByTestId("starter-guide-close").click();
+      await expect(page.getByTestId("starter-card-guide")).toBeFocused();
 
       await input.press("Enter");
       await input.press("Enter");
