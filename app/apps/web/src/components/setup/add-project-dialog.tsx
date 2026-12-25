@@ -176,11 +176,7 @@ function normalizeFolderPath(value: string): string {
 }
 
 function extractExistingFolderPath(message: string): string | null {
-  const idx = message.lastIndexOf(": ");
-  if (idx === -1) return null;
-  const candidate = message.slice(idx + 2).trim();
-  if (!candidate) return null;
-  return /^(\/|[A-Za-z]:[\\/])/.test(candidate) ? candidate : null;
+  return message.match(/: ((?:\/|[A-Za-z]:[\\/]).*)$/s)?.[1]?.trim() ?? null;
 }
 
 function classifyEmptyProjectError(

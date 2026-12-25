@@ -9,6 +9,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 
@@ -19,6 +20,7 @@ vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }));
 afterEach(() => {
   act(() => {
     useUiStore.getState().setAddProjectOpen(false);
+    useConnectionStore.setState({ viewOnly: false, disconnected: false });
     useLocaleStore.getState().setLanguage("en");
   });
   vi.useRealTimers();
@@ -669,8 +671,8 @@ describe("ProjectSourcePicker", () => {
     const existingProj: Project = {
       ...(fixtureProjects[0] as Project),
       id: "p-existing",
-      name: "우리-지도",
-      path: "/home/alice/AgentFlow/우리-지도",
+      name: "우리: 지도",
+      path: "/home/alice/AgentFlow/우리: 지도",
     };
     const cases: ReadonlyArray<[string, string]> = [
       ["invalid_project_name", "bad name"],
@@ -680,8 +682,11 @@ describe("ProjectSourcePicker", () => {
         `같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: ${existingProj.path}`,
       ],
       ["git_not_found", "no git"],
+      ["git_init_failed", "init failed"],
       ["project_add_restricted", "restricted"],
       ["forbidden", "forbidden"],
+      ["readonly_forbidden", "read only"],
+      ["owner_approval_required", "owner only"],
       ["mystery_error", "unexpected"],
     ];
     let idx = 0;
@@ -716,8 +721,9 @@ describe("ProjectSourcePicker", () => {
 
     const nameInput = screen.getByTestId<HTMLInputElement>("empty-project-name-input");
     const submitBtn = screen.getByTestId<HTMLButtonElement>("create-empty-project-submit");
-    fireEvent.change(nameInput, { target: { value: "우리-지도" } });
+    fireEvent.change(nameInput, { target: { value: existingProj.name } });
 
+    const sameAsForbidden = new Set(["readonly_forbidden", "owner_approval_required"]);
     const seenTitles = new Set<string>();
     for (const [code] of cases) {
       await act(async () => {
@@ -725,10 +731,10 @@ describe("ProjectSourcePicker", () => {
       });
       const alert = await screen.findByTestId("empty-project-error");
       expect(alert.getAttribute("data-error-code")).toBe(code);
-      expect(nameInput.value).toBe("우리-지도");
+      expect(nameInput.value).toBe(existingProj.name);
       const title = alert.querySelector(".font-semibold")?.textContent ?? "";
       expect(title.length).toBeGreaterThan(0);
-      expect(seenTitles.has(title)).toBe(false);
+      expect(seenTitles.has(title)).toBe(sameAsForbidden.has(code));
       seenTitles.add(title);
       if (code === "project_folder_exists") {
         const openBtn = await screen.findByTestId("empty-project-open-existing");
@@ -737,5 +743,33 @@ describe("ProjectSourcePicker", () => {
         expect(onCreated).toHaveBeenCalledWith(existingProj.id);
       }
     }
+  });
+
+  it.each([
+    ["add-project-view-only", { viewOnly: true }],
+    ["add-project-offline", { disconnected: true }],
+  ] as const)("locks creating an empty project and says why (%s)", async (notice, connection) => {
+    const mockClient = createMockClient();
+    const createEmptyProject = vi.fn<CodeDenClient["createEmptyProject"]>();
+    act(() => useConnectionStore.setState(connection));
+    render(
+      <ClientProvider client={{ ...mockClient, kind: "http", createEmptyProject }}>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectSourcePicker onCreated={vi.fn()} />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    const name = screen.getByTestId<HTMLInputElement>("empty-project-name-input");
+    fireEvent.change(name, { target: { value: "우리-지도" } });
+    const submit = screen.getByTestId<HTMLButtonElement>("create-empty-project-submit");
+    expect(submit.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.submit(submit.closest("form") as HTMLFormElement);
+    });
+    expect(createEmptyProject).not.toHaveBeenCalled();
+    expect(screen.getByTestId(notice).textContent).toBeTruthy();
+    expect(name.value).toBe("우리-지도");
+    act(() => useConnectionStore.setState({ viewOnly: false, disconnected: false }));
+    expect(submit.disabled).toBe(false);
   });
 });

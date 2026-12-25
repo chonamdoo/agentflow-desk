@@ -100,7 +100,7 @@ export function mockProjectApi(world: MockWorld): MockProjectApi {
     },
     async createEmptyProject(input) {
       const name = input.name.trim();
-      const parent = (input.parentDir?.trim() || "~/AgentFlow").replace(/[\\/]+$/, "");
+      const parent = (input.parentDir?.trim() || "/Users/me/AgentFlow").replace(/[\\/]+$/, "");
       const path = `${parent}/${name}`;
       if (!name) {
         throw new ApiRequestError(400, "invalid_project_name", "Invalid project name");
