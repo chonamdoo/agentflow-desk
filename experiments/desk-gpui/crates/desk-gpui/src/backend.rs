@@ -2164,8 +2164,57 @@ pub struct BackendController {
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
+    in_flight_script_approvals: Arc<Mutex<HashSet<(u64, String)>>>,
+    read_only_script_conn_gen: Arc<Mutex<Option<u64>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
     room_outbox_dir: OnceLock<std::path::PathBuf>,
+}
+
+struct ScriptApprovalInFlightGuard {
+    set: Arc<Mutex<HashSet<(u64, String)>>>,
+    key: (u64, String),
+}
+
+impl ScriptApprovalInFlightGuard {
+    fn acquire(set: &Arc<Mutex<HashSet<(u64, String)>>>, key: (u64, String)) -> Option<Self> {
+        let mut guard = set.lock().ok()?;
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(Self {
+            set: Arc::clone(set),
+            key,
+        })
+    }
+}
+
+impl Drop for ScriptApprovalInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+fn is_skill_script_read_only_error(err: &DeskError) -> bool {
+    err.is_read_only_device()
+        || (err.is_forbidden() && err.api_error_code().as_deref() == Some("forbidden"))
+}
+
+fn format_skill_script_error_ko(err: &DeskError) -> String {
+    if is_skill_script_read_only_error(err) {
+        return crate::bots_pane::READ_ONLY_SEND_NOTICE.to_string();
+    }
+    if matches!(err, DeskError::Transport(_)) {
+        return BOT_SEND_OFFLINE_KO.to_string();
+    }
+    match err.api_error_code().as_deref() {
+        Some("approval_already_consumed" | "approval_already_consumed_or_mismatched") => {
+            "다른 기기에서 먼저 처리했거나 스킬 상태가 바뀌었어요.".to_string()
+        }
+        Some("project_forbidden") => "이 프로젝트의 봇에는 권한이 없어요.".to_string(),
+        _ => err.to_string(),
+    }
 }
 
 fn increment_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
@@ -2441,6 +2490,8 @@ impl BackendController {
             active_bot_model_patches,
             last_bot_patch_completed_at,
             last_bot_model_patch_completed_at,
+            in_flight_script_approvals: Arc::new(Mutex::new(HashSet::new())),
+            read_only_script_conn_gen: Arc::new(Mutex::new(None)),
             computer_stream_slot,
             room_outbox_dir: OnceLock::new(),
         }
@@ -8347,11 +8398,39 @@ impl BackendController {
             )));
             return;
         };
+        let is_skill_script = card.is_skill_script();
+        let conn_gen = self.connection_generation();
+        if is_skill_script
+            && self
+                .read_only_script_conn_gen
+                .lock()
+                .ok()
+                .is_some_and(|slot| *slot == Some(conn_gen))
+        {
+            let _ = tx.try_send(BackendMsg::BotSendReadOnly);
+            let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
+                crate::bots_pane::READ_ONLY_SEND_NOTICE.to_string(),
+            )));
+            return;
+        }
+        let script_in_flight_guard = if is_skill_script {
+            match ScriptApprovalInFlightGuard::acquire(
+                &self.in_flight_script_approvals,
+                (conn_gen, card.approval_id.clone()),
+            ) {
+                Some(guard) => Some(guard),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let read_only_slot = Arc::clone(&self.read_only_script_conn_gen);
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let rt_slot = self.realtime_slot.clone();
         let conv = self.active_bot_conversation(&card.bot_id);
         self.runtime.spawn(async move {
+            let _script_guard = script_in_flight_guard;
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let is_needs_you = card.source == "needs_you_run"
                 || card.approval_id.starts_with("needs_you:")
@@ -8420,7 +8499,7 @@ impl BackendController {
                         Err(err) => Err(err.to_string()),
                     }
                 } else {
-                    client
+                    match client
                         .execute_bot_approval(
                             &card.bot_id,
                             &card.approval_id,
@@ -8428,11 +8507,22 @@ impl BackendController {
                             Some(card.policy_epoch),
                         )
                         .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    {
+                        Ok(_) => Ok(()),
+                        Err(err) if is_skill_script => {
+                            if is_skill_script_read_only_error(&err) {
+                                if let Ok(mut slot) = read_only_slot.lock() {
+                                    *slot = Some(conn_gen);
+                                }
+                                let _ = tx.send(BackendMsg::BotSendReadOnly).await;
+                            }
+                            Err(format_skill_script_error_ko(&err))
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
                 }
             } else {
-                match client
+                let deny_res = match client
                     .decide_bot_approval(
                         &card.approval_id,
                         &card.payload_sha256,
@@ -8452,8 +8542,20 @@ impl BackendController {
                             Some("rejected_from_gpui"),
                         )
                         .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
+                        .map(|_| ()),
+                    Err(err) => Err(err),
+                };
+                match deny_res {
+                    Ok(()) => Ok(()),
+                    Err(err) if is_skill_script => {
+                        if is_skill_script_read_only_error(&err) {
+                            if let Ok(mut slot) = read_only_slot.lock() {
+                                *slot = Some(conn_gen);
+                            }
+                            let _ = tx.send(BackendMsg::BotSendReadOnly).await;
+                        }
+                        Err(format_skill_script_error_ko(&err))
+                    }
                     Err(err) => Err(err.to_string()),
                 }
             };
@@ -18676,6 +18778,265 @@ Idle: 2
         assert!(recorded.iter().any(|(req, body)| {
             req.starts_with("POST /api/bots/tickets/dispatch ") && body.contains("오후 2시")
         }));
+    }
+
+    #[test]
+    fn skill_script_approval_sends_once_and_zero_when_read_only_for_unseen_provider() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+        let payload_sha = "c".repeat(64);
+        let tree_sha = "a".repeat(64);
+        let file_sha = "b".repeat(64);
+
+        let base_url = runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let req_log = Arc::clone(&req_log);
+                    tokio::spawn(async move {
+                        let mut raw_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_length = 0usize;
+                        loop {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) =
+                                    raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && raw_bytes.len() >= end + content_length
+                            {
+                                break;
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                        let first_line = raw.lines().next().unwrap_or("").to_string();
+                        let body = header_end
+                            .map(|end| {
+                                let slice_end = (end + content_length).min(raw_bytes.len());
+                                String::from_utf8_lossy(&raw_bytes[end..slice_end]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        req_log
+                            .lock()
+                            .expect("log")
+                            .push((first_line.clone(), body.clone()));
+                        let (status, payload): (&str, &str) = if first_line.starts_with(
+                            "POST /api/bots/bot-unseen/approvals/apr-script-1/execute ",
+                        ) {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"approvalId":"apr-script-1","status":"approved"}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/bots/tickets/issue ") {
+                            ("200 OK", r#"{"ticket":{"ticketId":"tk-script-deny"}}"#)
+                        } else if first_line.starts_with("POST /api/bots/tickets/dispatch ") {
+                            ("200 OK", r#"{"ok":true,"status":"denied"}"#)
+                        } else if first_line
+                            .starts_with("POST /api/bots/bot-unseen/approvals/apr-ro-1/execute ")
+                        {
+                            (
+                                "403 Forbidden",
+                                r#"{"error":{"code":"forbidden","message":"Read-only mobile session cannot decide approvals"}}"#,
+                            )
+                        } else if first_line.starts_with("GET /api/bots/approvals") {
+                            ("200 OK", r#"{"approvals":[],"cards":[]}"#)
+                        } else if first_line.starts_with("GET /api/bots/bot-unseen ") {
+                            (
+                                "200 OK",
+                                r#"{"bot":{"botId":"bot-unseen","slug":"unseen","displayName":"Unseen Bot"}}"#,
+                            )
+                        } else if first_line.starts_with("GET /api/snapshot ") {
+                            (
+                                "200 OK",
+                                r#"{"seq":1,"serverVersion":"1","generatedAt":"2026-12-25T00:00:00Z","settings":{},"projects":[],"sessions":[],"inbox":[],"runner":{"state":"connected"}}"#,
+                            )
+                        } else {
+                            ("200 OK", r#"{"ok":true}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        let make_card = |id: &str| -> BotApprovalCard {
+            serde_json::from_value(serde_json::json!({
+                "cardId": format!("apr:{id}"),
+                "approvalId": id,
+                "kind": "approval",
+                "botId": "bot-unseen",
+                "botName": "Unseen Provider Bot",
+                "runId": "run-1",
+                "actionId": "skill_script:sk-script",
+                "actionClass": "write_scoped",
+                "descriptor": {
+                    "tool": "skill_script",
+                    "actionClass": "write_scoped",
+                    "target": "Script Skill"
+                },
+                "payloadSha256": payload_sha,
+                "policyEpoch": 2,
+                "expiresAt": "2026-12-25T08:00:00.000Z",
+                "source": "bot_approval",
+                "skillScript": {
+                    "skillId": "sk-script",
+                    "skillName": "Script Skill",
+                    "treeSha256": tree_sha,
+                    "files": [
+                        { "relPath": "scripts/run.sh", "sha256": file_sha, "bytes": 7 }
+                    ],
+                    "keptUntil": "content_or_policy_change"
+                }
+            }))
+            .expect("script approval card")
+        };
+
+        let approve_card = make_card("apr-script-1");
+        backend.decide_bot_approval_card(approve_card.clone(), true);
+        backend.decide_bot_approval_card(approve_card, true);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && let Some(BackendMsg::BotsActionResult(res)) =
+                        msg.for_connection(backend.connection_generation())
+                {
+                    res.expect("approve succeeds");
+                    return;
+                }
+            }
+            panic!("missing approve result");
+        });
+
+        let deny_card = make_card("apr-script-deny");
+        backend.decide_bot_approval_card(deny_card.clone(), false);
+        backend.decide_bot_approval_card(deny_card, false);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && let Some(BackendMsg::BotsActionResult(res)) =
+                        msg.for_connection(backend.connection_generation())
+                {
+                    res.expect("deny succeeds");
+                    return;
+                }
+            }
+            panic!("missing deny result");
+        });
+
+        let ro_card = make_card("apr-ro-1");
+        backend.decide_bot_approval_card(ro_card, true);
+        let (mut saw_readonly, mut saw_err) = (false, false);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && !(saw_readonly && saw_err) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg.for_connection(backend.connection_generation()) {
+                        Some(BackendMsg::BotSendReadOnly) => saw_readonly = true,
+                        Some(BackendMsg::BotsActionResult(Err(_))) => saw_err = true,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert!(saw_readonly);
+        assert!(saw_err);
+
+        let before_locked = requests.lock().expect("recorded").len();
+        let locked_card = make_card("apr-ro-2");
+        backend.decide_bot_approval_card(locked_card.clone(), true);
+        backend.decide_bot_approval_card(locked_card, false);
+        let mut locked_errs = 0usize;
+        let mut locked_ro = 0usize;
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && (locked_errs < 2 || locked_ro < 2) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg.for_connection(backend.connection_generation()) {
+                        Some(BackendMsg::BotSendReadOnly) => locked_ro += 1,
+                        Some(BackendMsg::BotsActionResult(Err(_))) => locked_errs += 1,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert_eq!(locked_ro, 2);
+        assert_eq!(locked_errs, 2);
+
+        let recorded = requests.lock().expect("recorded").clone();
+        assert_eq!(recorded.len(), before_locked);
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(req, _)| {
+                    req.starts_with("POST /api/bots/bot-unseen/approvals/apr-script-1/execute ")
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(req, _)| req.starts_with("POST /api/bots/tickets/issue "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(req, _)| req.starts_with("POST /api/bots/tickets/dispatch "))
+                .count(),
+            1
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|(req, _)| !req.contains("/skills/activate"))
+        );
     }
 
     #[test]
