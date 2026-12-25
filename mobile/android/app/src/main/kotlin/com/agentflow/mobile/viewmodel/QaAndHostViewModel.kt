@@ -103,12 +103,20 @@ class QaAndHostViewModel @Inject constructor(
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
     private val artifactLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
+    private var lastProfileKey: Triple<String, String, Long>? =
+        hostRepository.activeProfile.value?.let { Triple(it.id, it.baseUrl, it.pairedAtEpochMs) }
 
     init {
         viewModelScope.launch {
             hostRepository.activeProfile.collect { profile ->
                 val scope = profile?.scope ?: "mobile:readonly"
-                mutableState.value = mutableState.value.copy(activeScope = scope)
+                val nextKey = profile?.let { Triple(it.id, it.baseUrl, it.pairedAtEpochMs) }
+                val profileSwitched = lastProfileKey != null && lastProfileKey != nextKey
+                lastProfileKey = nextKey
+                mutableState.value = mutableState.value.copy(
+                    activeScope = scope,
+                    artifactImages = if (profile == null || profileSwitched) emptyMap() else mutableState.value.artifactImages,
+                )
                 if (profile != null) {
                     refreshHostStatus()
                     loadNodes()
@@ -123,6 +131,7 @@ class QaAndHostViewModel @Inject constructor(
                         requests = Loadable.Idle,
                         detail = Loadable.Idle,
                         nodes = emptyList(),
+                        artifactImages = emptyMap(),
                     )
                 }
             }
@@ -306,7 +315,9 @@ class QaAndHostViewModel @Inject constructor(
         artifact: QaArtifact,
     ) {
         val key = artifactImageKey(requestId, platform, attempt, artifact.artifactId)
-        if (mutableState.value.artifactImages[key] != null) return
+        val existing = mutableState.value.artifactImages[key]
+        if (existing is EvidenceViewModel.ImageState.Loading || existing is EvidenceViewModel.ImageState.Loaded) return
+        val startProfileKey = hostRepository.activeProfile.value?.let { Triple(it.id, it.baseUrl, it.pairedAtEpochMs) }
         setArtifactImage(key, EvidenceViewModel.ImageState.Loading)
         viewModelScope.launch {
             val next = artifactLoadSemaphore.withPermit {
@@ -326,7 +337,10 @@ class QaAndHostViewModel @Inject constructor(
                 },
                 onFailure = { EvidenceViewModel.ImageState.Failed(it.message ?: "증거 이미지를 불러오지 못했습니다") },
             )
-            setArtifactImage(key, next)
+            val currentProfileKey = hostRepository.activeProfile.value?.let { Triple(it.id, it.baseUrl, it.pairedAtEpochMs) }
+            if (currentProfileKey == startProfileKey) {
+                setArtifactImage(key, next)
+            }
         }
     }
 

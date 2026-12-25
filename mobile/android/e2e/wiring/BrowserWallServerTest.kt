@@ -6,8 +6,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.core.agui.AgUiEventParser
+import com.agentflow.mobile.core.agui.AgUiStateReducer
+import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
-import com.agentflow.mobile.core.model.BotBrowserActivityState
 import com.agentflow.mobile.core.model.BotBrowserWallAlert
 import com.agentflow.mobile.core.model.BotBrowserWallKind
 import com.agentflow.mobile.core.model.HostMode
@@ -45,9 +47,9 @@ class BrowserWallServerTest : WiringServerCase() {
         fun runState() = sqlite("SELECT state FROM bot_runs WHERE run_id = '$runId';")
 
         val screenshots = MutableStateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>>(persistentMapOf())
-        fun wall() = BotBrowserWallAlert(
+        fun wall(targetRunId: String) = BotBrowserWallAlert(
             botId = botId,
-            runId = runId,
+            runId = targetRunId,
             wallKind = BotBrowserWallKind.SIGN_IN,
             url = "https://example.com/login",
             origin = "https://example.com",
@@ -55,13 +57,23 @@ class BrowserWallServerTest : WiringServerCase() {
             signal = "url:login",
             message = BotBrowserWallAlert.HEADLINE_KO,
         )
+        var browserState by mutableStateOf(
+            AgUiStreamState().let { initial ->
+                AgUiStateReducer.reduce(
+                    initial,
+                    AgUiEventParser.parse(
+                        """{"type":"bot.browser.wall","ts":"2026-11-27T01:00:00Z","payload":{"botId":"$botId","runId":"$runId","wallKind":"sign_in","url":"https://example.com/login","origin":"https://example.com","siteEtld1":"example.com","signal":"url:login","message":"${BotBrowserWallAlert.HEADLINE_KO}","at":"2026-11-27T01:00:00Z"}}""",
+                    ),
+                ).browserActivity
+            },
+        )
         val answers = mutableListOf<Boolean>()
         var device by mutableStateOf(staleReadonly)
         compose.setContent {
             AgentFlowTheme {
                 BotBrowserActivityCard(
                     botId = botId,
-                    activity = BotBrowserActivityState(botId = botId, activeWall = wall()),
+                    activity = browserState,
                     dismissedWallKeys = persistentSetOf(),
                     screenshotsFlow = screenshots,
                     scope = MobileScope.MOBILE_STANDARD.wire,
@@ -87,9 +99,23 @@ class BrowserWallServerTest : WiringServerCase() {
         await { answers == listOf(false, true) }
         assertEquals("CANCELLED", runState())
 
-        compose.runOnIdle { runId = waitingRun("로그인 화면까지만 볼 일") }
+        compose.runOnIdle {
+            runId = waitingRun("로그인 화면까지만 볼 일")
+            browserState = browserState.copy(activeWall = wall(runId))
+        }
         compose.onNodeWithText("작업 끝내기").performClick()
         await { answers == listOf(false, true, true) }
         assertEquals("DONE", runState())
+
+        assertEquals(false, runBlocking { owner.browser.resolveWall(botId, "finish", runId) }.isSuccess)
+        compose.runOnIdle {
+            browserState = AgUiStateReducer.reduce(
+                AgUiStreamState(browserActivity = browserState),
+                AgUiEventParser.parse(
+                    """{"type":"bot.browser.step","ts":"2026-11-27T01:00:05Z","payload":{"botId":"$botId","runId":"$runId","stepId":"close-1","kind":"close","url":"about:blank","origin":"","status":"succeeded","summary":"human_wall_finish","at":"2026-11-27T01:00:05Z"}}""",
+                ),
+            ).browserActivity
+        }
+        compose.onNodeWithText(BotBrowserWallAlert.HEADLINE_KO).assertDoesNotExist()
     }
 }
