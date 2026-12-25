@@ -171,6 +171,7 @@ private struct ProjectSessionInspector: View {
     @Environment(\.scenePhase) private var phase
     @State private var selected: String?
     @State private var revision = 0
+    @State private var refresh = 0
     @State private var state = ProjectInspectionState()
 
     var body: some View {
@@ -207,9 +208,17 @@ private struct ProjectSessionInspector: View {
                             case nil:
                                 ProgressView("대화와 Git 상태 읽는 중")
                             }
-                            Button("새로고침") { revision += 1 }
-                                .disabled(state.visible(for: request) == nil)
+                            Button("새로고침") {
+                                refresh += 1
+                                revision += 1
+                            }
+                            .disabled(state.visible(for: request) == nil)
                         }
+                        SessionGitPanel(
+                            session: session, connection: connection, revision: revision, refresh: refresh,
+                            onChanged: { revision += 1 }
+                        )
+                            .id(SessionGitPanel.Identity(scope: request.scope, sessionID: session.id))
                     } else {
                         Text("이 프로젝트에 확인할 대화가 없습니다.")
                     }
