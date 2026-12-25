@@ -439,7 +439,7 @@ test("skill script approval card shows on /bots and /inbox and settles deny and 
     await expect(inboxCard).toHaveCount(1);
     for (const width of [390, 1440]) {
       await page.setViewportSize({ width, height: 844 });
-      expect(await inboxCard.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+      await expect.poll(() => inboxCard.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
     }
     await inboxCard.getByRole("button", { name: "쓰지 않기", exact: true }).click();
     await expect(inboxCard).toHaveCount(0);
