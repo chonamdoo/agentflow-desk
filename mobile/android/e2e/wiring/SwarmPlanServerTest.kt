@@ -95,10 +95,11 @@ private val AF = """
       start)
         printf '%s\n' "${'$'}*" >> "${'$'}root/af-start.log"
         /usr/bin/git -C "${'$'}root/work/alpha" worktree add -q -b "af/plan-${'$'}${'$'}" "${'$'}root/wt-${'$'}${'$'}" >&2 || exit 1
+        printf '{"run":"af-run-plan-%s","desired":"run","card_state":"RUNNING","worktree":"%s/wt-%s"}\n' "${'$'}${'$'}" "${'$'}root" "${'$'}${'$'}" >> "${'$'}root/runs.jsonl"
         printf '{"run":"af-run-plan-%s","branch":"af/plan-%s","worktree":"%s/wt-%s"}\n' "${'$'}${'$'}" "${'$'}${'$'}" "${'$'}root" "${'$'}${'$'}" ;;
       status)
         case "${'$'}*" in
-          *--all*) /bin/cat "${'$'}root/board.json" ;;
+          *--all*) /usr/bin/sed "s|\"runs\":\[\]|\"runs\":[${'$'}(/bin/cat "${'$'}root/runs.jsonl" 2>/dev/null | /usr/bin/paste -sd, -)]|" "${'$'}root/board.json" ;;
           *) printf '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}\n' ;;
         esac ;;
       *) exit 0 ;;
