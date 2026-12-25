@@ -263,7 +263,11 @@ impl Context<'_> {
         };
         let model_target = runtime.model_target(&self.read_only_support);
         let account_ready = match runtime {
-            Runtime::Installed(_) => true,
+            Runtime::Installed(_) => policy_shadow::is_requested_account_ready_on_db(
+                self.db,
+                runtime.id(),
+                body["accountId"].as_str(),
+            )?,
             Runtime::DirectApi(_) => self.direct_api.account_ready,
         };
         let input = policy_shadow::provider_policy_input(
