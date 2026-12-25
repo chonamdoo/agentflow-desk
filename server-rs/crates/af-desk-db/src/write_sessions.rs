@@ -1421,18 +1421,22 @@ fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbE
     Ok(())
 }
 
-fn queued_owner_item_on_tx(
-    tx: &Connection,
-    sid: &str,
-    turn_id: &str,
-) -> Result<(String, Value), DbError> {
-    let session = ensure_session_mutable(tx, sid)?;
+fn ensure_session_not_archived_on_conn(conn: &Connection, sid: &str) -> Result<(), DbError> {
+    let session = ensure_session_mutable(conn, sid)?;
     if session.archived_at.is_some() || session.status == "archived" {
         return Err(DbError::Conflict {
             code: "session_archived",
             message: format!("Session {sid} is archived"),
         });
     }
+    Ok(())
+}
+
+fn queued_owner_item_on_tx(
+    tx: &Connection,
+    sid: &str,
+    turn_id: &str,
+) -> Result<(String, Value), DbError> {
     let row: Option<(String, String, String)> = tx
         .query_row(
             "SELECT t.status, i.id, i.data FROM turns t JOIN items i
@@ -1508,6 +1512,7 @@ fn interrupt_running_turn_on_tx(
 impl DeskDb {
     pub fn queued_owner_input(&self, sid: &str, turn_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
+            ensure_session_not_archived_on_conn(conn, sid)?;
             let (_, mut item) = queued_owner_item_on_tx(conn, sid, turn_id)?;
             Ok(item["input"].take())
         })
@@ -1519,6 +1524,7 @@ impl DeskDb {
         turn_id: &str,
     ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
         self.with_write_tx(|tx| {
+            ensure_session_not_archived_on_conn(tx, sid)?;
             queued_owner_item_on_tx(tx, sid, turn_id)?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
             interrupt_running_turn_on_tx(tx, sid, &now_iso())?;
@@ -1538,6 +1544,9 @@ impl DeskDb {
         replacement: Option<&str>,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         self.with_write_tx(|tx| {
+            if replacement.is_some() {
+                ensure_session_not_archived_on_conn(tx, sid)?;
+            }
             let (item_id, mut item) = queued_owner_item_on_tx(tx, sid, turn_id)?;
             let now = now_iso();
             if let Some(text) = replacement {
@@ -5706,13 +5715,7 @@ impl DeskDb {
         let patch_input = input.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let session = ensure_session_mutable(tx, &sid)?;
-                if session.archived_at.is_some() || session.status == "archived" {
-                    return Err(DbError::Conflict {
-                        code: "session_archived",
-                        message: format!("Session {sid} is archived"),
-                    });
-                }
+                ensure_session_not_archived_on_conn(tx, &sid)?;
                 let existing_raw: Option<String> = tx
                     .query_row(
                         "SELECT input FROM queued_messages WHERE id = ?1 AND session_id = ?2 LIMIT 1",
@@ -5826,12 +5829,8 @@ impl DeskDb {
         let mid = message_id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let session = ensure_session_mutable(tx, &sid)?;
-                if session.archived_at.is_some() || session.status == "archived" {
-                    return Err(DbError::Conflict {
-                        code: "session_archived",
-                        message: format!("Session {sid} is archived"),
-                    });
+                if send_now {
+                    ensure_session_not_archived_on_conn(tx, &sid)?;
                 }
                 let existing = load_queued_messages_on_conn(tx, &sid)?
                     .into_iter()
@@ -10338,7 +10337,7 @@ mod tests {
     }
 
     #[test]
-    fn archived_session_rejects_queued_message_patch_and_delete() {
+    fn archived_session_rejects_queue_edits_but_allows_delete() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         for (role, expected_code) in [
             ("worker", "session_archived"),
@@ -10350,6 +10349,23 @@ mod tests {
                     crate::write_usage::UsageInitiatorKind::Unknown,
                 )
                 .unwrap();
+            db.append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "running" }),
+                TurnOrigin::Owner,
+            )
+            .unwrap();
+            let waiting = db
+                .append_session_turn_message(
+                    &sess.id,
+                    "messages",
+                    &json!({ "text": "waiting turn" }),
+                    TurnOrigin::Owner,
+                )
+                .unwrap();
+            assert_eq!(waiting["status"], "queued");
+            let waiting_turn = waiting["turnId"].as_str().unwrap();
             let (msg, _) = db
                 .enqueue_session_message(
                     &sess.id,
@@ -10360,6 +10376,19 @@ mod tests {
                 .unwrap();
             db.set_session_archived(&sess.id, true).unwrap();
 
+            let turn_err = db
+                .change_queued_owner_turn(&sess.id, waiting_turn, Some("edited"))
+                .expect_err("archived session must reject queued turn patch");
+            assert!(
+                matches!(turn_err, DbError::Conflict { code, .. } if code == expected_code),
+                "{role}: {turn_err:?}"
+            );
+            let left = db
+                .change_queued_owner_turn(&sess.id, waiting_turn, None)
+                .expect("archived session allows queued turn delete");
+            assert_eq!(left.len(), 1);
+            assert_eq!(db.get_session(&sess.id).unwrap().status, "archived");
+
             let patch_err = db
                 .update_queued_message(&sess.id, &msg.id, &json!({ "text": "edited" }))
                 .expect_err("archived session must reject queue patch");
@@ -10368,17 +10397,22 @@ mod tests {
                 "{role}: {patch_err:?}"
             );
 
-            let del_err = db
-                .delete_or_send_queued_message(&sess.id, &msg.id, false)
-                .expect_err("archived session must reject queue delete");
+            let send_err = db
+                .delete_or_send_queued_message(&sess.id, &msg.id, true)
+                .expect_err("archived session must reject send now");
             assert!(
-                matches!(del_err, DbError::Conflict { code, .. } if code == expected_code),
-                "{role}: {del_err:?}"
+                matches!(send_err, DbError::Conflict { code, .. } if code == expected_code),
+                "{role}: {send_err:?}"
+            );
+            assert_eq!(
+                db.list_queued_messages(&sess.id).unwrap()[0].input["text"],
+                "keep me"
             );
 
-            let kept = db.list_queued_messages(&sess.id).unwrap();
-            assert_eq!(kept.len(), 1);
-            assert_eq!(kept[0].input["text"], "keep me");
+            db.delete_or_send_queued_message(&sess.id, &msg.id, false)
+                .expect("archived session allows queue delete");
+            assert!(db.list_queued_messages(&sess.id).unwrap().is_empty());
+            assert!(db.get_session(&sess.id).unwrap().archived_at.is_some());
         }
     }
 }
