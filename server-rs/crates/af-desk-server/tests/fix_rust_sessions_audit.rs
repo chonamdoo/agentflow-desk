@@ -332,6 +332,10 @@ async fn p0_1_poller_pauses_clock_during_needs_you_and_keeps_tracking_live_run_p
     let script = format!(
         r#"#!/bin/sh
 set -eu
+if [ "${{1:-}}" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
 proj=""
 prev=""
 mode=board
@@ -365,7 +369,8 @@ else
 fi
 "#,
         count_file.display(),
-        run_done_line
+        run_done_line,
+        state_root = root.join("state-root").display(),
     );
     fs::write(&fake_af, script).expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
@@ -466,7 +471,10 @@ async fn p0_1_poller_terminates_cleanly_when_af_run_is_permanently_missing() {
     let fake_af = root.join("fake-af-missing.sh");
     fs::write(
         &fake_af,
-        "#!/bin/sh\nprintf '{\"schema\":\"af-board/1\",\"runs\":[],\"requests\":[]}\\n'\n",
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nprintf '{{\"schema\":\"af-board/1\",\"runs\":[],\"requests\":[]}}\\n'\n",
+            state_root = root.join("state-root").display(),
+        ),
     )
     .expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
@@ -574,6 +582,10 @@ async fn p0_1_poller_survives_brief_transient_outage_after_max_wait_and_complete
     let script = format!(
         r#"#!/bin/sh
 set -eu
+if [ "${{1:-}}" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
 proj=""
 prev=""
 mode=board
@@ -607,7 +619,8 @@ else
 fi
 "#,
         count_file.display(),
-        run_done_line
+        run_done_line,
+        state_root = root.join("state-root").display(),
     );
     fs::write(&fake_af, script).expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");

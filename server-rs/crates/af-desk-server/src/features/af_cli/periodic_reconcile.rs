@@ -117,8 +117,8 @@ mod tests {
             fs::create_dir_all(&dir).expect("mkdir");
             let exe = dir.join("af");
             let script = format!(
-                "#!/bin/sh\ncd '{}' || exit 9\n[ \"$1\" = reconcile ] || exit 1\necho \"$*|${{AF_HUMAN_SURFACE:-none}}\" >> calls\n{reconcile_body}\n",
-                dir.display()
+                "#!/bin/sh\nif [ \"$1\" = state-root ]; then\n  printf '{{\"resolved\":\"{dir}/state-root\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\ncd '{dir}' || exit 9\n[ \"$1\" = reconcile ] || exit 1\necho \"$*|${{AF_HUMAN_SURFACE:-none}}\" >> calls\n{reconcile_body}\n",
+                dir = dir.display()
             );
             fs::write(&exe, script).expect("write fake af");
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
