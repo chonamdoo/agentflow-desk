@@ -265,9 +265,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       cached.epoch === epoch &&
       cached.accountScope === accountScope &&
       Date.now() - cached.at < 30_000;
-    const list = cacheHit
-      ? cached.list
-      : await get(path, parseFileList, signal ? { signal } : {});
+    const list = cacheHit ? cached.list : await get(path, parseFileList, signal ? { signal } : {});
     const latestConn = useConnectionStore.getState();
     const latestAccountScope =
       latestConn.draftScope?.accountScope ?? latestConn.accountScope ?? null;
