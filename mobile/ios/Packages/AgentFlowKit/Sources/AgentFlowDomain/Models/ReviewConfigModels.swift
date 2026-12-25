@@ -1411,7 +1411,7 @@ public enum ReviewPolicyLogic {
             }
         } else {
             code = "unknown_error"
-            rawMessage = error.localizedDescription
+            rawMessage = UserFacingCopy.errorMessageKo(error)
         }
 
         switch code {

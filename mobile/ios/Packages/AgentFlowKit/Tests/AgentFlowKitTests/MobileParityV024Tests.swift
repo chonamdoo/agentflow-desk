@@ -1305,8 +1305,8 @@ final class MobileParityV024Tests: XCTestCase {
             dispatch: { store.send($0) }
         )
         XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.count, 2)
-        XCTAssertEqual(store.state.chatMessagesErrorByBotId["bot-1"], "HTTP 500")
-        XCTAssertEqual(store.state.detailError, "HTTP 500")
+        XCTAssertEqual(store.state.chatMessagesErrorByBotId["bot-1"], "서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        XCTAssertEqual(store.state.detailError, "서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
         let conv2Message = BotChatMessage(
             messageId: "m-conv2",
