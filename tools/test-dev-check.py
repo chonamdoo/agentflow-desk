@@ -445,9 +445,9 @@ class ChangeSelection(unittest.TestCase):
             )
             (db / "src/lib.rs").write_text("pub mod bot_templates;\npub mod work_items;\n")
             (db / "src/bot_templates.rs").write_text("pub fn load() {}\n")
-            (db / "src/work_items.rs").write_text("#[cfg(test)]\nmod tests {}\n")
+            (db / "src/work_items.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n}\n")
             (db / "tests/suite/all.rs").write_text('#[path = "../bot_templates_db.rs"]\nmod bot_templates_db;\n')
-            (db / "tests/bot_templates_db.rs").write_text("")
+            (db / "tests/bot_templates_db.rs").write_text("#[test]\nfn ok() {}\n")
             srv = root / "server-rs/crates/af-desk-server"
             (srv / "src/routes_batch3").mkdir(parents=True)
             (srv / "tests/suite").mkdir(parents=True)
@@ -458,16 +458,16 @@ class ChangeSelection(unittest.TestCase):
                 '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
             )
             (srv / "src/lib.rs").write_text("pub mod routes_batch3;\n")
-            (srv / "src/routes_batch3/room_summary.rs").write_text("#[cfg(test)]\nmod tests {}\n")
+            (srv / "src/routes_batch3/room_summary.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n}\n")
             (srv / "src/routes_batch3/helper.rs").write_text("pub fn h() {}\n")
             (srv / "src/routes_batch3/bot_templates_catalog.json").write_text("{}")
             (srv / "tests/suite/all.rs").write_text(
                 '#[path = "../room_summary_e2e.rs"]\nmod room_summary_e2e;\n'
                 '#[path = "../bot_templates_g15_e2e.rs"]\nmod bot_templates_g15_e2e;\n'
             )
-            (srv / "tests/room_summary_e2e.rs").write_text("")
-            (srv / "tests/bot_templates_g15_e2e.rs").write_text("")
-            (srv / "tests/skills_sync_e2e.rs").write_text("")
+            (srv / "tests/room_summary_e2e.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "tests/bot_templates_g15_e2e.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "tests/skills_sync_e2e.rs").write_text("#[test]\nfn ok() {}\n")
             with patch.dict(API, ROOT=root):
                 web_steps, web_srv = API["select_changed"](["app/apps/web/src/main.tsx"])
                 self.assertEqual(web_steps, [("web", []), ("web-shared", [])])
@@ -554,6 +554,128 @@ class ChangeSelection(unittest.TestCase):
                 self.assertEqual(API["main"](), 0)
             self.assertTrue(calls)
             self.assertEqual([parallel for _, parallel in calls], [expected] * len(calls))
+
+    def test_changed_marks_unclassified_files_and_rejects_empty_non_doc_runs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "tools").mkdir()
+            (root / "tools/dev-check.py").write_text("")
+            (root / "tools/test-dev-check.py").write_text("")
+            with patch.dict(API, ROOT=root):
+                out = io.StringIO()
+                with patch.object(sys, "argv", ["dev-check", "changed"]), \
+                        patch.dict(API, changed_files=lambda base: ["tools/dev-check.py"]), \
+                        contextlib.redirect_stderr(out):
+                    self.assertEqual(API["main"](), 1)
+                plan = json.loads(out.getvalue().splitlines()[0])
+                self.assertEqual(plan["tasks"], [])
+                self.assertTrue(plan["full_test_needed"])
+                self.assertEqual(plan["full_test_reasons"], ["tools/dev-check.py"])
+                self.assertEqual(plan["tool_tests"], ["tools/test-dev-check.py"])
+                self.assertIn("확인한 것이 없음", out.getvalue())
+
+                for path in (".agent-flow/arch-rules.toml", "new-top-dir/foo.rs"):
+                    err = io.StringIO()
+                    with patch.object(sys, "argv", ["dev-check", "changed"]), \
+                            patch.dict(API, changed_files=lambda base, p=path: [p]), \
+                            contextlib.redirect_stderr(err):
+                        self.assertEqual(API["main"](), 1)
+                    self.assertEqual(json.loads(err.getvalue().splitlines()[0])["full_test_reasons"], [path])
+
+                doc_err = io.StringIO()
+                with patch.object(sys, "argv", ["dev-check", "changed"]), \
+                        patch.dict(API, changed_files=lambda base: ["README.md"]), \
+                        contextlib.redirect_stderr(doc_err):
+                    self.assertEqual(API["main"](), 0)
+                self.assertEqual(json.loads(doc_err.getvalue().splitlines()[0])["tasks"], [])
+
+                shared_steps, shared_info = API["select_changed"](["design/tokens/colors.json"])
+                self.assertNotIn("server", [task for task, _ in shared_steps])
+                self.assertEqual(shared_info["full_reasons"], ["design/tokens/colors.json"])
+
+    def test_changed_resolves_path_mounted_modules_and_skips_non_test_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-desk-server"]\n')
+            srv = root / "server-rs/crates/af-desk-server"
+            (srv / "src").mkdir(parents=True)
+            (srv / "tests/suite").mkdir(parents=True)
+            (srv / "tests/common").mkdir(parents=True)
+            (srv / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-server"\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
+            )
+            (srv / "src/lib.rs").write_text("pub mod setup_status;\npub mod rejection;\n")
+            (srv / "src/setup_status.rs").write_text(
+                '#[cfg(test)]\n#[path = "setup_status_broken_tests.rs"]\nmod broken_tests;\n'
+            )
+            (srv / "src/setup_status_broken_tests.rs").write_text("#[test]\nfn broken_ok() {}\n")
+            (srv / "src/rejection.rs").write_text('pub fn msg() -> &\'static str { "need #[cfg(test)]" }\n')
+            (srv / "tests/suite/all.rs").write_text('#[path = "../common/codemode.rs"]\nmod support;\n')
+            (srv / "tests/common/codemode.rs").write_text("pub fn helper() {}\n")
+            with patch.dict(API, ROOT=root):
+                steps, info = API["select_changed"](
+                    ["server-rs/crates/af-desk-server/src/setup_status_broken_tests.rs"]
+                )
+                self.assertEqual(steps, [
+                    ("server-check", ["-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--", "setup_status::broken_tests::"]),
+                ])
+                self.assertFalse(info["check_only"])
+
+                for non_test in (
+                    "server-rs/crates/af-desk-server/src/rejection.rs",
+                    "server-rs/crates/af-desk-server/tests/common/codemode.rs",
+                ):
+                    nt_steps, nt_info = API["select_changed"]([non_test])
+                    self.assertEqual(nt_steps, [("server-check", ["-p", "af-desk-server"])])
+                    self.assertTrue(nt_info["check_only"])
+                    self.assertEqual(nt_info["unmatched"], [non_test])
+
+    def test_changed_server_step_fails_when_zero_tests_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            zero = [sys.executable, "-c", "print('test result: ok. 0 passed; 0 failed; 0 ignored;')"]
+            two = [sys.executable, "-c", "print('test result: ok. 2 passed; 0 failed; 0 ignored;')"]
+            for command, expected in ((zero, 1), (two, 0)):
+                out, err = io.StringIO(), io.StringIO()
+                with patch.dict(API, TASKS={"server": ("rust", None, command)}, READS={}, pressure=lambda: 1), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(RUN("server", [], 0, False, folder, require_passed=True), expected)
+                if expected:
+                    self.assertIn("passed 0 tests", err.getvalue())
+
+    def test_changed_discovers_multifile_integration_tests_and_handoff_commands(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-skills-mcp"]\n')
+            crate = root / "server-rs/crates/af-skills-mcp"
+            (crate / "src").mkdir(parents=True)
+            (crate / "tests/store").mkdir(parents=True)
+            (crate / "tests/combo").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text('[package]\nname = "af-skills-mcp"\n')
+            (crate / "src/lib.rs").write_text("")
+            (crate / "tests/store/main.rs").write_text("mod admin;\n")
+            (crate / "tests/store/admin.rs").write_text("#[test]\nfn admin_ok() {}\n")
+            (crate / "tests/combo.rs").write_text('#[path = "combo/sub.rs"]\nmod sub;\n')
+            (crate / "tests/combo/sub.rs").write_text("#[test]\nfn combo_ok() {}\n")
+            with patch.dict(API, ROOT=root):
+                for path, target in (
+                    ("server-rs/crates/af-skills-mcp/tests/store/main.rs", "store"),
+                    ("server-rs/crates/af-skills-mcp/tests/store/admin.rs", "store"),
+                    ("server-rs/crates/af-skills-mcp/tests/combo/sub.rs", "combo"),
+                ):
+                    steps, info = API["select_changed"]([path])
+                    self.assertEqual(steps, [
+                        ("server-check", ["-p", "af-skills-mcp"]),
+                        ("server", ["-p", "af-skills-mcp", "--test", target]),
+                    ])
+                    self.assertFalse(info["check_only"])
+        for doc in ("docs/handoff/2006/ISSUES.md", "docs/handoff/2006/DESIGN.md"):
+            text = (ROOT / doc).read_text()
+            self.assertNotIn("tools/dev-check.py changed main", text)
+            self.assertIn("tools/dev-check.py changed-full main", text)
 
     def test_changed_mode_rejects_option_like_base(self):
         for argv in [["changed", "--force"], ["changed", "-x"]]:

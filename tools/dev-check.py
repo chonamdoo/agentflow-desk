@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from contextlib import ExitStack
@@ -54,8 +55,15 @@ CHANGED_READS = {
              GPUI_OBSERVE_SCRIPT, GPUI_OBSERVE_PATCH),
 }
 
-SUITE_MOD_RE = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*mod\s+([A-Za-z0-9_]+)\s*;')
-UNIT_TEST_RE = re.compile(r"#\[cfg\(test\)\]|#\[(?:tokio::)?test\]")
+SHARED_FULL_PREFIXES = ("design", "skills", "tests")
+PATH_MOD_RE = re.compile(
+    r'^[ \t]*#\[path\s*=\s*"([^"]+)"\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;',
+    re.MULTILINE,
+)
+PLAIN_MOD_RE = re.compile(r'^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;', re.MULTILINE)
+UNIT_TEST_RE = re.compile(r'^[ \t]*#\[(?:[A-Za-z0-9_]+::)*test(?:\s*\([^)]*\))?\]', re.MULTILINE)
+TEST_RESULT_RE = re.compile(r'^test result:\s+\S+\.\s+(\d+)\s+passed;', re.MULTILINE)
+OUTPUT_DRAIN_S = 5
 MERGE_COMMAND = "python3 tools/dev-check.py changed-full"
 
 CHANGED_ARGS = {"android": ["testDebugUnitTest", ":core:agui:test", ":core:model:test", ":domain:test"]}
@@ -330,15 +338,91 @@ def select(files):
             if any(covers(prefix, path) for prefix in prefixes for path in files)]
 
 
+def child_mod_files(src):
+    text = src.read_text(errors="ignore")
+    found = []
+    for rel, _ in PATH_MOD_RE.findall(text):
+        target = Path(os.path.normpath(src.parent / rel))
+        if not target.is_file() and src.name not in ("lib.rs", "main.rs", "mod.rs"):
+            alt = Path(os.path.normpath(src.with_suffix("") / rel))
+            if alt.is_file():
+                target = alt
+        if target.is_file():
+            found.append(target)
+    is_root = src.name in ("lib.rs", "main.rs", "mod.rs") or src.parent.name == "tests"
+    bases = [src.parent] if is_root else [src.with_suffix("")]
+    if src.parent.name == "tests" and src.name != "mod.rs":
+        bases.append(src.with_suffix(""))
+    for name in PLAIN_MOD_RE.findall(text):
+        for base in bases:
+            for cand in (base / f"{name}.rs", base / name / "mod.rs"):
+                if cand.is_file():
+                    found.append(cand)
+                    break
+            else:
+                continue
+            break
+    return found
+
+
+def has_rust_tests(src, seen=None):
+    seen = set() if seen is None else seen
+    key = os.path.normpath(src)
+    if key in seen or not src.is_file():
+        return False
+    seen.add(key)
+    if UNIT_TEST_RE.search(src.read_text(errors="ignore")):
+        return True
+    return any(has_rust_tests(child, seen) for child in child_mod_files(src))
+
+
 def parse_suite_mods(crate_dir):
     suite = crate_dir / "tests" / "suite" / "all.rs"
     if not suite.is_file():
         return {}
     mods = {}
-    for rel, mod_name in SUITE_MOD_RE.findall(suite.read_text(errors="ignore")):
-        target = os.path.normpath(suite.parent / rel)
-        mods[Path(os.path.relpath(target, crate_dir)).as_posix()] = mod_name
+    for rel, mod_name in PATH_MOD_RE.findall(suite.read_text(errors="ignore")):
+        target = Path(os.path.normpath(suite.parent / rel))
+        if has_rust_tests(target):
+            mods[Path(os.path.relpath(target, crate_dir)).as_posix()] = mod_name
     return mods
+
+
+def parse_src_path_mods(crate_dir):
+    src_dir = crate_dir / "src"
+    if not src_dir.is_dir():
+        return {}
+    mounted = {}
+    for src_file in sorted(src_dir.rglob("*.rs")):
+        parent_rel = src_file.relative_to(crate_dir).as_posix()
+        for rel, mod_name in PATH_MOD_RE.findall(src_file.read_text(errors="ignore")):
+            target = Path(os.path.normpath(src_file.parent / rel))
+            if not target.is_file() and src_file.name not in ("lib.rs", "main.rs", "mod.rs"):
+                alt = Path(os.path.normpath(src_file.with_suffix("") / rel))
+                if alt.is_file():
+                    target = alt
+            if not target.is_file():
+                continue
+            try:
+                child_rel = target.relative_to(crate_dir).as_posix()
+            except ValueError:
+                continue
+            mounted[child_rel] = (parent_rel, mod_name)
+
+    def resolve(rel, seen=None):
+        seen = set() if seen is None else seen
+        if rel in seen:
+            return ()
+        seen.add(rel)
+        if rel in mounted:
+            parent_rel, mod_name = mounted[rel]
+            return (*resolve(parent_rel, seen), mod_name)
+        parts = Path(rel).relative_to("src").with_suffix("").parts
+        if parts and parts[-1] == "mod":
+            parts = parts[:-1]
+        return () if parts in (("lib",), ("main",)) else parts
+
+    return {child_rel: resolve(child_rel) for child_rel in mounted}
 
 
 def local_path_deps(manifest, crate_dir, dir_to_name):
@@ -395,6 +479,38 @@ def server_workspace():
                 rel = path.relative_to(crate_dir).as_posix()
                 if rel not in suite_mods and rel not in standalone:
                     standalone[rel] = (path.stem, ())
+            for path in sorted((crate_dir / "tests").glob("*/main.rs")):
+                rel = path.relative_to(crate_dir).as_posix()
+                if rel not in standalone:
+                    standalone[rel] = (path.parent.name, ())
+        standalone = {rel: target for rel, target in standalone.items() if has_rust_tests(crate_dir / rel)}
+        for rel, target in list(standalone.items()):
+            if rel.endswith("/main.rs"):
+                for sub in sorted((crate_dir / rel).parent.rglob("*.rs")):
+                    standalone.setdefault(sub.relative_to(crate_dir).as_posix(), target)
+        sub_owners = {}
+        for rel, target in list(standalone.items()):
+            stack = [crate_dir / rel]
+            seen = set()
+            while stack:
+                cur = stack.pop()
+                key = os.path.normpath(cur)
+                if key in seen or not cur.is_file():
+                    continue
+                seen.add(key)
+                for child in child_mod_files(cur):
+                    try:
+                        crel = child.relative_to(crate_dir).as_posix()
+                    except ValueError:
+                        continue
+                    if crel.startswith("tests/") and not crel.startswith(
+                        ("tests/common/", "tests/support/", "tests/fixtures/")
+                    ):
+                        sub_owners.setdefault(crel, set()).add(target)
+                        stack.append(child)
+        for crel, targets in sub_owners.items():
+            if len(targets) == 1 and crel not in standalone and crel not in suite_mods:
+                standalone[crel] = next(iter(targets))
         deps = local_path_deps(data, crate_dir, dir_to_name) - {name}
         crates[name] = {
             "dir": crate_dir,
@@ -404,6 +520,7 @@ def server_workspace():
             "has_lib": (crate_dir / "src" / "lib.rs").is_file(),
             "suite_target": suite_target,
             "suite_mods": suite_mods,
+            "src_path_mods": parse_src_path_mods(crate_dir),
             "standalone": standalone,
         }
     for name, info in crates.items():
@@ -476,25 +593,30 @@ def select_server_steps(files):
                 unmatched.append(path)
             continue
         if rel.startswith("src/") and rel.endswith(".rs"):
-            parts = Path(rel).relative_to("src").with_suffix("").parts
-            if parts and parts[-1] == "mod":
-                parts = parts[:-1]
+            if rel in info["src_path_mods"]:
+                parts = info["src_path_mods"][rel]
+            else:
+                parts = Path(rel).relative_to("src").with_suffix("").parts
+                if parts and parts[-1] == "mod":
+                    parts = parts[:-1]
             if not parts or parts in (("lib",), ("main",)):
                 full_reasons.append(path)
                 continue
             matched_unit = False
             if parts[0] != "bin" and info["has_lib"]:
                 source = info["dir"] / rel
-                if source.is_file() and UNIT_TEST_RE.search(source.read_text(errors="ignore")):
+                if has_rust_tests(source):
                     lib_filters.setdefault(name, set()).add("::".join(parts) + "::")
                     matched_unit = True
-            src_stems.append((path, name, parts[-1], matched_unit))
+            file_path = Path(rel)
+            stem = file_path.parent.name if file_path.name == "mod.rs" else file_path.stem
+            src_stems.append((path, name, stem, matched_unit))
             continue
         unmatched.append(path)
     check_crates = set(crates) if check_all else reverse_dependents(crates, direct)
     for path, name, stem, matched_unit in src_stems:
         candidates = reverse_dependents(crates, {name})
-        suite_hits, standalone_hits = match_stem_tests(crates, candidates, stem)
+        suite_hits, standalone_hits = ([], []) if stem == "tests" else match_stem_tests(crates, candidates, stem)
         for target_crate, mod_name in suite_hits:
             suite_filters.setdefault(target_crate, set()).add(mod_name + "::")
         for target_crate, target_name, req_feats in standalone_hits:
@@ -524,6 +646,31 @@ def select_server_steps(files):
     }
 
 
+def is_doc_file(path):
+    return path.endswith(".md") and not any(covers(prefix, path) for prefix in (".agent-flow", ".github"))
+
+
+def paired_tool_tests(files):
+    tools_dir = ROOT / "tools"
+    if not tools_dir.is_dir():
+        return []
+    found = set()
+    for path in files:
+        parts = Path(path).parts
+        if len(parts) != 2 or parts[0] != "tools":
+            continue
+        name = parts[1]
+        if name.startswith("test-"):
+            if (ROOT / path).is_file():
+                found.add(path)
+            continue
+        stem = Path(name).stem
+        for cand in sorted(tools_dir.glob(f"test-{stem}*")):
+            if cand.is_file() and (cand.stem == f"test-{stem}" or cand.name.startswith(f"test-{stem}-")):
+                found.add(cand.relative_to(ROOT).as_posix())
+    return sorted(found)
+
+
 def select_changed(files):
     client_tasks = [task for task, prefixes in CHANGED_READS.items()
                     if any(covers(prefix, path) for prefix in prefixes for path in files)]
@@ -532,7 +679,14 @@ def select_changed(files):
     steps.extend(server["steps"])
     if "gpui" in client_tasks:
         steps.append(("gpui", CHANGED_ARGS.get("gpui", [])))
-    return steps, server
+    classified = tuple(prefix for prefixes in CHANGED_READS.values() for prefix in prefixes) + ("server-rs",)
+    full_reasons = set(server["full_reasons"])
+    for path in files:
+        if any(covers(prefix, path) for prefix in SHARED_FULL_PREFIXES):
+            full_reasons.add(path)
+        elif not any(covers(prefix, path) for prefix in classified) and not is_doc_file(path):
+            full_reasons.add(path)
+    return steps, {**server, "full_reasons": sorted(full_reasons), "tool_tests": paired_tool_tests(files)}
 
 
 def changed_files(base):
@@ -810,7 +964,7 @@ def gpui_observe_args(dest, env):
     return ["--features", "desk-gpui/gallery-observe", "--config", f"paths=[{json.dumps(str(dest))}]"]
 
 
-def fingerprint(task, args, tools=None):
+def fingerprint(task, args, tools=None, require_passed=False):
     if not cacheable(task, args):
         return None
     prefixes = READS[task]
@@ -843,6 +997,8 @@ def fingerprint(task, args, tools=None):
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
     if observe is not None:
         material.append(observe)
+    if require_passed:
+        material.append("require_passed")
     digest = hashlib.sha256(json.dumps(material).encode())
     for name in sorted(files):
         mode, oid = files[name]
@@ -908,8 +1064,8 @@ def claim(stack, folder, key, deadline):
             raise TimeoutError("same-check")
 
 
-def reserve(stack, folder, task, args, tools, deadline):
-    key = fingerprint(task, args, tools)
+def reserve(stack, folder, task, args, tools, deadline, require_passed=False):
+    key = fingerprint(task, args, tools, require_passed=require_passed)
     while key:
         held = ExitStack()
         try:
@@ -917,7 +1073,7 @@ def reserve(stack, folder, task, args, tools, deadline):
         except BaseException:
             held.close()
             raise
-        fresh = fingerprint(task, args, tools)
+        fresh = fingerprint(task, args, tools, require_passed=require_passed)
         if record is not None and fresh == key:
             stack.enter_context(held)
             return record, key
@@ -948,7 +1104,21 @@ def clear(record):
     record.truncate()
 
 
-def execute(command, cwd, env):
+def passed_test_count(output):
+    return sum(int(count) for count in TEST_RESULT_RE.findall(output))
+
+
+def relay_output(stream, chunks):
+    while chunk := stream.read1(65536):
+        chunks.append(chunk)
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(chunk)
+        else:
+            sys.stdout.write(chunk.decode(errors="replace"))
+        sys.stdout.flush()
+
+
+def execute(command, cwd, env, capture_stdout=False):
     watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
     previous = {}
     pending = []
@@ -966,14 +1136,23 @@ def execute(command, cwd, env):
     try:
         for sig in watched:
             previous[sig] = signal.signal(sig, forward)
-        process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True, close_fds=True)
+        stdout = subprocess.PIPE if capture_stdout else None
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, start_new_session=True, close_fds=True)
         for sig in pending:
             forward(sig, None)
+        chunks = []
+        relay = None
+        if process.stdout is not None:
+            relay = threading.Thread(target=relay_output, args=(process.stdout, chunks), daemon=True)
+            relay.start()
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)
         code = process.returncode
+        if relay is not None:
+            relay.join(OUTPUT_DRAIN_S)
         rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
-        return (128 - code if code < 0 else code), rss, round(usage.ru_utime + usage.ru_stime, 3)
+        out = b"".join(chunks).decode(errors="replace") if capture_stdout else ""
+        return (128 - code if code < 0 else code), rss, round(usage.ru_utime + usage.ru_stime, 3), out
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -984,7 +1163,7 @@ def report(**fields):
           file=sys.stderr, flush=True)
 
 
-def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None):
+def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None, require_passed=False):
     if os.environ.get("AF_DESK_CHECK_ACTIVE"):
         raise ValueError("nested dev-check is not supported")
     lane, directory, command = TASKS[task]
@@ -996,7 +1175,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
         try:
-            record, key = reserve(stack, folder, task, args, tools, start + wait)
+            record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)
             if record and force:
                 clear(record)
             elif record and passed(record):
@@ -1017,11 +1196,15 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         admitted = time.monotonic()
         if spent is not None:
             spent.append(admitted - start)
-        if record and fingerprint(task, args, tools) != key:
+        if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
             record = None
         extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
-        code, rss, cpu = execute(command + extra + args, ROOT / directory if directory else None, env)
-        if record and code == 0 and fingerprint(task, args, tools) == key:
+        code, rss, cpu, out = execute(command + extra + args, ROOT / directory if directory else None, env,
+                                      capture_stdout=require_passed)
+        if require_passed and code == 0 and passed_test_count(out) == 0:
+            print("dev-check: server test step passed 0 tests", file=sys.stderr, flush=True)
+            code = 1
+        if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
             mark(record)
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
@@ -1048,12 +1231,18 @@ def run_changed(args, wait, force):
         "unmatched_server_files": server["unmatched"],
         "full_test_needed": bool(server["full_reasons"]),
         "full_test_reasons": server["full_reasons"],
+        "tool_tests": server["tool_tests"],
         "merge_command": MERGE_COMMAND,
     }), file=sys.stderr, flush=True)
     client_only = bool(steps) and all(TASKS[task][0] == "client" for task, _ in steps)
+    if files and not steps and not all(is_doc_file(path) for path in files):
+        print(f"dev-check: no checks ran for changed files (확인한 것이 없음); run {MERGE_COMMAND}",
+              file=sys.stderr, flush=True)
+        return 1
     spent = []
     for task, step_args in steps:
-        code = run(task, step_args, max(0, wait - sum(spent)), client_only, force=force, spent=spent)
+        extra = {"require_passed": True} if task == "server" else {}
+        code = run(task, step_args, max(0, wait - sum(spent)), client_only, force=force, spent=spent, **extra)
         if code:
             return code
     return 0
