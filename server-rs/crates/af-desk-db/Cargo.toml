@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
+synthetic-provider = ["af-protocol/synthetic-provider"]
 test-support = ["rusqlite/functions"]
 
 [dependencies]

@@ -166,6 +166,7 @@ fn sandbox_reads_only_its_own_catalog() {
         &[("HOME".into(), leader.display().to_string())],
         None,
         false,
+        &[],
     )
     .unwrap();
     let profile = build_seatbelt_profile(&AgyPmSandboxConfig {

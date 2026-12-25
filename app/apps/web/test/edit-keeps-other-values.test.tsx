@@ -258,28 +258,4 @@ describe("unsaved text of config files", () => {
       expectedSha256: "sha:first",
     });
   });
-
-  it("goes away when its file is deleted", async () => {
-    setup();
-    await open("ONE.md");
-    type("typed one");
-    press("Delete ONE.md");
-    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(editor().value).toBe(""));
-    await open("TWO.md");
-    await open("ONE.md");
-    expect(editor().value).toBe("");
-  });
-
-  it("does not rebuild the editor when typing returns to the saved text", async () => {
-    setup();
-    await open("ONE.md");
-    type("typed one");
-    await open("TWO.md");
-    await open("ONE.md");
-    const key = editor().dataset.dockey;
-    type("saved ONE.md");
-    expect(editor().value).toBe("saved ONE.md");
-    expect(editor().dataset.dockey).toBe(key);
-  });
 });

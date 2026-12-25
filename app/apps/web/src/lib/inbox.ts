@@ -86,6 +86,10 @@ export function isAfInboxItem(item: Pick<InboxItem, "id"> & { resolution?: unkno
   );
 }
 
+export function isBudgetAlert(item: Pick<InboxItem, "id" | "kind">): boolean {
+  return item.kind === "message" && item.id.startsWith("budget:");
+}
+
 export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; stay: InboxItem[] } {
   const dismiss: InboxItem[] = [];
   const stay: InboxItem[] = [];

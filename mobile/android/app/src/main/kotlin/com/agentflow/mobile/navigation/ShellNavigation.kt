@@ -82,7 +82,6 @@ private fun AppDestination.belongsToOneHost(): Boolean = when (this) {
     is AppDestination.BotThread,
     is AppDestination.RoomThread,
     is AppDestination.QaDetail,
-    is AppDestination.StopHandoff,
     -> true
     AppDestination.Home,
     AppDestination.Approvals,

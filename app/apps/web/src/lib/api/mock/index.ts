@@ -561,7 +561,6 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return delay({ sessionId: id }, 120);
     },
     queue: queue.api({
-      running: (sessionId) => running.has(sessionId),
       steer: (sessionId, input) => client.sendMessage(sessionId, input, "steer"),
     }),
     async archiveSession(sessionId) {

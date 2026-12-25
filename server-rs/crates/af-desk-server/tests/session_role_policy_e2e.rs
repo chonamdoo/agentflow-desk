@@ -1072,3 +1072,57 @@ async fn runner_lifecycle_rejects_legacy_role_before_writes_and_keeps_normal_ses
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn pm_open_answers_a_positive_seq_only_when_it_made_the_conversation() {
+    let root = unique_temp_dir("pm-open-seq");
+    let data_dir = root.join("data");
+    let lock_home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let srv = spawn_server(test_config(data_dir, lock_home), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "PmOpenSeq", "path": repo_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"].as_str().expect("project id");
+    let pm_path = format!("/api/orchestration/projects/{project_id}/pm");
+
+    let (st, made, _) = http_req(port, Method::POST, &pm_path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{made}");
+    assert!(made["seq"].as_i64().expect("seq") > 0, "{made}");
+    let made_id = made["session"]["id"].as_str().expect("pm id");
+
+    let (st, again, _) = http_req(port, Method::POST, &pm_path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(again["session"]["id"], made_id, "{again}");
+    assert_eq!(again["seq"].as_i64(), Some(0), "{again}");
+
+    let (st, archived, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{made_id}/archive"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+
+    let (st, replaced, _) = http_req(port, Method::POST, &pm_path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{replaced}");
+    assert_ne!(replaced["session"]["id"], made_id, "{replaced}");
+    assert!(replaced["seq"].as_i64().expect("seq") > 0, "{replaced}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

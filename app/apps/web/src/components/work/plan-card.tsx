@@ -1,5 +1,6 @@
 import type { WorkTask } from "@codeden/contracts";
 import { ProviderMark } from "@/components/common/bits";
+import { PlanWorkflow } from "@/components/orchestration/plan-workflow";
 import { Badge, Button } from "@/components/ui/design-system";
 import type { SwarmBatchDetail, SwarmBatchSliceDetail } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
@@ -24,6 +25,7 @@ function PlanSlice({ slice, task }: { slice: SwarmBatchSliceDetail; task: WorkTa
         <p className="text-2xs whitespace-pre-wrap text-fg2">
           {slice.task ?? t("role.swarmMissingTask")}
         </p>
+        <PlanWorkflow sliceRef={slice.ref} workflow={slice.composition} />
         {slice.ownedPaths.length > 0 ? (
           <p className="text-2xs text-fg3">
             {t("work.planPaths")} <code className="font-mono">{slice.ownedPaths.join(", ")}</code>

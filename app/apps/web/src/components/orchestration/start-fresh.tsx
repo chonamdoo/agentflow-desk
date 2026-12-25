@@ -1,6 +1,6 @@
 import type { Session, Snapshot, WorkTask } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { Archive } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -52,13 +52,18 @@ export function startFreshBlocked(
   return null;
 }
 
-/** The role chat's own page: the orchestrator's home or the project's PM. */
+/** The role chat's own page: the project's PM, or the orchestrator's conversation. */
 function useOpenRoleChat() {
   const navigate = useNavigate();
-  return (session: Session) =>
-    session.role === "pm" && session.projectId
-      ? navigate({ to: "/projects/$projectId/pm", params: { projectId: session.projectId } })
-      : navigate({ to: "/" });
+  const router = useRouter();
+  return (session: Session) => {
+    if (session.role === "pm" && session.projectId) {
+      return navigate({ to: "/projects/$projectId/pm", params: { projectId: session.projectId } });
+    }
+    if (router.state.location.pathname !== "/home") {
+      return navigate({ to: "/sessions/$sessionId", params: { sessionId: session.id } });
+    }
+  };
 }
 
 /**
@@ -119,7 +124,7 @@ export function useStartFresh(session: Session, running: boolean) {
       });
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       setConfirming(false);
-      void openRoleChat(session);
+      void openRoleChat(freshSession);
       const { projectId } = session;
       if (openWork && projectId) {
         const note = openWork.stopped
@@ -307,6 +312,7 @@ function StartFreshDialog({
  */
 export function ArchivedRoleNotice({ session }: { session: Session }) {
   const name = session.role === "pm" ? "project manager" : "orchestrator";
+  const orchestratorId = useSnapshotData((s) => s.roleSessions?.orchestrator ?? null, null);
   return (
     <div className="mx-auto flex w-full max-w-[46rem] items-center gap-2.5 px-6 pb-4">
       <p className="flex flex-1 items-center gap-2 rounded-xl border border-dashed border-border px-3.5 py-2.5 text-xs text-muted-foreground">
@@ -321,11 +327,15 @@ export function ArchivedRoleNotice({ session }: { session: Session }) {
             >
               Open the current one
             </Link>
-          ) : (
-            <Link to="/" className="text-foreground underline-offset-2 hover:underline">
+          ) : orchestratorId ? (
+            <Link
+              to="/sessions/$sessionId"
+              params={{ sessionId: orchestratorId }}
+              className="text-foreground underline-offset-2 hover:underline"
+            >
               Open the current one
             </Link>
-          )}
+          ) : null}
         </span>
       </p>
     </div>
