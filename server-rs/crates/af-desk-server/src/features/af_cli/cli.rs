@@ -730,7 +730,15 @@ pub async fn handle(
         let removal_id = if op == "project-remove"
             && let Some(target) = non_empty_body_str(&body, &["id", "project"]).map(str::to_owned)
         {
-            match run_db(ctx.db, move |db| Registry::removal_id(db, target)).await {
+            match run_db(ctx.db, move |db| {
+                let id = Registry::removal_id(db, target)?;
+                if let Some(ref pid) = id {
+                    db.ensure_project_archivable_no_held(pid)?;
+                }
+                Ok(id)
+            })
+            .await
+            {
                 Ok(id) => id,
                 Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
             }

@@ -180,6 +180,7 @@ pub struct Batch2State {
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
+    pending_expired_devices: Mutex<std::collections::HashSet<String>>,
     pub(crate) personal: crate::personal_access::PersonalAccess,
     pub(crate) personal_device_queries: crate::personal_connections::device::DeviceQueryService,
     remote_access_lock: Mutex<()>,
@@ -402,6 +403,75 @@ impl Batch2State {
         map.remove(ticket).is_some()
     }
 
+    fn prune_expired_sessions_locked(
+        &self,
+        sessions: &mut HashMap<String, MobileSessionRecord>,
+        now: Instant,
+    ) {
+        let mut expired = Vec::new();
+        sessions.retain(|id, session| {
+            if session.expires_at > now {
+                true
+            } else {
+                expired.push(id.clone());
+                false
+            }
+        });
+        if !expired.is_empty() {
+            self.record_expired_mobile_device_ids(expired);
+        }
+    }
+
+    pub fn record_expired_mobile_device_ids(&self, ids: impl IntoIterator<Item = String>) {
+        let mut pending = self
+            .pending_expired_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in ids {
+            if !id.is_empty() {
+                pending.insert(id);
+            }
+        }
+    }
+
+    pub fn take_expired_mobile_device_ids(&self) -> Vec<String> {
+        let mut pending = self
+            .pending_expired_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.drain().collect()
+    }
+
+    pub fn clear_pending_expired_mobile_device_ids(&self, ids: &[String]) {
+        let mut pending = self
+            .pending_expired_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in ids {
+            pending.remove(id);
+        }
+    }
+
+    pub fn sweep_expired_mobile_device_ids(&self) -> Vec<String> {
+        let now = Instant::now();
+        if let Ok(mut sessions) = self.mobile_sessions.lock() {
+            self.prune_expired_sessions_locked(&mut sessions, now);
+        }
+        self.take_expired_mobile_device_ids()
+    }
+
+    pub fn drop_revoked_mobile_sessions(&self, revoked_ids: &std::collections::HashSet<String>) {
+        if revoked_ids.is_empty() {
+            return;
+        }
+        for did in revoked_ids {
+            self.personal_device_queries.revoke_device(did);
+        }
+        if let Ok(mut sessions) = self.mobile_sessions.lock() {
+            sessions.retain(|id, _| !revoked_ids.contains(id));
+        }
+    }
+
     fn with_mobile_session<T>(
         &self,
         token: &str,
@@ -410,10 +480,9 @@ impl Batch2State {
         let digest = sha256_digest(token.trim().as_bytes());
         let mut sessions = self.mobile_sessions.lock().ok()?;
         let now = Instant::now();
+        self.prune_expired_sessions_locked(&mut sessions, now);
         let session = sessions.values_mut().find(|s| {
-            s.expires_at > now
-                && is_valid_mobile_scope(&s.scope)
-                && bool::from(s.token_digest.ct_eq(&digest))
+            is_valid_mobile_scope(&s.scope) && bool::from(s.token_digest.ct_eq(&digest))
         })?;
         Some(f(session))
     }
@@ -435,9 +504,9 @@ impl Batch2State {
     ) -> Option<(String, SessionSubscription)> {
         let mut sessions = self.mobile_sessions.lock().ok()?;
         let now = Instant::now();
+        self.prune_expired_sessions_locked(&mut sessions, now);
         sessions.iter_mut().find_map(|(id, session)| {
             if !is_valid_mobile_scope(&session.scope)
-                || session.expires_at <= now
                 || !hosts_match(&session.bound_host, request_host)
             {
                 return None;
@@ -742,7 +811,7 @@ impl Batch2State {
             map.remove(&key);
         }
         if let Ok(mut sessions) = self.mobile_sessions.lock() {
-            sessions.retain(|_, s| s.expires_at > now);
+            self.prune_expired_sessions_locked(&mut sessions, now);
             sessions.insert(
                 session_id.clone(),
                 MobileSessionRecord {
@@ -784,7 +853,7 @@ impl Batch2State {
         let candidate_digest = sha256_digest(trimmed.as_bytes());
         let now = Instant::now();
         let mut sessions = self.mobile_sessions.lock().ok()?;
-        sessions.retain(|_, s| s.expires_at > now);
+        self.prune_expired_sessions_locked(&mut sessions, now);
         sessions.iter().find_map(|(id, record)| {
             if bool::from(record.token_digest.ct_eq(&candidate_digest)) {
                 Some(VerifiedMobileSession {
@@ -805,7 +874,7 @@ impl Batch2State {
     pub fn verified_mobile_session_by_id(&self, session_id: &str) -> Option<VerifiedMobileSession> {
         let now = Instant::now();
         let mut sessions = self.mobile_sessions.lock().ok()?;
-        sessions.retain(|_, s| s.expires_at > now);
+        self.prune_expired_sessions_locked(&mut sessions, now);
         sessions
             .get(session_id)
             .map(|record| VerifiedMobileSession {
@@ -833,7 +902,7 @@ impl Batch2State {
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
             return std::collections::HashSet::new();
         };
-        sessions.retain(|_, s| s.expires_at > now);
+        self.prune_expired_sessions_locked(&mut sessions, now);
         sessions.keys().cloned().collect()
     }
 
@@ -842,7 +911,7 @@ impl Batch2State {
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
             return std::collections::HashSet::new();
         };
-        sessions.retain(|_, s| s.expires_at > now);
+        self.prune_expired_sessions_locked(&mut sessions, now);
         sessions
             .iter()
             .filter_map(|(id, record)| {
@@ -873,6 +942,30 @@ impl Batch2State {
         Ok(sessions.remove(device_id).is_some())
     }
 
+    pub(crate) fn revoke_devices_with_persist<E>(
+        &self,
+        device_ids: &[String],
+        persist: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Vec<String>, E> {
+        let _tx_guard = self
+            .remote_access_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        persist()?;
+        for did in device_ids {
+            self.personal_device_queries.revoke_device(did);
+        }
+        let mut removed = Vec::new();
+        if let Ok(mut sessions) = self.mobile_sessions.lock() {
+            for did in device_ids {
+                if sessions.remove(did).is_some() {
+                    removed.push(did.clone());
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn revoke_all_devices(&self) {
         let _ = self.revoke_all_devices_with_persist(|| Ok::<(), std::convert::Infallible>(()));
     }
@@ -881,16 +974,26 @@ impl Batch2State {
         &self,
         persist: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
+        let _ = self.revoke_all_devices_with_persist_and_ids(persist)?;
+        Ok(())
+    }
+
+    pub fn revoke_all_devices_with_persist_and_ids<E>(
+        &self,
+        persist: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Vec<String>, E> {
         let _tx_guard = self
             .remote_access_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         persist()?;
         self.personal_device_queries.revoke_all();
+        let mut removed = Vec::new();
         if let Ok(mut sessions) = self.mobile_sessions.lock() {
+            removed.extend(sessions.keys().cloned());
             sessions.clear();
         }
-        Ok(())
+        Ok(removed)
     }
 
     pub(crate) fn personal_mobile(
@@ -899,10 +1002,11 @@ impl Batch2State {
         account: &str,
         decision: Option<bool>,
     ) -> Option<(Option<Uuid>, bool)> {
+        let now = Instant::now();
         let mut sessions = self.mobile_sessions.lock().ok()?;
+        self.prune_expired_sessions_locked(&mut sessions, now);
         let session = sessions.get_mut(id)?;
         if session.scope != SCOPE_MOBILE_STANDARD
-            || session.expires_at <= Instant::now()
             || session
                 .personal
                 .as_ref()
@@ -928,11 +1032,14 @@ impl Batch2State {
     }
 
     pub(crate) fn has_mobile_sender(&self, valid: impl Fn(&str) -> bool) -> bool {
-        self.mobile_sessions.lock().is_ok_and(|sessions| {
-            sessions.iter().any(|(id, record)| {
-                record.scope == "mobile:standard" && record.expires_at > Instant::now() && valid(id)
-            })
-        })
+        let now = Instant::now();
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return false;
+        };
+        self.prune_expired_sessions_locked(&mut sessions, now);
+        sessions
+            .iter()
+            .any(|(id, record)| record.scope == "mobile:standard" && valid(id))
     }
 
     pub fn mobile_session_count(&self) -> u32 {
@@ -940,7 +1047,7 @@ impl Batch2State {
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
             return 0;
         };
-        sessions.retain(|_, s| s.expires_at > now);
+        self.prune_expired_sessions_locked(&mut sessions, now);
         u32::try_from(sessions.len()).unwrap_or(u32::MAX)
     }
 
@@ -987,6 +1094,7 @@ impl Batch2State {
         };
         let now_utc = Utc::now();
         let now_inst = Instant::now();
+        let mut expired_ids = Vec::new();
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
             return;
         };
@@ -1012,6 +1120,7 @@ impl Batch2State {
             };
             let exp_utc = exp_dt.with_timezone(&Utc);
             if exp_utc <= now_utc {
+                expired_ids.push(id.to_string());
                 continue;
             }
             let Ok(rem) = (exp_utc - now_utc).to_std() else {
@@ -1089,6 +1198,10 @@ impl Batch2State {
                     expires_at: now_inst + rem,
                 },
             );
+        }
+        drop(sessions);
+        if !expired_ids.is_empty() {
+            self.record_expired_mobile_device_ids(expired_ids);
         }
     }
 }

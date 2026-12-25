@@ -1959,3 +1959,414 @@ fn room_queue_delete_blocks_unknown_cleans_reserved_and_confirmed_executed_clean
         .expect("pin count");
     assert_eq!(pin_count, 0);
 }
+
+fn held_phone_open_db() -> Result<DeskDb, DbError> {
+    DeskDb::open_in_memory(Some(&migrations_dir()))
+}
+
+fn held_phone_session(
+    db: &DeskDb,
+    project_id: Option<&str>,
+    role: &str,
+    title: &str,
+) -> Result<String, DbError> {
+    let (session, _) = db.create_session(
+        &json!({
+            "projectId": project_id,
+            "role": role,
+            "title": title,
+            "provider": "codex",
+            "cwd": "/tmp"
+        }),
+        af_desk_db::UsageInitiatorKind::Unknown,
+    )?;
+    Ok(session.id)
+}
+
+fn held_phone_append_turn(
+    db: &DeskDb,
+    sid: &str,
+    action: &str,
+    text: &str,
+    is_owner: bool,
+    sender: Option<&af_desk_db::VerifiedSenderDevice>,
+) -> Result<serde_json::Value, DbError> {
+    let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+        key: "last_turn_prov:held-test-noop",
+        narrow: &|prev| Some(prev.to_string()),
+    };
+    let body = if text.is_empty() {
+        json!({})
+    } else {
+        json!({ "text": text })
+    };
+    db.append_session_turn_with_sender(
+        sid,
+        action,
+        &body,
+        (None, &af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+        (None, &prior, None, false),
+        (TurnOrigin::Owner, is_owner, sender),
+    )
+}
+
+fn held_phone_turn_row(
+    db: &DeskDb,
+    sid: &str,
+    tid: &str,
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT status, held_state, held_reason FROM turns WHERE session_id = ?1 AND id = ?2",
+            rusqlite::params![sid, tid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(DbError::from)
+    })
+}
+
+#[test]
+fn held_phone_disconnect_and_hold_is_atomic_and_rolls_back_on_failure() -> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    db.create_project(&json!({ "id": "p-held", "name": "Held", "path": "/tmp/p-held" }))?;
+    let sid = held_phone_session(&db, Some("p-held"), "agent", "배포 대화")?;
+    db.register_mobile_device_state("dev-1", Some("내 폰"), "mobile:standard")?;
+    let phone = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-1".to_string(),
+        device_name: Some("내 폰".to_string()),
+    };
+    let _t0 = held_phone_append_turn(&db, &sid, "messages", "running", true, None)?;
+    let t1 = held_phone_append_turn(&db, &sid, "messages", "from phone", false, Some(&phone))?;
+    let t1_id = t1["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_held_inbox_insert BEFORE INSERT ON inbox_items
+             WHEN NEW.id LIKE 'held:%'
+             BEGIN SELECT RAISE(ABORT, 'inject_fail'); END;",
+        )?;
+        Ok(())
+    })?;
+    assert!(
+        db.disconnect_mobile_devices_and_hold(&["dev-1".to_string()])
+            .is_err()
+    );
+    let device_state: String = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT state FROM mobile_device_state WHERE device_id = 'dev-1'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    })?;
+    assert_eq!(device_state, "active");
+    assert_eq!(held_phone_turn_row(&db, &sid, &t1_id)?.1, None);
+    assert!(!db.list_revoked_mobile_device_ids()?.contains("dev-1"));
+
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_held_inbox_insert;")?;
+        Ok(())
+    })?;
+    let changed = db.disconnect_mobile_devices_and_hold(&["dev-1".to_string()])?;
+    assert!(changed);
+    let inbox = db.get_inbox_item(&af_desk_db::held_inbox_id(&sid))?;
+    assert_eq!(inbox.kind, "message");
+    assert_eq!(inbox.notify, "needs_you");
+    assert_eq!(inbox.priority, "high");
+    assert_eq!(inbox.title, "멈춘 말이 있어요 · 배포 대화");
+    assert_eq!(inbox.body, None);
+    assert!(db.list_revoked_mobile_device_ids()?.contains("dev-1"));
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &t1_id)?,
+        (
+            "queued".to_string(),
+            Some(af_desk_db::HELD_STATE_HELD.to_string()),
+            Some(af_desk_db::HELD_REASON_PHONE_ACCESS_CHANGED.to_string()),
+        )
+    );
+    let queued = db.list_queued_messages(&sid)?;
+    assert_eq!(queued[0].device_name.as_deref(), Some("내 폰"));
+    let serialized = serde_json::to_value(&queued[0])?;
+    assert!(serialized.get("deviceName").is_none());
+    assert!(serialized.get("deviceId").is_none());
+    db.register_mobile_device_state("dev-1", Some("재연결"), "mobile:standard")?;
+    assert!(db.list_revoked_mobile_device_ids()?.contains("dev-1"));
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &t1_id)?.1.as_deref(),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    Ok(())
+}
+
+#[test]
+fn held_phone_owner_only_send_delete_and_archived_exception() -> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    db.create_project(&json!({ "id": "p-own", "name": "Own", "path": "/tmp/p-own" }))?;
+    let sid = held_phone_session(&db, Some("p-own"), "pm", "PM")?;
+    db.register_mobile_device_state("dev-a", Some("폰A"), "mobile:standard")?;
+    let phone = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-a".to_string(),
+        device_name: Some("폰A".to_string()),
+    };
+    let _t0 = held_phone_append_turn(&db, &sid, "messages", "run", true, None)?;
+    let t1 = held_phone_append_turn(&db, &sid, "messages", "held", false, Some(&phone))?;
+    let t1_id = t1["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let t2 = held_phone_append_turn(&db, &sid, "messages", "behind", true, None)?;
+    let t2_id = t2["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let (qm, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "qm" }),
+        Some("user"),
+        Some(&phone),
+        None,
+    )?;
+    let (qm_normal, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "qm-normal" }),
+        Some("user"),
+        None,
+        None,
+    )?;
+    db.disconnect_mobile_devices_and_hold(&["dev-a".to_string()])?;
+
+    assert_eq!(
+        db.update_queued_message_checked(&sid, &qm_normal.id, &json!({ "text": "qm-edited" }), false)?
+            .iter()
+            .find(|m| m.id == qm_normal.id)
+            .map(|m| m.input["text"].as_str()),
+        Some(Some("qm-edited"))
+    );
+    let (_, deleted_behind_was_held) =
+        db.change_queued_owner_turn_checked(&sid, &t2_id, None, true)?;
+    assert!(!deleted_behind_was_held);
+    let t2 = held_phone_append_turn(&db, &sid, "messages", "behind", true, None)?;
+    let t2_id = t2["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+
+    assert!(matches!(
+        db.put_queued_owner_turn_first_checked(&sid, &t1_id, false),
+        Err(DbError::Forbidden { code: "owner_required", .. })
+    ));
+    assert!(matches!(
+        db.put_queued_owner_turn_first_checked(&sid, &t2_id, false),
+        Err(DbError::Forbidden { code: "owner_required", .. })
+    ));
+    assert!(matches!(
+        db.change_queued_owner_turn_checked(&sid, &t1_id, None, false),
+        Err(DbError::Forbidden { code: "owner_required", .. })
+    ));
+    assert!(matches!(
+        db.change_queued_owner_turn_checked(&sid, &t1_id, Some("edit"), false),
+        Err(DbError::Forbidden { code: "owner_required", .. })
+    ));
+    assert!(matches!(
+        db.delete_or_send_queued_message_checked(&sid, &qm.id, false, false),
+        Err(DbError::Forbidden { code: "owner_required", .. })
+    ));
+    assert!(matches!(
+        db.set_session_archived(&sid, true),
+        Err(DbError::Conflict { code: af_desk_db::HELD_MESSAGES_PENDING_CODE, .. })
+    ));
+    assert!(matches!(
+        db.archive_project("p-own"),
+        Err(DbError::Conflict { code: af_desk_db::HELD_MESSAGES_PENDING_CODE, .. })
+    ));
+    assert!(matches!(
+        db.ensure_role_session_with_archived(
+            "pm",
+            Some("p-own"),
+            true,
+            &json!({ "provider": "codex", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown
+        ),
+        Err(DbError::Conflict { code: af_desk_db::HELD_MESSAGES_PENDING_CODE, .. })
+    ));
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-12-25T00:00:00Z', status = 'archived' WHERE id = ?1",
+            [&sid],
+        )?;
+        Ok(())
+    })?;
+    assert!(matches!(
+        db.change_queued_owner_turn_checked(&sid, &t1_id, None, false),
+        Err(DbError::Forbidden { code: "owner_required", .. })
+    ));
+    assert!(matches!(
+        db.change_queued_owner_turn_checked(&sid, &t1_id, Some("edit"), true),
+        Err(DbError::Conflict { code: "role_session_archived", .. })
+    ));
+    assert!(matches!(
+        db.put_queued_owner_turn_first_checked(&sid, &t1_id, true),
+        Err(DbError::Conflict { code: "role_session_archived", .. })
+    ));
+    assert!(matches!(
+        db.delete_or_send_queued_message_checked(&sid, &qm.id, true, true),
+        Err(DbError::Conflict { code: "role_session_archived", .. })
+    ));
+
+    let (_, deleted_t1_was_held) = db.change_queued_owner_turn_checked(&sid, &t1_id, None, true)?;
+    assert!(deleted_t1_was_held);
+    assert_eq!(db.get_session(&sid)?.status, "archived");
+    assert_eq!(
+        db.get_inbox_item(&af_desk_db::held_inbox_id(&sid))?.status,
+        "open"
+    );
+    db.delete_or_send_queued_message_checked(&sid, &qm_normal.id, false, false)?;
+    db.delete_or_send_queued_message_checked(&sid, &qm.id, false, true)?;
+    assert_eq!(
+        db.get_inbox_item(&af_desk_db::held_inbox_id(&sid))?.status,
+        "resolved"
+    );
+    assert!(!db.has_held_messages_in_session(&sid)?);
+    Ok(())
+}
+
+#[test]
+fn held_phone_behind_held_waits_unblocks_and_survives_stop_interrupt() -> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "순서")?;
+    db.register_mobile_device_state("dev-1", Some("폰"), "mobile:standard")?;
+    db.register_mobile_device_state("dev-2", Some("폰2"), "mobile:standard")?;
+    let phone = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-1".to_string(),
+        device_name: Some("폰".to_string()),
+    };
+    let phone2 = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-2".to_string(),
+        device_name: Some("폰2".to_string()),
+    };
+    let t0 = held_phone_append_turn(&db, &sid, "messages", "run", true, None)?;
+    let t0_id = t0["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let t0_thread = t0["threadId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let t1 = held_phone_append_turn(&db, &sid, "messages", "held", false, Some(&phone))?;
+    let t1_id = t1["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let t2 = held_phone_append_turn(&db, &sid, "messages", "behind", true, None)?;
+    let t2_id = t2["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+
+    db.disconnect_mobile_devices_and_hold(&["dev-1".to_string()])?;
+    assert_eq!(
+        db.queued_turn_position(&sid, &t1_id)?,
+        af_desk_db::QueuedTurnPosition::Held
+    );
+    assert_eq!(
+        db.queued_turn_position(&sid, &t2_id)?,
+        af_desk_db::QueuedTurnPosition::BehindHeld
+    );
+    db.complete_session_turn(&sid, &t0_thread, &t0_id, "done", None, None)?;
+    assert_eq!(db.get_session(&sid)?.status, "idle");
+    assert!(db.next_queued_session_turn_with_attachments(&sid)?.is_none());
+
+    held_phone_append_turn(&db, &sid, "interrupt", "", true, None)?;
+    assert_eq!(db.get_session(&sid)?.status, "idle");
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &t1_id)?.1.as_deref(),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    assert_eq!(held_phone_turn_row(&db, &sid, &t2_id)?.0, "interrupted");
+
+    let t_resp = held_phone_append_turn(&db, &sid, "respond", "phone-respond", false, Some(&phone2))?;
+    let t_resp_id = t_resp["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    assert_eq!(t_resp["status"], "queued");
+    let resp_kind: String = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT kind FROM turns WHERE session_id = ?1 AND id = ?2",
+            rusqlite::params![sid, t_resp_id],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    })?;
+    assert_eq!(resp_kind, "messages");
+    assert!(
+        db.list_queued_messages(&sid)?
+            .iter()
+            .any(|m| m.id == format!("turn-{t_resp_id}"))
+    );
+    assert!(db.disconnect_mobile_devices_and_hold(&["dev-2".to_string()])?);
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &t_resp_id)?.1.as_deref(),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    let (_, deleted_resp_was_held) =
+        db.change_queued_owner_turn_checked(&sid, &t_resp_id, None, true)?;
+    assert!(deleted_resp_was_held);
+
+    let t3 = held_phone_append_turn(&db, &sid, "messages", "after-int", false, None)?;
+    let t3_id = t3["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    held_phone_append_turn(&db, &sid, "stop", "", true, None)?;
+    assert_eq!(db.get_session(&sid)?.status, "stopped");
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &t1_id)?.1.as_deref(),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    assert_eq!(held_phone_turn_row(&db, &sid, &t3_id)?.0, "interrupted");
+
+    let t4 = held_phone_append_turn(&db, &sid, "messages", "after-stop", true, None)?;
+    let t4_id = t4["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    assert_eq!(
+        db.queued_turn_position(&sid, &t4_id)?,
+        af_desk_db::QueuedTurnPosition::BehindHeld
+    );
+    let (_, deleted_t1_was_held) = db.change_queued_owner_turn_checked(&sid, &t1_id, None, true)?;
+    assert!(deleted_t1_was_held);
+    assert_eq!(
+        db.get_inbox_item(&af_desk_db::held_inbox_id(&sid))?.status,
+        "resolved"
+    );
+    let next = db.next_queued_session_turn_with_attachments(&sid)?;
+    assert_eq!(
+        next.as_ref().map(|(_, id, _, _)| id.as_str()),
+        Some(t4_id.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn held_phone_upgrade_backfill_is_idempotent_and_skips_queued_messages() -> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "업그레이드")?;
+    let _t0 = held_phone_append_turn(&db, &sid, "messages", "run", true, None)?;
+    let t_owner = held_phone_append_turn(&db, &sid, "messages", "owner", true, None)?;
+    let t_mobile = held_phone_append_turn(&db, &sid, "messages", "mobile", false, None)?;
+    let t_missing = held_phone_append_turn(&db, &sid, "messages", "missing", false, None)?;
+    let owner_id = t_owner["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let mobile_id = t_mobile["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let missing_id = t_missing["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+
+    db.set_policy_flag(&format!("queued_turn_prov:{sid}:{owner_id}"), "owner:1")?;
+    db.set_policy_flag(
+        &format!("queued_turn_prov:{sid}:{mobile_id}"),
+        "mobile_standard:1",
+    )?;
+    db.enqueue_session_message(&sid, &json!({ "text": "legacy qm" }), Some("user"), None)?;
+
+    let first = db.backfill_held_queued_turns_on_startup()?;
+    assert!(first);
+    assert_eq!(held_phone_turn_row(&db, &sid, &owner_id)?.1, None);
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &mobile_id)?.1.as_deref(),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &missing_id)?.1.as_deref(),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    let queued = db.list_queued_messages(&sid)?;
+    let legacy_qm = queued
+        .iter()
+        .find(|m| m.input["text"] == "legacy qm")
+        .ok_or(DbError::Poisoned)?;
+    assert_eq!(legacy_qm.state, None);
+    let backfilled = queued
+        .iter()
+        .find(|m| m.id == format!("turn-{mobile_id}"))
+        .ok_or(DbError::Poisoned)?;
+    assert_eq!(backfilled.device_name, None);
+
+    let t_after = held_phone_append_turn(&db, &sid, "messages", "after-flag", true, None)?;
+    let after_id = t_after["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let second = db.backfill_held_queued_turns_on_startup()?;
+    assert!(!second);
+    assert_eq!(held_phone_turn_row(&db, &sid, &after_id)?.1, None);
+    Ok(())
+}

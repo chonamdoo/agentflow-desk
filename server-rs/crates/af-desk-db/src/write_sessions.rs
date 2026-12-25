@@ -1291,11 +1291,11 @@ fn ensure_session_mutable(
 const TURN_QUEUE_PREFIX: &str = "turn-";
 const HOME_BOUND_TURN_FLAG_PREFIX: &str = "home_bound_turn:";
 
-fn home_bound_turn_flag_key(sid: &str, turn_id: &str) -> String {
+pub(crate) fn home_bound_turn_flag_key(sid: &str, turn_id: &str) -> String {
     format!("{HOME_BOUND_TURN_FLAG_PREFIX}{sid}:{turn_id}")
 }
 
-fn clear_home_bound_turn_flag_on_tx(
+pub(crate) fn clear_home_bound_turn_flag_on_tx(
     tx: &Connection,
     sid: &str,
     turn_id: &str,
@@ -1311,7 +1311,7 @@ pub fn queued_owner_turn_id(id: &str) -> Option<&str> {
     id.strip_prefix(TURN_QUEUE_PREFIX)
 }
 
-fn queued_owner_message_id(turn_id: &str) -> String {
+pub(crate) fn queued_owner_message_id(turn_id: &str) -> String {
     format!("{TURN_QUEUE_PREFIX}{turn_id}")
 }
 
@@ -1320,11 +1320,13 @@ pub(crate) fn load_queued_messages_on_conn(
     session_id: &str,
 ) -> Result<Vec<QueuedMessageRecord>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, input, sender, created_at, 1 AS source, rowid AS ordinal, 0 AS immutable
+        "SELECT id, session_id, input, sender, created_at, 1 AS source, rowid AS ordinal, 0 AS immutable,
+                held_state, held_reason, sender_device_name
          FROM queued_messages WHERE session_id = ?1
          UNION ALL
          SELECT t.id, t.session_id, json_extract(i.data, '$.input'), 'user', t.started_at, 0, t.rowid,
-                EXISTS(SELECT 1 FROM desk_flags df WHERE df.key = 'home_bound_turn:' || t.session_id || ':' || t.id)
+                EXISTS(SELECT 1 FROM desk_flags df WHERE df.key = 'home_bound_turn:' || t.session_id || ':' || t.id),
+                t.held_state, t.held_reason, t.sender_device_name
          FROM turns t JOIN items i ON i.rowid = (
              SELECT u.rowid FROM items u WHERE u.session_id = t.session_id AND u.turn_id = t.id
              AND u.kind = 'user_message' ORDER BY u.position, u.rowid LIMIT 1)
@@ -1336,6 +1338,10 @@ pub(crate) fn load_queued_messages_on_conn(
         .query_map([session_id], |r| {
             let raw_input: String = r.get(2)?;
             let input = serde_json::from_str(&raw_input).unwrap_or(Value::String(raw_input));
+            let state: Option<String> = r.get(8)?;
+            let is_held = state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD);
+            let held_reason: Option<String> = if is_held { r.get(9)? } else { None };
+            let device_name: Option<String> = if is_held { r.get(10)? } else { None };
             Ok(QueuedMessageRecord {
                 id: if r.get::<_, i64>(5)? == 0 {
                     queued_owner_message_id(&r.get::<_, String>(0)?)
@@ -1347,6 +1353,9 @@ pub(crate) fn load_queued_messages_on_conn(
                 sender: r.get(3)?,
                 created_at: r.get(4)?,
                 editable: (r.get::<_, i64>(7)? != 0).then_some(false),
+                state: is_held.then(|| crate::held_queue::HELD_STATE_HELD.to_string()),
+                held_reason,
+                device_name,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1392,6 +1401,9 @@ fn record_turn_dequeue(
 
 fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbError> {
     for message in load_queued_messages_on_conn(tx, sid)? {
+        if message.state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD) {
+            continue;
+        }
         if let Some(turn_id) = queued_owner_turn_id(&message.id) {
             tx.execute(
                 "UPDATE items SET status = 'cancelled', updated_at = ?3,
@@ -1399,7 +1411,7 @@ fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbE
                  WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
                  AND json_extract(data, '$.input.origin') = 'owner'
                  AND EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND id = ?2
-                              AND status = 'queued' AND kind = 'messages')",
+                              AND status = 'queued' AND kind = 'messages' AND held_state IS NULL)",
                 params![sid, turn_id, now],
             )?;
             record_turn_dequeue(tx, sid, turn_id, "dropped")?;
@@ -1409,7 +1421,7 @@ fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbE
     tx.execute(
         "DELETE FROM desk_flags WHERE key IN (
              SELECT 'home_bound_turn:' || session_id || ':' || id
-             FROM turns WHERE session_id = ?1 AND status = 'queued')",
+             FROM turns WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL)",
         [sid],
     )?;
     Ok(())
@@ -1512,10 +1524,25 @@ impl DeskDb {
         sid: &str,
         turn_id: &str,
     ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
+        self.put_queued_owner_turn_first_checked(sid, turn_id, true)
+    }
+
+    pub fn put_queued_owner_turn_first_checked(
+        &self,
+        sid: &str,
+        turn_id: &str,
+        is_owner: bool,
+    ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
         self.with_write_tx(|tx| {
-            queued_owner_item_on_tx(tx, sid, turn_id)?;
+            let is_held = crate::held_queue::guard_send_now_owner_turn_on_tx(
+                tx, sid, turn_id, is_owner,
+            )?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
-            interrupt_running_turn_on_tx(tx, sid, &now_iso())?;
+            let now = now_iso();
+            if is_owner && is_held {
+                crate::held_queue::release_held_turn_for_send_now_on_tx(tx, sid, turn_id, &now)?;
+            }
+            interrupt_running_turn_on_tx(tx, sid, &now)?;
             Ok(())
         })?;
         self.queued_session_turn_with_attachments(sid, Some(turn_id))?
@@ -1531,8 +1558,32 @@ impl DeskDb {
         turn_id: &str,
         replacement: Option<&str>,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
+        self.change_queued_owner_turn_checked(sid, turn_id, replacement, true)
+            .map(|(messages, _)| messages)
+    }
+
+    pub fn change_queued_owner_turn_checked(
+        &self,
+        sid: &str,
+        turn_id: &str,
+        replacement: Option<&str>,
+        is_owner: bool,
+    ) -> Result<(Vec<QueuedMessageRecord>, bool), DbError> {
         self.with_write_tx(|tx| {
-            let (item_id, mut item) = queued_owner_item_on_tx(tx, sid, turn_id)?;
+            if !is_owner && replacement.is_some() {
+                return Err(DbError::Forbidden {
+                    code: "owner_required",
+                    message: crate::held_queue::OWNER_REQUIRED_EDIT_MESSAGE.to_string(),
+                });
+            }
+            let (item_id, mut item, is_held) = crate::held_queue::queued_owner_item_checked_on_tx(
+                tx,
+                sid,
+                turn_id,
+                is_owner,
+                replacement.is_none(),
+            )?;
+            let deleted_was_held = replacement.is_none() && is_held;
             let now = now_iso();
             if let Some(text) = replacement {
                 let bound: Option<i64> = tx
@@ -1561,16 +1612,13 @@ impl DeskDb {
                     &json!({"sessionId":sid,"messageId":queued_owner_message_id(turn_id),"text":text,"at":now}))?;
             } else {
                 tx.execute(
-                    "UPDATE turns SET status = 'interrupted', completed_at = ?3
+                    "UPDATE turns SET status = 'interrupted', completed_at = ?3,
+                     held_state = NULL, held_reason = NULL
                      WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
                     params![sid, turn_id, now],
                 )?;
-                tx.execute(
-                    "UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1
-                     AND status = 'queued' AND NOT EXISTS (SELECT 1 FROM turns
-                     WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
-                    params![sid, now],
-                )?;
+                crate::held_queue::recompute_session_status_after_remove_on_tx(tx, sid, &now)?;
+                crate::held_queue::resolve_held_inbox_if_empty_on_tx(tx, sid, &now)?;
                 item["input"] = json!({"text":"","attachments":[],"origin":"owner"});
                 if let Some(fields) = item.as_object_mut() {
                     fields.remove(crate::material_refs::MATERIAL_REF_KEY);
@@ -1585,7 +1633,7 @@ impl DeskDb {
                 params![sid, turn_id, item_id, serde_json::to_string(&item)?, now],
             )?;
             sync_item_search_by_id_on_conn(tx, sid, &item_id)?;
-            load_queued_messages_on_conn(tx, sid)
+            Ok((load_queued_messages_on_conn(tx, sid)?, deleted_was_held))
         })
     }
 }
@@ -1687,14 +1735,30 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
         "UPDATE sessions SET \
          status = CASE \
              WHEN EXISTS ( \
-                 SELECT 1 FROM turns \
-                 WHERE turns.session_id = sessions.id AND turns.status = 'queued' \
+                 SELECT 1 FROM turns t \
+                 WHERE t.session_id = sessions.id \
+                   AND t.status = 'queued' \
+                   AND t.held_state IS NULL \
+                   AND COALESCE(t.kind, '') <> ?2 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM turns h \
+                       WHERE h.session_id = t.session_id \
+                         AND h.status = 'queued' \
+                         AND h.held_state = ?3 \
+                         AND COALESCE(h.kind, '') <> ?2 \
+                         AND (h.started_at < t.started_at \
+                              OR (h.started_at = t.started_at AND h.rowid <= t.rowid)) \
+                   ) \
              ) THEN 'queued' \
              ELSE 'idle' \
          END, \
          updated_at = ?1 \
          WHERE archived_at IS NULL AND status IN ('running', 'starting')",
-        [&now],
+        params![
+            &now,
+            crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
+            crate::held_queue::HELD_STATE_HELD
+        ],
     )?;
     finalize_aborted_subagents_on_conn(&tx, None, &now)?;
     tx.commit()?;
@@ -3167,6 +3231,9 @@ impl DeskDb {
                         });
                     }
                 }
+                if archived {
+                    crate::held_queue::ensure_session_archivable_no_held_on_tx(tx, &sid)?;
+                }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
                      status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
@@ -3555,7 +3622,7 @@ impl DeskDb {
             body,
             models,
             (role_guard, None, None, None, None, false),
-            origin,
+            (origin, origin == TurnOrigin::Owner, None),
         )
     }
 
@@ -3580,7 +3647,31 @@ impl DeskDb {
                 None,
                 false,
             ),
-            TurnOrigin::Owner,
+            (TurnOrigin::Owner, true, None),
+        )
+    }
+
+    pub fn append_session_turn_with_sender(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        context: SessionTurnNarrowContext<'_, '_, '_, '_>,
+        sender: (
+            TurnOrigin,
+            bool,
+            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ),
+    ) -> Result<Value, DbError> {
+        let (role_guard, prior, publish, calls_bot) = context;
+        self.append_session_turn_inner(
+            session_id,
+            action,
+            body,
+            models,
+            (role_guard, Some(prior), publish, None, None, calls_bot),
+            sender,
         )
     }
 
@@ -3599,7 +3690,7 @@ impl DeskDb {
             body,
             models,
             (role_guard, Some(prior), publish, None, None, calls_bot),
-            origin,
+            (origin, origin == TurnOrigin::Owner, None),
         )
     }
 
@@ -3616,7 +3707,7 @@ impl DeskDb {
             body,
             (None, &TurnEffortPatch::Unchanged),
             (None, None, None, None, Some(failed_turn_id), false),
-            origin,
+            (origin, origin == TurnOrigin::Owner, None),
         )
     }
 
@@ -3627,7 +3718,11 @@ impl DeskDb {
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
         context: SessionTurnInnerContext<'_, '_, '_, '_>,
-        origin: TurnOrigin,
+        (origin, is_owner, sender_device): (
+            TurnOrigin,
+            bool,
+            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ),
     ) -> Result<Value, DbError> {
         let (role_guard, prior, publish, initial_conflict, resumed_turn_id, calls_bot) = context;
         Self::validate_session_turn_action(action)?;
@@ -3692,6 +3787,7 @@ impl DeskDb {
                         .query_row(
                             "SELECT id, thread_id FROM turns \
                              WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
+                               AND (status <> 'queued' OR held_state IS NULL) \
                              ORDER BY started_at DESC, rowid DESC LIMIT 1",
                             [&sid],
                             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3700,7 +3796,8 @@ impl DeskDb {
                     tx.execute(
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), \
                          error = COALESCE(?3, error) \
-                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
+                           AND (status <> 'queued' OR held_state IS NULL)",
                         params![sid, now, interrupt_error_json],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
@@ -3790,14 +3887,16 @@ impl DeskDb {
                         true,
                         &now,
                     )?;
+                    let has_runnable_queued =
+                        crate::held_queue::has_runnable_queued_turn_on_conn(tx, &sid)?;
                     tx.execute(
                         "UPDATE sessions SET \
                          status = CASE \
                          WHEN status != 'idle' \
-                         AND EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'queued') THEN 'queued' \
+                         AND ?3 != 0 THEN 'queued' \
                          ELSE 'idle' END, \
                          resume_token = NULL, updated_at = ?2 WHERE id = ?1",
-                        params![sid, now],
+                        params![sid, now, i64::from(has_runnable_queued)],
                     )?;
                     let anchor_key = format!("session_resume_anchor:{sid}");
                     let account_key = format!("session_resume_account:{sid}");
@@ -3899,7 +3998,7 @@ impl DeskDb {
                     &now,
                 )?;
 
-                let (should_queue, interrupt_queued) = match act.as_str() {
+                let (mut should_queue, mut interrupt_queued) = match act.as_str() {
                     "messages" => {
                         let when_busy_raw = payload
                             .get("whenBusy")
@@ -3945,6 +4044,13 @@ impl DeskDb {
                         });
                     }
                 };
+                if !is_owner
+                    && !should_queue
+                    && crate::held_queue::has_held_turn_in_session_on_conn(tx, &sid)?
+                {
+                    should_queue = true;
+                    interrupt_queued = false;
+                }
 
                 if let Some(prior) = prior {
                     narrow_prior_flag_on_tx(tx, prior)?;
@@ -3954,7 +4060,8 @@ impl DeskDb {
                     let interrupt_sql = if interrupt_queued {
                         record_dropped_turns(tx, &sid, &now)?;
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
-                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')"
+                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
+                           AND (status <> 'queued' OR held_state IS NULL)"
                     } else {
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
                          WHERE session_id = ?1 AND status IN ('running', 'starting')"
@@ -3967,15 +4074,23 @@ impl DeskDb {
                 let turn_id = new_uuid();
                 let item_id = new_uuid();
                 let turn_status = if should_queue { "queued" } else { "running" };
+                let sender_dev_id = sender_device
+                    .map(|dev| dev.device_id.trim())
+                    .filter(|s| !s.is_empty());
+                let sender_dev_name = sender_device
+                    .and_then(|dev| dev.device_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
 
                 match resumed_turn_id {
                     Some(failed_turn_id) => take_limit_resume_on_conn(tx, &sid, failed_turn_id)?,
                     None => clear_limit_resume_on_conn(tx, &sid)?,
                 }
+                let turn_kind = if should_queue { "messages" } else { act.as_str() };
                 tx.execute(
-                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![sid, turn_id, thread_id, turn_status, now, act],
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, sender_device_id, sender_device_name) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![sid, turn_id, thread_id, turn_status, now, turn_kind, sender_dev_id, sender_dev_name],
                 )?;
                 let bound_turn_value = role_guard
                     .and_then(|g| g.binding.as_ref())
@@ -4271,12 +4386,13 @@ impl DeskDb {
         }
 
         self.with_conn(|conn| {
-            let queued: Option<(String, String, Option<String>)> = conn
+            let queued: Option<(String, String, Option<String>, Option<String>)> = conn
                 .query_row(
                     "SELECT t.thread_id, t.id, \
                      (SELECT i.data FROM items i \
                       WHERE i.session_id = t.session_id AND i.turn_id = t.id AND i.kind = 'user_message' \
-                      ORDER BY i.position ASC, i.rowid ASC LIMIT 1) \
+                      ORDER BY i.position ASC, i.rowid ASC LIMIT 1), \
+                     t.held_state \
                      FROM turns t \
                      WHERE t.session_id = ?1 AND t.status = 'queued' \
                      AND (?2 IS NULL OR t.id = ?2) \
@@ -4288,12 +4404,17 @@ impl DeskDb {
                         only,
                         crate::completion_checks::COMPLETION_CHECK_TURN_KIND
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((thread_id, turn_id, turn_item_raw)) = queued else {
+            let Some((thread_id, turn_id, turn_item_raw, held_state)) = queued else {
                 return Ok(None);
             };
+            if only.is_none()
+                && held_state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD)
+            {
+                return Ok(None);
+            }
             let (prompt, attachments) = turn_item_raw
                 .as_deref()
                 .and_then(prompt_and_attachments_from_item_json)
@@ -4357,122 +4478,130 @@ impl DeskDb {
         turn_id: &str,
         calls_bot: bool,
     ) -> Result<bool, DbError> {
-        let sid = session_id.to_string();
-        let tid = thread_id.to_string();
-        let trid = turn_id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
-                    "UPDATE turns SET status = 'running' \
-                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
-                       AND COALESCE(kind, '') <> ?3",
-                    params![
-                        sid,
-                        trid,
-                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
-                    ],
-                )?;
-                if changed == 0 {
-                    return Ok(false);
-                }
-                if let Some(selected) = turn_model_on_conn(tx, &sid, &trid)? {
-                    selected.apply(tx, &sid, calls_bot)?;
-                    if !calls_bot && selected.picks_host_login() {
-                        remember_picked_host_login_on_conn(tx, &sid, &selected.provider)?;
-                    }
-                } else {
-                    let patch = turn_effort_patch_on_conn(tx, &sid, &trid)?;
-                    patch.apply(tx, &sid)?;
-                }
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM items \
-                     WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
-                     ORDER BY position ASC, rowid ASC",
-                )?;
-                let started_item_ids: Vec<String> = stmt
-                    .query_map(params![sid, trid], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(stmt);
-                let mut queued_stmt = tx.prepare(
-                    "SELECT i.id \
-                     FROM items i \
-                     JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
-                     WHERE i.session_id = ?1 AND t.status = 'queued' AND i.kind = 'user_message' \
-                     ORDER BY t.started_at ASC, t.rowid ASC, i.position ASC, i.rowid ASC",
-                )?;
-                let still_queued_item_ids: Vec<String> = queued_stmt
-                    .query_map([&sid], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(queued_stmt);
-                if !started_item_ids.is_empty() || !still_queued_item_ids.is_empty() {
-                    let base_pos: i64 = tx.query_row(
-                        "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
-                        [&sid],
-                        |r| r.get(0),
-                    )?;
-                    for (offset, item_id) in started_item_ids
-                        .into_iter()
-                        .chain(still_queued_item_ids)
-                        .enumerate()
-                    {
-                        tx.execute(
-                            "UPDATE items SET position = ?3, updated_at = ?4 \
-                             WHERE session_id = ?1 AND id = ?2",
-                            params![sid, item_id, base_pos + offset as i64, now],
-                        )?;
-                        sync_item_search_by_id_on_conn(tx, &sid, &item_id)?;
-                    }
-                }
-                tx.execute(
-                    "UPDATE sessions SET status = 'running', updated_at = ?2 \
-                     WHERE id = ?1 AND archived_at IS NULL",
-                    params![sid, now],
-                )?;
-                let updated = get_session_on_conn(tx, &sid)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "agent.turn.started",
-                    &json!({
-                        "type": "turn.started",
-                        "sessionId": sid,
-                        "threadId": tid,
-                        "turnId": trid,
-                        "turn": {
-                            "id": trid,
-                            "sessionId": sid,
-                            "threadId": tid,
-                            "status": "running",
-                            "startedAt": now
-                        }
-                    }),
-                )?;
-                if let Some(raw) = tx
-                    .query_row(
-                        "SELECT data FROM items WHERE session_id = ?1 AND turn_id = ?2
-                     AND kind = 'user_message' AND json_extract(data, '$.input.origin') = 'owner'
-                     ORDER BY position, rowid LIMIT 1",
-                        params![sid, trid],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?
-                {
-                    let item: Value = serde_json::from_str(&raw)?;
-                    record_turn_dequeue(tx, &sid, &trid, "sent")?;
-                    record_delivered_input(tx, &sid, &tid, &trid, &item)?;
-                }
-                clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
-                let updated_val = serialize_session_record_value(&updated)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.updated",
-                    &json!({ "session": updated_val }),
-                )?;
-                Ok(true)
+                Self::start_queued_turn_on_tx(tx, session_id, thread_id, turn_id, calls_bot, &now)
             })
         })
+    }
+
+    pub(crate) fn start_queued_turn_on_tx(
+        tx: &Connection,
+        sid: &str,
+        tid: &str,
+        trid: &str,
+        calls_bot: bool,
+        now: &str,
+    ) -> Result<bool, DbError> {
+        let changed = tx.execute(
+            "UPDATE turns SET status = 'running' \
+             WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
+               AND COALESCE(kind, '') <> ?3",
+            params![
+                sid,
+                trid,
+                crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        if let Some(selected) = turn_model_on_conn(tx, sid, trid)? {
+            selected.apply(tx, sid, calls_bot)?;
+            if !calls_bot && selected.picks_host_login() {
+                remember_picked_host_login_on_conn(tx, sid, &selected.provider)?;
+            }
+        } else {
+            let patch = turn_effort_patch_on_conn(tx, sid, trid)?;
+            patch.apply(tx, sid)?;
+        }
+        let mut stmt = tx.prepare(
+            "SELECT id FROM items \
+             WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
+             ORDER BY position ASC, rowid ASC",
+        )?;
+        let started_item_ids: Vec<String> = stmt
+            .query_map(params![sid, trid], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut queued_stmt = tx.prepare(
+            "SELECT i.id \
+             FROM items i \
+             JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
+             WHERE i.session_id = ?1 AND t.status = 'queued' AND i.kind = 'user_message' \
+             ORDER BY t.started_at ASC, t.rowid ASC, i.position ASC, i.rowid ASC",
+        )?;
+        let still_queued_item_ids: Vec<String> = queued_stmt
+            .query_map([sid], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(queued_stmt);
+        if !started_item_ids.is_empty() || !still_queued_item_ids.is_empty() {
+            let base_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                [sid],
+                |r| r.get(0),
+            )?;
+            for (offset, item_id) in started_item_ids
+                .into_iter()
+                .chain(still_queued_item_ids)
+                .enumerate()
+            {
+                tx.execute(
+                    "UPDATE items SET position = ?3, updated_at = ?4 \
+                     WHERE session_id = ?1 AND id = ?2",
+                    params![sid, item_id, base_pos + offset as i64, now],
+                )?;
+                sync_item_search_by_id_on_conn(tx, sid, &item_id)?;
+            }
+        }
+        tx.execute(
+            "UPDATE sessions SET status = 'running', updated_at = ?2 \
+             WHERE id = ?1 AND archived_at IS NULL",
+            params![sid, now],
+        )?;
+        let updated = get_session_on_conn(tx, sid)?;
+        append_event_on_conn(
+            tx,
+            Some(sid),
+            "agent.turn.started",
+            &json!({
+                "type": "turn.started",
+                "sessionId": sid,
+                "threadId": tid,
+                "turnId": trid,
+                "turn": {
+                    "id": trid,
+                    "sessionId": sid,
+                    "threadId": tid,
+                    "status": "running",
+                    "startedAt": now
+                }
+            }),
+        )?;
+        if let Some(raw) = tx
+            .query_row(
+                "SELECT data FROM items WHERE session_id = ?1 AND turn_id = ?2
+             AND kind = 'user_message' AND json_extract(data, '$.input.origin') = 'owner'
+             ORDER BY position, rowid LIMIT 1",
+                params![sid, trid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let item: Value = serde_json::from_str(&raw)?;
+            record_turn_dequeue(tx, sid, trid, "sent")?;
+            record_delivered_input(tx, sid, tid, trid, &item)?;
+        }
+        clear_home_bound_turn_flag_on_tx(tx, sid, trid)?;
+        let updated_val = serialize_session_record_value(&updated)?;
+        append_event_on_conn(
+            tx,
+            Some(sid),
+            "session.updated",
+            &json!({ "session": updated_val }),
+        )?;
+        Ok(true)
     }
 
     /// Persists an `assistant_message` item, marks the turn `'completed'`, saves `resume_token`, and returns the session to `'idle'`.
@@ -4609,18 +4738,20 @@ impl DeskDb {
                 )?;
                 cancel_open_tool_calls_on_conn(tx, Some(&sid), &now)?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
+                let has_runnable_queued =
+                    crate::held_queue::has_runnable_queued_turn_on_conn(tx, &sid)?;
                 tx.execute(
                     "UPDATE sessions SET \
                      status = CASE \
                          WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting')) THEN 'running' \
-                         WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'queued') THEN 'queued' \
+                         WHEN ?4 != 0 THEN 'queued' \
                          WHEN status IN ('running', 'starting', 'queued') THEN 'idle' \
                          ELSE status \
                      END, \
                      resume_token = COALESCE(?2, resume_token), \
                      updated_at = ?3 \
                      WHERE id = ?1",
-                    params![sid, effective_resume, now],
+                    params![sid, effective_resume, now, i64::from(has_runnable_queued)],
                 )?;
                 if identity_matches {
                     let reseed_key = format!("session_account_reseed:{sid}");
@@ -4822,18 +4953,20 @@ impl DeskDb {
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
                 finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                 let clear_resume = i64::from(is_resume_poisoning_failure_code(Some(code.as_str())));
+                let has_runnable_queued =
+                    crate::held_queue::has_runnable_queued_turn_on_conn(tx, &sid)?;
                 tx.execute(
                     "UPDATE sessions SET \
                      status = CASE \
                          WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting')) THEN 'running' \
-                         WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'queued') THEN 'queued' \
+                         WHEN ?4 != 0 THEN 'queued' \
                          WHEN status IN ('running', 'starting', 'queued') THEN 'idle' \
                          ELSE status \
                      END, \
                      resume_token = CASE WHEN ?3 != 0 THEN NULL ELSE resume_token END, \
                      updated_at = ?2 \
                      WHERE id = ?1",
-                    params![sid, now, clear_resume],
+                    params![sid, now, clear_resume, i64::from(has_runnable_queued)],
                 )?;
                 if clear_resume != 0 {
                     let anchor_key = format!("session_resume_anchor:{sid}");
@@ -5623,10 +5756,30 @@ impl DeskDb {
         sender: Option<&str>,
         publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
+        self.enqueue_session_message_with_sender(session_id, input, sender, None, publish)
+    }
+
+    pub fn enqueue_session_message_with_sender(
+        &self,
+        session_id: &str,
+        input: &Value,
+        sender: Option<&str>,
+        sender_device: Option<&crate::held_queue::VerifiedSenderDevice>,
+        publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
+    ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
         let sid = session_id.to_string();
         let client_message_id = extract_client_message_id(input)?;
         let input_json = serde_json::to_string(input)?;
         let sender_owned = sender.map(ToString::to_string);
+        let sender_dev_id = sender_device
+            .map(|dev| dev.device_id.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let sender_dev_name = sender_device
+            .and_then(|dev| dev.device_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let qid = new_uuid();
         let now = now_iso();
         self.with_conn(|conn| {
@@ -5658,9 +5811,9 @@ impl DeskDb {
                     }
                 }
                 tx.execute(
-                    "INSERT INTO queued_messages (id, session_id, input, sender, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![qid, sid, input_json, sender_owned, now],
+                    "INSERT INTO queued_messages (id, session_id, input, sender, created_at, sender_device_id, sender_device_name) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![qid, sid, input_json, sender_owned, now, sender_dev_id, sender_dev_name],
                 )?;
                 append_event_on_conn(
                     tx,
@@ -5691,12 +5844,23 @@ impl DeskDb {
         message_id: &str,
         input: &Value,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
+        self.update_queued_message_checked(session_id, message_id, input, true)
+    }
+
+    pub fn update_queued_message_checked(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        input: &Value,
+        is_owner: bool,
+    ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         let _ = extract_client_message_id(input)?;
         let sid = session_id.to_string();
         let mid = message_id.to_string();
         let patch_input = input.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                crate::held_queue::ensure_queued_message_editable_on_tx(tx, &sid, &mid, is_owner)?;
                 let existing_raw: Option<String> = tx
                     .query_row(
                         "SELECT input FROM queued_messages WHERE id = ?1 AND session_id = ?2 LIMIT 1",
@@ -5800,6 +5964,16 @@ impl DeskDb {
         message_id: &str,
         send_now: bool,
     ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+        self.delete_or_send_queued_message_checked(session_id, message_id, send_now, true)
+    }
+
+    pub fn delete_or_send_queued_message_checked(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        send_now: bool,
+        is_owner: bool,
+    ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
         if queued_owner_turn_id(message_id).is_some() {
             return Err(DbError::Conflict {
                 code: "unsupported",
@@ -5810,19 +5984,20 @@ impl DeskDb {
         let mid = message_id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing = load_queued_messages_on_conn(tx, &sid)?
-                    .into_iter()
-                    .find(|m| m.id == mid);
-                let Some(popped) = existing else {
-                    return Err(DbError::NotFound {
-                        code: "queue_item_not_found",
-                        message: format!("Queued message {mid} not found"),
-                    });
-                };
+                let (existing, now) = (
+                    load_queued_messages_on_conn(tx, &sid)?
+                        .into_iter()
+                        .find(|m| m.id == mid),
+                    now_iso(),
+                );
+                let popped = crate::held_queue::guard_queued_message_action_on_tx(
+                    tx, &sid, &mid, existing, send_now, is_owner,
+                )?;
                 tx.execute(
                     "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
                     params![mid, sid],
                 )?;
+                crate::held_queue::resolve_held_inbox_if_empty_on_tx(tx, &sid, &now)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -6053,6 +6228,11 @@ impl DeskDb {
                 if held.is_some_and(|held| stale_ids.iter().any(|sid| !held.contains(sid))) {
                     return Err(crate::archived_turns::role_sessions_changed(&role_owned));
                 }
+                crate::held_queue::ensure_role_sessions_archivable_no_held_on_tx(
+                    tx,
+                    &role_owned,
+                    pid_owned.as_deref(),
+                )?;
                 for sid in &stale_ids {
                     tx.execute(
                         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \

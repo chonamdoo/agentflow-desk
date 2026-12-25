@@ -569,6 +569,7 @@ impl ServerState {
                     {
                         eprintln!("Default bot skill backfill warning: {err}");
                     }
+                    opened.backfill_held_queued_turns_on_startup()?;
                 }
                 (Some(Arc::new(opened)), Some(dir.clone()))
             }
@@ -906,6 +907,19 @@ impl ServerState {
             if startup_plan.allows(StartupStep::LoadMobileSessions) {
                 executed_startup_steps.push(StartupStep::LoadMobileSessions);
                 batch2_state.load_mobile_sessions(dir);
+                if let Some(ref open_db) = db {
+                    let revoked = open_db.list_revoked_mobile_device_ids()?;
+                    batch2_state.drop_revoked_mobile_sessions(&revoked);
+                    crate::routes_batch2::network_mobile_config::flush_expired_mobile_devices(
+                        open_db,
+                        &batch2_state,
+                        dir,
+                        bound_port,
+                        Some(&batch4_state),
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?;
+                }
             }
             if startup_plan.allows(StartupStep::ReconcileTailscaleServe) {
                 executed_startup_steps.push(StartupStep::ReconcileTailscaleServe);
@@ -3720,6 +3734,30 @@ async fn handle_http_request(
                     .await;
                     return Ok(finalize_local_response(denial, is_head));
                 }
+                if resp.status() == StatusCode::UNAUTHORIZED
+                    && let (Some(open_db), Some(dir)) = (state.db.as_ref(), state.data_dir.as_ref())
+                    && let Err(err) =
+                        crate::routes_batch2::network_mobile_config::flush_expired_mobile_devices(
+                            open_db,
+                            &state.batch2_state,
+                            dir,
+                            state.auth.port,
+                            Some(&state.batch4_state),
+                        )
+                        .await
+                {
+                    eprintln!("Expired mobile device hold failed on 401: {err}");
+                    return Ok(finalize_local_response(
+                        crate::routes_wave0::json_error_opts(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            "멈춘 말 상태를 저장하지 못했어요.",
+                            csp_host,
+                            skip_csp,
+                        ),
+                        is_head,
+                    ));
+                }
                 return Ok(finalize_local_response(resp, is_head));
             }
         }
@@ -4795,6 +4833,18 @@ async fn dispatch_in_request_scope(
             raw_query: parts.uri.query(),
             body: &body_bytes,
         };
+        if let Some(resp) = crate::held_queue::block_project_removal_if_held(
+            &parts.method,
+            &decoded_path,
+            &batch3_ctx,
+        )
+        .await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                false,
+            ));
+        }
         if let Some(resp) =
             stop_before_project_removal(&parts.method, &decoded_path, &batch3_ctx).await
         {

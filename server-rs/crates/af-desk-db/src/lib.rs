@@ -34,6 +34,7 @@ pub mod direct_api_ledger;
 pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
+pub mod held_queue;
 pub mod history_paging;
 pub mod limit_resume;
 pub mod lsp_install_intents;
@@ -186,6 +187,11 @@ pub use doctor_probe::{
 };
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
+};
+pub use held_queue::{
+    HELD_MESSAGES_PENDING_CODE, HELD_REASON_PHONE_ACCESS_CHANGED, HELD_STATE_HELD,
+    OWNER_REQUIRED_BEHIND_HELD_MESSAGE, OWNER_REQUIRED_EDIT_MESSAGE, OWNER_REQUIRED_HELD_MESSAGE,
+    PreStartTurnOutcome, QueuedTurnPosition, VerifiedSenderDevice, held_inbox_id, is_held_inbox_id,
 };
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,

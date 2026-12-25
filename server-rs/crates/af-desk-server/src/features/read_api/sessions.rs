@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use af_desk_db::{DbError, DeskDb, SessionRecord};
+use af_desk_db::{DbError, DeskDb, QueuedMessageRecord, SessionRecord};
 use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
 use http::StatusCode;
@@ -21,6 +21,56 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use super::registry::Registry;
 
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn shape_queued_message_json(msg: &QueuedMessageRecord, is_owner: bool) -> Value {
+    let mut value = serde_json::to_value(msg).unwrap_or(Value::Null);
+    if let Value::Object(ref mut obj) = value {
+        for key in [
+            "deviceName",
+            "deviceId",
+            "senderDeviceId",
+            "device_name",
+            "device_id",
+            "sender_device_id",
+        ] {
+            obj.remove(key);
+        }
+        if msg.state.as_deref() == Some("held") {
+            obj.insert("state".to_string(), Value::String("held".to_string()));
+            obj.insert(
+                "heldReason".to_string(),
+                Value::String(
+                    msg.held_reason
+                        .clone()
+                        .unwrap_or_else(|| "phone_access_changed".to_string()),
+                ),
+            );
+            if is_owner {
+                obj.insert(
+                    "deviceName".to_string(),
+                    msg.device_name
+                        .as_deref()
+                        .map(|name| Value::String(name.to_string()))
+                        .unwrap_or(Value::Null),
+                );
+            }
+        } else {
+            obj.remove("state");
+            obj.remove("heldReason");
+            obj.remove("held_reason");
+        }
+    }
+    value
+}
+
+pub(crate) fn shape_queued_messages_json(
+    msgs: &[QueuedMessageRecord],
+    is_owner: bool,
+) -> Vec<Value> {
+    msgs.iter()
+        .map(|msg| shape_queued_message_json(msg, is_owner))
+        .collect()
+}
 
 fn with_limit_resume(
     db: &DeskDb,
@@ -142,6 +192,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
             let session_id = id.clone();
+            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let mut detail = db.session_detail(&id)?;
                 let raw_project_id = detail.session.project_id.clone();
@@ -167,8 +218,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 });
                 aliases.session(&mut detail.session);
                 let session = with_limit_resume(db, &data_dir, &detail.session)?;
+                let queued_messages = shape_queued_messages_json(&detail.queued_messages, is_owner);
                 let mut detail = serde_json::to_value(&detail)?;
                 detail["session"] = session;
+                detail["queuedMessages"] = Value::Array(queued_messages);
                 Ok((detail, attached_control))
             })
             .await;
@@ -293,6 +346,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("queue") => {
+            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 db.get_session(&id)?.validate_wire_role()?;
                 db.list_queued_messages(&id)
@@ -301,7 +355,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             Some(match res {
                 Ok(messages) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "messages": messages }),
+                    &json!({ "messages": shape_queued_messages_json(&messages, is_owner) }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),

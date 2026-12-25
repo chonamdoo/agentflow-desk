@@ -1,6 +1,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use af_desk_db::held_queue::{
+    OWNER_REQUIRED_BEHIND_HELD_MESSAGE, OWNER_REQUIRED_EDIT_MESSAGE, OWNER_REQUIRED_HELD_MESSAGE,
+    QueuedTurnPosition,
+};
 use af_desk_db::models::SessionWireRole;
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
@@ -95,19 +99,27 @@ async fn refuse_unless_owner_or_phone(
     ctx: &Batch3Context<'_>,
     sid: &str,
     turn_id: &str,
+    is_send_now: bool,
 ) -> Option<Response<Full<Bytes>>> {
     if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
         return None;
     }
-    let owner_required = || {
+    if ctx.actor == crate::routes_batch2::SCOPE_MOBILE_READONLY {
+        return Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "이 작업은 읽기 전용 휴대폰에서 할 수 없어요.",
+        ));
+    }
+    let owner_required = |msg: &str| {
         Some(ctx.err(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the owner can change this queued message",
+            msg,
         ))
     };
     if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
-        return owner_required();
+        return owner_required("Only the owner can change this queued message");
     }
     let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
         Ok(scope) => scope,
@@ -128,17 +140,28 @@ async fn refuse_unless_owner_or_phone(
             Some(project) => scope.project_filter(db)?(&project),
             None => scope.allows_projectless(),
         };
+        let pos = db.queued_turn_position(&sid, &turn_id)?;
+        if pos == QueuedTurnPosition::Held {
+            return Ok((allowed, false, OWNER_REQUIRED_HELD_MESSAGE));
+        }
+        if is_send_now && pos == QueuedTurnPosition::BehindHeld {
+            return Ok((allowed, false, OWNER_REQUIRED_BEHIND_HELD_MESSAGE));
+        }
         let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, &turn_id)
             .is_some_and(|sender| sender.attended);
         let waits = db.is_session_turn_queued(&sid, &turn_id)?;
         let may_change = conversation && !owners_only && (from_a_person || !waits);
-        Ok((allowed, may_change))
+        Ok((
+            allowed,
+            may_change,
+            "Only the owner can change this queued message",
+        ))
     })
     .await;
     match checked {
-        Ok((true, true)) => None,
-        Ok((true, false)) => owner_required(),
-        Ok((false, _)) => Some(ctx.err(StatusCode::NOT_FOUND, "session_not_found", &unseen)),
+        Ok((true, true, _)) => None,
+        Ok((true, false, msg)) => owner_required(msg),
+        Ok((false, _, _)) => Some(ctx.err(StatusCode::NOT_FOUND, "session_not_found", &unseen)),
         Err(err) => Some(db_error_response(err, &ctx.as_batch1())),
     }
 }
@@ -168,12 +191,13 @@ pub(super) async fn send_now(
 ) -> Response<Full<Bytes>> {
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id, true).await {
         return denied;
     }
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
+    let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
     let (sid_db, tid_db, mid_db) = (sid.clone(), turn_id.to_string(), message_id.to_string());
     let data_dir = ctx.data_dir.to_path_buf();
     let host_mode = ctx.host_state.current_mode();
@@ -206,7 +230,7 @@ pub(super) async fn send_now(
         )?;
         let queued = db.list_queued_messages(&sid_db)?;
         let (thread_id, turn_id, prompt, files) =
-            db.put_queued_owner_turn_first(&sid_db, &tid_db)?;
+            db.put_queued_owner_turn_first_checked(&sid_db, &tid_db, is_owner)?;
         let attachments = rehydrate_saved_attachments(&files, &data_dir, Some(db));
         let (sent, waiting): (Vec<_>, Vec<_>) =
             queued.into_iter().partition(|message| message.id == mid_db);
@@ -228,11 +252,16 @@ pub(super) async fn send_now(
             }
             Err(err) => return db_error_response(err, &ctx.as_batch1()),
         };
+    let sent_json = sent.as_ref().map(|message| {
+        crate::features::read_api::sessions::shape_queued_message_json(message, is_owner)
+    });
+    let waiting_json =
+        crate::features::read_api::sessions::shape_queued_messages_json(&waiting, is_owner);
     let answer = json!({
         "ok": true,
         "status": "steered",
-        "sent": sent,
-        "messages": waiting,
+        "sent": sent_json,
+        "messages": waiting_json,
         "turn": {
             "ok": true,
             "sessionId": sid,
@@ -241,6 +270,9 @@ pub(super) async fn send_now(
             "status": "running",
         },
     });
+    if is_owner {
+        crate::held_queue::approve_owner_send_now(&sid, &turn_id);
+    }
     cancel_active_turn(ctx.state, &sid);
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     crate::session_runner::spawn_session_turn_with_provenance(
@@ -271,14 +303,15 @@ pub(super) async fn change(
 ) -> Response<Full<Bytes>> {
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id, false).await {
         return denied;
     }
-    if *method == Method::PATCH && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+    if *method == Method::PATCH && !is_owner {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the owner can edit this queued message",
+            OWNER_REQUIRED_EDIT_MESSAGE,
         );
     }
     let text = if *method == Method::PATCH {
@@ -307,19 +340,31 @@ pub(super) async fn change(
     }
     let sid_db = sid.clone();
     let tid_db = turn_id.to_owned();
-    let messages = match run_db(ctx.db, move |db| {
-        let messages = db.change_queued_owner_turn(&sid_db, &tid_db, text.as_deref())?;
+    let (messages, can_drain) = match run_db(ctx.db, move |db| {
+        let (messages, deleted_was_held) =
+            db.change_queued_owner_turn_checked(&sid_db, &tid_db, text.as_deref(), is_owner)?;
         if text.is_none() {
             crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);
         }
-        Ok(messages)
+        let can_drain = if deleted_was_held {
+            let session = db.get_session(&sid_db)?;
+            session.archived_at.is_none()
+                && session.status != "archived"
+                && session.status != "stopped"
+        } else {
+            false
+        };
+        Ok((messages, can_drain))
     })
     .await
     {
-        Ok(messages) => messages,
+        Ok(pair) => pair,
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
     };
+    let messages_json =
+        crate::features::read_api::sessions::shape_queued_messages_json(&messages, is_owner);
     let mut result = if *method == Method::DELETE {
+        crate::held_queue::clear_owner_send_now(&sid, turn_id);
         ctx.state.take_queued_turn_wake(&sid, turn_id);
         json!({"ok":true})
     } else {
@@ -330,11 +375,31 @@ pub(super) async fn change(
                 "Edited message missing from queue",
             );
         };
-        let mut edited = json!(edited);
+        let mut edited =
+            crate::features::read_api::sessions::shape_queued_message_json(edited, is_owner);
         edited["from"] = json!("user");
         edited
     };
-    result["messages"] = json!(messages);
+    result["messages"] = json!(messages_json);
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    if *method == Method::DELETE && can_drain {
+        let has_active = ctx
+            .state
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&sid);
+        if !has_active {
+            drop(_guard);
+            crate::session_runner::drain_next_queued_turn(
+                ctx.db,
+                ctx.state,
+                ctx.realtime,
+                ctx.data_dir,
+                &sid,
+            )
+            .await;
+        }
+    }
     json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
 }
