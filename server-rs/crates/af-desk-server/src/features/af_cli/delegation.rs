@@ -2716,7 +2716,7 @@ async fn mark_workflow_run_needs_you_on_resume_failure(
     let wf_rid = workflow_run_id.to_string();
     let _ = run_db(db, move |d| {
         let now = af_desk_db::write::now_millis();
-        d.with_conn(|conn| {
+        d.with_write_tx(|conn| {
             let changed = conn.execute(
                 "UPDATE workflow_runs \
                  SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
@@ -4543,5 +4543,72 @@ mod tests {
         )
         .await;
         assert_eq!(card_coord_fallback, WorkerAutonomyPreset::Interactive);
+    }
+
+    fn resume_run_state(db: &DeskDb) -> (String, i64) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status, state_seq FROM workflow_runs WHERE workflow_run_id = 'wfr-resume'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .expect("read workflow run")
+    }
+
+    #[tokio::test]
+    async fn resume_failure_keeps_the_run_status_when_its_event_cannot_be_written() {
+        let fx = TempDelegationDb::open("resume-event-failure");
+        fx.db
+            .create_bot(&json!({
+                "botId": "bot-resume",
+                "slug": "bot-resume",
+                "displayName": "bot-resume",
+                "role": "coding",
+                "autonomyLevel": 1
+            }))
+            .expect("create bot");
+        fx.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_sha256,
+                         bot_id, status, step_count, state_seq, state_json, state_sha256,
+                         created_at, updated_at)
+                     VALUES ('wfr-resume', 'wf-resume', 'sha', 'bot-resume', 'RUNNING', 1, 1,
+                         '{}', 'sha', 0, 0);
+                     CREATE TRIGGER reject_needs_you_event BEFORE INSERT ON events
+                     WHEN NEW.type = 'workflow.run.needs_you'
+                     BEGIN SELECT RAISE(ABORT, 'reject needs_you event'); END;",
+                )?;
+                Ok(())
+            })
+            .expect("seed running workflow");
+        let realtime = Arc::new(Batch4State::default());
+
+        mark_workflow_run_needs_you_on_resume_failure(
+            &fx.db,
+            &realtime,
+            "wfr-resume",
+            1,
+            "workflow_state_conflict",
+        )
+        .await;
+        assert_eq!(resume_run_state(&fx.db), ("RUNNING".to_string(), 1));
+
+        fx.db
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER reject_needs_you_event;")?;
+                Ok(())
+            })
+            .expect("drop trigger");
+        mark_workflow_run_needs_you_on_resume_failure(
+            &fx.db,
+            &realtime,
+            "wfr-resume",
+            1,
+            "workflow_state_conflict",
+        )
+        .await;
+        assert_eq!(resume_run_state(&fx.db), ("NEEDS_YOU".to_string(), 2));
     }
 }

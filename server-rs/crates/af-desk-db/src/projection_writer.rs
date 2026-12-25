@@ -990,17 +990,7 @@ fn run_in_immediate_tx<T>(
     conn: &Connection,
     f: impl FnOnce() -> Result<T, DbError>,
 ) -> Result<T, DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    match f() {
-        Ok(val) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
+    crate::write::with_write_tx(conn, |_| f())
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
