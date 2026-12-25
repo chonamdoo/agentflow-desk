@@ -1212,6 +1212,32 @@ impl DeskDb {
         })
     }
 
+    pub fn live_pm_work_parent_for_run(
+        &self,
+        project_id: &str,
+        run_or_request_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT s.parent_session_id FROM pm_swarm_slices s \
+                     JOIN sessions p ON p.id = s.parent_session_id \
+                     WHERE s.project_id = ?1 \
+                     AND s.parent_session_id IS NOT NULL \
+                     AND (s.af_run_id = ?2 OR s.slice_id = ?2 OR s.request_id = ?2) \
+                     AND p.project_id = ?1 \
+                     AND p.role = 'pm' \
+                     AND p.deleted_at IS NULL \
+                     AND p.archived_at IS NULL \
+                     ORDER BY CASE WHEN s.af_run_id = ?2 THEN 0 ELSE 1 END, s.rowid DESC \
+                     LIMIT 1",
+                    params![project_id, run_or_request_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     pub fn accepted_pm_work_slices(&self, plan_id: &str) -> Result<HashSet<String>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

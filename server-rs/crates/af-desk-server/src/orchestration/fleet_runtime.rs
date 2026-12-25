@@ -25,8 +25,9 @@ use super::role_wake::{
     RoleTarget, RoleWakePort, WakeProvenance, WakeRequest as RoleWakeRequest, wake_role,
 };
 use super::wake_coalesce::{
-    CoalescedWake, SharedWakeCoalescer, TransitionEvent, WakeAction, WakeCoalesceConfig,
-    WakeProvenance as CoalesceProvenance, WakeRequest as CoalesceRequest,
+    CoalescedWake, DEFAULT_SUMMARY_MAX_BYTES, SharedWakeCoalescer, TransitionEvent, WakeAction,
+    WakeCoalesceConfig, WakeProvenance as CoalesceProvenance, WakeRequest as CoalesceRequest,
+    format_transition_summary,
 };
 use crate::factory::af_port::parse_board_snapshot;
 use crate::factory::ports::{BoardRunDesired, BoardSnapshot};
@@ -485,6 +486,38 @@ pub(crate) fn collect_due_notices(
     })
 }
 
+fn plan_notice_deliveries(
+    wake: CoalescedWake,
+    active_pm: &str,
+    parents: &BTreeMap<String, String>,
+) -> Vec<(Option<String>, String)> {
+    if parents.is_empty() {
+        return vec![(None, wake.summary)];
+    }
+    let mut grouped: BTreeMap<String, Vec<TransitionEvent>> = BTreeMap::new();
+    for event in wake.events {
+        let recipient = parents
+            .get(&event.run_id)
+            .cloned()
+            .unwrap_or_else(|| active_pm.to_string());
+        grouped.entry(recipient).or_default().push(event);
+    }
+    let mut iter = grouped.into_iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => vec![(None, wake.summary)],
+        (Some((session_id, _)), None) => vec![(Some(session_id), wake.summary)],
+        (Some(first), Some(second)) => std::iter::once(first)
+            .chain(std::iter::once(second))
+            .chain(iter)
+            .map(|(session_id, events)| {
+                let summary =
+                    format_transition_summary(events.len(), &events, DEFAULT_SUMMARY_MAX_BYTES);
+                (Some(session_id), summary)
+            })
+            .collect(),
+    }
+}
+
 pub(crate) async fn deliver_transition_notices<P>(
     port: &P,
     db: &Arc<DeskDb>,
@@ -496,28 +529,51 @@ where
 {
     let mut delivered = 0;
     for wake in wakes {
-        let lookup = wake.project_id.clone();
-        let has_pm = matches!(
-            run_db(db, move |db| db.active_role_session_id("pm", Some(&lookup))).await,
-            Ok(Some(_))
-        );
-        if !has_pm {
+        let project_id = wake.project_id.clone();
+        let run_ids: Vec<String> = wake
+            .events
+            .iter()
+            .map(|event| event.run_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let Ok(Some((active_pm, parents))) = run_db(db, move |db| {
+            let work_tasks_enabled =
+                crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir());
+            let Some(active_pm) = db.active_role_session_id("pm", Some(&project_id))? else {
+                return Ok(None);
+            };
+            let mut parents = BTreeMap::new();
+            if work_tasks_enabled {
+                for run_id in run_ids {
+                    if let Some(parent) = db.live_pm_work_parent_for_run(&project_id, &run_id)? {
+                        parents.insert(run_id, parent);
+                    }
+                }
+            }
+            Ok(Some((active_pm, parents)))
+        })
+        .await
+        else {
             continue;
-        }
-        let request = RoleWakeRequest {
-            target: RoleTarget::Pm(wake.project_id.clone()),
-            provenance: WakeProvenance::TransitionNotice,
-            binding_id: None,
-            raw_sha256: None,
-            shared_turn: false,
-            body: json!({ "input": { "text": format!("[Worker transition] {}", wake.summary) } }),
         };
-        match wake_role(port, db, request).await {
-            Ok(_) => delivered += 1,
-            Err(err) => eprintln!(
-                "transition notice for project {} was not delivered: {err:?}",
-                wake.project_id
-            ),
+        let project_id = wake.project_id.clone();
+        for (session_id, summary) in plan_notice_deliveries(wake, &active_pm, &parents) {
+            let request = RoleWakeRequest {
+                target: RoleTarget::Pm(project_id.clone()),
+                session_id,
+                provenance: WakeProvenance::TransitionNotice,
+                binding_id: None,
+                raw_sha256: None,
+                shared_turn: false,
+                body: json!({ "input": { "text": format!("[Worker transition] {summary}") } }),
+            };
+            match wake_role(port, db, request).await {
+                Ok(_) => delivered += 1,
+                Err(err) => eprintln!(
+                    "transition notice for project {project_id} was not delivered: {err:?}"
+                ),
+            }
         }
     }
     delivered
@@ -1021,6 +1077,374 @@ mod tests {
         assert!(port.deliveries.lock().unwrap().is_empty());
     }
 
+    fn set_pm_work_tasks_flag(db: &DeskDb, enabled: bool) {
+        let dir = db.data_dir().expect("data dir");
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({ "sessions": { "pmWorkTasks": enabled } }).to_string(),
+        )
+        .expect("write settings");
+    }
+
+    fn two_pms(db: &DeskDb, project_id: &str, first_pm: String) -> (String, String) {
+        let (second, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": project_id,
+                    "role": "pm",
+                    "provider": "claude",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("second pm");
+        let active = db
+            .active_role_session_id("pm", Some(project_id))
+            .expect("active pm lookup")
+            .expect("active pm");
+        let other = if active == first_pm {
+            second.id
+        } else {
+            first_pm
+        };
+        assert_ne!(other, active);
+        (other, active)
+    }
+
+    fn seed_parent_work_runs(
+        db: &DeskDb,
+        project_id: &str,
+        parent_session_id: &str,
+        plan_id: &str,
+        slices: &[(&str, Option<&str>)],
+    ) {
+        let plan_sha = format!("sha-{plan_id}");
+        let tasks: Vec<af_desk_db::NewPmWorkTask> = slices
+            .iter()
+            .enumerate()
+            .map(|(idx, (slice_id, _))| {
+                let slice_ref = format!("s{idx}");
+                af_desk_db::NewPmWorkTask {
+                    slice: af_desk_db::NewPmSwarmSlice {
+                        slice_id: (*slice_id).to_string(),
+                        project_id: project_id.to_string(),
+                        mode: af_desk_db::SliceMode::Plan,
+                        provenance: af_desk_db::SliceProvenance::User,
+                        declared_owned_paths_json: "[]".to_string(),
+                        plan_id: Some(plan_id.to_string()),
+                        plan_sha: Some(plan_sha.clone()),
+                        authorized_estop_epoch: 0,
+                        request_id: af_desk_db::plan_slice_request_id(plan_id, &slice_ref, 0),
+                        pinned_provider: "claude".to_string(),
+                        pinned_model: "model-x".to_string(),
+                        pinned_effort: None,
+                    },
+                    completion: af_desk_db::WorkCompletion::Checks,
+                    kind: None,
+                    title: Some(format!("task {idx}")),
+                    depends_on: Vec::new(),
+                }
+            })
+            .collect();
+        db.create_pm_work_plan(&af_desk_db::PmWorkPlanInput {
+            parent_session_id,
+            project_id,
+            plan_id,
+            plan_sha: &plan_sha,
+            body_json: "{}",
+            tasks: &tasks,
+        })
+        .expect("plan");
+        db.decide_pm_batch(project_id, plan_id, &plan_sha, true, |_, _| Ok(()))
+            .expect("approve");
+        for (slice_id, run_id) in slices {
+            db.claim_pm_work_run(slice_id, &[]).expect("claim");
+            if let Some(run_id) = run_id {
+                db.record_pm_swarm_slice_run(slice_id, run_id)
+                    .expect("record run");
+            }
+        }
+    }
+
+    fn notice_wake_with_events(project_id: &str, transitions: &[(&str, &str)]) -> CoalescedWake {
+        let now = Instant::now();
+        let events: Vec<TransitionEvent> = transitions
+            .iter()
+            .map(|(run_id, to_state)| TransitionEvent {
+                run_id: (*run_id).to_string(),
+                from_state: None,
+                to_state: (*to_state).to_string(),
+                detail: (*to_state).to_string(),
+                observed_at: now,
+            })
+            .collect();
+        let summary = format_transition_summary(events.len(), &events, DEFAULT_SUMMARY_MAX_BYTES);
+        CoalescedWake {
+            project_id: project_id.to_string(),
+            provenance: CoalesceProvenance::TransitionNotice,
+            event_count: events.len(),
+            events,
+            summary,
+            first_observed_at: now,
+            last_observed_at: now,
+            user_message_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn transition_notice_routes_to_live_parent_pm_and_respects_work_tasks_flag() {
+        let (db, project_id, pm_a) = db_with_pm("notice-parent");
+        let dir = db.data_dir().map(std::path::Path::to_path_buf);
+        let (pm_old, pm_new) = two_pms(&db, &project_id, pm_a);
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_old,
+            "plan-1",
+            &[("slice-owned", Some("r-owned")), ("slice-refused", None)],
+        );
+
+        let port_off = RecordingPort::new(pm_new.clone());
+        let delivered_off = deliver_transition_notices(
+            &port_off,
+            &db,
+            vec![notice_wake_with_events(
+                &project_id,
+                &[("r-owned", "needs_you")],
+            )],
+        )
+        .await;
+        assert_eq!(delivered_off, 1);
+        let off_deliveries = port_off.deliveries.lock().unwrap();
+        assert_eq!(off_deliveries.len(), 1);
+        assert_eq!(off_deliveries[0].0, pm_new);
+        drop(off_deliveries);
+
+        set_pm_work_tasks_flag(&db, true);
+        let port_on = RecordingPort::new(pm_new.clone());
+        let delivered_on = deliver_transition_notices(
+            &port_on,
+            &db,
+            vec![
+                notice_wake_with_events(&project_id, &[("r-owned", "needs_you")]),
+                notice_wake_with_events(&project_id, &[("slice-refused", "blocked")]),
+            ],
+        )
+        .await;
+        assert_eq!(delivered_on, 2);
+        let on_deliveries = port_on.deliveries.lock().unwrap();
+        assert_eq!(on_deliveries.len(), 2);
+        assert_eq!(on_deliveries[0].0, pm_old);
+        assert_eq!(on_deliveries[0].1, WakeProvenance::TransitionNotice);
+        assert!(!on_deliveries[0].2);
+        assert!(on_deliveries[0].3.contains("r-owned"));
+        assert_eq!(on_deliveries[1].0, pm_old);
+        assert!(on_deliveries[1].3.contains("slice-refused"));
+        drop(on_deliveries);
+
+        drop(db);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn transition_notice_falls_back_to_active_pm_when_parent_missing_or_archived() {
+        let (db, project_id, pm_a) = db_with_pm("notice-fallback");
+        let dir = db.data_dir().map(std::path::Path::to_path_buf);
+        let (pm_old, pm_new) = two_pms(&db, &project_id, pm_a);
+        set_pm_work_tasks_flag(&db, true);
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_old,
+            "plan-2",
+            &[("slice-a", Some("r-owned")), ("slice-b", Some("r-owned-2"))],
+        );
+
+        let port = RecordingPort::new(pm_new.clone());
+        let delivered_untracked = deliver_transition_notices(
+            &port,
+            &db,
+            vec![notice_wake_with_events(
+                &project_id,
+                &[("r-untracked", "conflict")],
+            )],
+        )
+        .await;
+        assert_eq!(delivered_untracked, 1);
+
+        db.set_session_archived(&pm_old, true)
+            .expect("archive parent");
+        let delivered_archived = deliver_transition_notices(
+            &port,
+            &db,
+            vec![notice_wake_with_events(
+                &project_id,
+                &[("r-owned", "blocked")],
+            )],
+        )
+        .await;
+        assert_eq!(delivered_archived, 1);
+
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0].0, pm_new);
+        assert!(deliveries[0].3.contains("r-untracked"));
+        assert_eq!(deliveries[1].0, pm_new);
+        assert!(deliveries[1].3.contains("r-owned"));
+        drop(deliveries);
+
+        let err = wake_role(
+            &port,
+            &db,
+            RoleWakeRequest {
+                target: RoleTarget::Pm(project_id.clone()),
+                session_id: Some(pm_old.clone()),
+                provenance: WakeProvenance::TransitionNotice,
+                binding_id: None,
+                raw_sha256: None,
+                shared_turn: false,
+                body: serde_json::json!({ "input": { "text": "archived" } }),
+            },
+        )
+        .await
+        .expect_err("archived target session must be rejected");
+        assert!(
+            matches!(
+                err,
+                DbError::Conflict {
+                    code: "role_session_mismatch",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        drop(db);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_transitions_split_by_recipient_and_merge_same_recipient() {
+        let (db, project_id, pm_a) = db_with_pm("notice-split");
+        let dir = db.data_dir().map(std::path::Path::to_path_buf);
+        let (pm_old, pm_new) = two_pms(&db, &project_id, pm_a);
+        let (pm_arch_rec, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": project_id,
+                    "role": "pm",
+                    "provider": "claude",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("arch pm");
+        let pm_arch = pm_arch_rec.id;
+        set_pm_work_tasks_flag(&db, true);
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_old,
+            "plan-old",
+            &[
+                ("slice-old-1", Some("r-old-1")),
+                ("slice-old-2", Some("r-old-2")),
+            ],
+        );
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_arch,
+            "plan-arch",
+            &[
+                ("slice-arch-1", Some("r-arch")),
+                ("slice-arch-2", Some("r-arch-2")),
+            ],
+        );
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_new,
+            "plan-new",
+            &[
+                ("slice-new-1", Some("r-new")),
+                ("slice-new-2", Some("r-new-2")),
+            ],
+        );
+        db.set_session_archived(&pm_arch, true)
+            .expect("archive third pm");
+        assert_eq!(
+            db.active_role_session_id("pm", Some(&project_id))
+                .expect("active")
+                .as_deref(),
+            Some(pm_new.as_str())
+        );
+
+        let port = RecordingPort::new(pm_new.clone());
+        let split_wake = notice_wake_with_events(
+            &project_id,
+            &[
+                ("r-old-1", "needs_you"),
+                ("r-arch", "blocked"),
+                ("r-old-2", "ready_to_merge"),
+                ("r-orphan", "conflict"),
+            ],
+        );
+        let delivered = deliver_transition_notices(&port, &db, vec![split_wake]).await;
+        assert_eq!(delivered, 2);
+        let by_session: BTreeMap<String, String> = port
+            .deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, _, _, text)| (sid.clone(), text.clone()))
+            .collect();
+        assert_eq!(by_session.len(), 2);
+        let old_text = by_session.get(&pm_old).expect("pm_old notice");
+        assert!(
+            old_text.contains("r-old-1") && old_text.contains("r-old-2"),
+            "{old_text}"
+        );
+        assert!(
+            !old_text.contains("r-arch") && !old_text.contains("r-orphan"),
+            "{old_text}"
+        );
+        let new_text = by_session.get(&pm_new).expect("pm_new notice");
+        assert!(
+            new_text.contains("r-arch") && new_text.contains("r-orphan"),
+            "{new_text}"
+        );
+        assert!(
+            !new_text.contains("r-old-1") && !new_text.contains("r-old-2"),
+            "{new_text}"
+        );
+
+        let port_merge = RecordingPort::new(pm_new.clone());
+        let merged_wake = notice_wake_with_events(
+            &project_id,
+            &[("r-new", "needs_you"), ("r-orphan", "conflict")],
+        );
+        let delivered_merged =
+            deliver_transition_notices(&port_merge, &db, vec![merged_wake]).await;
+        assert_eq!(delivered_merged, 1);
+        let merged_deliveries = port_merge.deliveries.lock().unwrap();
+        assert_eq!(merged_deliveries.len(), 1);
+        assert_eq!(merged_deliveries[0].0, pm_new);
+        assert!(
+            merged_deliveries[0].3.contains("r-new") && merged_deliveries[0].3.contains("r-orphan"),
+            "{}",
+            merged_deliveries[0].3
+        );
+        drop(merged_deliveries);
+
+        drop(db);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[tokio::test]
     async fn role_wake_without_data_dir_fails_as_data_dir_unavailable_not_provider_disabled() {
         let dir =
@@ -1048,6 +1472,7 @@ mod tests {
         let port = RecordingPort::new(pm_session.id);
         let request = RoleWakeRequest {
             target: RoleTarget::Pm(record.id.clone()),
+            session_id: None,
             provenance: WakeProvenance::TransitionNotice,
             binding_id: None,
             raw_sha256: None,
