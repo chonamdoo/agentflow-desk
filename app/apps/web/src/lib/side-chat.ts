@@ -5,9 +5,11 @@ import { toast } from "sonner";
 import { hasCompletedAssistantReply } from "@/components/composer/side-chat-command";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
+import { ApiRequestError } from "./api/http";
 import { isCapabilityAvailable, useCapabilities } from "./capabilities";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
@@ -15,11 +17,13 @@ import { useProjectArchived, useSessionLookup, useSnapshotData } from "./queries
 
 function useSideChatBlock(session: Session): string | null {
   const { t } = useI18n();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const provider = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider),
     undefined,
   );
   const replied = useTranscriptsStore((s) => hasCompletedAssistantReply(s.byId[session.id]));
+  if (viewOnly) return t("connection.viewOnlyReadonly");
   if (!supportsReadOnly(provider)) return t("composer.sideChatReadOnly");
   return replied ? null : t("composer.sideChatNeedsReply");
 }
@@ -152,6 +156,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
   const { lang, t } = useI18n();
   const capable = isCapabilityAvailable(useCapabilities(), "sessions.side_chat");
   const projectArchived = useProjectArchived(session.projectId);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const onScreen = useLayoutStore(isShowing(session.id));
   const openSideChat = useOpenSideChat();
   const reason = useSideChatBlock(session);
@@ -164,6 +169,9 @@ export function useSideChatEntry(session: Session): SideChatEntry {
     mutationKey,
     mutationFn: async (turnId: string | undefined) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
+      if (useConnectionStore.getState().viewOnly) {
+        throw new ApiRequestError(403, "readonly_forbidden", t("connection.viewOnlyReadonly"));
+      }
       const epoch = getComposerDraftAuthEpoch();
       const askedFrom = window.location.pathname;
       const unused = siblings.find(
@@ -180,7 +188,12 @@ export function useSideChatEntry(session: Session): SideChatEntry {
   });
   return {
     available:
-      capable && onScreen && !projectArchived && !session.archivedAt && !isSideChatSession(session),
+      capable &&
+      onScreen &&
+      !projectArchived &&
+      !session.archivedAt &&
+      !isSideChatSession(session) &&
+      !viewOnly,
     reason,
     pending,
     start: (turnId?: string) => start.mutate(turnId),

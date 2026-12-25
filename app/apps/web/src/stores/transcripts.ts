@@ -93,12 +93,17 @@ function retainBoundedSessions(
   return { byId: nextById, lruOrder: order, evictedCount };
 }
 
+export interface SubagentStopState {
+  readonly phase: SubagentStopPhase;
+  readonly controlId?: string;
+}
+
 function pruneSubagentStopStatus(
   byId: Readonly<Record<string, TranscriptState>>,
-  prev: Readonly<Record<string, Record<string, SubagentStopPhase>>>,
-): Record<string, Record<string, SubagentStopPhase>> {
+  prev: Readonly<Record<string, Record<string, SubagentStopState>>>,
+): Record<string, Record<string, SubagentStopState>> {
   let changed = false;
-  const next: Record<string, Record<string, SubagentStopPhase>> = {};
+  const next: Record<string, Record<string, SubagentStopState>> = {};
   for (const [sessionId, byItem] of Object.entries(prev)) {
     const transcript = byId[sessionId];
     if (!transcript) {
@@ -106,14 +111,14 @@ function pruneSubagentStopStatus(
       continue;
     }
     let sessionChanged = false;
-    const nextItems: Record<string, SubagentStopPhase> = {};
-    for (const [itemId, phase] of Object.entries(byItem)) {
+    const nextItems: Record<string, SubagentStopState> = {};
+    for (const [itemId, state] of Object.entries(byItem)) {
       const entry = transcript.items[itemId];
       if (entry?.item.kind !== "subagent" || entry.item.status !== "in_progress") {
         sessionChanged = true;
         continue;
       }
-      nextItems[itemId] = phase;
+      nextItems[itemId] = state;
     }
     if (Object.keys(nextItems).length === 0) {
       changed = true;
@@ -126,12 +131,12 @@ function pruneSubagentStopStatus(
       next[sessionId] = byItem;
     }
   }
-  return changed ? next : (prev as Record<string, Record<string, SubagentStopPhase>>);
+  return changed ? next : (prev as Record<string, Record<string, SubagentStopState>>);
 }
 
 interface TranscriptsState {
   byId: Record<string, TranscriptState>;
-  subagentStopStatus: Record<string, Record<string, SubagentStopPhase>>;
+  subagentStopStatus: Record<string, Record<string, SubagentStopState>>;
   lruOrder: string[];
   activeSessionId: string | null;
   pinnedIds: Record<string, true>;
@@ -154,6 +159,7 @@ interface TranscriptsState {
     sessionId: string,
     itemId: string,
     phase: SubagentStopPhase | null,
+    expectedControlId?: string,
   ) => void;
 }
 
@@ -348,10 +354,12 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         },
       };
     }),
-  setSubagentStopStatus: (sessionId, itemId, phase) =>
+  setSubagentStopStatus: (sessionId, itemId, phase, expectedControlId) =>
     set((s) => {
       const currentSession = s.subagentStopStatus[sessionId];
+      const current = currentSession?.[itemId];
       if (phase === null) {
+        if (expectedControlId !== undefined && current?.controlId !== expectedControlId) return s;
         if (!currentSession || !Object.hasOwn(currentSession, itemId)) return s;
         const nextSession = { ...currentSession };
         delete nextSession[itemId];
@@ -363,13 +371,23 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         }
         return { subagentStopStatus: nextAll };
       }
-      if (currentSession?.[itemId] === phase) return s;
+      if (
+        expectedControlId !== undefined &&
+        phase !== "stopping" &&
+        current?.controlId !== expectedControlId
+      ) {
+        return s;
+      }
+      const nextControlId = expectedControlId ?? current?.controlId;
+      if (current?.phase === phase && current.controlId === nextControlId) return s;
+      const nextEntry: SubagentStopState =
+        nextControlId === undefined ? { phase } : { phase, controlId: nextControlId };
       return {
         subagentStopStatus: {
           ...s.subagentStopStatus,
           [sessionId]: {
             ...currentSession,
-            [itemId]: phase,
+            [itemId]: nextEntry,
           },
         },
       };

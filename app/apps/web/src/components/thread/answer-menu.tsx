@@ -19,6 +19,7 @@ import { shellMetrics } from "@/lib/shell-metrics";
 import { useSideChatEntry } from "@/lib/side-chat";
 import { useTellPm } from "@/lib/tell-pm";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
 const QUOTE_LIMIT = 2_000;
@@ -98,7 +99,8 @@ function AnswerMenuItems({
   const pm = useTellPm(session);
   const delegable = pm.available && session.role === "agent" && !isSideChatSession(session);
   const projectArchived = useProjectArchived(session.projectId);
-  const writable = !session.archivedAt && !projectArchived;
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const writable = !session.archivedAt && !projectArchived && !viewOnly;
   const composerOnScreen = useTranscriptsStore((s) =>
     Boolean(turnId && s.byId[session.id]?.turns[turnId]),
   );
@@ -114,6 +116,14 @@ function AnswerMenuItems({
   };
   return (
     <>
+      {viewOnly && (
+        <>
+          <div role="status" className="px-2 py-1.5 text-2xs text-muted-foreground">
+            {t("connection.viewOnlyReadonly")}
+          </div>
+          <DropdownMenuSeparator />
+        </>
+      )}
       {writable && (
         <>
           <DropdownMenuLabel>{t("answer.continue")}</DropdownMenuLabel>

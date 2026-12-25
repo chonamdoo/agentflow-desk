@@ -536,6 +536,8 @@ describe("session row menu", () => {
     stop: vi.fn(),
     archived: false,
     archive: vi.fn(),
+    unarchiveBlockedReason: null,
+    unarchivePending: false,
     unarchive: vi.fn(),
     reviewWorktreeRemoval: vi.fn(),
     canFork: false,

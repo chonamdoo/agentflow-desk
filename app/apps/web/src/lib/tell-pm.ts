@@ -8,7 +8,9 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { useClient } from "./api";
+import { ApiRequestError } from "./api/http";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
 import { useProjectArchived } from "./queries";
@@ -43,6 +45,7 @@ export function useTellPm(session: Session) {
   const navigate = useNavigate();
   const { lang, t } = useI18n();
   const projectArchived = useProjectArchived(session.projectId);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const { projectId } = session;
   const openPm = () => {
     if (projectId) void navigate({ to: "/projects/$projectId/pm", params: { projectId } });
@@ -61,6 +64,9 @@ export function useTellPm(session: Session) {
     onMutate: () => ({ epoch: getComposerDraftAuthEpoch() }),
     mutationFn: async ({ kind, about, answer }: TellPmInput) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
+      if (useConnectionStore.getState().viewOnly) {
+        throw new ApiRequestError(403, "readonly_forbidden", t("connection.viewOnlyReadonly"));
+      }
       const lead = t(kind === "task" ? "tellPm.taskLead" : "tellPm.noteLead");
       const source = t("tellPm.source", { title: about.title ?? about.purpose, id: about.id });
       const text = `${lead}\n\n${source}\n\n${quoteText(answer)}`;
@@ -79,7 +85,7 @@ export function useTellPm(session: Session) {
     },
   });
   return {
-    available: Boolean(projectId) && !projectArchived && !session.archivedAt,
+    available: Boolean(projectId) && !projectArchived && !session.archivedAt && !viewOnly,
     pending,
     hasTold: (answerId: string) => told.includes(answerId),
     tell: (input: TellPmInput) => {

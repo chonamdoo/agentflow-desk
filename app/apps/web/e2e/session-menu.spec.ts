@@ -115,3 +115,55 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
 
   await api(page, "POST", `/sessions/${started.sessionId}/stop`, {});
 });
+
+test("archived agent session replaces the composer with a restore notice and recovers after unarchive", async ({
+  page,
+}) => {
+  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  await api(page, "POST", "/setup/complete");
+  const project = await projectId(page);
+  const snap = await api<{ runner: { providers: { id: string }[] } }>(page, "GET", "/snapshot");
+  const provider = snap.runner.providers[0]?.id ?? "codex";
+  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+    projectId: project,
+    role: "agent",
+    provider,
+    purpose: `Archived composer guard ${Date.now()}`,
+    workKey: `task:e2e-archived-composer-${Date.now()}`,
+  });
+  expect(started.status).toBe("started");
+
+  await api(page, "POST", `/sessions/${started.sessionId}/archive`, { force: false });
+
+  const sendWhileArchived = await page.request.fetch(
+    `${env("CODEDEN_E2E_URL")}/api/sessions/${started.sessionId}/messages`,
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+      data: { input: { text: "blocked message" }, whenBusy: "queue" },
+    },
+  );
+  expect(sendWhileArchived.status()).toBe(409);
+  expect(await sendWhileArchived.text()).toContain("session_archived");
+
+  await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${started.sessionId}`);
+  const main = page.getByRole("main");
+  await expect(
+    main.getByRole("status").filter({
+      hasText: /보관된 대화라 읽기 전용|This session is archived and read-only/,
+    }),
+  ).toBeVisible();
+  await expect(main.getByRole("combobox", { name: /^(?:메시지|Message)$/ })).toHaveCount(0);
+
+  await main.getByRole("button", { name: /^(?:보관 해제|Unarchive)$/ }).click();
+  await expect(main.getByRole("combobox", { name: /^(?:메시지|Message)$/ })).toBeVisible();
+
+  const afterRestore = await api<{ session: SnapshotSession }>(
+    page,
+    "GET",
+    `/sessions/${started.sessionId}`,
+  );
+  expect(afterRestore.session.archivedAt).toBeNull();
+
+  await api(page, "POST", `/sessions/${started.sessionId}/stop`, {});
+});

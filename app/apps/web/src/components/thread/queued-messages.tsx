@@ -20,6 +20,7 @@ import { useProjectArchived } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { useWriteBlockedReason } from "@/lib/view-only";
 
 const LONG_WAIT_MS = 10 * 60_000;
 
@@ -66,18 +67,21 @@ function QueuedRow({
   index,
   running,
   canSendNow,
+  blockedReason,
 }: {
   session: Session;
   message: QueuedMessage;
   index: number;
   running: boolean;
   canSendNow: boolean;
+  blockedReason: string | null;
 }) {
   const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<string | null>(null);
   const actionInFlightRef = useRef(false);
+  const blocked = blockedReason !== null;
   const refresh = () => queryClient.invalidateQueries({ queryKey: queueKey(session.id) });
   const onError = (e: Error) => {
     toast.error(e.message || t("thread.queue.changeFailed"));
@@ -142,7 +146,7 @@ function QueuedRow({
   const canEdit = message.editable !== false;
   const from = senderLabel(message.from);
   const save = () => {
-    if (!canEdit || draft === null || busy || actionInFlightRef.current) return;
+    if (!canEdit || draft === null || busy || blocked || actionInFlightRef.current) return;
     if (draft.trim() === message.input.text.trim()) {
       setDraft(null);
       return;
@@ -155,7 +159,7 @@ function QueuedRow({
     edit.mutate(draft.trim());
   };
   const handleSendNow = () => {
-    if (busy || actionInFlightRef.current) return;
+    if (busy || blocked || actionInFlightRef.current) return;
     if (isClientDisconnected()) {
       toast.error(offlineActionErrorMessage());
       return;
@@ -164,7 +168,7 @@ function QueuedRow({
     sendNow.mutate();
   };
   const handleRemove = () => {
-    if (busy || actionInFlightRef.current) return;
+    if (busy || blocked || actionInFlightRef.current) return;
     if (isClientDisconnected()) {
       toast.error(offlineActionErrorMessage());
       return;
@@ -207,7 +211,7 @@ function QueuedRow({
               className="min-h-16 text-xs"
             />
             <div className="flex gap-1.5">
-              <Button size="xs" onClick={save} disabled={busy}>
+              <Button size="xs" onClick={save} disabled={busy || blocked}>
                 {t("common.save")}
               </Button>
               <Button size="xs" variant="ghost" onClick={() => setDraft(null)}>
@@ -247,8 +251,10 @@ function QueuedRow({
               size="icon-xs"
               variant="ghost"
               aria-label={t("thread.queue.sendNow")}
-              title={t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")}
-              disabled={busy}
+              title={
+                blockedReason ?? t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")
+              }
+              disabled={busy || blocked}
               onClick={handleSendNow}
             >
               <SendHorizontal />
@@ -259,9 +265,12 @@ function QueuedRow({
               size="icon-xs"
               variant="ghost"
               aria-label={t("common.edit")}
-              title={t("common.edit")}
-              disabled={busy}
-              onClick={() => setDraft(message.input.text)}
+              title={blockedReason ?? t("common.edit")}
+              disabled={busy || blocked}
+              onClick={() => {
+                if (blocked) return;
+                setDraft(message.input.text);
+              }}
             >
               <Pencil />
             </Button>
@@ -270,8 +279,8 @@ function QueuedRow({
             size="icon-xs"
             variant="ghost"
             aria-label={t("common.delete")}
-            title={t("common.delete")}
-            disabled={busy}
+            title={blockedReason ?? t("common.delete")}
+            disabled={busy || blocked}
             onClick={handleRemove}
           >
             <Trash2 />
@@ -287,11 +296,13 @@ function QueuedMessagesTray({
   messages,
   running,
   canSendNow,
+  blockedReason,
 }: {
   session: Session;
   messages: readonly QueuedMessage[];
   running: boolean;
   canSendNow: boolean;
+  blockedReason: string | null;
 }) {
   const { lang, t } = useI18n();
   const now = useNow();
@@ -302,9 +313,10 @@ function QueuedMessagesTray({
     .map((m) => m.input.text.trim())
     .filter(Boolean)
     .join(" · ");
-  const hint = canSendNow
-    ? t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")
-    : "";
+  const hint =
+    canSendNow && blockedReason === null
+      ? t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")
+      : "";
   const note = preview || hint;
   const waitText = next ? t("thread.queue.nextWaiting", { ago: ageShort(next, lang, now) }) : "";
   const waitTitle = next
@@ -335,6 +347,14 @@ function QueuedMessagesTray({
             </span>
           )}
         </div>
+        {blockedReason && (
+          <p
+            role="status"
+            className="border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/35 px-3 py-1.5 text-2xs text-[var(--fg3,var(--muted-foreground))]"
+          >
+            {blockedReason}
+          </p>
+        )}
         <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
           {messages.map((m, i) => (
             <QueuedRow
@@ -344,6 +364,7 @@ function QueuedMessagesTray({
               index={i}
               running={running}
               canSendNow={canSendNow}
+              blockedReason={blockedReason}
             />
           ))}
         </ul>
@@ -353,9 +374,17 @@ function QueuedMessagesTray({
 }
 
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
+  const { t } = useI18n();
   const { data: messages = [] } = useQueuedMessages(session.id);
   const projectArchived = useProjectArchived(session.projectId);
-  const readOnly = projectArchived || Boolean(session.archivedAt);
+  const writeBlockedReason = useWriteBlockedReason();
+  const sessionArchived = Boolean(session.archivedAt);
+  const readOnly = projectArchived || sessionArchived;
+  const blockedReason = projectArchived
+    ? t("composer.archivedProjectReadonly")
+    : sessionArchived
+      ? t("composer.archivedSessionReadonly")
+      : writeBlockedReason;
   if (messages.length === 0) return null;
   return (
     <QueuedMessagesTray
@@ -363,6 +392,7 @@ export function QueuedMessages({ session, running }: { session: Session; running
       messages={messages}
       running={running}
       canSendNow={running || !readOnly}
+      blockedReason={blockedReason}
     />
   );
 }

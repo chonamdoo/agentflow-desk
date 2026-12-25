@@ -1,5 +1,5 @@
 import type { QueuedMessage, Session } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueuedMessages } from "@/components/thread/queued-messages";
@@ -8,6 +8,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const ts = "2026-11-08T10:00:00.000Z";
@@ -28,7 +29,10 @@ function withQueue(queue: Partial<CodeDenClient["queue"]>): CodeDenClient {
 const session = (over: Partial<Session> = {}) =>
   ({ id: "s-q", provider: "claude", role: "agent", ...over }) as Session;
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  useConnectionStore.setState({ viewOnly: false, disconnected: false });
+  vi.restoreAllMocks();
+});
 
 describe("QueuedMessages", () => {
   it.each(["claude", "never-seen"])(
@@ -94,6 +98,74 @@ describe("QueuedMessages", () => {
     fireEvent.click(await screen.findByRole("button", { name: /^(Delete|삭제)$/ }));
     await waitFor(() => expect(error).toHaveBeenCalledWith("This message was already sent"));
     await waitFor(() => expect(screen.queryByTestId("queued-message")).toBeNull());
+  });
+
+  it("blocks send now, edit, delete, and open save in archived, view-only, and offline states while keeping drafts", async () => {
+    const items = [queued("a", "waiting message")];
+    const edit = vi.fn(
+      async (_s: string, id: string, text: string) =>
+        ({
+          ...items[0],
+          id,
+          input: { text, attachments: [] },
+        }) as QueuedMessage,
+    );
+    const remove = vi.fn(async () => {});
+    const sendNow = vi.fn(async () => ({ status: "steered" as const }));
+    const archivedView = renderWithClient(
+      <QueuedMessages session={session({ provider: "never-seen", archivedAt: ts })} running />,
+      withQueue({ list: async () => items, edit, remove, sendNow }),
+    );
+    const archivedNotice = await screen.findByRole("status");
+    expect(archivedNotice.textContent).toMatch(/archived and read-only|보관된 대화라 읽기 전용/);
+    const archivedSend = screen.getByRole("button", {
+      name: /^(Send now|지금 보내기)$/,
+    }) as HTMLButtonElement;
+    const archivedEdit = screen.getByRole("button", {
+      name: /^(Edit|수정)$/,
+    }) as HTMLButtonElement;
+    const archivedDelete = screen.getByRole("button", {
+      name: /^(Delete|삭제)$/,
+    }) as HTMLButtonElement;
+    expect(archivedSend.disabled).toBe(true);
+    expect(archivedEdit.disabled).toBe(true);
+    expect(archivedDelete.disabled).toBe(true);
+    fireEvent.click(archivedSend);
+    fireEvent.click(archivedEdit);
+    fireEvent.click(archivedDelete);
+    expect(sendNow).toHaveBeenCalledTimes(0);
+    expect(remove).toHaveBeenCalledTimes(0);
+    archivedView.unmount();
+
+    renderWithClient(
+      <QueuedMessages session={session({ provider: "never-seen" })} running />,
+      withQueue({ list: async () => items, edit, remove, sendNow }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /^(Edit|수정)$/ }));
+    const box = screen.getByRole("textbox", {
+      name: /Edit queued message|대기 메시지 수정/,
+    }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "unsaved edit" } });
+    const saveBtn = screen.getByRole("button", { name: /^(Save|저장)$/ }) as HTMLButtonElement;
+
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    expect(saveBtn.disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toMatch(/view only|보기 전용/);
+    expect(box.value).toBe("unsaved edit");
+    fireEvent.click(saveBtn);
+    expect(edit).toHaveBeenCalledTimes(0);
+
+    act(() => useConnectionStore.setState({ viewOnly: false, disconnected: true }));
+    expect(saveBtn.disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toMatch(/offline|오프라인/);
+    expect(box.value).toBe("unsaved edit");
+    fireEvent.click(saveBtn);
+    expect(edit).toHaveBeenCalledTimes(0);
+
+    act(() => useConnectionStore.setState({ disconnected: false }));
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(edit).toHaveBeenCalledExactlyOnceWith("s-q", "a", "unsaved edit"));
   });
 });
 

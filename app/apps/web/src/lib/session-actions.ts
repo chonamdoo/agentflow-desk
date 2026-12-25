@@ -10,8 +10,10 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useRef } from "react";
 import { toast } from "sonner";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
+import { ApiRequestError } from "./api/http";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
 import { t } from "./i18n";
@@ -32,6 +34,7 @@ import {
   useReviewBlocked,
 } from "./session-availability";
 import { withArchivedSession } from "./snapshot-reducer";
+import { useWriteBlockedReason } from "./view-only";
 import {
   canReviewPreservedWorktree,
   describeWorktreePreservationReason,
@@ -255,13 +258,34 @@ export function useSessionActions(session: Session) {
       stopInFlightRef.current = false;
     },
   });
+  const writeBlockedReason = useWriteBlockedReason();
+  const hostLocked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
+  const unarchiveBlockedReason =
+    writeBlockedReason ?? (hostLocked ? t("composer.archivedSessionRestoreBlocked") : null);
+  const unarchiveInFlightRef = useRef(false);
   const unarchive = useMutation({
-    mutationFn: () => client.unarchiveSession(session.id),
+    networkMode: "always",
+    retry: false,
+    mutationFn: () => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError());
+      }
+      if (useConnectionStore.getState().viewOnly) {
+        return Promise.reject(
+          new ApiRequestError(403, "readonly_forbidden", t("connection.viewOnlyReadonly")),
+        );
+      }
+      return client.unarchiveSession(session.id);
+    },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
       toast.success("Session restored to the sidebar");
     },
     onError,
+    onSettled: () => {
+      unarchiveInFlightRef.current = false;
+    },
   });
   const announce = (result: ArchiveSessionResponse) => {
     if (result?.session) {
@@ -399,7 +423,26 @@ export function useSessionActions(session: Session) {
     },
     archived: Boolean(session.archivedAt),
     archive: () => archive.mutate(false),
-    unarchive: () => unarchive.mutate(),
+    unarchiveBlockedReason,
+    unarchivePending: unarchive.isPending,
+    unarchive: () => {
+      if (unarchiveInFlightRef.current || unarchive.isPending) return;
+      if (isClientDisconnected()) {
+        toast.error(offlineActionErrorMessage());
+        return;
+      }
+      const conn = useConnectionStore.getState();
+      if (conn.viewOnly) {
+        toast.error(t("connection.viewOnlyReadonly"));
+        return;
+      }
+      if (draftsLocked(conn) || conn.hostMode !== "normal") {
+        toast.error(t("composer.archivedSessionRestoreBlocked"));
+        return;
+      }
+      unarchiveInFlightRef.current = true;
+      unarchive.mutate();
+    },
     reviewWorktreeRemoval: () => setWorktreeRemovalSessionId(session.id),
     /** The provider can fork this session's conversation: show the Fork action. */
     canFork: fork.canFork,
