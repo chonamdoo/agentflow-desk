@@ -608,7 +608,23 @@ fun ProjectSessionScreen(
             onCancel = queueActions.onCancel,
             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
         )
-        if (lockReason != null) {
+        if (state.isDeleted) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(tokens.s1)
+                    .navigationBarsPadding(),
+            ) {
+                NoticeBox(
+                    title = "삭제된 대화예요",
+                    body = "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요.",
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier
+                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u)
+                        .testTag("session-deleted-notice"),
+                )
+            }
+        } else if (lockReason != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

@@ -428,7 +428,7 @@ class BotParityRepositoryImpl @Inject constructor(
                                 .takeIf { links -> links.isNotEmpty() },
                         )
                     },
-                    expectedDecisionsVersion = expectedDecisionsVersion,
+                    expectedDecisionsVersion = expectedDecisionsVersion?.trim()?.takeIf { it.isNotEmpty() },
                 ),
             ),
             "결정 항목을 저장하지 못했습니다",

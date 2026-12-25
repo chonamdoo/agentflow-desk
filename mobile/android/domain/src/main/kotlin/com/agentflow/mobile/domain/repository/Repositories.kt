@@ -128,6 +128,8 @@ interface DeskSnapshotRepository {
     suspend fun fetchSnapshot(): Result<DeskSnapshot>
     suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> =
         Result.failure(UnsupportedOperationException("알림 정리가 지원되지 않습니다"))
+    suspend fun resolveInboxItem(id: String, status: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("알림 처리를 지원하지 않습니다."))
 }
 
 interface ApprovalRepository {

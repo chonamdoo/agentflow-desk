@@ -586,6 +586,88 @@ sealed interface DeskRealtimeEvent {
         val lastPrompt: String?,
         override val timestampEpochMs: Long,
     ) : DeskRealtimeEvent
+
+    @Immutable
+    data class SessionDeleted(
+        val sessionId: String,
+        val projectId: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class InboxChanged(
+        val id: String?,
+        val status: String?,
+        val eventType: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class BotMemoryChanged(
+        val botId: String,
+        val noteId: String?,
+        val eventType: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class BotDashboardChanged(
+        val botId: String,
+        val eventType: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class ScheduleUpdated(
+        val action: String?,
+        val botId: String?,
+        val routineId: String?,
+        val automationId: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class BotRoutineChanged(
+        val botId: String?,
+        val routineId: String?,
+        val eventType: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class AutomationChanged(
+        val automationId: String?,
+        val botId: String?,
+        val projectId: String?,
+        val eventType: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class WorkflowChanged(
+        val botId: String?,
+        val workflowId: String?,
+        val workflowRunId: String?,
+        val eventType: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class ProjectUpdated(
+        val projectId: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class SettingsUpdated(
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class ProvidersUpdated(
+        val reason: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
 }
 
 fun formatProviderModelBadge(provider: String?, model: String?): String? {

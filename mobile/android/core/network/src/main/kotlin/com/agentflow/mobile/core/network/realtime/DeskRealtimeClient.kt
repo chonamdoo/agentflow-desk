@@ -170,7 +170,15 @@ object DeskRealtimeEventParser {
                 val itemObj = payload["item"] as? JsonObject
                 val kind = itemObj?.optionalString("kind")?.lowercase().orEmpty()
                 val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty()
-                if (itemObj == null || sessionId.isEmpty() || kind != "subagent") {
+                if (itemObj == null || sessionId.isEmpty()) {
+                    null
+                } else if (kind == "user_question") {
+                    DeskRealtimeEvent.SessionUpdated(
+                        sessionId = sessionId,
+                        status = null,
+                        timestampEpochMs = timestampMs,
+                    )
+                } else if (kind != "subagent") {
                     null
                 } else {
                     val parentThreadId = payload.optionalString("threadId").orEmpty()
@@ -219,12 +227,42 @@ object DeskRealtimeEventParser {
                             timestampEpochMs = timestampMs,
                         )
                     }
-                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error")) {
+                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error", "user_question")) {
                     null
                 } else {
                     DeskRealtimeEvent.SessionUpdated(
                         sessionId = sessionId,
                         status = null,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
+
+            "session.request.responded" -> {
+                val sessionId = payload.optionalString("sessionId")
+                    ?: envelopeSessionId.orEmpty()
+                if (sessionId.isEmpty()) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionUpdated(
+                        sessionId = sessionId,
+                        status = null,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
+
+            "session.deleted" -> {
+                val sessionObj = payload["session"] as? JsonObject
+                val sessionId = payload.optionalString("sessionId")
+                    ?: sessionObj?.optionalString("id")
+                    ?: envelopeSessionId.orEmpty()
+                if (sessionId.isEmpty()) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionDeleted(
+                        sessionId = sessionId,
+                        projectId = payload.optionalString("projectId") ?: sessionObj?.optionalString("projectId"),
                         timestampEpochMs = timestampMs,
                     )
                 }
@@ -423,7 +461,80 @@ object DeskRealtimeEventParser {
                 timestampEpochMs = timestampMs,
             )
 
-            else -> null
+            "inbox.created", "inbox.updated", "inbox.retried" -> {
+                val itemObj = payload["item"] as? JsonObject
+                DeskRealtimeEvent.InboxChanged(
+                    id = payload.optionalString("id") ?: itemObj?.optionalString("id"),
+                    status = payload.optionalString("status") ?: itemObj?.optionalString("status"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "bot.memory.changed", "bot.memory.forgotten", "bot.memory.expired" -> {
+                val botId = payload.optionalString("botId") ?: return null
+                DeskRealtimeEvent.BotMemoryChanged(
+                    botId = botId,
+                    noteId = payload.optionalString("noteId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "schedule.updated" -> DeskRealtimeEvent.ScheduleUpdated(
+                action = payload.optionalString("action"),
+                botId = payload.optionalString("botId"),
+                routineId = payload.optionalString("routineId"),
+                automationId = payload.optionalString("automationId"),
+                timestampEpochMs = timestampMs,
+            )
+
+            "project.updated" -> {
+                val projectObj = payload["project"] as? JsonObject
+                DeskRealtimeEvent.ProjectUpdated(
+                    projectId = projectObj?.optionalString("id") ?: payload.optionalString("projectId"),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "settings.updated" -> DeskRealtimeEvent.SettingsUpdated(timestampEpochMs = timestampMs)
+
+            "providers.updated" -> DeskRealtimeEvent.ProvidersUpdated(
+                reason = payload.optionalString("reason"),
+                timestampEpochMs = timestampMs,
+            )
+
+            else -> when {
+                type.startsWith("bot.dashboard.") -> {
+                    val botId = payload.optionalString("botId") ?: return null
+                    DeskRealtimeEvent.BotDashboardChanged(
+                        botId = botId,
+                        eventType = type,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+                type.startsWith("bot.routine.") -> DeskRealtimeEvent.BotRoutineChanged(
+                    botId = payload.optionalString("botId"),
+                    routineId = payload.optionalString("routineId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+                type.startsWith("automation.") -> DeskRealtimeEvent.AutomationChanged(
+                    automationId = payload.optionalString("automationId"),
+                    botId = payload.optionalString("botId"),
+                    projectId = payload.optionalString("projectId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+                type.startsWith("workflow.") -> DeskRealtimeEvent.WorkflowChanged(
+                    botId = payload.optionalString("botId"),
+                    workflowId = payload.optionalString("workflowId"),
+                    workflowRunId = payload.optionalString("workflowRunId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+                else -> null
+            }
         }
     }
 

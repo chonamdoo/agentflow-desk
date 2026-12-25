@@ -175,6 +175,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
@@ -186,8 +187,11 @@ import javax.inject.Inject
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -1726,6 +1730,18 @@ class BotLiveViewModel @Inject constructor(
                 )
             }
             is DeskRealtimeEvent.AgentTurnTerminal -> BotLiveUiIntent.TerminalTurnRecorded(event.turnId)
+            is DeskRealtimeEvent.WorkflowChanged -> {
+                if (event.botId == null || event.botId == botId) refreshDetail(botId)
+                return
+            }
+            is DeskRealtimeEvent.BotRoutineChanged -> {
+                if (event.botId == null || event.botId == botId) refreshDetail(botId)
+                return
+            }
+            is DeskRealtimeEvent.AutomationChanged -> {
+                if (event.botId == null || event.botId == botId) refreshDetail(botId)
+                return
+            }
             else -> return
         }
         mutableState.value = BotLiveReducer.reduce(mutableState.value, intent).state
@@ -2580,6 +2596,26 @@ class NotificationsViewModel @Inject constructor(
                         dismissNotice = error.message ?: "알림을 정리하지 못했어요.",
                     )
                 }
+        }
+    }
+
+    fun resolveItem(id: String, status: String, onSuccess: () -> Unit = {}) {
+        val cleanId = id.trim()
+        if (cleanId.isEmpty() || cleanId in mutableState.value.busyIds) return
+        mutableState.update { it.copy(busyIds = it.busyIds + cleanId, actionError = null) }
+        viewModelScope.launch {
+            try {
+                snapshotRepository.resolveInboxItem(cleanId, status)
+                    .onSuccess { onSuccess() }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        mutableState.update {
+                            it.copy(actionError = err.message ?: "알림을 처리하지 못했어요.")
+                        }
+                    }
+            } finally {
+                mutableState.update { it.copy(busyIds = it.busyIds - cleanId) }
+            }
         }
     }
 }
@@ -3558,6 +3594,9 @@ class SettingsViewModel @Inject constructor(
     private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
 
+    private val mutableRealtimeEvents = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
+    val realtimeEvents: SharedFlow<DeskRealtimeEvent> = mutableRealtimeEvents.asSharedFlow()
+
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
@@ -3585,10 +3624,14 @@ class SettingsViewModel @Inject constructor(
         if (!connected) { mutableFailoverToast.value = null; mutableLimitNotice.value = null; return }
         realtimeJob = viewModelScope.launch {
             deskRealtime.observeEvents().collect { event ->
+                mutableRealtimeEvents.tryEmit(event)
                 when (event) {
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
+                    is DeskRealtimeEvent.ProvidersUpdated,
+                    is DeskRealtimeEvent.SettingsUpdated,
+                    -> loadAccountFailover()
                     else -> Unit
                 }
             }
