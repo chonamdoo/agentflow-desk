@@ -4951,7 +4951,7 @@ mod idle_provider_tests;
 
 #[cfg(test)]
 mod file_stream_tests {
-    pub use super::FileEvidenceSink;
+    use super::FileEvidenceSink;
     use crate::providers::StreamDialect;
     use crate::providers::drivers::{
         MAX_USAGE_LINE_BYTES, MAX_USAGE_MULTILINE_BYTES, StreamingUsageTracker,

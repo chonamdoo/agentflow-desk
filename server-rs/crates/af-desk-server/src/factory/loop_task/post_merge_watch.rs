@@ -557,7 +557,7 @@ pub(super) fn skip_stale<T>(result: Result<T, DbError>) -> Result<Option<T>, Str
 mod tests {
     use super::*;
     use crate::capability::State;
-    pub use crate::capability::misc::regression_watch_state_for as state_for;
+    use crate::capability::misc::regression_watch_state_for as state_for;
 
     #[test]
     fn class_b_off_closes_an_open_watch() {

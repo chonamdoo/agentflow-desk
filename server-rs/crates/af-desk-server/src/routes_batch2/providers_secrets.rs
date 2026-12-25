@@ -5442,7 +5442,7 @@ fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    pub use super::select_active_account_for_provider;
+    use super::select_active_account_for_provider;
     use serde_json::json;
 
     #[test]

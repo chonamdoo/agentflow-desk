@@ -484,8 +484,8 @@ mod tests {
             WakeOrigin::Direct,
         )
         .expect("grant");
-        assert_eq!(grant.estop_epoch, epoch);
-        assert!(grant.may_start_sessions);
+        assert_eq!(grant.estop_epoch(), epoch);
+        assert!(grant.may_start_sessions());
     }
 
     #[test]
@@ -581,8 +581,8 @@ mod tests {
                 },
             )
             .expect("shared turn");
-            assert!(!shared.may_start_sessions);
-            turns.push(shared.turn_index);
+            assert!(!shared.may_start_sessions());
+            turns.push(shared.turn_index());
         }
         assert_eq!(turns, [2, 3]);
         let over = authorize_role_wake(

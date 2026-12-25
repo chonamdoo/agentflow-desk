@@ -551,7 +551,7 @@ fn ground_file_line_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    pub use crate::agy_routing::{redact_clean_text, validate_action_proposal};
+    use crate::agy_routing::{redact_clean_text, validate_action_proposal};
     use crate::decision_evidence::normalize_genui_block_agent_input;
     use crate::decision_grounding_scalars::MAX_GROUNDING_FILES_PER_TURN;
     use crate::file_line_check::MAX_EVIDENCE_CHECK_FILE_BYTES;

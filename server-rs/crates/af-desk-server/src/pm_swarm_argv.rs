@@ -21,7 +21,7 @@ pub mod codex {
     use std::collections::BTreeMap;
 
     use crate::providers::PmSwarmMcpAttachment;
-    pub use crate::providers::codex::append_codex_mcp_server_args;
+    use crate::providers::codex::append_codex_mcp_server_args;
 
     /// Bearer token environment variable consumed by the Codex `afdesk_pm` MCP server entry.
     pub const PM_MCP_TOKEN_ENV_VAR: &str = "AFDESK_PM_MCP_TOKEN";

@@ -46,7 +46,7 @@ mod unix_pty {
 
     use crate::config::TOKEN_ENV_VAR;
     use crate::event_hub::Batch4State;
-    pub use crate::providers::drivers::reap_child_process_group;
+    use crate::providers::drivers::reap_child_process_group;
     use crate::pty_registry::{
         AttachOutcome, AttachedClient, CLIENT_EVENT_QUEUE_CAP, MAX_SCROLLBACK_BYTES,
         ManagedPtyEntry, PtyOutboundEvent, PtySessionCommand, PtySessionRegistry,

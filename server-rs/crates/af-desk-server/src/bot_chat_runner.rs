@@ -66,9 +66,6 @@ use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd};
 
 #[path = "turn_order.rs"]
 pub mod turn_order;
-#[cfg(any(test, feature = "test-support"))]
-pub mod visual_decision;
-#[cfg(not(any(test, feature = "test-support")))]
 pub mod visual_decision;
 
 use self::turn_order::{
@@ -7013,7 +7010,7 @@ async fn run_direct_api_executor_call(
     cancel_watch_tx: &tokio::sync::watch::Sender<bool>,
     cancel_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<crate::direct_api::DirectApiCallOutcome, crate::direct_api::DirectApiError> {
-    pub use crate::direct_api::DirectApiExecutor as _;
+    use crate::direct_api::DirectApiExecutor as _;
     if tokio::time::Instant::now() >= deadline {
         return Err(direct_api_timeout_error());
     }
