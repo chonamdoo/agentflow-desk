@@ -1,10 +1,9 @@
+use crate::agy_sandbox_support::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason};
 use crate::direct_api::DirectApiRuntime;
-use crate::providers::agy_sandbox_profile::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason};
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
-    missing_dependency, oncall_repro, qa_headless_browser, qa_ios_simulator_input,
-    qa_mobile_tooling, route,
+    oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> State {
@@ -26,12 +25,12 @@ pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> Stat
 #[cfg(test)]
 pub fn agy_pm_sandbox_capability_state() -> State {
     agy_pm_sandbox_capability_state_for(
-        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
+        crate::agy_sandbox_support::agy_pm_sandbox_effective_support(),
     )
 }
 
 fn providers_agy_read_only(probe: &ProbeCtx<'_>) -> State {
-    use crate::providers::agy_sandbox_profile::{
+    use crate::agy_sandbox_support::{
         agy_pm_sandbox_support_for_desk, agy_pm_sandbox_support_for_settings,
     };
     agy_pm_sandbox_capability_state_for(match probe.settings {
@@ -48,25 +47,17 @@ fn parse_env_opt_in_flag(raw: Option<&str>) -> bool {
     raw.map(str::trim) == Some("1")
 }
 
-pub(crate) fn is_lsp_class_b_off() -> bool {
-    crate::mcp_schema_compat::is_class_b_off_value(
-        std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV)
-            .ok()
-            .as_deref(),
-    )
-}
-
-pub(crate) fn is_lsp_off_flag() -> bool {
+pub fn is_lsp_off_flag() -> bool {
     parse_env_opt_in_flag(std::env::var("AFDESK_LSP_OFF").ok().as_deref())
 }
 
 fn is_lsp_env_disabled() -> bool {
-    is_lsp_class_b_off() || is_lsp_off_flag()
+    crate::mcp_schema_compat::is_class_b_off() || is_lsp_off_flag()
 }
 
-pub(crate) const MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED: bool = true;
+pub const MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED: bool = true;
 
-pub(crate) fn resolve_explicit_bool_setting(
+pub fn resolve_explicit_bool_setting(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
     pointer: &str,
@@ -120,7 +111,7 @@ pub(crate) fn lsp_capability_state_for(
     State::Available
 }
 
-pub(crate) fn lsp_opt_in_enabled(
+pub fn lsp_opt_in_enabled(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
 ) -> bool {
@@ -138,7 +129,7 @@ pub(crate) fn lsp_bridge_opt_in_enabled(
     }
 }
 
-pub(crate) fn lsp_direct_download_status(
+pub fn lsp_direct_download_status(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
     runtime_disabled: bool,
@@ -151,7 +142,7 @@ pub(crate) fn lsp_direct_download_status(
         "/lsp/directDownload",
         LSP_DIRECT_DOWNLOAD_ENV,
     );
-    if is_lsp_class_b_off() {
+    if crate::mcp_schema_compat::is_class_b_off() {
         return FeatureSettingStatus {
             requested,
             effective: false,
@@ -193,7 +184,7 @@ pub(crate) fn lsp_direct_download_status(
 
 pub(crate) const CLAUDE_LIVE_PREFLIGHT_ENV: &str = "AFDESK_CLAUDE_LIVE_PREFLIGHT";
 
-pub(crate) fn claude_force_live_preflight_status(
+pub fn claude_force_live_preflight_status(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
 ) -> af_protocol::feature_discovery::FeatureSettingStatus {
@@ -211,7 +202,7 @@ pub(crate) fn claude_force_live_preflight_status(
     }
 }
 
-pub(crate) fn lsp_bridge_state_for_turn(
+pub fn lsp_bridge_state_for_turn(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
     runtime_disabled: bool,
@@ -238,15 +229,15 @@ fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
 
 const REGRESSION_WATCH_BUILT: State = State::Unavailable(Reason::Disabled);
 
-pub(crate) fn regression_watch_state_for(built: State, class_b_off: bool) -> State {
-    if class_b_off {
+pub fn regression_watch_state_for(built: State, disabled: bool) -> State {
+    if disabled {
         State::Unavailable(Reason::Disabled)
     } else {
         built
     }
 }
 
-pub(crate) fn regression_watch_state() -> State {
+pub fn regression_watch_state() -> State {
     regression_watch_state_for(
         REGRESSION_WATCH_BUILT,
         crate::mcp_schema_compat::is_class_b_off(),
@@ -434,7 +425,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfGcRun,
         routes: &[route(Verb::Post, "/api/af/gc")],
-        state: missing_dependency,
+        state: af_gc_run_state,
     },
     Row {
         capability: Capability::AfIncidentPublish,
@@ -572,7 +563,7 @@ fn google_generate_content_state(probe: &ProbeCtx<'_>) -> State {
     direct_api_state(probe, DirectApiRuntime::GoogleGenerateContent)
 }
 
-fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
+pub fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
     probe.personal_reply_style_state()
 }
 
@@ -590,7 +581,7 @@ pub(crate) fn resolve_multi_account_login_with(
     }
 }
 
-pub(crate) fn is_multi_account_login_available(
+pub fn is_multi_account_login_available(
     settings: Option<&serde_json::Value>,
     data_dir: Option<&std::path::Path>,
 ) -> bool {
@@ -614,6 +605,13 @@ fn providers_multi_account_login_state(probe: &ProbeCtx<'_>) -> State {
 
 fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {
     probe.cli_auto_update_state()
+}
+
+fn af_gc_run_state(probe: &ProbeCtx<'_>) -> State {
+    match probe.af_cli_capabilities() {
+        Some(caps) if caps.gc_run.to_capability_state() == State::Available => State::Available,
+        _ => State::Unavailable(Reason::MissingDependency),
+    }
 }
 
 fn af_stage_models_state(probe: &ProbeCtx<'_>) -> State {
@@ -669,14 +667,14 @@ mod tests {
         assert_eq!(
             agy_pm_sandbox_capability_state(),
             agy_pm_sandbox_capability_state_for(
-                crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support()
+                crate::agy_sandbox_support::agy_pm_sandbox_effective_support()
             )
         );
     }
 
     #[test]
     fn providers_agy_read_only_stays_fail_closed_without_opt_in_and_under_class_b_off() {
-        use crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support_with;
+        use crate::agy_sandbox_support::agy_pm_sandbox_effective_support_with;
 
         assert_eq!(
             agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
@@ -796,7 +794,7 @@ mod tests {
         assert!(is_multi_account_login_available(Some(&multi_on), None));
 
         assert_eq!(
-            crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_opt_in_with(
+            crate::agy_sandbox_support::agy_pm_sandbox_support_for_opt_in_with(
                 Some(false),
                 Some("1"),
             ),

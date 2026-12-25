@@ -91,7 +91,7 @@ test("limits saved in the settings change what the factory lets through", async 
     });
     expect(vision.status(), await vision.text()).toBe(200);
 
-    const seed = (number: number, data: Record<string, unknown>) => {
+    const seed = (number: number, data: Record<string, unknown>, workType = "feature") => {
       const db = new DatabaseSync(join(server.home, "agentflow.db"));
       try {
         db.exec("PRAGMA busy_timeout = 5000");
@@ -106,7 +106,7 @@ test("limits saved in the settings change what the factory lets through", async 
             labels: ["af-factory"],
             created_at: Math.floor(Date.now() / 1000),
           },
-          work_type: "feature",
+          work_type: workType,
           trust: "trusted",
           last_request_id: `req-${number}`,
           data,
@@ -213,6 +213,88 @@ test("limits saved in the settings change what the factory lets through", async 
     expect(await savedLimits()).toMatchObject(unshown);
     await save({ "PRs open at most": "3" });
     expect(await savedLimits()).toMatchObject({ ...unshown, maxOpenPrs: 3 });
+
+    seed(
+      75,
+      {
+        stage: "held",
+        reason: "ci_red",
+        previous: {
+          stage: "verifying",
+          substage: "ci",
+          run: "run-75",
+          done_sha: oneFile,
+          pr: {
+            number: 75,
+            url: "https://github.com/codeden-e2e/factory-demo/pull/75",
+            head_sha: oneFile,
+          },
+          gates: null,
+          ci_wait_since: null,
+        },
+      },
+      "chore",
+    );
+    seed(76, { stage: "failed", code: "run_aborted", aborted_by_human: true });
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await expect(page.getByTestId("factory-item-why")).toHaveText("Stopped by a person");
+    const lane = (name: string) =>
+      page.getByTestId("pipeline-diagram").locator(`[data-lane="${name}"]`);
+    await expect(lane("feature").locator('[data-node="Review feature"]')).toContainText("#71");
+    await expect(lane("other").locator('[data-node="Checks"]')).toContainText("#75Chore");
+    await page.getByTestId("autonomy-mode-button").click();
+    await page.getByRole("dialog").getByRole("button", { name: "About Revise rounds" }).click();
+    await expect(page.getByRole("tooltip")).toContainText("so this number has no effect now");
+
+    seed(77, {
+      stage: "held",
+      reason: "needs_human",
+      previous: {
+        stage: "building",
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000077",
+        run: "run-77",
+        run_confirmed_absent: false,
+      },
+    });
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-77`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-71`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    const retryResponse = page.waitForResponse(
+      (res) =>
+        res.url().endsWith("/factory/items/item-71/retry") && res.request().method() === "POST",
+    );
+    await page.getByTestId("factory-retry").click();
+    const retried = await retryResponse;
+    expect(retried.status()).toBe(200);
+    expect((await retried.json()).stage).toBe("verifying");
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Verifying");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+
+    seed(78, {
+      stage: "held",
+      reason: "needs_human",
+      previous: {
+        stage: "building",
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000078",
+        run: null,
+        run_confirmed_absent: true,
+      },
+    });
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-78`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    await expect(page.getByTestId("factory-retry")).toBeVisible();
+    const rebuildResponse = page.waitForResponse(
+      (res) =>
+        res.url().endsWith("/factory/items/item-78/retry") && res.request().method() === "POST",
+    );
+    await page.getByTestId("factory-retry").click();
+    const rebuilt = await rebuildResponse;
+    expect(rebuilt.status()).toBe(200);
+    expect((await rebuilt.json()).stage).toBe("queued");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
   } finally {
     await server.stop();
   }

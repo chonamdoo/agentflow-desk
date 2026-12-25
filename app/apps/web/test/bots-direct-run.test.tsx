@@ -326,6 +326,9 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       if (method === "POST" && path === "/api/bots/bot-beta/runs") {
         return jsonResponse({ error: { message: "Bot run rejected" } }, 400);
       }
+      if (method === "POST" && path === "/api/bots/estop") {
+        return jsonResponse({ error: { message: "Stop failed" } }, 500);
+      }
       return jsonResponse({});
     });
 
@@ -342,6 +345,12 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("Bot run rejected");
     });
     expect(promptInput.value).toBe("Run diagnostics");
+
+    const shownError = () => screen.getByTestId("bots-dispatch-error").textContent;
+    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
+    await waitFor(() => expect(shownError()).toBe("Stop failed"));
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+    await waitFor(() => expect(shownError()).toBe("Bot run rejected"));
   });
 
   it("locks the session instead of falling back when the 1:1 send answers 401", async () => {

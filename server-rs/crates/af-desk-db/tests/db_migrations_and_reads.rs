@@ -440,3 +440,143 @@ fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
 
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn drop_redundant_indexes_migration_removes_duplicates_and_keeps_covering_indexes() {
+    let all_mig_dir = migrations_dir();
+    let temp = unique_temp_dir("drop-redundant-indexes");
+    let pre_mig_dir = temp.join("pre_migrations");
+    fs::create_dir_all(&pre_mig_dir).expect("create pre_migrations");
+
+    let target_mig = "20261223070000_drop_redundant_indexes";
+    for entry in fs::read_dir(&all_mig_dir).expect("read migrations dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+            continue;
+        }
+        let dst = pre_mig_dir.join(&name);
+        fs::create_dir_all(&dst).expect("dst dir");
+        fs::copy(
+            entry.path().join("migration.sql"),
+            dst.join("migration.sql"),
+        )
+        .expect("copy migration.sql");
+    }
+
+    let dropped = [
+        "bot_external_effects_run_idx",
+        "idx_qa_artifacts_attempt",
+        "session_pr_feedback_pr_idx",
+        "sessions_project",
+        "personal_action_approval_idx",
+    ];
+    let kept = [
+        "sessions_work_key",
+        "idx_bot_chat_messages_open_phase",
+        "qa_requests_oncall_plan_uniq",
+        "workflow_handoffs_binding",
+        "idx_subagent_stop_requests_item",
+    ];
+
+    let db_path = temp.join("agentflow.db");
+    {
+        let pre_db = DeskDb::open(&db_path, Some(&pre_mig_dir)).expect("open pre-migration db");
+        pre_db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS personal_action_approvals (
+                        action_id TEXT PRIMARY KEY NOT NULL,
+                        approval_id TEXT UNIQUE
+                    );
+                    CREATE INDEX IF NOT EXISTS personal_action_approval_idx
+                        ON personal_action_approvals(approval_id);",
+                )?;
+                for name in dropped {
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        [name],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(count, 1, "expected pre-migration index {name}");
+                }
+                Ok(())
+            })
+            .expect("verify pre-migration indexes");
+        pre_db.close().expect("close pre db");
+    }
+
+    let upgraded = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("upgrade db");
+    upgraded
+        .with_conn(|conn| {
+            for name in dropped {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 0, "expected redundant index {name} to be dropped");
+            }
+            for name in kept {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 1, "expected preserved index {name} to remain");
+            }
+            let fk_errors: i64 = conn
+                .prepare("PRAGMA foreign_key_check")?
+                .query_map([], |_| Ok(()))?
+                .count() as i64;
+            assert_eq!(fk_errors, 0);
+
+            let plans = [
+                (
+                    "SELECT * FROM bot_external_effects WHERE run_id = 'r1'",
+                    "sqlite_autoindex_bot_external_effects_2",
+                ),
+                (
+                    "SELECT artifact_id FROM qa_artifacts WHERE request_id = 'q1' AND platform = 'android' AND attempt = 1",
+                    "sqlite_autoindex_qa_artifacts_1",
+                ),
+                (
+                    "SELECT inbox_item_id FROM session_pr_feedback_deliveries WHERE session_id = 's1' AND repository = 'o/r' AND pr_number = 1",
+                    "sqlite_autoindex_session_pr_feedback_deliveries_1",
+                ),
+                (
+                    "SELECT COUNT(*) FROM sessions WHERE project_id = 'p1'",
+                    "sessions_work_key",
+                ),
+                (
+                    "SELECT COUNT(*) FROM bot_chat_messages WHERE phase NOT IN ('done', 'failed')",
+                    "idx_bot_chat_messages_open_phase",
+                ),
+                (
+                    "SELECT state FROM subagent_stop_requests WHERE session_id = 's1' AND item_id = 'i1' ORDER BY rowid DESC LIMIT 1",
+                    "idx_subagent_stop_requests_item",
+                ),
+            ];
+            for (sql, expected_index) in plans {
+                let details: Vec<String> = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map([], |r| r.get(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let joined = details.join(" | ");
+                assert!(
+                    joined.contains(expected_index),
+                    "expected {expected_index} for `{sql}`, got `{joined}`"
+                );
+                assert!(
+                    !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                    "unexpected temp b-tree sort for `{sql}`: `{joined}`"
+                );
+            }
+            Ok(())
+        })
+        .expect("verify upgraded indexes and query plans");
+    upgraded.close().expect("close upgraded db");
+
+    let _ = fs::remove_dir_all(&temp);
+}

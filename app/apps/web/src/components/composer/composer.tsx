@@ -5,7 +5,7 @@ import {
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Archive, FolderTree, GitBranch, ListPlus, Shield, Square, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -17,6 +17,11 @@ import {
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import {
+  createClientMessageId,
+  draftSendFingerprint,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -28,13 +33,28 @@ import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
-import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
+import {
+  clearFailedDraftSend,
+  type Draft,
+  draftActionAllowed,
+  getDraft,
+  getLiveDraft,
+  peekFailedDraftClientMessageId,
+  recordFailedDraftSend,
+  useComposerStore,
+} from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
+import {
+  AccountUnavailableNotice,
+  reportAccountUnavailable,
+  useAccountBlocked,
+} from "./account-unavailable";
 import {
   ComposerBox,
   canSendDraft,
@@ -170,6 +190,7 @@ export function Composer({
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
+      onPrefetchSuggestions={suggestions.prefetch}
       textareaRef={ref}
       focusOnMount={focusOnMount}
       newConversation={newConversation}
@@ -188,6 +209,7 @@ export function Composer({
               title={suggestions.title}
               items={suggestions.items}
               active={suggestions.active}
+              loading={suggestions.loading}
               isSlash={suggestions.trigger?.kind === "command"}
               onHover={suggestions.setActive}
               onPick={(s) => {
@@ -345,6 +367,7 @@ export function SessionComposer({
   deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const projects = useSnapshotData((s) => s.projects, []);
@@ -355,6 +378,8 @@ export function SessionComposer({
   const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
+  const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
+  const accountGone = useAccountBlocked(session);
   const homeMentions = useComposerStore(
     (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
   );
@@ -404,6 +429,7 @@ export function SessionComposer({
       input,
       targetSession,
       attachedMaterialRef,
+      clientMessageId,
     }: {
       sendMode: SendMode;
       input: UserInputInit;
@@ -415,20 +441,24 @@ export function SessionComposer({
       submittedDraft: Draft;
       attachedMaterialRef?: MaterialRef | null;
       deferClear: boolean;
+      retryKey: string;
+      clientMessageId: string;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return sendToSession(
-        client,
-        targetSession,
-        input,
-        sendMode,
-        attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
-      );
+      return sendToSession(client, targetSession, input, sendMode, {
+        clientMessageId,
+        ...(attachedMaterialRef ? { materialRef: attachedMaterialRef } : {}),
+      });
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
-      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) => {
+      const restore = deferClear
+        ? undefined
+        : clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      clearFailedDraftSend(targetSessionId);
+      return restore;
+    },
     onSuccess: (
       _d,
       {
@@ -439,19 +469,50 @@ export function SessionComposer({
         delivered,
         epoch,
         deferClear,
+        clientMessageId,
       },
     ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      setAccountBlocked(targetSessionId, undefined);
+      clearFailedDraftSend(targetSessionId, clientMessageId);
       if (deferClear) {
         clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch, deferClear }, restore) => {
+    onError: (
+      e,
+      {
+        sessionId: targetSessionId,
+        epoch,
+        deferClear,
+        retryKey,
+        clientMessageId,
+        attachedMaterialRef,
+        targetSession,
+      },
+      restore,
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
+      if (
+        shouldPreserveClientMessageIdOnError(e) &&
+        draftSendFingerprint(getLiveDraft(targetSessionId), attachedMaterialRef) === retryKey
+      ) {
+        recordFailedDraftSend(targetSessionId, {
+          fingerprint: retryKey,
+          clientMessageId,
+          epoch,
+        });
+      } else {
+        clearFailedDraftSend(targetSessionId, clientMessageId);
+      }
       onSendErrorRef.current?.(e);
+      if (
+        reportAccountUnavailable(queryClient, targetSessionId, targetSession.accountId ?? null, e)
+      )
+        return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -604,6 +665,10 @@ export function SessionComposer({
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
+    const attachedMaterialRef = materialRef ?? null;
+    const retryKey = draftSendFingerprint(submittedDraft, attachedMaterialRef);
+    const clientMessageId =
+      peekFailedDraftClientMessageId(targetSessionId, retryKey, epoch) ?? createClientMessageId();
     inFlightSendSessionsRef.current.add(targetSessionId);
     if (beforeSend) {
       const token = ++validateTokenRef.current;
@@ -654,8 +719,10 @@ export function SessionComposer({
       targetSession,
       epoch,
       submittedDraft,
-      attachedMaterialRef: materialRef ?? null,
-      deferClear: Boolean(materialRef),
+      attachedMaterialRef,
+      deferClear: Boolean(attachedMaterialRef),
+      retryKey,
+      clientMessageId,
     });
   };
 
@@ -754,6 +821,11 @@ export function SessionComposer({
                   계정 다시 확인
                 </Button>
               </div>
+            </>
+          ) : accountGone ? (
+            <>
+              {pinnedBanner}
+              <AccountUnavailableNotice sessionId={session.id} />
             </>
           ) : (
             pinnedBanner

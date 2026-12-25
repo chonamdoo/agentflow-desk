@@ -9,9 +9,9 @@ use af_vault::keychain_file::KeychainOnlyFile;
 use af_vault::keystore::MasterKeyStore;
 use serde_json::Value;
 
-use crate::bot_chat_runner::read_vault_secret_keys;
+use crate::bot_shared::read_vault_secret_keys;
 use crate::providers::TurnTransport;
-use crate::routes_batch3::Batch3State;
+use crate::session_state::SessionRuntimeState;
 
 const SHORTEST_VALUE_BYTES: usize = 8;
 const KEYCHAIN_WAIT: Duration = Duration::from_secs(5);
@@ -38,7 +38,7 @@ impl KnownSecrets {
     }
 
     pub(super) async fn for_turn(
-        state: &Batch3State,
+        state: &SessionRuntimeState,
         data_dir: &Path,
         transport: &TurnTransport,
     ) -> Self {
@@ -68,8 +68,8 @@ impl KnownSecrets {
         }
         let keys = direct_api_keys(
             data_dir,
-            state.direct_api.keystore(),
-            state.direct_api.keychain_read_lock(),
+            state.bot.direct_api.keystore(),
+            state.bot.direct_api.keychain_read_lock(),
             KEYCHAIN_WAIT,
         );
         for key in keys.await {
@@ -278,7 +278,14 @@ mod tests {
 
     use super::*;
     use crate::providers::{ProcessSpec, StartupTimeout, StreamDialect};
+    use crate::runtime_state::{BotRuntimeState, ExecEnvState};
     use crate::vault::{PersistenceMode, ServerVault};
+
+    fn test_session_state() -> SessionRuntimeState {
+        SessionRuntimeState::new(Arc::new(BotRuntimeState::new(Arc::new(
+            ExecEnvState::default(),
+        ))))
+    }
 
     fn cli_turn(env: &[(&str, &str)]) -> TurnTransport {
         TurnTransport::OneShotCli {
@@ -305,8 +312,8 @@ mod tests {
         dir
     }
 
-    fn register_direct_api_key(state: &Batch3State, dir: &Path, key: &str) {
-        KeychainOnlyFile::new(dir, state.direct_api.keystore())
+    fn register_direct_api_key(state: &SessionRuntimeState, dir: &Path, key: &str) {
+        KeychainOnlyFile::new(dir, state.bot.direct_api.keystore())
             .put("provider.account-1.apiKey", key, "registration-1")
             .expect("register key");
     }
@@ -392,11 +399,9 @@ mod tests {
                 .set_secret(key, &stored, PersistenceMode::MemoryOnly)
                 .expect("store secret");
         }
-        let state = Batch3State {
-            server_token: Some("install-violet-lantern".to_string()),
-            ..Batch3State::default()
-        };
-        state.set_vault(Some(Arc::new(vault)));
+        let mut state = test_session_state();
+        state.server_token = Some("install-violet-lantern".to_string());
+        state.env.set_vault(Some(Arc::new(vault)));
         let dir = data_dir();
         std::fs::write(
             dir.join("secrets.json"),
@@ -439,7 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_registered_direct_api_key_is_found_by_its_value() {
-        let state = Batch3State::default();
+        let state = test_session_state();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
         let known = KnownSecrets::for_turn(&state, &dir, &cli_turn(&[])).await;
@@ -449,9 +454,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_keychain_is_not_asked_without_a_registered_key() {
-        let state = Batch3State::default();
+        let state = test_session_state();
         let keystore = Arc::new(RefusingKeyStore::default());
-        state.direct_api.set_keystore(keystore.clone());
+        state.bot.direct_api.set_keystore(keystore.clone());
         let dir = data_dir();
         KnownSecrets::for_turn(&state, &dir, &cli_turn(&[])).await;
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
@@ -505,7 +510,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_keychain_that_never_answers_does_not_hold_the_turn() {
-        let state = Batch3State::default();
+        let state = test_session_state();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
         let (answer, keystore) = SilentKeyStore::unanswered();
@@ -518,7 +523,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unfinished_keychain_read_is_not_started_again() {
-        let state = Batch3State::default();
+        let state = test_session_state();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
         let (answer, keystore) = SilentKeyStore::unanswered();
@@ -536,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_keychain_that_never_answers_does_not_hold_the_shutdown() {
-        let state = Batch3State::default();
+        let state = test_session_state();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
         let (answer, keystore) = SilentKeyStore::unanswered();
@@ -561,11 +566,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreadable_keychain_leaves_the_other_secrets_hidden() {
-        let state = Batch3State::default();
+        let state = test_session_state();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
         let keystore = Arc::new(RefusingKeyStore::default());
-        state.direct_api.set_keystore(keystore.clone());
+        state.bot.direct_api.set_keystore(keystore.clone());
         let transport = cli_turn(&[("ANY_SERVICE_TOKEN", "env-violet-lantern")]);
         let known = KnownSecrets::for_turn(&state, &dir, &transport).await;
         std::fs::remove_dir_all(&dir).expect("remove temp dir");

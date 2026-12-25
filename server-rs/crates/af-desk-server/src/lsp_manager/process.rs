@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::LspError;
 use super::path_guard::CanonicalWorktreeRoot;
-use crate::providers::drivers::{is_safe_child_pgid, reap_child_process_group};
+pub use crate::providers::drivers::{is_safe_child_pgid, reap_child_process_group};
 
 const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const REAP_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -373,11 +373,11 @@ struct CacheDirCleanupGuard {
 }
 
 impl CacheDirCleanupGuard {
-    fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.path = None;
     }
 }
@@ -535,7 +535,7 @@ mod tests {
     }
 
     impl ScopedTempDir {
-        fn new(label: &str) -> Self {
+        pub fn new(label: &str) -> Self {
             let root = env::temp_dir().join(format!("af-lsp-proc-{label}-{}", Uuid::new_v4()));
             fs::create_dir_all(&root).expect("create temp dir");
             Self { root }

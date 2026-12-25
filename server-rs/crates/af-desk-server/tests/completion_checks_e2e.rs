@@ -604,7 +604,7 @@ async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
     let session = db.get_session(&sid).expect("session");
     let dec = before_auto_turn_start(
         &db,
-        srv.batch3_state(),
+        &srv.batch3_state().session,
         &srv.state().batch4_state,
         &data_dir,
         &session,
@@ -660,7 +660,7 @@ async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
     let sess_sup = db.get_session(&sid_s).expect("sess sup");
     let sup_dec = before_auto_turn_start(
         &db,
-        srv.batch3_state(),
+        &srv.batch3_state().session,
         &srv.state().batch4_state,
         &data_dir,
         &sess_sup,
@@ -1281,7 +1281,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     let sess_p1 = db.get_session(&sid_p1).expect("sess p1");
     let dec = before_auto_turn_start(
         &db,
-        srv.batch3_state(),
+        &srv.batch3_state().session,
         &srv.state().batch4_state,
         &data_dir,
         &sess_p1,
@@ -1566,6 +1566,7 @@ impl Chat {
             let active = self
                 .srv
                 .batch3_state()
+                .session
                 .active_turns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1579,7 +1580,7 @@ impl Chat {
     fn check_env(&self) -> CheckEnv {
         CheckEnv {
             db: Arc::clone(&self.db),
-            state: Arc::clone(self.srv.batch3_state()),
+            state: Arc::clone(&self.srv.batch3_state().session),
             realtime: Arc::clone(&self.srv.state().batch4_state),
             data_dir: self.data_dir.clone(),
         }

@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 mod template;
 
 use std::collections::HashSet;
@@ -108,13 +109,23 @@ impl DeskDb {
         {
             fs::create_dir_all(parent)?;
         }
-        let (conn, seeded) = template::open(db_path, migrations_dir)?;
         let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
-        let personal_assist_ready = if seeded {
-            configure_connection(&conn)?;
-            finish_connection(&conn, data_dir)?
-        } else {
-            init_connection(&conn, migrations_dir, data_dir)?
+        #[cfg(any(test, feature = "test-support"))]
+        let (conn, personal_assist_ready) = {
+            let (conn, seeded) = template::open(db_path, migrations_dir)?;
+            let ready = if seeded {
+                configure_connection(&conn)?;
+                finish_connection(&conn, data_dir)?
+            } else {
+                init_connection(&conn, migrations_dir, data_dir)?
+            };
+            (conn, ready)
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (conn, personal_assist_ready) = {
+            let conn = Connection::open(db_path)?;
+            let ready = init_connection(&conn, migrations_dir, data_dir)?;
+            (conn, ready)
         };
         Ok(Self {
             personal_assist_ready,
@@ -130,8 +141,23 @@ impl DeskDb {
     }
 
     pub fn open_in_memory(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
-        let conn = Connection::open_in_memory()?;
-        let personal_assist_ready = init_connection(&conn, migrations_dir, None)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let (conn, personal_assist_ready) = {
+            let (conn, seeded) = template::open_in_memory(migrations_dir)?;
+            let ready = if seeded {
+                configure_connection(&conn)?;
+                finish_connection(&conn, None)?
+            } else {
+                init_connection(&conn, migrations_dir, None)?
+            };
+            (conn, ready)
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (conn, personal_assist_ready) = {
+            let conn = Connection::open_in_memory()?;
+            let ready = init_connection(&conn, migrations_dir, None)?;
+            (conn, ready)
+        };
         Ok(Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,

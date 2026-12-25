@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::pm_mcp::{PmPlanSlice, PmStatusRow, PmToolError};
@@ -183,12 +183,6 @@ pub(super) fn add_to_plan(mut stored: Vec<Value>, slices: &[PmPlanSlice]) -> Vec
         }
     }
     stored
-}
-
-pub(crate) fn sent_choice<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 pub(super) fn add_to_start_body(body: &mut Value, composition: Option<&str>) {

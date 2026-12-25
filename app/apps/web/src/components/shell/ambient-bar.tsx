@@ -3,12 +3,13 @@ import {
   type ProviderFailoverPayload,
   type RateLimitsResponse,
   type RateLimitWindow,
+  type Snapshot,
   type UiLanguage,
   type UsageCostStatus,
   type UsageTotals,
 } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useParams, useRouterState } from "@tanstack/react-router";
 import {
   Activity,
   AlertTriangle,
@@ -21,13 +22,13 @@ import {
   ShieldCheck,
   Square,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
 import { Hotkey } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useRateLimits, useUsageReport } from "@/components/usage/api";
+import { usageKeys, useRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   currentLimit,
   localTzOffsetMinutes,
@@ -40,7 +41,7 @@ import { useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useProject, useSession, useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshotData } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -60,12 +61,25 @@ function useDisplayedSocket() {
   return useClientDisconnected() ? "closed" : socket;
 }
 
+function selectRunningAgentCount(snapshot: Snapshot): number {
+  return snapshot.sessions.filter(
+    (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
+  ).length;
+}
+
+function selectLimitedScopeGrade(snapshot: Snapshot): string | null {
+  return (
+    snapshot.af?.projects
+      ?.map((p) => (p as { scope?: { grade?: string } }).scope?.grade)
+      .find((g): g is string => g === "C" || g === "D") ?? null
+  );
+}
+
 export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus?: boolean }) {
   const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
   const routeSession = useSession(params.sessionId);
   const project = useProject(params.projectId ?? routeSession?.projectId);
   const shellRoute = useShellRoute(routeSession);
-  const { data: snapshot } = useSnapshot();
   const socket = useDisplayedSocket();
   const runner = useConnectionStore((s) => s.runner);
   const { t } = useI18n();
@@ -81,16 +95,9 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
 
   const estopActive = botsStatus.data?.estop ?? false;
   const confirmCount = useConfirmCount();
-  const runningCount =
-    snapshot?.sessions.filter(
-      (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
-    ).length ?? 0;
-  const afHold = snapshot?.af?.hold ?? null;
-  const scopeGrades =
-    snapshot?.af?.projects
-      ?.map((p) => (p as { scope?: { grade?: string } }).scope?.grade)
-      .filter((g): g is string => Boolean(g)) ?? [];
-  const limitedGrade = scopeGrades.find((g) => g === "C" || g === "D") ?? null;
+  const runningCount = useSnapshotData(selectRunningAgentCount, 0);
+  const afHold = useSnapshotData((s) => s.af?.hold ?? null, null);
+  const limitedGrade = useSnapshotData(selectLimitedScopeGrade, null);
 
   const openEstopDialog = () => {
     setActionsOpen(false);
@@ -505,10 +512,15 @@ export function AmbientStatusFooter({
 } = {}) {
   const socket = useDisplayedSocket();
   const client = useClient();
-  const { data: snapshot } = useSnapshot();
   const { t, lang } = useI18n();
   const nowMs = useNow();
   const queryClient = useQueryClient();
+  const isReportsRoute = useRouterState({
+    select: (s) =>
+      s.location.pathname === "/reports" || s.location.pathname.startsWith("/reports/"),
+  });
+  const isReportsRouteRef = useRef(isReportsRoute);
+  isReportsRouteRef.current = isReportsRoute;
   const [showUsed, setShowUsed] = useState(false);
   const [lastFailover, setLastFailover] = useState<ProviderFailoverPayload | null>(null);
   const [todayWindow, setTodayWindow] = useState(() => {
@@ -519,6 +531,11 @@ export function AmbientStatusFooter({
   useEffect(() => {
     let cancelled = false;
     let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+    let usageInvalidateTimer: ReturnType<typeof setTimeout> | null = null;
+    let currentToday = {
+      day: localIsoDate(new Date()),
+      tzOffsetMinutes: localTzOffsetMinutes(new Date()),
+    };
 
     const clearMidnightTimer = () => {
       if (midnightTimer !== null) {
@@ -527,15 +544,43 @@ export function AmbientStatusFooter({
       }
     };
 
+    const clearUsageInvalidateTimer = () => {
+      if (usageInvalidateTimer !== null) {
+        clearTimeout(usageInvalidateTimer);
+        usageInvalidateTimer = null;
+      }
+    };
+
     const updateTodayWindow = () => {
       const now = new Date();
-      const nextDay = localIsoDate(now);
-      const nextOffset = localTzOffsetMinutes(now);
+      const next = { day: localIsoDate(now), tzOffsetMinutes: localTzOffsetMinutes(now) };
+      currentToday = next;
       setTodayWindow((prev) =>
-        prev.day === nextDay && prev.tzOffsetMinutes === nextOffset
-          ? prev
-          : { day: nextDay, tzOffsetMinutes: nextOffset },
+        prev.day === next.day && prev.tzOffsetMinutes === next.tzOffsetMinutes ? prev : next,
       );
+    };
+
+    const scheduleTodayUsageInvalidate = () => {
+      clearUsageInvalidateTimer();
+      usageInvalidateTimer = setTimeout(() => {
+        usageInvalidateTimer = null;
+        if (cancelled) return;
+        if (isReportsRouteRef.current) {
+          void queryClient.invalidateQueries({
+            queryKey: ["usage", "report"],
+            refetchType: "active",
+          });
+          return;
+        }
+        void queryClient.invalidateQueries({
+          queryKey: usageKeys.report({
+            from: currentToday.day,
+            to: currentToday.day,
+            tzOffsetMinutes: currentToday.tzOffsetMinutes,
+          }),
+          exact: true,
+        });
+      }, 250);
     };
 
     const scheduleNextMidnight = () => {
@@ -558,19 +603,18 @@ export function AmbientStatusFooter({
 
     const offLive = onLiveEvent((env) => {
       if (isAgentEnvelope(env)) {
-        if (env.payload.type === "turn.completed" || env.payload.type === "usage.updated") {
+        if (
+          env.payload.type === "turn.completed" ||
+          env.payload.type === "turn.failed" ||
+          env.payload.type === "usage.updated"
+        ) {
           syncToday();
-          void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
+          scheduleTodayUsageInvalidate();
         }
         return;
       }
       if (env.type === "provider.failover") {
         setLastFailover(env.payload);
-        return;
-      }
-      if (env.type === "session.updated" || env.type === "automation_run.updated") {
-        syncToday();
-        void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
       }
     });
     const onVisible = () => {
@@ -581,6 +625,7 @@ export function AmbientStatusFooter({
     return () => {
       cancelled = true;
       clearMidnightTimer();
+      clearUsageInvalidateTimer();
       offLive();
       window.removeEventListener("focus", syncToday);
       document.removeEventListener("visibilitychange", onVisible);
@@ -598,21 +643,20 @@ export function AmbientStatusFooter({
   );
 
   const openInboxCount = useConfirmCount();
-  const activeAgentSessions =
-    snapshot?.sessions.filter(
-      (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
-    ).length ?? 0;
-  const activeAfRuns =
-    snapshot?.af?.runs?.filter((r) => r.card_state === "WORKING" || r.card_state === "QUEUED")
-      .length ?? 0;
+  const activeAgentSessions = useSnapshotData(selectRunningAgentCount, 0);
+  const activeAfRuns = useSnapshotData(
+    (s) =>
+      s.af?.runs?.filter((r) => r.card_state === "WORKING" || r.card_state === "QUEUED").length ??
+      0,
+    0,
+  );
   const activeRuns = Math.max(activeAgentSessions, activeAfRuns);
 
-  const scopeGrades =
-    snapshot?.af?.projects
-      ?.map((p) => (p as { scope?: { grade?: string } }).scope?.grade)
-      .filter((g): g is string => Boolean(g)) ?? [];
-  const limitedGrade =
-    scopeGrades.find((g) => g === "C" || g === "D") ?? snapshot?.af?.scope?.grade ?? null;
+  const limitedGrade = useSnapshotData(
+    (s) => selectLimitedScopeGrade(s) ?? s.af?.scope?.grade ?? null,
+    null,
+  );
+  const hasAfHold = useSnapshotData((s) => Boolean(s.af?.hold), false);
 
   const dotColor = socket === "connecting" ? "var(--needs)" : "var(--failed)";
   const connectionLabel = socket === "connecting" ? t("ambient.connecting") : t("ambient.offline");
@@ -624,7 +668,7 @@ export function AmbientStatusFooter({
     Boolean(lastFailover?.to) ||
     openInboxCount > 0 ||
     activeRuns > 0 ||
-    Boolean(snapshot?.af?.hold);
+    hasAfHold;
 
   const visible = sessionActive || hasActionableStatus;
   return (

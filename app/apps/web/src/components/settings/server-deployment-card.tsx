@@ -60,7 +60,6 @@ function DeploymentRows() {
   const query = useQuery({
     queryKey: ["server-deployment"],
     queryFn: () => fetchServerDeployment(client.updates),
-    refetchOnMount: "always",
     refetchInterval: (current) => (current.state.data?.state === "in_progress" ? 5000 : false),
     retry: false,
   });

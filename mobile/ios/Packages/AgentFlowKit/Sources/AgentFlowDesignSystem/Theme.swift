@@ -18,17 +18,17 @@ public struct ComposerVoicePalette: Sendable {
     public let chip: Color
     public let panel: Color
     public let line: Color
-    public let shadow = Color(shellRGBA: (21, 40, 75, 10))
+    public let shadow = Color(shellRGBA: (0, 0, 0, 10))
     public let chipRadius: CGFloat = 12
     public var wave: Color { sub.opacity(0.82) }
 
     public init(scheme: ColorScheme) {
-        let dark = scheme == .dark
-        fg = Color(shellRGBA: dark ? (242, 245, 251, 255) : (23, 36, 62, 255))
-        sub = Color(shellRGBA: dark ? (173, 186, 209, 255) : (88, 104, 128, 255))
-        chip = Color(shellRGBA: dark ? (52, 59, 74, 255) : (237, 241, 247, 255))
-        panel = dark ? Color(shellRGBA: (36, 43, 55, 255)) : .white
-        line = Color(shellRGBA: dark ? (69, 81, 103, 255) : (204, 214, 230, 255))
+        let palette = scheme == .dark ? AgentFlowPalette.dark : AgentFlowPalette.light
+        fg = palette.fg
+        sub = palette.fg3
+        chip = palette.s2
+        panel = palette.s1
+        line = palette.line
     }
 }
 
@@ -153,15 +153,15 @@ public struct AgentFlowPalette: Sendable {
         emberInk: GeneratedAgentFlowDarkColors.emberInk,
         tileBg: GeneratedAgentFlowDarkColors.tileBg,
         tileFg: GeneratedAgentFlowDarkColors.tileFg,
-        accent: Color(red: 149.0 / 255.0, green: 188.0 / 255.0, blue: 255.0 / 255.0),
+        accent: GeneratedAgentFlowDarkColors.ring,
         accentTint: GeneratedAgentFlowDarkColors.tileBg,
-        accentTintInk: Color(red: 164.0 / 255.0, green: 200.0 / 255.0, blue: 255.0 / 255.0),
+        accentTintInk: GeneratedAgentFlowDarkColors.tileFg,
         action: GeneratedAgentFlowDarkColors.action,
         actionInk: GeneratedAgentFlowDarkColors.actionInk,
         userBubbleBg: GeneratedAgentFlowDarkColors.s2,
         userBubbleFg: GeneratedAgentFlowDarkColors.fg,
-        stopBg: Color(red: 69.0 / 255.0, green: 47.0 / 255.0, blue: 56.0 / 255.0),
-        stopFg: Color(red: 255.0 / 255.0, green: 195.0 / 255.0, blue: 190.0 / 255.0),
+        stopBg: GeneratedAgentFlowDarkColors.s2,
+        stopFg: GeneratedAgentFlowDarkColors.failed,
         running: GeneratedAgentFlowDarkColors.running,
         needs: GeneratedAgentFlowDarkColors.needs,
         done: GeneratedAgentFlowDarkColors.done,
@@ -209,15 +209,15 @@ public struct AgentFlowPalette: Sendable {
         emberInk: GeneratedAgentFlowLightColors.emberInk,
         tileBg: GeneratedAgentFlowLightColors.tileBg,
         tileFg: GeneratedAgentFlowLightColors.tileFg,
-        accent: Color(red: 42.0 / 255.0, green: 88.0 / 255.0, blue: 174.0 / 255.0),
+        accent: GeneratedAgentFlowLightColors.ring,
         accentTint: GeneratedAgentFlowLightColors.tileBg,
-        accentTintInk: Color(red: 34.0 / 255.0, green: 75.0 / 255.0, blue: 155.0 / 255.0),
+        accentTintInk: GeneratedAgentFlowLightColors.tileFg,
         action: GeneratedAgentFlowLightColors.action,
         actionInk: GeneratedAgentFlowLightColors.actionInk,
         userBubbleBg: GeneratedAgentFlowLightColors.s2,
         userBubbleFg: GeneratedAgentFlowLightColors.fg,
-        stopBg: Color(red: 246.0 / 255.0, green: 226.0 / 255.0, blue: 228.0 / 255.0),
-        stopFg: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0),
+        stopBg: GeneratedAgentFlowLightColors.s2,
+        stopFg: GeneratedAgentFlowLightColors.failed,
         running: GeneratedAgentFlowLightColors.running,
         needs: GeneratedAgentFlowLightColors.needs,
         done: GeneratedAgentFlowLightColors.done,
@@ -369,6 +369,19 @@ public enum AgentFlowFont {
         return (.system(size: size, weight: .bold), lineHeight, max(0, lineHeight - nativeHeight))
     }
 
+    #if os(iOS)
+    public static let hero = Font.system(.largeTitle, weight: .bold)
+    public static let display = Font.system(.title, weight: .bold)
+    public static let h2 = Font.system(.title3, weight: .bold)
+    public static let title = Font.system(.callout, weight: .semibold)
+    public static let body = Font.system(.callout, weight: .regular)
+    public static let ui = Font.system(.subheadline, weight: .medium)
+    public static let xxs = Font.system(.footnote, weight: .medium)
+    public static let xxxs = Font.system(.caption, weight: .semibold)
+    public static let mono = Font.system(.footnote, design: .monospaced, weight: .regular)
+    public static let monoSmall = Font.system(.caption, design: .monospaced, weight: .medium)
+    public static let monoXxs = Font.system(.caption2, design: .monospaced, weight: .semibold)
+    #else
     public static let hero = Font.system(size: GeneratedAgentFlowTypeSize.hero, weight: .bold)
     public static let display = Font.system(size: GeneratedAgentFlowTypeSize.display, weight: .bold)
     public static let h2 = Font.system(size: GeneratedAgentFlowTypeSize.h2, weight: .bold)
@@ -380,6 +393,7 @@ public enum AgentFlowFont {
     public static let mono = Font.system(size: GeneratedAgentFlowTypeSize.xxs, weight: .regular, design: .monospaced)
     public static let monoSmall = Font.system(size: GeneratedAgentFlowTypeSize.xxxs, weight: .medium, design: .monospaced)
     public static let monoXxs = Font.system(size: 11, weight: .semibold, design: .monospaced)
+    #endif
 }
 
 public enum AgentFlowDuration {
@@ -475,7 +489,7 @@ public enum AgentFlowElevation: Sendable {
     }
 
     public func shadowColor(isDark: Bool) -> Color {
-        let lightShadowTint = Color(red: 0.0737, green: 0.0865, blue: 0.1119)
+        let lightShadowTint = Color.black
         switch self {
         case .flat:
             return .clear

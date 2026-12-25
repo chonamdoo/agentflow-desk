@@ -117,7 +117,7 @@ export function ConnectorCards({
   onDisconnect,
   onTestDelivery,
 }: ConnectorCardsProps) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [editingProvider, setEditingProvider] = useState<MessengerProvider | null>(null);
   const [draft, setDraft] = useState<ProviderDraft>(() => emptyDraft());
@@ -178,7 +178,7 @@ export function ConnectorCards({
     }
   };
 
-  const handleTest = async (provider: MessengerProvider, dryRun: boolean) => {
+  const handleTest = async (provider: MessengerProvider) => {
     const channelId = testChannelId.trim();
     if (!channelId) {
       setCardError("Enter a target channel ID to run a delivery check");
@@ -187,7 +187,7 @@ export function ConnectorCards({
     setCardError(null);
     setBusyProvider(provider);
     try {
-      const result = await onTestDelivery(provider, { channelId, dryRun });
+      const result = await onTestDelivery(provider, { channelId, dryRun: true });
       setTestResult({ provider: result.provider, formattedJson: JSON.stringify(result, null, 2) });
     } catch (error) {
       setCardError(error instanceof Error ? error.message : "Connector test failed");
@@ -271,14 +271,12 @@ export function ConnectorCards({
                     disabled={isBusy}
                   >
                     <Plug className="mr-1 size-3.5" />
-                    {isKo
-                      ? isEditing
-                        ? "닫기"
-                        : connector.configured
+                    {isEditing
+                      ? t("common.close")
+                      : isKo
+                        ? connector.configured
                           ? "다시 설정"
                           : "연결 설정"
-                      : isEditing
-                        ? "Close"
                         : connector.configured
                           ? "Reconfigure"
                           : "Configure"}
@@ -407,22 +405,20 @@ export function ConnectorCards({
                       size="sm"
                       variant="outline"
                       data-testid={`connector-dryrun-btn-${connector.provider}`}
-                      onClick={() => void handleTest(connector.provider, true)}
+                      onClick={() => void handleTest(connector.provider)}
                       disabled={isBusy}
                     >
                       Dry-Run
                     </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      data-testid={`connector-sendtest-btn-${connector.provider}`}
-                      onClick={() => void handleTest(connector.provider, false)}
-                      disabled={isBusy}
-                      className="border-0 bg-action text-action-ink hover:opacity-90"
-                    >
-                      Send
-                    </Button>
                   </div>
+                  <p
+                    className="text-2xs text-fg3"
+                    data-testid={`connector-sendtest-note-${connector.provider}`}
+                  >
+                    {isKo
+                      ? "실제 테스트 발송은 소유자 승인이 필요해 여기서 보낼 수 없어요. 형식만 미리 확인하고(Dry-Run), 실제 카드는 티켓 탭에서 보내 주세요."
+                      : "Live test sends require owner approval and are blocked here. Use Dry-Run to preview the payload, or deliver an approved card from the Tickets tab."}
+                  </p>
                   {testResult && testResult.provider === connector.provider ? (
                     <pre
                       className="term max-h-40 overflow-auto p-2.5 text-2xs"
@@ -659,7 +655,7 @@ export function ConnectorCards({
                       variant="ghost"
                       onClick={() => setEditingProvider(null)}
                     >
-                      Cancel
+                      {t("ambient.cancel")}
                     </Button>
                     <Button
                       type="button"

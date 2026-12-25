@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub(crate) mod sharing;
+pub mod sharing;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,9 +33,9 @@ use crate::mobile_project_scope::{
 };
 use crate::power_gate::PowerGate;
 use crate::qa_browser::policy::decode_base64;
-use crate::routes_batch3::Batch3State;
 use crate::schedule::ParsedCron;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
+use crate::session_state::SessionRuntimeState;
 
 const AUTOMATION_SCHEDULER_TICK_SECS: u64 = 15;
 const RUN_WATCHER_TIMEOUT_SECS: u64 = 600;
@@ -50,9 +50,39 @@ const MAX_IMPORT_ZIP_ENTRIES: usize = 200;
 #[derive(Clone)]
 pub struct AutomationRuntime {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
+}
+
+impl crate::session_pr_feedback::PrFeedbackRuntime for AutomationRuntime {
+    fn db(&self) -> &Arc<DeskDb> {
+        &self.db
+    }
+
+    fn state(&self) -> &Arc<SessionRuntimeState> {
+        &self.state
+    }
+
+    fn realtime(&self) -> &Arc<Batch4State> {
+        &self.realtime
+    }
+
+    fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    async fn dispatch_event_deferred(
+        &self,
+        event_type: &str,
+        project_id: Option<&str>,
+        payload: &Value,
+        scope: &RecallProjectScope,
+    ) -> bool {
+        dispatch_automation_event_with_outcome(self, event_type, project_id, payload, scope)
+            .await
+            .1
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +123,7 @@ impl From<DbError> for AutomationExecuteError {
 
 fn lock_admission<'a>(
     db: &DeskDb,
-    state: &'a Batch3State,
+    state: &'a SessionRuntimeState,
 ) -> Result<(std::sync::MutexGuard<'a, ()>, Option<std::fs::File>), DbError> {
     let guard = state
         .automation_admission
@@ -202,7 +232,7 @@ pub(crate) fn parse_and_validate_guards(guards: &Value) -> Result<AutomationGuar
     })
 }
 
-pub(crate) fn validate_guards_spec(guards: &Value) -> Result<(), String> {
+pub fn validate_guards_spec(guards: &Value) -> Result<(), String> {
     parse_and_validate_guards(guards).map(|_| ())
 }
 
@@ -377,12 +407,7 @@ pub enum ManualRunOutcome {
     },
 }
 
-pub fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
+pub use crate::automation_scope::jstr;
 
 pub fn bad_db(code: &'static str, msg: impl Into<String>) -> DbError {
     DbError::InvalidInput {
@@ -569,14 +594,7 @@ pub fn run_to_contract(r: &AutomationRunRecord) -> Value {
     v
 }
 
-pub(crate) fn target_project_id(target: &Value) -> Option<&str> {
-    target
-        .get("projectId")
-        .or_else(|| target.get("project_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
+pub use crate::automation_scope::target_project_id;
 
 fn compute_next_run_iso(
     auto: &AutomationRecord,
@@ -647,14 +665,7 @@ pub(crate) fn resolve_project_schedule_state(
     }
 }
 
-fn is_bot_targeted_automation(target: &Value) -> bool {
-    target
-        .get("botId")
-        .or_else(|| target.get("bot_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-}
+pub use crate::automation_scope::is_bot_targeted_automation;
 
 fn build_project_state_value(
     auto: &AutomationRecord,
@@ -685,7 +696,7 @@ fn build_project_state_value(
     })
 }
 
-pub(crate) fn automation_to_contract(auto: &AutomationRecord) -> Value {
+pub fn automation_to_contract(auto: &AutomationRecord) -> Value {
     let source = match auto.source.as_str() {
         "builtin" | "global_file" | "project_file" | "database" => auto.source.as_str(),
         _ => "database",
@@ -795,7 +806,7 @@ pub fn automation_to_list_item(
     Ok(context.list_item(auto, last_run, None))
 }
 
-pub(crate) fn automation_matches_project(auto: &AutomationRecord, project_id: &str) -> bool {
+pub fn automation_matches_project(auto: &AutomationRecord, project_id: &str) -> bool {
     if let Some(target_pid) = target_project_id(&auto.target) {
         return target_pid == project_id;
     }
@@ -814,7 +825,7 @@ pub(crate) fn automation_matches_project(auto: &AutomationRecord, project_id: &s
         .is_some_and(|o| o.is_empty() || jstr(&auto.target, "type") == Some("all_projects"))
 }
 
-pub(crate) fn build_automation_list_items(
+pub fn build_automation_list_items(
     db: &DeskDb,
     data_dir: Option<&Path>,
     list: &[AutomationRecord],
@@ -1491,22 +1502,7 @@ pub fn validate_trigger_spec(trigger: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn resolve_effective_project_id(
-    db: &DeskDb,
-    auto: &AutomationRecord,
-    explicit: Option<&str>,
-) -> Option<String> {
-    explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| jstr(&auto.target, "projectId"))
-        .map(ToString::to_string)
-        .or_else(|| {
-            db.list_projects(false)
-                .ok()
-                .and_then(|l| l.into_iter().next().map(|p| p.id))
-        })
-}
+pub use crate::automation_scope::resolve_effective_project_id;
 
 fn resolve_template_value(ctx: &Value, path: &str) -> Option<String> {
     let val = ctx
@@ -1673,7 +1669,7 @@ pub async fn execute_manual_automation_run(
             let wait_host_mode = runtime.state.current_host_mode();
             let wait_db = Arc::clone(&runtime.db);
             let wait_data_dir_for_db = wait_data_dir.clone();
-            let wait_provider_update = Arc::clone(&runtime.state.provider_update);
+            let wait_provider_update = Arc::clone(&runtime.state.env.provider_update);
             let wait_state = Arc::clone(&runtime.state);
             let wait_res = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
@@ -2013,7 +2009,7 @@ async fn execute_automation_run_inner(
     let promote_run_id = opts.promote_run_id.map(ToString::to_string);
     let override_now_ms = opts.now_ms;
     let actor_grant = opts.actor_grant;
-    let provider_update_exec = Arc::clone(&runtime.state.provider_update);
+    let provider_update_exec = Arc::clone(&runtime.state.env.provider_update);
     let state = Arc::clone(&runtime.state);
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;
@@ -3523,7 +3519,7 @@ fn string_id_array(val: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn sanitize_automation_event_payload(event_type: &str, payload: &Value) -> Value {
+pub fn sanitize_automation_event_payload(event_type: &str, payload: &Value) -> Value {
     if event_type == "session.pr_feedback" {
         return json!({
             "sessionId": payload.get("sessionId").cloned().unwrap_or(Value::Null),
@@ -3611,11 +3607,9 @@ pub async fn dispatch_automation_event(
         .0
 }
 
-pub(crate) fn runs_in_every_project(target: &Value) -> bool {
-    target_project_id(target).is_none() && !is_bot_targeted_automation(target)
-}
+pub use crate::automation_scope::runs_in_every_project;
 
-pub(crate) fn automation_run_project(
+pub fn automation_run_project(
     db: &DeskDb,
     scope: &RecallProjectScope,
     automation_id: &str,
@@ -3647,7 +3641,7 @@ fn event_automations(
     Ok((automations, default_project))
 }
 
-pub(crate) async fn dispatch_automation_event_with_outcome(
+pub async fn dispatch_automation_event_with_outcome(
     runtime: &AutomationRuntime,
     event_type: &str,
     project_id: Option<&str>,
@@ -3768,7 +3762,7 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
 
 pub fn spawn_automation_scheduler(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     power_gate: Arc<PowerGate>,
@@ -3859,7 +3853,11 @@ mod tests {
             .expect("create project");
         let runtime = AutomationRuntime {
             db,
-            state: Arc::new(Batch3State::default()),
+            state: Arc::new(crate::session_state::SessionRuntimeState::new(Arc::new(
+                crate::runtime_state::BotRuntimeState::new(Arc::new(
+                    crate::runtime_state::ExecEnvState::default(),
+                )),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir,
         };
@@ -4908,7 +4906,7 @@ mod tests {
             other => panic!("wait promotion bypassed maxPerDay: {other:?}"),
         }
 
-        assert!(crate::oncall_repro::is_owner_approval_actor(
+        assert!(crate::http_primitives::is_owner_approval_actor(
             PROMOTE_OWNER_ACTOR
         ));
         let quiet_forced = runtime
@@ -5680,7 +5678,7 @@ mod tests {
             } else {
                 af_protocol::host_mode::HostMode::Normal
             };
-            runtime.state.set_host_mode(Some(
+            runtime.state.env.set_host_mode(Some(
                 crate::routes_wave0::HostRuntimeState::new(mode).mode_handle(),
             ));
         })
