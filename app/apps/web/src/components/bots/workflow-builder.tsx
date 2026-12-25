@@ -966,16 +966,23 @@ function SingleBotWorkflowBuilder({
     const stopListening = onLiveEvent((event) => {
       if (event.type === "schedule.updated") {
         if (event.payload.botId === botId && event.payload.runId) void reloadHere();
-        return;
-      }
-      if (event.type === "bot.workflow_updated") {
-        if (event.payload.botId !== botId) return;
-        scheduleRunsRefreshHere(event.payload.runId ?? undefined);
       }
     });
     const stopWorkflowLifecycle = onWorkflowLifecycleEvent((event) => {
+      if (
+        event.type === "workflow.definition.created" ||
+        event.type === "workflow.definition.updated" ||
+        event.type === "workflow.definition.deleted"
+      ) {
+        if (!event.botId || event.botId === botId) void reloadHere();
+        return;
+      }
       if (event.type === "workflow.run.created") {
         if (event.botId === botId) scheduleRunsRefreshHere(event.workflowRunId);
+        return;
+      }
+      if (event.botId === botId) {
+        scheduleRunsRefreshHere(event.workflowRunId);
         return;
       }
       if (
@@ -997,6 +1004,7 @@ function SingleBotWorkflowBuilder({
       if (socketRecovered || healthRecovered) {
         lastConnectionPeriod = next.connectionPeriod;
         scheduleRunsRefreshHere(undefined);
+        void reloadHere();
       }
     });
     return () => {

@@ -926,4 +926,95 @@ describe("BotMemoryPanel and memory API", () => {
     expect(await screen.findByText("Kept note")).toBeTruthy();
     expect(screen.queryByText("Revoked note")).toBeNull();
   });
+
+  it("sends expectedDecisionsVersion when adding a decision, retries once on 409 conflict, and preserves the draft when conflicts persist", async () => {
+    let version = "v1";
+    let items: Array<Record<string, unknown>> = [
+      {
+        itemId: "dec-a",
+        title: "Keep existing",
+        reason: "",
+        status: "open",
+        evidenceLinks: [],
+        updatedAt: 1700000000000,
+      },
+    ];
+    const sent: Array<{
+      expectedDecisionsVersion?: string;
+      decisionItems: Array<{ itemId?: string; title: string }>;
+    }> = [];
+    let forceConflict = 1;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        const body = JSON.parse(String(init.body));
+        sent.push(body);
+        if (forceConflict > 0) {
+          forceConflict -= 1;
+          version = "v2";
+          items = [
+            ...items,
+            {
+              itemId: "dec-b",
+              title: "Added from other device",
+              reason: "",
+              status: "open",
+              evidenceLinks: [],
+              updatedAt: 1700000001000,
+            },
+          ];
+          return jsonResp(
+            {
+              error: {
+                code: "dashboard_decisions_conflict",
+                message: "Dashboard decisions changed since they were read",
+              },
+            },
+            409,
+          );
+        }
+        version = "v3";
+        items = body.decisionItems.map((item: object) => ({
+          reason: "",
+          evidenceLinks: [],
+          ...item,
+          updatedAt: 1700000002000,
+        }));
+        return jsonResp({ botId: "bot-1", decisionItems: items, decisionsVersion: version });
+      }
+      return jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionItems: items,
+        decisionsVersion: version,
+      });
+    });
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-decision-dec-a");
+
+    const title = screen.getByTestId("bot-dashboard-decision-title-input") as HTMLInputElement;
+    fireEvent.change(title, { target: { value: "My new decision" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+
+    await screen.findByText("My new decision");
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.expectedDecisionsVersion).toBe("v1");
+    expect(sent[1]?.expectedDecisionsVersion).toBe("v2");
+    expect(sent[1]?.decisionItems.map((item) => item.title)).toEqual([
+      "Keep existing",
+      "Added from other device",
+      "My new decision",
+    ]);
+
+    forceConflict = 10;
+    fireEvent.change(title, { target: { value: "Draft stays on repeated conflict" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain(
+        "Decisions were updated elsewhere",
+      ),
+    );
+    expect(title.value).toBe("Draft stays on repeated conflict");
+  });
 });

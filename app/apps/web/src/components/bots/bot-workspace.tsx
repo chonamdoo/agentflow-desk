@@ -1495,6 +1495,7 @@ export function BotWorkspace({
   const activeBotIdRef = useRef<string | null>(null);
   const botSkillsSeqRef = useRef(0);
   const botSkillsAbortRef = useRef<AbortController | null>(null);
+  const refreshBotSkillsRef = useRef<(targetBotId: string) => Promise<void>>(async () => undefined);
   const [localCommandView, setLocalCommandView] = useState<{
     readonly kind: "status" | "skills";
     readonly botId: string;
@@ -1886,6 +1887,14 @@ export function BotWorkspace({
             }
             return { ...prev, [botId]: { ...current, pendingApproval: null } };
           });
+          break;
+        case "bot.skill.pinned":
+        case "bot.skill.unpinned":
+        case "bot.skill.installed":
+        case "bot.skill.activated":
+          if (event.payload.botId === activeBotIdRef.current) {
+            void refreshBotSkillsRef.current(event.payload.botId);
+          }
           break;
       }
     };
@@ -3263,6 +3272,7 @@ export function BotWorkspace({
       });
     }
   }, []);
+  refreshBotSkillsRef.current = refreshBotSkills;
 
   useEffect(() => {
     if (selectedView !== "bot" || !activeBotId) {

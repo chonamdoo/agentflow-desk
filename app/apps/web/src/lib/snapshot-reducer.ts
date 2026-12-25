@@ -72,23 +72,46 @@ function applySession(
   };
 }
 
+function clearRoleSession(
+  roleSessions: Snapshot["roleSessions"],
+  sessionId: string,
+  role: Session["role"],
+  projectId: string | null,
+): Snapshot["roleSessions"] {
+  if (!roleSessions) return roleSessions;
+  if (role === "orchestrator" && roleSessions.orchestrator === sessionId) {
+    return { ...roleSessions, orchestrator: null };
+  }
+  if (role === "pm" && projectId && roleSessions.pms[projectId] === sessionId) {
+    const { [projectId]: _removed, ...restPms } = roleSessions.pms;
+    return { ...roleSessions, pms: restPms };
+  }
+  return roleSessions;
+}
+
 function clearArchivedRoleSession(
   roleSessions: Snapshot["roleSessions"],
   session: Session,
 ): Snapshot["roleSessions"] {
   if (!roleSessions || !session.archivedAt) return roleSessions;
-  if (session.role === "orchestrator" && roleSessions.orchestrator === session.id) {
-    return { ...roleSessions, orchestrator: null };
-  }
-  if (
-    session.role === "pm" &&
-    session.projectId &&
-    roleSessions.pms[session.projectId] === session.id
-  ) {
-    const { [session.projectId]: _removed, ...restPms } = roleSessions.pms;
-    return { ...roleSessions, pms: restPms };
-  }
-  return roleSessions;
+  return clearRoleSession(roleSessions, session.id, session.role, session.projectId);
+}
+
+export function withDeletedSession(snap: Snapshot, sessionId: string): Snapshot {
+  const prev = snap.sessions.find((s) => s.id === sessionId);
+  if (!prev) return snap;
+  const sessions = snap.sessions.filter((s) => s.id !== sessionId);
+  const archivedSessionCounts =
+    prev.archivedAt && prev.role !== "orchestrator"
+      ? shiftArchivedCount(snap.archivedSessionCounts, prev.projectId, -1)
+      : snap.archivedSessionCounts;
+  const roleSessions = clearRoleSession(snap.roleSessions, prev.id, prev.role, prev.projectId);
+  return {
+    ...snap,
+    sessions,
+    archivedSessionCounts,
+    ...(roleSessions !== snap.roleSessions ? { roleSessions } : {}),
+  };
 }
 
 export function withArchivedSession(
@@ -214,7 +237,8 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
       break;
     }
     case "session.created":
-    case "session.updated": {
+    case "session.updated":
+    case "session.archived": {
       const session = env.payload.session;
       const applied = applySession(
         snap,
@@ -239,8 +263,27 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
             },
           };
         }
-      } else if (env.type === "session.updated" && session.archivedAt) {
+      } else if (
+        (env.type === "session.updated" || env.type === "session.archived") &&
+        session.archivedAt
+      ) {
         next.roleSessions = clearArchivedRoleSession(snap.roleSessions, session);
+      }
+      break;
+    }
+    case "session.deleted": {
+      const deletedId = env.payload.sessionId;
+      const prev = snap.sessions.find((s) => s.id === deletedId);
+      next.sessions = snap.sessions.filter((s) => s.id !== deletedId);
+      if (prev) {
+        if (prev.archivedAt && prev.role !== "orchestrator") {
+          next.archivedSessionCounts = shiftArchivedCount(
+            snap.archivedSessionCounts,
+            prev.projectId ?? env.payload.projectId ?? null,
+            -1,
+          );
+        }
+        next.roleSessions = clearRoleSession(snap.roleSessions, prev.id, prev.role, prev.projectId);
       }
       break;
     }

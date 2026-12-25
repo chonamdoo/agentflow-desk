@@ -2458,4 +2458,13 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sessionMenu.stop": "멈추기",
   "sessionMenu.archive": "보관",
   "sessionMenu.unarchive": "보관 해제",
+  "sessionMenu.delete": "영구 삭제",
+  "sessionMenu.deleteTitle": "이 대화를 영구 삭제할까요?",
+  "sessionMenu.deleteBody": "대화와 기록이 AgentFlow에서 완전히 지워져요. 되돌릴 수 없어요.",
+  "sessionMenu.deleteConfirm": "영구 삭제",
+  "sessionMenu.deleteDone": "대화를 삭제했어요",
+  "sessionMenu.deleteFailed": "대화를 삭제하지 못했어요",
+  "sessionMenu.deletedElsewhere": "다른 기기에서 이 대화가 삭제됐어요",
+  "sessionMenu.deleteBusy": "답하는 중이에요. 멈춘 뒤 지울 수 있어요",
+  "sessionMenu.deleting": "삭제하는 중…",
 };
