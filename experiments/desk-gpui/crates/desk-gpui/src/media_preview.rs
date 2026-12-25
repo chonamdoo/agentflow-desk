@@ -9,7 +9,7 @@ use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, Bounds, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -116,9 +116,24 @@ enum CacheEntryValue {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     value: CacheEntryValue,
+    stamp: Option<FileStamp>,
     last_used_tick: u64,
     decoded_bytes: usize,
 }
@@ -156,12 +171,23 @@ impl LocalImageCache {
         if let Some(entry) = self.entries.get_mut(path) {
             match &entry.value {
                 CacheEntryValue::Loaded(decoded) => {
-                    self.tick += 1;
-                    entry.last_used_tick = self.tick;
-                    return Ok(decoded.clone());
+                    let current_stamp = read_file_stamp(path);
+                    if current_stamp.is_some() && entry.stamp == current_stamp {
+                        self.tick += 1;
+                        entry.last_used_tick = self.tick;
+                        return Ok(decoded.clone());
+                    }
                 }
                 CacheEntryValue::Failed { error, cached_at } => {
-                    if error.is_permanent() || now.duration_since(*cached_at) < FAILED_ENTRY_TTL {
+                    if error.is_permanent() {
+                        self.tick += 1;
+                        entry.last_used_tick = self.tick;
+                        return Err(*error);
+                    }
+                    let current_stamp = read_file_stamp(path);
+                    if now.duration_since(*cached_at) < FAILED_ENTRY_TTL
+                        && entry.stamp == current_stamp
+                    {
                         self.tick += 1;
                         entry.last_used_tick = self.tick;
                         return Err(*error);
@@ -171,8 +197,9 @@ impl LocalImageCache {
         }
 
         self.disk_loads += 1;
+        let stamp = read_file_stamp(path);
         let result = decode_local_image_from_disk(path);
-        self.insert_result(path.to_path_buf(), &result, now);
+        self.insert_result(path.to_path_buf(), &result, stamp, now);
         result
     }
 
@@ -190,6 +217,7 @@ impl LocalImageCache {
         &mut self,
         key: PathBuf,
         result: &Result<DecodedLocalImage, ImageLoadError>,
+        stamp: Option<FileStamp>,
         now: Instant,
     ) {
         if let Some(previous) = self.entries.remove(&key) {
@@ -218,6 +246,7 @@ impl LocalImageCache {
             key,
             CacheEntry {
                 value,
+                stamp,
                 last_used_tick: self.tick,
                 decoded_bytes,
             },
@@ -1814,6 +1843,36 @@ http://127.0.0.1:9999/ignored
         std::fs::write(&gif_path, gif_bytes).expect("write gif");
         let gif_decoded = cache.load_or_get(&gif_path).expect("decode gif");
         assert_eq!((gif_decoded.width, gif_decoded.height), (4, 5));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reloads_cached_local_image_when_file_is_overwritten_or_deleted() {
+        let root = unique_temp_dir("cache-overwrite");
+        let path = root.join("chart.png");
+        write_tiny_png(&path, 16, 12);
+
+        let mut cache = LocalImageCache::new(4, MAX_CACHED_DECODED_BYTES);
+        let first = cache.load_or_get(&path).expect("initial load");
+        assert_eq!((first.width, first.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        let hit = cache.load_or_get(&path).expect("unchanged hit");
+        assert_eq!((hit.width, hit.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        write_tiny_png(&path, 32, 24);
+        let reloaded = cache.load_or_get(&path).expect("reloaded after overwrite");
+        assert_eq!((reloaded.width, reloaded.height), (32, 24));
+        assert_eq!(cache.disk_load_count(), 2);
+
+        std::fs::remove_file(&path).expect("remove image");
+        assert_eq!(
+            cache.load_or_get(&path).unwrap_err(),
+            ImageLoadError::Missing
+        );
+        assert_eq!(cache.disk_load_count(), 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }

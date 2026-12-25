@@ -65,6 +65,14 @@ pub struct SendMessageModelSelection {
     pub account_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSessionIssueRef {
+    pub number: i64,
+    pub url: String,
+    pub title: String,
+}
+
 /// Request parameters for `POST /api/sessions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartSessionRequest {
@@ -80,6 +88,8 @@ pub struct StartSessionRequest {
     pub create_worktree: Option<bool>,
     pub autonomy: Option<String>,
     pub plan_mode: Option<bool>,
+    pub work_key: Option<String>,
+    pub issue: Option<StartSessionIssueRef>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +158,10 @@ struct StartSessionWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    work_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<&'a StartSessionIssueRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<StartSessionInput<'a>>,
     workspace: StartSessionWorkspace,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +211,11 @@ impl StartSessionRequest {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let work_key = self
+            .work_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let trimmed_text = text.filter(|s| !s.trim().is_empty());
         let input = if trimmed_text.is_some() || !attachments.is_empty() {
             Some(StartSessionInput {
@@ -224,6 +243,8 @@ impl StartSessionRequest {
             account_id,
             purpose,
             title,
+            work_key,
+            issue: self.issue.as_ref(),
             input,
             workspace: StartSessionWorkspace { mode },
             autonomy,

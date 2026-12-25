@@ -675,6 +675,8 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         create_worktree: Some(true),
         autonomy: None,
         plan_mode: None,
+        work_key: None,
+        issue: None,
     };
     assert_eq!(
         serde_json::to_value(&req).unwrap(),
@@ -685,6 +687,30 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
             "title": "P3 Session",
             "input": { "text": "Run cargo test", "attachments": [] },
             "workspace": { "mode": "worktree" }
+        })
+    );
+
+    let linked_req = StartSessionRequest {
+        project_id: Some("proj-1".to_string()),
+        work_key: Some(" issue:42 ".to_string()),
+        issue: Some(desk_protocol::StartSessionIssueRef {
+            number: 42,
+            url: "https://github.com/acme/desk/issues/42".to_string(),
+            title: "Bug report".to_string(),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&linked_req).unwrap(),
+        json!({
+            "projectId": "proj-1",
+            "workKey": "issue:42",
+            "issue": {
+                "number": 42,
+                "url": "https://github.com/acme/desk/issues/42",
+                "title": "Bug report"
+            },
+            "workspace": {}
         })
     );
 

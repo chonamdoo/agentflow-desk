@@ -1360,6 +1360,28 @@ pub struct BotBrowserViewState {
     pub steps: Vec<BotBrowserStepEvent>,
     pub latest_screenshot: Option<(BotBrowserScreenshotEvent, Option<Arc<gpui::Image>>)>,
     pub active_wall: Option<BotBrowserWallEvent>,
+    pub wall_collapsed: bool,
+    pub wall_resolving: bool,
+}
+
+fn apply_browser_wall_resolve_outcome(
+    state: &mut BotBrowserViewState,
+    run_id: Option<&str>,
+    succeeded: bool,
+) {
+    state.wall_resolving = false;
+    if succeeded {
+        if state
+            .active_wall
+            .as_ref()
+            .is_some_and(|wall| wall.run_id.as_deref() == run_id)
+        {
+            state.active_wall = None;
+            state.wall_collapsed = false;
+        }
+    } else {
+        state.wall_collapsed = false;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6109,6 +6131,10 @@ impl BotsPane {
         let cleared_wall = event.kind == "close"
             && event.status == "succeeded"
             && entry.active_wall.take().is_some();
+        if cleared_wall {
+            entry.wall_collapsed = false;
+            entry.wall_resolving = false;
+        }
         if !event.step_id.trim().is_empty()
             && entry
                 .steps
@@ -6153,14 +6179,56 @@ impl BotsPane {
             return;
         }
         entry.active_wall = Some(event);
+        entry.wall_collapsed = false;
+        entry.wall_resolving = false;
         cx.notify();
     }
 
-    pub fn clear_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+    pub fn begin_browser_wall_resolve(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
+        if self.busy {
+            return false;
+        }
+        let Some(entry) = self.browser_state_by_bot.get_mut(bot_id) else {
+            return false;
+        };
+        if entry.active_wall.is_none() || entry.wall_resolving {
+            return false;
+        }
+        entry.wall_resolving = true;
+        self.error_message = None;
+        cx.notify();
+        true
+    }
+
+    pub fn finish_browser_wall_resolve(
+        &mut self,
+        bot_id: &str,
+        run_id: Option<&str>,
+        succeeded: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id) {
-            entry.active_wall = None;
+            apply_browser_wall_resolve_outcome(entry, run_id, succeeded);
         }
         cx.notify();
+    }
+
+    pub fn collapse_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id)
+            && entry.active_wall.is_some()
+        {
+            entry.wall_collapsed = true;
+            cx.notify();
+        }
+    }
+
+    pub fn expand_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id)
+            && entry.active_wall.is_some()
+        {
+            entry.wall_collapsed = false;
+            cx.notify();
+        }
     }
 
     pub fn set_routines(
@@ -12060,6 +12128,8 @@ impl BotsPane {
                 col = col.child(self.render_browser_wall_card(
                     &bot.bot_id,
                     wall,
+                    browser_state.wall_collapsed,
+                    browser_state.wall_resolving,
                     palette,
                     pane_entity,
                 ));
@@ -17597,20 +17667,92 @@ impl BotsPane {
         &self,
         bot_id: &str,
         wall: &BotBrowserWallEvent,
+        collapsed: bool,
+        resolving: bool,
         palette: &'static ThemePalette,
         pane_entity: Entity<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let wall_kind_ko = match wall.wall_kind.as_str() {
             "captcha" => "보안 확인 (CAPTCHA)",
             "two_factor" => "2단계 인증 필요",
             "sign_in" => "로그인 확인 필요",
             _ => "사람 확인 필요",
         };
+        if collapsed {
+            let bot_expand = bot_id.to_string();
+            return amber_rimmed_card(palette)
+                .id("bots-browser-wall-collapsed-card")
+                .flex_shrink_0()
+                .w_full()
+                .px(px(space::S4U))
+                .py(px(space::S2_5U))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T13))
+                                .text_color(rgb(palette.needs))
+                                .child("◉"),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(format!("확인 필요 · {wall_kind_ko} ({})", wall.site_etld1)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("bots-browser-wall-reopen")
+                        .flex_shrink_0()
+                        .h(px(component_size::INLINE_ACTION_HEIGHT))
+                        .px(px(space::S3U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click({
+                            let pane_expand = pane_entity;
+                            move |_, _, cx| {
+                                let bid = bot_expand.clone();
+                                pane_expand.update(cx, |this, cx| {
+                                    this.expand_browser_wall(&bid, cx);
+                                });
+                            }
+                        })
+                        .child("다시 펼치기"),
+                );
+        }
+
+        let actions_disabled = self.busy || resolving;
+        let (action_bg, action_fg) = primary_action_style(palette, !actions_disabled);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_finish = self.callbacks.on_resolve_browser_wall.clone();
         let on_abort = self.callbacks.on_resolve_browser_wall.clone();
         let bot_finish = bot_id.to_string();
         let bot_abort = bot_id.to_string();
+        let bot_later = bot_id.to_string();
         let run_finish = wall.run_id.clone();
         let run_abort = wall.run_id.clone();
 
@@ -17662,11 +17804,12 @@ impl BotsPane {
                     .text_size(px(type_scale::legacy::T12))
                     .line_height(px(type_scale::LH_UI))
                     .text_color(rgb(palette.fg2))
-                    .child("보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속 진행하지 않습니다. 작업을 마치거나 나중에 다시 시작해 주세요."),
+                    .child("보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속 진행하지 않습니다. 작업을 마치거나 그만두세요. 나중에 보려면 잠시 접어 둘 수 있어요."),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
                     .child(
@@ -17683,18 +17826,28 @@ impl BotsPane {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
-                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .when(actions_disabled, |d| {
+                                d.opacity(opacity::MUTED).cursor_default()
+                            })
+                            .when(!actions_disabled, |d| d.cursor_pointer())
                             .on_click({
                                 let pane_finish = pane_entity.clone();
                                 move |_, _, cx| {
-                                    if pane_finish.read(cx).busy {
+                                    if actions_disabled {
                                         return;
                                     }
-                                    on_finish(
-                                        bot_finish.clone(),
-                                        "finish".to_string(),
-                                        run_finish.clone(),
-                                    );
+                                    let bid = bot_finish.clone();
+                                    let started = pane_finish.update(cx, |this, cx| {
+                                        this.begin_browser_wall_resolve(&bid, cx)
+                                    });
+                                    if started {
+                                        on_finish(
+                                            bot_finish.clone(),
+                                            "finish".to_string(),
+                                            run_finish.clone(),
+                                        );
+                                    }
                                 }
                             })
                             .child("작업 끝내기"),
@@ -17702,6 +17855,47 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-browser-wall-abort")
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
+                            .px(px(space::S3U))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(type_scale::legacy::T12))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_fg)
+                            .whitespace_nowrap()
+                            .when(actions_disabled, |d| {
+                                d.opacity(opacity::MUTED).cursor_default()
+                            })
+                            .when(!actions_disabled, |d| d.cursor_pointer())
+                            .on_click({
+                                let pane_abort = pane_entity.clone();
+                                move |_, _, cx| {
+                                    if actions_disabled {
+                                        return;
+                                    }
+                                    let bid = bot_abort.clone();
+                                    let started = pane_abort.update(cx, |this, cx| {
+                                        this.begin_browser_wall_resolve(&bid, cx)
+                                    });
+                                    if started {
+                                        on_abort(
+                                            bot_abort.clone(),
+                                            "abort".to_string(),
+                                            run_abort.clone(),
+                                        );
+                                    }
+                                }
+                            })
+                            .child("그만두기"),
+                    )
+                    .child(
+                        div()
+                            .id("bots-browser-wall-later")
                             .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .px(px(space::S3U))
                             .rounded(px(radius::MD))
@@ -17715,18 +17909,15 @@ impl BotsPane {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click({
-                                let pane_abort = pane_entity;
+                                let pane_later = pane_entity;
                                 move |_, _, cx| {
-                                    if pane_abort.read(cx).busy {
-                                        return;
-                                    }
-                                    on_abort(
-                                        bot_abort.clone(),
-                                        "abort".to_string(),
-                                        run_abort.clone(),
-                                    );
+                                    let bid = bot_later.clone();
+                                    pane_later.update(cx, |this, cx| {
+                                        this.collapse_browser_wall(&bid, cx);
+                                    });
                                 }
                             })
                             .child("나중에"),
@@ -27870,5 +28061,38 @@ mod bot_tone_picker_tests {
             failed_after_parking.draft.as_ref().map(|d| d.0.as_str()),
             Some("아직 보내지 않은 초안")
         );
+    }
+
+    #[test]
+    fn browser_wall_keeps_card_on_failure_and_clears_only_matching_run_on_success() {
+        let mut state = BotBrowserViewState {
+            active_wall: Some(BotBrowserWallEvent {
+                bot_id: "bot-1".to_string(),
+                run_id: Some("run-1".to_string()),
+                wall_kind: "captcha".to_string(),
+                site_etld1: "example.com".to_string(),
+                signal: "challenge".to_string(),
+                ..Default::default()
+            }),
+            wall_collapsed: true,
+            wall_resolving: true,
+            ..Default::default()
+        };
+
+        apply_browser_wall_resolve_outcome(&mut state, Some("run-1"), false);
+        assert!(!state.wall_resolving);
+        assert!(!state.wall_collapsed);
+        assert!(state.active_wall.is_some());
+
+        state.wall_resolving = true;
+        apply_browser_wall_resolve_outcome(&mut state, Some("run-old"), true);
+        assert!(!state.wall_resolving);
+        assert!(state.active_wall.is_some());
+
+        state.wall_resolving = true;
+        apply_browser_wall_resolve_outcome(&mut state, Some("run-1"), true);
+        assert!(!state.wall_resolving);
+        assert!(!state.wall_collapsed);
+        assert!(state.active_wall.is_none());
     }
 }

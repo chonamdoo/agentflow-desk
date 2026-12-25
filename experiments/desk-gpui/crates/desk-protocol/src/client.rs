@@ -3433,6 +3433,8 @@ mod tests {
                 create_worktree: Some(false),
                 autonomy: None,
                 plan_mode: None,
+                work_key: None,
+                issue: None,
             })
             .await
             .unwrap();

@@ -14453,12 +14453,6 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::BotBrowserWallResolved(bot_id) => {
-                self.bots_pane.update(cx, |pane, cx| {
-                    pane.clear_browser_wall(&bot_id, cx);
-                });
-                cx.notify();
-            }
             BackendMsg::BotsBusy(busy) => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(busy, cx);
@@ -14483,6 +14477,17 @@ impl DeskApp {
                 });
             }
             BackendMsg::BotsActionResult(result) => {
+                self.apply_bots_action_result(result, false, cx);
+            }
+            BackendMsg::BotBrowserWallResolved {
+                bot_id,
+                run_id,
+                resolved,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_browser_wall_resolve(&bot_id, run_id.as_deref(), resolved, cx);
+                });
                 self.apply_bots_action_result(result, false, cx);
             }
             BackendMsg::BotSendReadOnly => {
