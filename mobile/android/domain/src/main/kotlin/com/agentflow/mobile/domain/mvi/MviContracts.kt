@@ -317,10 +317,16 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                         awaitingSnapshotIds = nextAwaiting,
                         terminalApprovalIds = nextTerminal,
                         lastOutcome = intent.outcome,
-                        outboundSends = OutboundSendReducer.without(
-                            state.outboundSends,
-                            setOfNotNull(intent.outcome.approvalId.takeIf { intent.outcome.accepted }),
-                        ),
+                        outboundSends = when {
+                            intent.outcome.accepted -> OutboundSendReducer.without(
+                                state.outboundSends,
+                                setOf(intent.outcome.approvalId),
+                            )
+                            isTerminalConflict && state.outboundSends[intent.outcome.approvalId]
+                                ?.let { !it.approved && !it.isBusy } == true ->
+                                state.outboundSends - intent.outcome.approvalId
+                            else -> state.outboundSends
+                        },
                     ),
                     listOf(
                         InboxUiEffect.ShowMessage(
