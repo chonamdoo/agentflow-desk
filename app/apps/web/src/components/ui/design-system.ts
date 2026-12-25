@@ -176,8 +176,6 @@ export {
 export {
   ContainmentGradeBanner,
   type ContainmentGradeBannerProps,
-  GlobalHaltControl,
-  type GlobalHaltControlProps,
   HoldControls,
   type HoldControlsProps,
 } from "@/components/ui/halt";

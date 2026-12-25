@@ -178,7 +178,6 @@ object AppReleaseUpdateReducer {
             }
             is AppReleaseCheckOutcome.Current -> state.copy(
                 phase = AppReleasePhase.Current(outcome.checkedAtEpochMs),
-                deferredVersion = null,
                 isReleaseNotesExpanded = false,
                 isGuideSheetOpen = false,
                 lastSuccess = AppReleaseLastSuccess(

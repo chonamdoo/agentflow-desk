@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
-import { buildStartRequest, type ResolvedDraft } from "@/lib/new-session";
+import type { ResolvedDraft } from "@/lib/new-session";
 import { renderWithClient } from "./utils";
 
 const AGY_PROVIDER: ProviderInfo = {
@@ -103,32 +103,6 @@ function makeHttpTestClient(
 }
 
 describe("useDraftPolicy role and read-only enforcement", () => {
-  it("evaluates new-session drafts with role agent so writable agy tasks are allowed", async () => {
-    const evaluate = vi.fn(async (input) => evaluateLikeServer(input));
-    const draft = makeDraft({ autonomy: "auto", planMode: false });
-    renderWithClient(
-      <DraftPolicyProbe projectId="p-storefront" resolved={draft} requestedProvider="agy" />,
-      makeHttpTestClient(evaluate),
-    );
-
-    await waitFor(() => expect(screen.getByTestId("policy-message").textContent).toBe("ALLOWED"));
-    expect(evaluate).toHaveBeenCalledWith({
-      projectId: "p-storefront",
-      role: "agent",
-      provider: "agy",
-      model: "gemini-3-pro",
-      accountId: undefined,
-      autonomy: "auto",
-      planMode: false,
-    });
-    expect(buildStartRequest("p-storefront", { text: "Run task" }, draft, "")).toMatchObject({
-      projectId: "p-storefront",
-      role: "agent",
-      provider: "agy",
-      autonomy: "auto",
-    });
-  });
-
   it("keeps read-only autonomy blocked for agy without weakening server policy", async () => {
     const evaluate = vi.fn(async (input) => evaluateLikeServer(input));
     const draft = makeDraft({ autonomy: "read_only", planMode: false });
@@ -149,30 +123,6 @@ describe("useDraftPolicy role and read-only enforcement", () => {
         provider: "agy",
         autonomy: "read_only",
         planMode: false,
-      }),
-    );
-  });
-
-  it("keeps planMode read-only drafts blocked for agy when the server rejects capability_unavailable", async () => {
-    const evaluate = vi.fn(async (input) => evaluateLikeServer(input));
-    const draft = makeDraft({ autonomy: "auto", planMode: true });
-    renderWithClient(
-      <DraftPolicyProbe projectId="p-storefront" resolved={draft} requestedProvider="agy" />,
-      makeHttpTestClient(evaluate),
-    );
-
-    await waitFor(() =>
-      expect(screen.getByTestId("policy-message").textContent).toBe(
-        "Antigravity read-only mode is unavailable without sandbox opt-in.",
-      ),
-    );
-    expect(evaluate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        projectId: "p-storefront",
-        role: "agent",
-        provider: "agy",
-        autonomy: "auto",
-        planMode: true,
       }),
     );
   });

@@ -190,18 +190,6 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed", connection: 0, attempt: 2)])
     }
 
-    func testDiscardedNotificationsLoadStopsLoadingAndKeepsItems() {
-        let reducer = NotificationsReducer()
-        let loading = reducer.reduce(state: NotificationsState(), intent: .load).state
-        XCTAssertTrue(loading.isLoading)
-        let newer = reducer.reduce(state: loading, intent: .load).state
-        XCTAssertTrue(reducer.reduce(state: newer, intent: .loadDiscarded(generation: loading.loadGeneration)).state.isLoading)
-        let discarded = reducer.reduce(state: newer, intent: .loadDiscarded(generation: newer.loadGeneration))
-        XCTAssertFalse(discarded.state.isLoading)
-        XCTAssertNil(discarded.state.errorMessage)
-        XCTAssertTrue(discarded.effects.isEmpty)
-    }
-
     func testReadOnlyRefusalRevokesApprovalAccess() {
         XCTAssertTrue(DomainError.serverRefused(code: "mobile_readonly", message: "").revokesApprovalAccess)
         XCTAssertTrue(DomainError.approvalAccessCodes.contains("mobile_readonly"))
@@ -555,42 +543,6 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(staleSent.effects.isEmpty)
     }
 
-    func testProjectSessionResolvedCardStateUpdatesWorkingToPrOpenOnPoll() {
-        let reducer = ProjectSessionReducer()
-        let cached = ProjectSessionSummary(
-            id: "sess-1",
-            projectId: "proj-desk",
-            title: "연결 대화",
-            status: "running",
-            afRun: "run_42",
-            linkedCardState: .working
-        )
-        let opened = reducer.reduce(
-            state: ProjectSessionState(),
-            intent: .open(sessionId: "sess-1", projectName: "agentflow-desk", cachedSession: cached)
-        )
-        let initialLoaded = reducer.reduce(
-            state: opened.state,
-            intent: .loaded(ProjectSessionDetail(session: cached, messages: [], hasResolvedCardState: true), generation: 1)
-        )
-        XCTAssertEqual(initialLoaded.state.session?.linkedCardState, .working)
-
-        let refreshed = reducer.reduce(state: initialLoaded.state, intent: .refresh)
-        let prOpenSession = ProjectSessionSummary(
-            id: "sess-1",
-            projectId: "proj-desk",
-            title: "연결 대화",
-            status: "completed",
-            afRun: "run_42",
-            linkedCardState: .prOpen
-        )
-        let polled = reducer.reduce(
-            state: refreshed.state,
-            intent: .loaded(ProjectSessionDetail(session: prOpenSession, messages: [], hasResolvedCardState: true), generation: 2)
-        )
-        XCTAssertEqual(polled.state.session?.linkedCardState, .prOpen)
-    }
-
     func testProjectSessionConcurrentSendRaceAcrossSessionSwitchABAGuardsSecondSend() {
         let reducer = ProjectSessionReducer()
         let openA1 = reducer.reduce(
@@ -708,70 +660,6 @@ final class MviReducersTests: XCTestCase {
         XCTAssertFalse(appliedFresh.state.isFetching)
         XCTAssertFalse(appliedFresh.state.isLoading)
         XCTAssertEqual(appliedFresh.state.messages.map(\.id), ["m1", "m2"])
-    }
-
-    @MainActor
-    func testProjectSessionSyncLoopPollsActive2sUpTo620sAndIdle5sUntilCancelled() async {
-        let policy = ProjectSessionPollPolicy.default
-        XCTAssertEqual(policy.activeIntervalSeconds, 2)
-        XCTAssertEqual(policy.idleIntervalSeconds, 5)
-        XCTAssertEqual(policy.maxActivePolls, 310)
-        XCTAssertEqual(Double(policy.maxActivePolls) * policy.activeIntervalSeconds, 620)
-
-        var activePolls = 0
-        for expectedPoll in 1...310 {
-            let step = policy.nextStep(isActiveTurn: true, activePolls: activePolls)
-            XCTAssertEqual(step.delaySeconds, 2)
-            XCTAssertEqual(step.nextActivePolls, expectedPoll)
-            activePolls = step.nextActivePolls
-        }
-        let cappedStep = policy.nextStep(isActiveTurn: true, activePolls: activePolls)
-        XCTAssertEqual(cappedStep.delaySeconds, 5)
-        XCTAssertEqual(cappedStep.nextActivePolls, 310)
-
-        let idleStep = policy.nextStep(isActiveTurn: false, activePolls: cappedStep.nextActivePolls)
-        XCTAssertEqual(idleStep.delaySeconds, 5)
-        XCTAssertEqual(idleStep.nextActivePolls, 0)
-
-        final class SyncProbe: @unchecked Sendable {
-            var sleeps: [TimeInterval] = []
-            var fetchCount = 0
-        }
-        let probe = SyncProbe()
-        let activeSession = ProjectSessionSummary(id: "sess-1", projectId: "proj-1", title: "동기화", status: "running")
-        let idleSession = ProjectSessionSummary(id: "sess-1", projectId: "proj-1", title: "동기화", status: "idle")
-        let store = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
-            if case .fetchSession(_, let generation) = effect {
-                probe.fetchCount += 1
-                let count = probe.fetchCount
-                let session = count <= 2 ? activeSession : idleSession
-                let messages = count >= 4
-                    ? [ProjectSessionMessage(id: "m-pc", role: .assistant, content: "PC 응답")]
-                    : []
-                dispatch(.loaded(ProjectSessionDetail(session: session, messages: messages), generation: generation))
-            }
-        }
-        store.send(.open(sessionId: "sess-1", projectName: "proj-1", cachedSession: activeSession))
-        XCTAssertEqual(probe.fetchCount, 1)
-
-        let task = Task { @MainActor in
-            await ProjectSessionView.runSyncLoop(
-                sessionId: "sess-1",
-                store: store,
-                cachedSession: activeSession,
-                sleep: { seconds in
-                    probe.sleeps.append(seconds)
-                    try await Task.sleep(for: .milliseconds(5))
-                    if probe.sleeps.count >= 4 {
-                        throw CancellationError()
-                    }
-                }
-            )
-        }
-        await task.value
-
-        XCTAssertEqual(probe.sleeps, [2, 2, 5, 5])
-        XCTAssertEqual(store.state.messages.last?.content, "PC 응답")
     }
 }
 

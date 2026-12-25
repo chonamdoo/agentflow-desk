@@ -1,5 +1,7 @@
 import type { WorkTask } from "@codeden/contracts";
+import { RotateCcw } from "lucide-react";
 import { ProviderMark } from "@/components/common/bits";
+import { PlanWorkflow } from "@/components/orchestration/plan-workflow";
 import { Badge, Button } from "@/components/ui/design-system";
 import type { SwarmBatchDetail, SwarmBatchSliceDetail } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
@@ -19,11 +21,12 @@ function PlanSlice({ slice, task }: { slice: SwarmBatchSliceDetail; task: WorkTa
       <div className="min-w-0 flex-1 space-y-0.5">
         <p className="font-medium break-words text-fg">{task?.title ?? slice.ref}</p>
         <p className="text-2xs text-fg3">
-          {[kind, slice.model, slice.effort].filter(Boolean).join(" · ")}
+          {[kind, slice.provider, slice.model, slice.effort].filter(Boolean).join(" · ")}
         </p>
         <p className="text-2xs whitespace-pre-wrap text-fg2">
           {slice.task ?? t("role.swarmMissingTask")}
         </p>
+        <PlanWorkflow sliceRef={slice.ref} workflow={slice.composition} />
         {slice.ownedPaths.length > 0 ? (
           <p className="text-2xs text-fg3">
             {t("work.planPaths")} <code className="font-mono">{slice.ownedPaths.join(", ")}</code>
@@ -50,12 +53,16 @@ export function WorkPlanCard({
   sessionId,
   disabled,
   onDecide,
+  onRefresh,
+  refreshing,
 }: {
   batch: SwarmBatchDetail;
   tasks: readonly WorkTask[];
   sessionId: string;
   disabled: boolean;
   onDecide: (action: "approve" | "reject") => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }) {
   const { t } = useI18n();
   const incomplete = batch.slices.some((slice) => !slice.task);
@@ -67,7 +74,21 @@ export function WorkPlanCard({
       data-batch-state={batch.state}
       className="mb-2 rounded-[var(--r-xl)] border border-line-2 bg-s1 p-4 text-sm text-fg shadow-[var(--lift-1)]"
     >
-      <h3 className="font-semibold">{title}</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold">{title}</h3>
+        {onRefresh && (
+          <Button
+            size="xs"
+            variant="ghost"
+            data-testid="swarm-batch-refresh"
+            disabled={refreshing}
+            onClick={onRefresh}
+          >
+            <RotateCcw className={refreshing ? "animate-spin" : undefined} />
+            {t("role.swarmRefresh")}
+          </Button>
+        )}
+      </div>
       <p className="text-2xs text-fg3">{t("work.planBody")}</p>
       <ul className="mt-2">
         {batch.slices.map((slice) => (

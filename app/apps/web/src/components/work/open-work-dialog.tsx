@@ -85,7 +85,7 @@ export function OpenWorkDialog({
             {t("work.stillNotStopped")}
           </p>
         )}
-        <AlertDialogFooter>
+        <AlertDialogFooter className="sm:flex-wrap">
           <AlertDialogCancel disabled={pending}>{t("work.cancel")}</AlertDialogCancel>
           {actions.map((action) => (
             <AlertDialogAction

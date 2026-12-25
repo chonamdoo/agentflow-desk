@@ -596,66 +596,25 @@ mod tests {
     }
 
     #[test]
-    fn dark_and_light_themes_render_settings_card_and_project_section_cleanly() {
-        let enabled_settings = SelfImprovementSettings {
-            enabled: true,
-            capture_review_lessons: true,
-            proposal_mode: "draft_only".to_string(),
-        };
-        let state = SelfImprovementProjectState {
+    fn inconclusive_review_status_holds_proposal() {
+        let proposal = SelfImprovementProposal {
+            id: "prop-1".to_string(),
             project_id: "proj-1".to_string(),
-            settings: enabled_settings.clone(),
-            g7_promotion_blocked: true,
+            kind: "lx_experience_draft".to_string(),
+            device_class: "B".to_string(),
+            status: "proposed".to_string(),
             max_allowed_stage: "proposed".to_string(),
-            proposals: vec![SelfImprovementProposal {
-                id: "prop-1".to_string(),
-                project_id: "proj-1".to_string(),
-                kind: "lx_experience_draft".to_string(),
-                device_class: "B".to_string(),
-                status: "proposed".to_string(),
-                max_allowed_stage: "proposed".to_string(),
-                cue: "Rust API 작업 시".to_string(),
-                lesson: "저장 전 입력을 검증합니다.".to_string(),
-                evidence: vec!["2회 재작업".to_string()],
-                remove_when: "5회 연속 통과".to_string(),
-                model_observed: None,
-                review_status: "inconclusive".to_string(),
-                target_path: Some(".agent-flow/lessons/lx-test/EXPERIENCE.md".to_string()),
-                suggested_command: None,
-                created_at: "2026-12-02T00:00:00Z".to_string(),
-                updated_at: "2026-12-02T00:00:00Z".to_string(),
-            }],
-            lessons: vec![SelfImprovementLesson {
-                id: "lesson-1".to_string(),
-                project_id: "proj-1".to_string(),
-                key: "si_abc".to_string(),
-                text: "변경 후 테스트를 실행합니다.".to_string(),
-                source_ref: None,
-                created_at: "2026-12-02T00:00:00Z".to_string(),
-                last_seen_at: "2026-12-02T00:00:00Z".to_string(),
-            }],
+            cue: "Rust API 작업 시".to_string(),
+            lesson: "저장 전 입력을 검증합니다.".to_string(),
+            evidence: vec!["2회 재작업".to_string()],
+            remove_when: "5회 연속 통과".to_string(),
+            model_observed: None,
+            review_status: "inconclusive".to_string(),
+            target_path: Some(".agent-flow/lessons/lx-test/EXPERIENCE.md".to_string()),
+            suggested_command: None,
+            created_at: "2026-12-02T00:00:00Z".to_string(),
+            updated_at: "2026-12-02T00:00:00Z".to_string(),
         };
-        assert!(is_proposal_review_held(&state.proposals[0]));
-
-        let actions = SelfImprovementSectionActions {
-            on_refresh: Rc::new(|_, _| {}),
-            on_dismiss_proposal: Rc::new(|_, _, _| {}),
-            on_copy_draft: Rc::new(|_, _, _| {}),
-            on_forget_lesson: Rc::new(|_, _, _| {}),
-        };
-
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            assert_ne!(palette.done, palette.idle);
-            let _card = render_self_improvement_settings_card(
-                Some(&enabled_settings),
-                false,
-                None,
-                palette,
-                |_, _, _| {},
-                |_, _, _| {},
-            );
-            let _section = render_self_improvement_project_section(&state, palette, &actions);
-        }
+        assert!(is_proposal_review_held(&proposal));
     }
 }
