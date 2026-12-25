@@ -2,15 +2,22 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use af_journey_runner::local_sites::LocalSitesHarness;
 use af_journey_runner::runner::{JourneyError, run_journey_t0, run_journey_t0_classified};
-use af_journey_runner::sandbox::RunnerPaths;
-use af_journey_runner::schema::{parse_and_validate_journey, validate_schema_document};
+use af_journey_runner::sandbox::{
+    RunnerPaths, loopback_http, loopback_http_with_cookie, validate_loopback_url,
+};
+use af_journey_runner::schema::{
+    LocalSiteKind, parse_and_validate_journey, validate_schema_document,
+};
 use http::{Method as M, StatusCode as S};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 fn root() -> PathBuf {
@@ -56,6 +63,14 @@ fn ensure_paths() -> RunnerPaths {
     }
 }
 
+async fn chk_st(m: M, u: &str, ck: Option<&str>, b: Option<Value>, want: S) {
+    let st = loopback_http_with_cookie(m, u, None, ck, b)
+        .await
+        .expect("h")
+        .0;
+    assert_eq!(st, want);
+}
+
 #[tokio::test]
 async fn schema_template_and_smoke_journey_execute_end_to_end() {
     let r = root();
@@ -70,6 +85,274 @@ async fn schema_template_and_smoke_journey_execute_end_to_end() {
         (rep.id.as_str(), rep.steps_executed, rep.invocations),
         ("S01-runner-self-check", 5, 3)
     );
+}
+
+#[tokio::test]
+async fn normal_t0_api_step_requires_its_ui_cache_entry() {
+    let mut step = json!({"id":"s","tier":"T0","actor":"client","intent":"read","ui":{"surface":"settings","action":"read"}});
+    let spec = |step: &Value| {
+        parse_and_validate_journey(&json!({"schemaVersion":1,"id":"Q1","title":"UI","category":"smoke","ciBucket":"ci1","tiers":["T0_fake"],"steps":[step]}).to_string())
+    };
+    assert!(spec(&step).is_err());
+    step["api"] = json!({"method":"GET","path":"/api/health","expectStatus":200});
+    assert!(spec(&step).is_ok());
+    step["ui"] =
+        json!({"lease_id":"lease-1","commit_sha":"a".repeat(40),"cache_sha256":"0".repeat(64)});
+    let paths = ensure_paths();
+    let err = run_journey_t0_classified(&spec(&step).unwrap(), &paths)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, JourneyError::Harness(message) if message == "UI_CACHE_MISS"));
+    for (key, value) in [
+        ("lease_id", ""),
+        ("commit_sha", "bogus"),
+        ("cache_sha256", &"A".repeat(64)),
+    ] {
+        let mut invalid = step.clone();
+        invalid["ui"][key] = json!(value);
+        assert!(spec(&invalid).unwrap_err().contains(key));
+    }
+}
+
+#[test]
+fn schema_rejects_skip_xfail_excessive_live_turns_and_bad_sql() {
+    let base = fs::read_to_string(root().join("tests/journeys/TEMPLATE.journey.json")).expect("t");
+    let cases: [fn(&mut Value); 6] = [
+        |v| v["steps"][0]["skip"] = json!(true),
+        |v| v["steps"][0]["xfail"] = json!(true),
+        |v| v["maxLiveTurns"] = json!(7),
+        |v| v["steps"][1]["api"]["waitTerminal"] = json!("bogus"),
+        |v| v["steps"][1]["dbAssert"][0]["table"] = json!("turns; DROP TABLE turns"),
+        |v| v["steps"][0]["wsAssert"][0]["client"] = json!("ghost"),
+    ];
+    for patch in cases {
+        let mut doc: Value = serde_json::from_str(&base).expect("json");
+        patch(&mut doc);
+        assert!(parse_and_validate_journey(&doc.to_string()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn local_fake_sites_enforce_blog_idempotency_editor_draft_only_and_research_pages() {
+    use LocalSiteKind::*;
+    let sites = LocalSitesHarness::start(
+        &[LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures],
+        Some(root().join("tests/journeys/fixtures")),
+    )
+    .await
+    .expect("sites");
+    let (blog, ed, res) = (
+        &sites.urls["blog"],
+        &sites.urls["editor"],
+        &sites.urls["research"],
+    );
+    let bp = |s: &str| format!("{blog}{s}");
+    chk_st(
+        M::POST,
+        &bp("/posts"),
+        None,
+        Some(json!({"title":"x"})),
+        S::UNAUTHORIZED,
+    )
+    .await;
+    let (st, ck, _) = loopback_http_with_cookie(M::POST, &bp("/login"), None, None, None)
+        .await
+        .expect("l");
+    assert_eq!(st, S::OK);
+    let ck = ck.expect("cookie");
+    chk_st(M::POST, &bp("/admin/fail-next"), None, None, S::OK).await;
+    let post = json!({"title":"t","body":"b","idempotencyKey":"k-1"});
+    for w in [S::SERVICE_UNAVAILABLE, S::CREATED, S::CONFLICT] {
+        chk_st(M::POST, &bp("/posts"), Some(&ck), Some(post.clone()), w).await;
+    }
+    assert_eq!(sites.counts().0, 1);
+    chk_st(
+        M::POST,
+        &format!("{ed}/draft"),
+        None,
+        Some(json!({"text":"d1"})),
+        S::OK,
+    )
+    .await;
+    chk_st(
+        M::POST,
+        &format!("{ed}/publish"),
+        None,
+        Some(json!({})),
+        S::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(sites.counts(), (1, 1, 1));
+    for (p, tok) in [
+        ("/page-1", "FACT-ALPHA-101"),
+        ("/page-2", "FACT-BETA-202"),
+        ("/page-3", "FACT-GAMMA-303"),
+    ] {
+        let (st, body) = loopback_http(M::GET, &format!("{res}{p}"), None, None)
+            .await
+            .expect("r");
+        assert!(st == S::OK && body["raw"].as_str().unwrap_or("").contains(tok));
+    }
+    sites.shutdown();
+}
+
+#[tokio::test]
+async fn ws_drain_blocks_stale_events_and_db_assert_expands_saved_vars() {
+    let paths = ensure_paths();
+    let mut doc = json!({
+        "schemaVersion": 1, "id": "R2-ws-db", "title": "ws drain and var subst",
+        "category": "regression", "ciBucket": "ci1", "tiers": ["T0_fake"], "maxLiveTurns": 0,
+        "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } }, "clients": ["clientA", "clientB"],
+        "steps": [
+            { "id": "s1", "tier": "T0", "actor": "clientA", "intent": "emit settings.updated",
+              "api": { "method": "PATCH", "path": "/api/settings", "expectStatus": 200, "body": { "responseStyle": { "preset": "concise" } } },
+              "wsAssert": [{ "client": "clientA", "eventType": "settings.updated", "withinMs": 3000 }] },
+            { "id": "s2", "tier": "T0", "actor": "clientA", "intent": "save sid and check dbAssert var subst",
+              "api": { "method": "POST", "path": "/api/sessions", "expectStatus": 201, "waitTerminal": "session", "body": { "provider": "claude", "text": "hi", "cwd": "$REPO_MAIN" } },
+              "save": { "sid": "/sessionId" },
+              "dbAssert": [{ "table": "sessions", "where": { "id": "$VAR_SID" }, "minRows": 1, "maxRows": 1 }] }
+        ]
+    });
+    let ok_spec = parse_and_validate_journey(&doc.to_string()).expect("ok spec");
+    doc["steps"].as_array_mut().expect("steps").push(json!({
+        "id": "s3", "tier": "T0", "actor": "clientB", "intent": "stale settings.updated must not match",
+        "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
+        "wsAssert": [{ "client": "clientB", "eventType": "settings.updated", "withinMs": 250 }]
+    }));
+    let stale_spec = parse_and_validate_journey(&doc.to_string()).expect("stale spec");
+    let (ok_res, stale_res) = tokio::join!(
+        run_journey_t0(&ok_spec, &paths),
+        run_journey_t0(&stale_spec, &paths),
+    );
+    assert_eq!(
+        ok_res.expect("dbAssert").steps_executed,
+        2,
+        "ok_spec steps_executed"
+    );
+    let err = stale_res.expect_err("stale WS drained");
+    assert!(
+        err.contains("ws 'clientB'") && err.contains("settings.updated"),
+        "stale_spec: {err}"
+    );
+}
+
+async fn verify_serve_for_l2_teardown(use_sigterm: bool) {
+    let mode = if use_sigterm { "sigterm" } else { "stdin-eof" };
+    let p = ensure_paths();
+    let (srv, mig) = (
+        p.server_bin.display().to_string(),
+        p.migrations_dir.display().to_string(),
+    );
+    let mut cmd = tokio::process::Command::new(&p.runner_bin);
+    cmd.args(["run", "--serve-for-l2", "--exit-with-stdin"])
+        .args(["--server-bin", &srv, "--migrations-dir", &mig]);
+    let mut c = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{mode}: spawn runner: {e}"));
+    let (mut stdin, mut stdout) = (
+        c.stdin.take().expect("in"),
+        BufReader::new(c.stdout.take().expect("out")),
+    );
+    let mut line = String::new();
+    timeout(Duration::from_secs(30), stdout.read_line(&mut line))
+        .await
+        .unwrap_or_else(|e| panic!("{mode}: ready timeout: {e}"))
+        .unwrap_or_else(|e| panic!("{mode}: read ready: {e}"));
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready");
+    assert_eq!(ready["ready"], true, "{mode}: ready flag");
+    let url = ready["serverUrl"].as_str().expect("url");
+    validate_loopback_url(url).expect("loopback");
+    chk_st(M::GET, &format!("{url}/api/health"), None, None, S::OK).await;
+    let res = ready["sites"]["research"].as_str().expect("research");
+    chk_st(M::GET, &format!("{res}/page-1"), None, None, S::OK).await;
+    let port = u16::try_from(ready["port"].as_u64().expect("port")).expect("u16");
+    if use_sigterm {
+        let kill = ["/bin/kill", "/usr/bin/kill"]
+            .into_iter()
+            .find(|k| Path::new(k).is_file())
+            .expect("k");
+        let pid = c.id().expect("pid").to_string();
+        let st = Command::new(kill)
+            .args(["-TERM", &pid])
+            .status()
+            .expect("k");
+        assert!(st.success(), "{mode}: kill -TERM failed");
+    } else {
+        stdin.shutdown().await.expect("eof");
+        drop(stdin);
+    }
+    let w = timeout(Duration::from_secs(10), c.wait())
+        .await
+        .unwrap_or_else(|e| panic!("{mode}: wait timeout: {e}"))
+        .unwrap_or_else(|e| panic!("{mode}: wait error: {e}"));
+    assert!(
+        w.success() && TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+        "{mode}: teardown status={w:?} port={port}"
+    );
+}
+
+#[tokio::test]
+async fn serve_for_l2_tears_down_cleanly_on_stdin_eof_and_sigterm() {
+    tokio::join!(
+        verify_serve_for_l2_teardown(false),
+        verify_serve_for_l2_teardown(true),
+    );
+}
+
+#[tokio::test]
+async fn runner_cli_anchors_fixtures_and_schema_from_unrelated_cwd() {
+    let p = ensure_paths();
+    let repo = root();
+    let journeys = repo.join("tests/journeys");
+    let unrelated = std::env::temp_dir().join(format!("af-unrelated-cwd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&unrelated);
+    fs::create_dir_all(&unrelated).expect("unrelated");
+
+    let val_out = Command::new(&p.runner_bin)
+        .current_dir(&unrelated)
+        .args(["validate", &journeys.display().to_string()])
+        .output()
+        .expect("validate");
+    assert!(
+        val_out.status.success(),
+        "validate stderr: {}",
+        String::from_utf8_lossy(&val_out.stderr)
+    );
+
+    let mut c = tokio::process::Command::new(&p.runner_bin)
+        .current_dir(&unrelated)
+        .args(["run", "--serve-for-l2", "--exit-with-stdin"])
+        .args(["--dir", &journeys.display().to_string()])
+        .args(["--server-bin", &p.server_bin.display().to_string()])
+        .args(["--migrations-dir", &p.migrations_dir.display().to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve-for-l2");
+    let (mut stdin, mut stdout) = (
+        c.stdin.take().expect("in"),
+        BufReader::new(c.stdout.take().expect("out")),
+    );
+    let mut line = String::new();
+    timeout(Duration::from_secs(30), stdout.read_line(&mut line))
+        .await
+        .expect("to")
+        .expect("rd");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready");
+    let res = ready["sites"]["research"].as_str().expect("research");
+    chk_st(M::GET, &format!("{res}/page-1"), None, None, S::OK).await;
+    stdin.shutdown().await.expect("eof");
+    drop(stdin);
+    let st = timeout(Duration::from_secs(10), c.wait())
+        .await
+        .expect("wt")
+        .expect("w");
+    assert!(st.success());
+    let _ = fs::remove_dir_all(&unrelated);
 }
 
 #[tokio::test]
@@ -383,6 +666,167 @@ async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors
 }
 
 #[tokio::test]
+async fn expect_fail_default_dir_uses_journeys_redlist_without_dir_flag() {
+    let p = ensure_paths();
+    let fake_repo =
+        std::env::temp_dir().join(format!("af-expect-fail-default-dir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&fake_repo);
+    fs::create_dir_all(fake_repo.join("server-rs/crates/af-desk-db/migrations"))
+        .expect("mkdir migrations marker");
+    fs::create_dir_all(fake_repo.join("tests/journeys-redlist")).expect("mkdir redlist");
+    fs::create_dir_all(fake_repo.join("tests/journeys")).expect("mkdir journeys");
+
+    let red_path = fake_repo.join("tests/journeys-redlist/ef-default.journey.json");
+    fs::write(
+        &red_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-default",
+            "title": "default redlist directory journey",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-default-red",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health returns 200 instead of 403",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write default red");
+
+    let norm_path = fake_repo.join("tests/journeys/norm-pass.journey.json");
+    fs::write(
+        &norm_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "NORM-pass",
+            "title": "normal directory journey must not be selected by expect-fail default dir",
+            "category": "smoke",
+            "ciBucket": "ci1",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-norm-pass",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health returns 200",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write norm pass");
+
+    let out = Command::new(&p.runner_bin)
+        .current_dir(&fake_repo)
+        .args(["run", "--tier", "fake", "--expect-fail"])
+        .arg("--server-bin")
+        .arg(&p.server_bin)
+        .arg("--migrations-dir")
+        .arg(&p.migrations_dir)
+        .output()
+        .expect("spawn expect-fail default dir");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("still red (expected): EF-default"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("tests/journeys-redlist/ef-default.journey.json"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("NORM-pass"), "stdout={stdout}");
+    assert!(!stderr.contains("NORM-pass"), "stderr={stderr}");
+
+    let _ = fs::remove_dir_all(&fake_repo);
+}
+
+#[tokio::test]
+async fn run_journey_t0_classified_maps_server_start_failure_and_zero_t0_steps_to_harness() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut paths = ensure_paths();
+    let dir = std::env::temp_dir().join(format!("af-harness-map-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let t1_only = parse_and_validate_journey(
+        &json!({
+            "schemaVersion": 1,
+            "id": "H-zero-t0",
+            "title": "zero executable T0 steps",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "steps": [{
+                "id": "t1-step",
+                "tier": "T1",
+                "actor": "clientA",
+                "intent": "live-only step"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("t1 spec");
+    let zero_err = run_journey_t0_classified(&t1_only, &paths)
+        .await
+        .expect_err("zero t0 steps must fail");
+    assert!(
+        matches!(zero_err, JourneyError::Harness(ref m) if m.contains("0 executable")),
+        "{zero_err:?}"
+    );
+
+    let broken_srv = dir.join("broken-server");
+    fs::write(&broken_srv, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").expect("write broken");
+    fs::set_permissions(&broken_srv, fs::Permissions::from_mode(0o755)).expect("chmod");
+    paths.server_bin = broken_srv;
+
+    let spec = parse_and_validate_journey(
+        &json!({
+            "schemaVersion": 1,
+            "id": "H-srv-fail",
+            "title": "server startup failure",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "steps": [{
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("spec");
+    let srv_err = run_journey_t0_classified(&spec, &paths)
+        .await
+        .expect_err("broken server must fail");
+    assert!(
+        matches!(srv_err, JourneyError::Harness(ref m) if m.contains("server start failed")),
+        "{srv_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
     let paths = ensure_paths();
     let mut doc = json!({
@@ -601,6 +1045,214 @@ async fn mobile_actor_provisions_cds_token_and_enforces_scope_end_to_end() {
         .await
         .expect("mobile actor journey");
     assert_eq!(rep.steps_executed, 5);
+}
+
+#[test]
+fn ui_log_cursor_survives_eviction_and_multibyte_truncation() {
+    use af_journey_runner::ui_core::LogRing;
+
+    let mut logs = LogRing::default();
+    for i in 1..=5002 {
+        logs.append(&format!("line {i}"));
+    }
+    let first = logs.select(0, Some("line 3"), 1);
+    assert_eq!(first.dropped, 2);
+    assert_eq!(first.lines[0].seq, 3);
+    assert_eq!(first.cursor, 3);
+    assert!(first.more);
+    logs.append(&"한".repeat(1000));
+    let last = logs.select(5002, None, 1);
+    assert_eq!(last.lines[0].text.len(), 1998);
+    assert_eq!(last.cursor, 5003);
+    assert!(!last.more);
+}
+
+#[test]
+fn ui_relocation_tiers_and_ambiguous_twins() {
+    use af_journey_runner::ui_core::{
+        RelocationError, SemanticNode, Tier, TraceTargetDescriptor, relocate_target,
+    };
+
+    let node = |id: &str, label: &str| -> SemanticNode {
+        serde_json::from_value(serde_json::json!({
+            "surface":"web", "kind":"button", "testId":id, "label":label, "container":"rows"
+        }))
+        .unwrap()
+    };
+    let original = node("row-123e4567-e89b-12d3-a456-426614174000-delete", "Delete");
+    let target = TraceTargetDescriptor::from_nodes(std::slice::from_ref(&original), 0).unwrap();
+    assert_eq!(
+        relocate_target(&target, std::slice::from_ref(&original)),
+        Ok((0, Tier::Strict))
+    );
+    let changed = node("new-delete", "Delete");
+    assert_eq!(
+        relocate_target(&target, std::slice::from_ref(&changed)),
+        Ok((0, Tier::Semantic))
+    );
+    assert_eq!(
+        relocate_target(&target, &[changed.clone(), changed]),
+        Err(RelocationError::TargetAmbiguous { count: 2 })
+    );
+    let repeated = |first: &str, second: &str| [node(first, "Delete"), node(second, "Delete")];
+    let old = repeated(
+        "row-12345678-e89b-12d3-a456-426614174000-delete",
+        "row-23456789-e89b-12d3-a456-426614174000-delete",
+    );
+    let new = repeated(
+        "row-34567890-e89b-12d3-a456-426614174000-delete",
+        "row-45678901-e89b-12d3-a456-426614174000-delete",
+    );
+    let second = TraceTargetDescriptor::from_nodes(&old, 1).unwrap();
+    assert_eq!(relocate_target(&second, &new), Ok((1, Tier::Shape)));
+    let reshaped = node("row-55555555-e89b-12d3-a456-426614174001-delete", "Remove");
+    assert_eq!(relocate_target(&target, &[reshaped]), Ok((0, Tier::Shape)));
+    assert_eq!(
+        relocate_target(&target, &[]),
+        Err(RelocationError::TargetNotFound)
+    );
+    assert_eq!(
+        relocate_target(&target, &[original.clone(), original]),
+        Err(RelocationError::TargetAmbiguous { count: 2 })
+    );
+}
+
+#[test]
+fn semantic_delta_separates_motion_and_verifies_both_anchor_sets() {
+    use af_journey_runner::ui_core::{
+        SemanticNode, compute_delta_anchors, semantic_diff, verify_delta_anchors,
+    };
+    let node = |id: &str, kind: &str, text: &str, x: i32| -> SemanticNode {
+        serde_json::from_value(serde_json::json!({
+            "surface":"web","kind":kind,"testId":id,"text":text,"bounds":[x,1,10,12]
+        }))
+        .unwrap()
+    };
+    let start = vec![
+        node("move", "button", "Save", 0),
+        node("spinner", "status", "Waiting", 0),
+        node("field", "textbox", "Draft", 0),
+    ];
+    let end = vec![
+        node("move", "button", "Save", 20),
+        node("complete", "alert", "Done", 0),
+        node("field", "textbox", "Saved", 0),
+    ];
+    let diff = semantic_diff(&start, &end);
+    assert_eq!(diff.added, [1]);
+    assert_eq!(diff.removed, [1]);
+    assert_eq!(diff.moved, [(0, 0)]);
+    assert_eq!(diff.changed, [(2, 2)]);
+    let anchors = compute_delta_anchors(&start, &end).unwrap();
+    assert_eq!(anchors.end_anchors[0].target.kind, "alert");
+    assert_eq!(anchors.gone_anchors.len(), 1);
+    assert!(verify_delta_anchors(&anchors, &end).is_ok());
+    assert!(verify_delta_anchors(&anchors, &start).is_err());
+    let mut still_waiting = end.clone();
+    still_waiting.push(start[1].clone());
+    assert!(verify_delta_anchors(&anchors, &still_waiting).is_err());
+}
+
+#[test]
+fn fixture_driver_changes_only_the_target_and_checks_input() {
+    use af_journey_runner::ui_core::{Action, SemanticNode, SnapshotFixtureDriver};
+    let nodes: Vec<SemanticNode> = serde_json::from_value(serde_json::json!([
+        {"surface":"web","kind":"textbox","testId":"query"},
+        {"surface":"web","kind":"checkbox","checked":false,"testId":"enabled"},
+        {"surface":"web","kind":"button","disabled":true,"testId":"locked"}
+    ]))
+    .unwrap();
+    let mut driver = SnapshotFixtureDriver::new(nodes);
+    driver
+        .act(
+            0,
+            &Action::Fill {
+                value: "query".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(driver.nodes()[0].value, "query");
+    driver.act(1, &Action::Tap).unwrap();
+    assert_eq!(driver.nodes()[1].checked, Some(true));
+    assert!(!driver.nodes()[0].focused);
+    assert!(driver.act(2, &Action::Tap).is_err());
+    assert!(
+        driver
+            .act(
+                1,
+                &Action::Fill {
+                    value: "ignored".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        driver
+            .act(
+                1,
+                &Action::Press {
+                    key: "unsupported".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(driver.nodes()[1].focused);
+}
+
+#[test]
+fn dom_snapshot_uses_accessible_labels_and_html_control_state() {
+    use af_journey_runner::ui_core::nodes_from_dom;
+    let tree = serde_json::json!({"root":{"nodeName":"#document","nodeType":9,"children":[
+        {"nodeType":1,"nodeName":"FORM","attributes":["id","settings"],"children":[
+            {"nodeType":1,"nodeName":"LABEL","attributes":["for","pwd"],"children":[{"nodeType":3,"nodeName":"#text","nodeValue":"Password"}]},
+            {"nodeType":1,"nodeName":"INPUT","attributes":["id","pwd","type","password","data-testid","pwd","value","sample"]},
+            {"nodeType":1,"nodeName":"BUTTON","attributes":["data-testid","save","disabled",""],"children":[{"nodeType":3,"nodeName":"#text","nodeValue":"Save"}]}
+        ]}
+    ]}});
+    let nodes = nodes_from_dom(&tree).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes[0].secure);
+    assert_eq!(nodes[0].label, "Password");
+    assert_eq!(nodes[0].container.as_deref(), Some("settings"));
+    assert_eq!(nodes[1].label, "Save");
+    assert!(nodes[1].disabled);
+}
+
+#[test]
+fn absence_assertion_rejects_ambiguous_twins_and_checks_exact_text() {
+    use af_journey_runner::ui_core::{SemanticNode, TraceTargetDescriptor, UiAssertion};
+    let node: SemanticNode = serde_json::from_value(serde_json::json!({
+        "surface":"gpui","role":"status","label":"Result","text":"Saved"
+    }))
+    .unwrap();
+    let unique = std::slice::from_ref(&node);
+    let target = TraceTargetDescriptor::from_nodes(unique, 0).unwrap();
+    let missing = UiAssertion::NotExists {
+        target: target.clone(),
+    };
+    assert!(missing.verify(&[]).is_ok());
+    assert!(
+        missing
+            .verify(&[node.clone(), node.clone()])
+            .unwrap_err()
+            .contains("TargetAmbiguous")
+    );
+    assert!(
+        UiAssertion::TextEquals {
+            target: target.clone(),
+            text: "Saved".to_string()
+        }
+        .verify(unique)
+        .is_ok()
+    );
+    assert!(
+        UiAssertion::TextEquals {
+            target,
+            text: "Save".to_string()
+        }
+        .verify(unique)
+        .is_err()
+    );
 }
 
 fn c50_unique_dir(tag: &str) -> PathBuf {
@@ -924,6 +1576,7 @@ async fn state_model_passes_across_surfaces_providers_and_class_b_off_leaving_ze
         (0x85501_u64, Surface::Web, ModelProvider::Claude, false),
         (0x85502_u64, Surface::Gpui, ModelProvider::Codex, true),
         (0x85503_u64, Surface::Android, ModelProvider::Agy, true),
+        (0x85504_u64, Surface::Ios, ModelProvider::Claude, true),
     ];
 
     let run_one = |(seed, surface, provider, class_b_off): (u64, Surface, ModelProvider, bool)| {
@@ -2224,6 +2877,345 @@ async fn commit_drop_receipt_conflict_409_and_non_idempotent_bot_single_row() {
     sb.shutdown().await;
 }
 
+#[tokio::test]
+async fn live_browser_ui_action_verifies_real_server_effect_restart_broken_button_and_wrong_element()
+ {
+    use af_journey_runner::fake_cli::FakeProviderSpec;
+    use af_journey_runner::sandbox::{OutOfProcessSandbox, SANDBOX_TOKEN, SandboxLaunchConfig};
+    use af_journey_runner::state_model::{
+        RunOutcome, RuntimeBuildContext, observe_live_elements, other_build_sha,
+        record_live_browser_settings_bundle, verify_live_browser_replay_server_effect_and_restart,
+    };
+    use af_journey_runner::ui_core::LiveSurfaceDriver;
+    use http::{Method, StatusCode};
+    use std::collections::BTreeMap;
+
+    let paths = ensure_paths();
+    let build = RuntimeBuildContext::from_runtime(&paths, None, None).expect("runtime build");
+    let dir = c50_unique_dir("live-browser");
+    let working_dir = dir.join("working");
+    let broken_dir = dir.join("broken");
+    let wrong_id_dir = dir.join("wrong-id");
+    for d in [&working_dir, &broken_dir, &wrong_id_dir] {
+        fs::create_dir_all(d).expect("mkdir web");
+    }
+
+    let private_dom_body = "private-dom-body-7731";
+    let working_html = format!(
+        r#"<!doctype html><html><body>
+<select data-testid="settings-tone-preset" aria-label="Tone Preset">
+  <option value="default">default</option>
+  <option value="concise">concise</option>
+</select>
+<button data-testid="settings-save-btn" aria-label="Save Settings {private_dom_body}">Save {private_dom_body}</button>
+<input data-testid="settings-note-input" placeholder="Memo {private_dom_body}" />
+<div role="status" data-testid="settings-save-status">Idle {private_dom_body}</div>
+<script src="/app.js"></script>
+</body></html>"#
+    );
+
+    let working_js = r#"const token = new URLSearchParams(location.search).get("token") || "";
+document.querySelector('[data-testid="settings-save-btn"]').addEventListener("click", async () => {
+  const preset = document.querySelector('[data-testid="settings-tone-preset"]').value;
+  await fetch("/api/settings", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+    body: JSON.stringify({ responseStyle: { preset } })
+  });
+});
+"#;
+
+    let broken_html = format!(
+        r#"<!doctype html><html><body>
+<select data-testid="settings-tone-preset" aria-label="Tone Preset">
+  <option value="default">default</option>
+  <option value="concise">concise</option>
+</select>
+<button data-testid="settings-save-btn" aria-label="Save Settings {private_dom_body}">Save {private_dom_body}</button>
+<input data-testid="settings-note-input" placeholder="Memo {private_dom_body}" />
+<div role="status" data-testid="settings-save-status">Idle {private_dom_body}</div>
+</body></html>"#
+    );
+
+    let wrong_id_html = format!(
+        r#"<!doctype html><html><body>
+<select data-testid="settings-tone-preset" aria-label="Tone Preset">
+  <option value="default">default</option>
+  <option value="concise">concise</option>
+</select>
+<button data-testid="wrong-save-btn" aria-label="Save Settings {private_dom_body}">Save {private_dom_body}</button>
+<input data-testid="settings-note-input" placeholder="Memo {private_dom_body}" />
+<div role="status" data-testid="settings-save-status">Idle {private_dom_body}</div>
+</body></html>"#
+    );
+
+    fs::write(working_dir.join("index.html"), working_html).expect("working html");
+    fs::write(working_dir.join("app.js"), working_js).expect("working js");
+    fs::write(broken_dir.join("index.html"), broken_html).expect("broken html");
+    fs::write(wrong_id_dir.join("index.html"), wrong_id_html).expect("wrong id html");
+
+    let record_fut =
+        record_live_browser_settings_bundle(&working_dir, "concise", &build, true, &paths);
+    let ctl_fut = async {
+        let mut ctl_cfg = SandboxLaunchConfig::minimal(
+            "c50-obs-err",
+            &paths,
+            BTreeMap::<String, FakeProviderSpec>::new(),
+        );
+        ctl_cfg.class_b_off = true;
+        let ctl = OutOfProcessSandbox::start(ctl_cfg)
+            .await
+            .expect("start ctl");
+        let mut dead_driver = LiveSurfaceDriver::new(
+            Some(&ctl.base_url),
+            Some("nonexistent-session-id"),
+            Some(SANDBOX_TOKEN.into()),
+        );
+        let obs_err = observe_live_elements(&mut dead_driver)
+            .await
+            .expect_err("observe on missing browser session must fail as LIVE_UI_OBSERVE_ERROR");
+        assert!(obs_err.contains("LIVE_UI_OBSERVE_ERROR"), "{obs_err}");
+        let (health_st, _) = ctl
+            .request(Method::GET, "/api/health", None)
+            .await
+            .expect("health");
+        assert_eq!(health_st, StatusCode::OK);
+        ctl.shutdown().await;
+    };
+    let (record_res, ()) = tokio::join!(record_fut, ctl_fut);
+    let (cached, bundle_bytes) = record_res.expect("record live browser bundle");
+
+    let mut other_build = build.clone();
+    other_build.run_metadata.commit_sha = other_build_sha(&build.run_metadata.commit_sha);
+
+    let (pass, broken, wrong_el, stale_build) = tokio::join!(
+        verify_live_browser_replay_server_effect_and_restart(
+            &working_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &build,
+            true,
+            &paths,
+        ),
+        verify_live_browser_replay_server_effect_and_restart(
+            &broken_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &build,
+            true,
+            &paths,
+        ),
+        verify_live_browser_replay_server_effect_and_restart(
+            &wrong_id_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &build,
+            true,
+            &paths,
+        ),
+        verify_live_browser_replay_server_effect_and_restart(
+            &working_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &other_build,
+            true,
+            &paths,
+        ),
+    );
+    assert!(
+        matches!(
+            pass,
+            RunOutcome::Pass {
+                restart_verified: true,
+                steps_executed: 3,
+                ..
+            }
+        ),
+        "working live browser Save button must persist across real af-desk-server restart: {pass:?}"
+    );
+    let RunOutcome::Mismatch(ref broken_mismatch) = broken else {
+        panic!("broken Save button must fail: {broken:?}");
+    };
+    assert_eq!(broken_mismatch.code, "CLIENT_UI_EFFECT_MISSING");
+    assert!(!broken_mismatch.accessibility_elements.is_empty());
+    assert!(
+        broken_mismatch
+            .accessibility_elements
+            .iter()
+            .all(|el| !af_journey_runner::state_model::is_synthetic_contract_descriptor(el))
+    );
+    assert!(
+        broken_mismatch
+            .accessibility_elements
+            .iter()
+            .any(|el| el.test_id == "settings-save-btn")
+    );
+    let broken_json = serde_json::to_string(broken_mismatch).expect("broken json");
+    assert!(
+        !broken_json.contains(private_dom_body),
+        "private DOM text/label/placeholder leaked into MismatchReport: {broken_json}"
+    );
+    assert!(
+        matches!(
+            wrong_el,
+            RunOutcome::Mismatch(ref m) if m.code == "UI_WRONG_ELEMENT"
+        ),
+        "live driver must reject wrong data-testid sharing same aria-label: {wrong_el:?}"
+    );
+    assert!(
+        matches!(
+            stale_build,
+            RunOutcome::Mismatch(ref m) if m.code == "UI_BUILD_MISMATCH"
+        ),
+        "live browser replay must reject cache from another build: {stale_build:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recorded_ui_offline_replay_blocks_wrong_build_wrong_element_and_mcp_authority() {
+    use af_journey_runner::state_model::{
+        ERR_EVIDENCE_AUTHORITY_REJECTED, EvidenceAuthority, require_class_a_authority,
+    };
+    use af_journey_runner::ui_core::replay::{CachedUiStep, strict_journey_for_build};
+    use af_journey_runner::ui_core::{
+        Action, ReplayError, SemanticNode, SnapshotFixtureDriver, UiRecording,
+    };
+
+    assert!(require_class_a_authority(EvidenceAuthority::ClassARunner).is_ok());
+    assert_eq!(
+        require_class_a_authority(EvidenceAuthority::ExplorationMcp)
+            .unwrap_err()
+            .code(),
+        ERR_EVIDENCE_AUTHORITY_REJECTED
+    );
+
+    let commit_a = "a".repeat(40);
+    let commit_b = "b".repeat(40);
+    let make_node = |test_id: &str| -> SemanticNode {
+        serde_json::from_value(json!({
+            "surface": "web",
+            "kind": "textbox",
+            "testId": test_id,
+            "label": "Search",
+            "container": "toolbar"
+        }))
+        .expect("node")
+    };
+
+    let mut rec = UiRecording::start(
+        "lease-c50".into(),
+        commit_a.clone(),
+        vec![make_node("search-box")],
+        "",
+    )
+    .expect("start recording");
+    rec.act(
+        "@e1",
+        Action::Fill {
+            value: "offline-replay".into(),
+        },
+    )
+    .await
+    .expect("record act");
+    rec.assert_ref("@e1", None).await.expect("record assert");
+    let bundle = rec.bundle().expect("bundle");
+    let step = CachedUiStep {
+        cache_sha256: af_redact::sha256_hex(bundle.as_bytes()),
+        lease_id: "lease-c50".into(),
+        commit_sha: commit_a.clone(),
+        session_id: None,
+    };
+
+    let mut ok_driver = SnapshotFixtureDriver::new(vec![make_node("search-box")]);
+    let summary = step
+        .replay_with_driver(bundle.as_bytes(), Some(&commit_a), true, &mut ok_driver)
+        .await
+        .expect("valid offline replay");
+    assert_eq!(summary.operations_executed, 2);
+    assert_eq!(summary.touched_targets.len(), 2);
+    assert_eq!(ok_driver.nodes()[0].value, "offline-replay");
+
+    let mut build_driver = SnapshotFixtureDriver::new(vec![make_node("search-box")]);
+    let build_err = step
+        .replay_with_driver(bundle.as_bytes(), Some(&commit_b), true, &mut build_driver)
+        .await
+        .expect_err("cache from another build must fail");
+    assert!(
+        matches!(build_err, ReplayError::Harness(ref m) if m.contains("UI_BUILD_MISMATCH")),
+        "{build_err:?}"
+    );
+
+    let mut wrong_el_driver = SnapshotFixtureDriver::new(vec![make_node("different-box")]);
+    let wrong_el_err = step
+        .replay_with_driver(
+            bundle.as_bytes(),
+            Some(&commit_a),
+            true,
+            &mut wrong_el_driver,
+        )
+        .await
+        .expect_err("wrong element sharing same label must fail under strict binding");
+    assert!(
+        matches!(wrong_el_err, ReplayError::Assertion(ref m) if m.contains("UI_WRONG_ELEMENT")),
+        "{wrong_el_err:?}"
+    );
+
+    let mut ambig_driver =
+        SnapshotFixtureDriver::new(vec![make_node("search-box"), make_node("search-box")]);
+    let ambig_err = step
+        .replay_with_driver(bundle.as_bytes(), Some(&commit_a), true, &mut ambig_driver)
+        .await
+        .expect_err("ambiguous element must fail");
+    assert!(
+        matches!(ambig_err, ReplayError::Assertion(ref m) if m.contains("TargetAmbiguous")),
+        "{ambig_err:?}"
+    );
+
+    let cache_dir = c50_unique_dir("strict-build");
+    fs::write(
+        cache_dir.join(format!("{}.json", step.cache_sha256)),
+        bundle.as_bytes(),
+    )
+    .expect("write cache");
+    let spec = parse_and_validate_journey(
+        &json!({
+            "schemaVersion": 1,
+            "id": "C50-strict-build",
+            "title": "strict build mismatch check",
+            "category": "regression",
+            "ciBucket": "ci1",
+            "tiers": ["T0_fake"],
+            "steps": [{
+                "id": "s1",
+                "tier": "T0",
+                "actor": "user",
+                "intent": "replay recorded search input",
+                "ui": {
+                    "cache_sha256": step.cache_sha256,
+                    "lease_id": step.lease_id,
+                    "commit_sha": commit_a
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("spec");
+    let strict_err = strict_journey_for_build(&spec, &cache_dir, Some(&commit_b))
+        .await
+        .expect_err("strict_journey_for_build must reject different build cache");
+    assert!(
+        matches!(strict_err, ReplayError::Harness(ref m) if m.contains("UI_BUILD_MISMATCH")),
+        "{strict_err:?}"
+    );
+    let _ = fs::remove_dir_all(&cache_dir);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_exposure() {
@@ -3079,6 +4071,7 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     rep_verdict
         .verify_current_run_mac(&key_a)
         .expect("CLI Reproduced current_run_mac must verify");
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3538,22 +4531,4 @@ exit 0
     assert!(!turn_log.exists());
 
     sandbox.shutdown().await;
-}
-
-#[test]
-fn schema_rejects_skip_xfail_excessive_live_turns_and_bad_sql() {
-    let base = fs::read_to_string(root().join("tests/journeys/TEMPLATE.journey.json")).expect("t");
-    let cases: [fn(&mut Value); 6] = [
-        |v| v["steps"][0]["skip"] = json!(true),
-        |v| v["steps"][0]["xfail"] = json!(true),
-        |v| v["maxLiveTurns"] = json!(7),
-        |v| v["steps"][1]["api"]["waitTerminal"] = json!("bogus"),
-        |v| v["steps"][1]["dbAssert"][0]["table"] = json!("turns; DROP TABLE turns"),
-        |v| v["steps"][0]["wsAssert"][0]["client"] = json!("ghost"),
-    ];
-    for patch in cases {
-        let mut doc: Value = serde_json::from_str(&base).expect("json");
-        patch(&mut doc);
-        assert!(parse_and_validate_journey(&doc.to_string()).is_err());
-    }
 }

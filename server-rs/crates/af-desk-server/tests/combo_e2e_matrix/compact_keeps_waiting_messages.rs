@@ -70,79 +70,85 @@ async fn every_provider_sends_the_waiting_messages_after_a_manual_compaction() {
 
 #[tokio::test]
 async fn compacting_again_before_the_next_message_starts_keeps_it_and_its_sender() {
-    let provider = SupportedProvider::ALL[0];
-    let name = provider.id();
-    let harness = SandboxHarness::start(&format!("compact-twice-{name}")).await;
-    let db = open_db(&harness);
-    let sid = start_held(&harness, provider).await;
-    fs::write(harness.root.join("hold-2"), "1").expect("hold");
-    let (_, next, _) = db
-        .next_queued_session_turn(&sid)
-        .expect("read queue")
-        .expect("next message");
-    let sender = peek_queued_turn_provenance_db(&db, &sid, &next);
-    assert!(sender.is_some(), "{name}");
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let name = provider.id();
+                let harness = SandboxHarness::start(&format!("compact-twice-{name}")).await;
+                let db = open_db(&harness);
+                let sid = start_held(&harness, provider).await;
+                fs::write(harness.root.join("hold-2"), "1").expect("hold");
+                let (_, next, _) = db
+                    .next_queued_session_turn(&sid)
+                    .expect("read queue")
+                    .expect("next message");
+                let sender = peek_queued_turn_provenance_db(&db, &sid, &next);
+                assert!(sender.is_some(), "{name}");
 
-    let lock = harness.server().state().batch3_state.session_lock(&sid);
-    let held = Arc::clone(&lock).lock_owned().await;
-    let others = Arc::strong_count(&lock);
-    let path = format!("/api/sessions/{sid}/compact");
-    let compact = || harness.request(Method::POST, &path, Some(json!({})));
-    let (first, second, after_both) = tokio::join!(
-        compact(),
-        async {
-            until("the first compaction waits", || {
-                Arc::strong_count(&lock) > others
-            })
-            .await;
-            compact().await
-        },
-        async {
-            until("the second compaction waits", || {
-                Arc::strong_count(&lock) > others + 1
-            })
-            .await;
-            let last = tokio::spawn(Arc::clone(&lock).lock_owned());
-            tokio::task::yield_now().await;
-            drop(held);
-            last.await.expect("session lock")
-        },
-    );
-    for (status, compacted) in [first, second] {
-        assert_eq!(status, StatusCode::OK, "{name}: {compacted}");
-        assert_eq!(compacted["status"], "queued", "{name}: {compacted}");
-    }
-    assert!(
-        db.is_session_turn_queued(&sid, &next).expect("read turn"),
-        "{name}"
-    );
-    assert_eq!(
-        peek_queued_turn_provenance_db(&db, &sid, &next),
-        sender,
-        "{name}"
-    );
-    drop(after_both);
+                let lock = harness.server().state().batch3_state.session_lock(&sid);
+                let held = Arc::clone(&lock).lock_owned().await;
+                let others = Arc::strong_count(&lock);
+                let path = format!("/api/sessions/{sid}/compact");
+                let compact = || harness.request(Method::POST, &path, Some(json!({})));
+                let (first, second, after_both) = tokio::join!(
+                    compact(),
+                    async {
+                        until("the first compaction waits", || {
+                            Arc::strong_count(&lock) > others
+                        })
+                        .await;
+                        compact().await
+                    },
+                    async {
+                        until("the second compaction waits", || {
+                            Arc::strong_count(&lock) > others + 1
+                        })
+                        .await;
+                        let last = tokio::spawn(Arc::clone(&lock).lock_owned());
+                        tokio::task::yield_now().await;
+                        drop(held);
+                        last.await.expect("session lock")
+                    },
+                );
+                for (status, compacted) in [first, second] {
+                    assert_eq!(status, StatusCode::OK, "{name}: {compacted}");
+                    assert_eq!(compacted["status"], "queued", "{name}: {compacted}");
+                }
+                assert!(
+                    db.is_session_turn_queued(&sid, &next).expect("read turn"),
+                    "{name}"
+                );
+                assert_eq!(
+                    peek_queued_turn_provenance_db(&db, &sid, &next),
+                    sender,
+                    "{name}"
+                );
+                drop(after_both);
 
-    let started = harness.root.join("held-2");
-    until("the next message starts", || started.exists()).await;
-    assert_eq!(harness.server().active_turn_count(), 1, "{name}");
-    assert_eq!(
-        peek_queued_turn_provenance_db(&db, &sid, &next),
-        None,
-        "{name}"
-    );
-    fs::remove_file(harness.root.join("hold-2")).expect("release");
-    assert_eq!(
-        answers_when_idle(&harness, &sid).await,
-        [
-            answer("one", "interrupted", ""),
-            answer("two", "completed", "reply-2"),
-            answer("three", "completed", "reply-3"),
-        ],
-        "{name}"
-    );
-    assert_eq!(calls(&harness), 3, "{name}");
-    harness.shutdown().await;
+                let started = harness.root.join("held-2");
+                until("the next message starts", || started.exists()).await;
+                assert_eq!(harness.server().active_turn_count(), 1, "{name}");
+                assert_eq!(
+                    peek_queued_turn_provenance_db(&db, &sid, &next),
+                    None,
+                    "{name}"
+                );
+                fs::remove_file(harness.root.join("hold-2")).expect("release");
+                assert_eq!(
+                    answers_when_idle(&harness, &sid).await,
+                    [
+                        answer("one", "interrupted", ""),
+                        answer("two", "completed", "reply-2"),
+                        answer("three", "completed", "reply-3"),
+                    ],
+                    "{name}"
+                );
+                assert_eq!(calls(&harness), 3, "{name}");
+                harness.shutdown().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]

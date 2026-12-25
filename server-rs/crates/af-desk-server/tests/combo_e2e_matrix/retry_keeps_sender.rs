@@ -177,9 +177,11 @@ impl Chat {
 
 #[tokio::test]
 async fn two_messages_sent_now_in_line_both_keep_their_senders_rights() {
-    let provider = SupportedProvider::ALL[0];
-    let cases = [true, false].into_iter().map(|pf| (provider, pf));
-    join_all(cases.map(|(provider, phone_first)| async move {
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [true, false].into_iter().map(move |pf| (provider, pf)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, phone_first)| async move {
         let case = format!("{} phone first: {phone_first}", provider.id());
         let chat = Chat::open("now-twice", provider, Some("one")).await;
         let (first, second) = chat.senders(phone_first);
@@ -237,9 +239,11 @@ async fn until_waiting(lock: &Arc<tokio::sync::Mutex<()>>, others: usize) {
 
 #[tokio::test]
 async fn a_retry_after_the_newest_message_is_deleted_uses_the_rights_of_the_one_left() {
-    let provider = SupportedProvider::ALL[0];
-    let cases = [true, false].into_iter().map(|pl| (provider, pl));
-    join_all(cases.map(|(provider, phone_left)| async move {
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [true, false].into_iter().map(move |pl| (provider, pl)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, phone_left)| async move {
         let case = format!("{} phone left: {phone_left}", provider.id());
         let chat = Chat::open("drop-newest", provider, Some("one")).await;
         let (left, other) = chat.senders(phone_left);
@@ -279,45 +283,53 @@ async fn a_retry_after_the_newest_message_is_deleted_uses_the_rights_of_the_one_
 
 #[tokio::test]
 async fn a_retry_after_a_delete_and_a_stop_uses_the_rights_of_the_dropped_message() {
-    let provider = SupportedProvider::ALL[0];
-    let cases = [("estop", true), ("interrupt", false)]
+    let cases: Vec<_> = SupportedProvider::ALL
         .into_iter()
-        .map(|(stop, phone_left)| (provider, stop, phone_left));
-    join_all(cases.map(|(provider, stop, phone_left)| async move {
-        let case = format!("{} {stop}", provider.id());
-        let chat = Chat::open(stop, provider, Some("one")).await;
-        let (left, other) = chat.senders(phone_left);
-        chat.queue(left, "two").await;
-        chat.queue(other, "three").await;
-        chat.delete(other, "three").await;
-        let interrupt = format!("/api/sessions/{}/interrupt", chat.sid);
-        let calls = if stop == "interrupt" {
-            vec![(interrupt.as_str(), json!({}))]
-        } else {
-            vec![
-                ("/api/bots/estop", json!({ "active": true })),
-                ("/api/bots/estop", json!({ "active": false })),
-            ]
-        };
-        for (path, body) in calls {
-            chat.call(SANDBOX_TOKEN, Method::POST, path, body).await;
-        }
-        assert_eq!(
-            chat.answers().await,
-            [
-                answer("one", "interrupted", ""),
-                answer("two", "interrupted", ""),
-                answer("", "interrupted", ""),
-            ],
-            "{case}"
-        );
-        assert_eq!(
-            chat.full_access_after_retry().await,
-            [true, !phone_left],
-            "{case}"
-        );
-        chat.harness.shutdown().await;
-    }))
+        .flat_map(|provider| {
+            [("estop", true), ("interrupt", false)]
+                .into_iter()
+                .map(move |(stop, phone_left)| (provider, stop, phone_left))
+        })
+        .collect();
+    join_all(
+        cases
+            .into_iter()
+            .map(|(provider, stop, phone_left)| async move {
+                let case = format!("{} {stop}", provider.id());
+                let chat = Chat::open(stop, provider, Some("one")).await;
+                let (left, other) = chat.senders(phone_left);
+                chat.queue(left, "two").await;
+                chat.queue(other, "three").await;
+                chat.delete(other, "three").await;
+                let interrupt = format!("/api/sessions/{}/interrupt", chat.sid);
+                let calls = if stop == "interrupt" {
+                    vec![(interrupt.as_str(), json!({}))]
+                } else {
+                    vec![
+                        ("/api/bots/estop", json!({ "active": true })),
+                        ("/api/bots/estop", json!({ "active": false })),
+                    ]
+                };
+                for (path, body) in calls {
+                    chat.call(SANDBOX_TOKEN, Method::POST, path, body).await;
+                }
+                assert_eq!(
+                    chat.answers().await,
+                    [
+                        answer("one", "interrupted", ""),
+                        answer("two", "interrupted", ""),
+                        answer("", "interrupted", ""),
+                    ],
+                    "{case}"
+                );
+                assert_eq!(
+                    chat.full_access_after_retry().await,
+                    [true, !phone_left],
+                    "{case}"
+                );
+                chat.harness.shutdown().await;
+            }),
+    )
     .await;
 }
 
@@ -357,9 +369,11 @@ async fn a_retry_after_steering_uses_the_rights_of_the_message_that_waited() {
 
 #[tokio::test]
 async fn a_retry_after_send_now_uses_the_rights_of_the_bot_whose_message_waited() {
-    let provider = SupportedProvider::ALL[0];
-    let cases = [false, true].into_iter().map(|ol| (provider, ol));
-    join_all(cases.map(|(provider, owner_last)| async move {
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [false, true].into_iter().map(move |ol| (provider, ol)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, owner_last)| async move {
         let case = format!("{} owner last: {owner_last}", provider.id());
         let chat = Chat::open("bot-waits", provider, Some("one")).await;
         chat.queue(SANDBOX_TOKEN, "two").await;
@@ -395,9 +409,11 @@ async fn a_retry_after_send_now_uses_the_rights_of_the_bot_whose_message_waited(
 
 #[tokio::test]
 async fn a_message_left_after_unarchiving_still_belongs_to_its_sender() {
-    let provider = SupportedProvider::ALL[0];
-    let cases = [true, false].into_iter().map(|fp| (provider, fp));
-    join_all(cases.map(|(provider, from_phone)| async move {
+    let cases: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| [true, false].into_iter().map(move |fp| (provider, fp)))
+        .collect();
+    join_all(cases.into_iter().map(|(provider, from_phone)| async move {
         let case = format!("{} from phone: {from_phone}", provider.id());
         let chat = Chat::open("unarchived", provider, Some("one")).await;
         let (sender, _) = chat.senders(from_phone);
@@ -508,11 +524,15 @@ async fn a_retry_of_a_message_with_no_kept_sender_takes_the_last_sender_only_if_
 #[tokio::test]
 async fn a_message_left_after_unarchiving_goes_out_once_when_pressed_twice() {
     let limit = tokio::sync::Semaphore::new(6);
-    let provider = SupportedProvider::ALL[0];
-    let cases = [(true, false), (false, true), (false, false)]
+    let cases: Vec<_> = SupportedProvider::ALL
         .into_iter()
-        .map(|(from_phone, on_phone)| (provider, from_phone, on_phone));
-    join_all(cases.map(|(provider, from_phone, on_phone)| {
+        .flat_map(|provider| {
+            [(true, false), (false, true), (false, false)]
+                .into_iter()
+                .map(move |(from_phone, on_phone)| (provider, from_phone, on_phone))
+        })
+        .collect();
+    join_all(cases.into_iter().map(|(provider, from_phone, on_phone)| {
         let limit = &limit;
         async move {
             let _permit = limit.acquire().await.expect("concurrency permit");
@@ -758,7 +778,6 @@ async fn a_phone_sends_what_the_computer_queued_in_a_pm_conversation() {
         );
         sent += 1;
         chat.harness.shutdown().await;
-        break;
     }
     assert!(sent > 0);
 }

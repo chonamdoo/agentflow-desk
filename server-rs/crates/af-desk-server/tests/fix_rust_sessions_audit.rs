@@ -1724,6 +1724,160 @@ printf '{{"type":"result","subtype":"success","result":"ok-%s"}}\n' "$N"
 }
 
 #[tokio::test]
+async fn gap2_patch_session_validates_effort_for_provider_and_model() {
+    let tmp = TempDirGuard::new("worktree");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+
+    let srv = spawn_test_server(root, None).await;
+    let port = srv.port();
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "effort-proj",
+            "path": repo.display().to_string(),
+            "defaultBranch": "main"
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_sess, sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "worker",
+            "provider": "agy",
+            "model": "gemini-4-neon-high",
+            "cwd": repo.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let sid = sess["sessionId"].as_str().expect("sid").to_string();
+
+    let (st_bad_agy, body_bad_agy) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "effort": "high" })),
+    )
+    .await;
+    assert_eq!(
+        st_bad_agy,
+        StatusCode::BAD_REQUEST,
+        "PATCH suffixed agy session with effort='high' must be rejected: {body_bad_agy}"
+    );
+
+    let (st_codex, codex_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "worker",
+            "provider": "codex",
+            "cwd": repo.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_codex, StatusCode::CREATED);
+    let codex_sid = codex_sess["sessionId"].as_str().expect("codex sid");
+
+    let (st_bad_token, body_bad_token) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{codex_sid}"),
+        Some(json!({ "effort": "bad effort!" })),
+    )
+    .await;
+    assert_eq!(
+        st_bad_token,
+        StatusCode::BAD_REQUEST,
+        "PATCH codex session with unsafe effort token must be rejected: {body_bad_token}"
+    );
+
+    let (st_switch_agy, body_switch_agy) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{codex_sid}"),
+        Some(json!({ "provider": "agy", "model": "gemini-4-neon-high", "effort": "high" })),
+    )
+    .await;
+    assert_eq!(
+        st_switch_agy,
+        StatusCode::BAD_REQUEST,
+        "PATCH switching to suffixed agy model with effort='high' must be rejected: {body_switch_agy}"
+    );
+
+    let (st_ok_codex, body_ok_codex) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{codex_sid}"),
+        Some(json!({ "effort": "HIGH" })),
+    )
+    .await;
+    assert_eq!(
+        st_ok_codex,
+        StatusCode::OK,
+        "valid codex effort: {body_ok_codex}"
+    );
+    assert_eq!(body_ok_codex["effort"].as_str(), Some("high"));
+
+    let (st_non_str_prov, body_non_str_prov) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{codex_sid}"),
+        Some(json!({ "provider": 123, "effort": "high" })),
+    )
+    .await;
+    assert_eq!(
+        st_non_str_prov,
+        StatusCode::BAD_REQUEST,
+        "non-string provider must be rejected: {body_non_str_prov}"
+    );
+
+    let (st_switch_clears_eff, body_switch_clears_eff) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{codex_sid}"),
+        Some(json!({ "provider": "agy", "model": "gemini-4-neon-high" })),
+    )
+    .await;
+    assert_eq!(
+        st_switch_clears_eff,
+        StatusCode::OK,
+        "switching provider to suffixed agy model without effort must clear incompatible existing effort: {body_switch_clears_eff}"
+    );
+    assert!(body_switch_clears_eff["effort"].is_null());
+
+    let (st_clear_codex, body_clear_codex) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{codex_sid}"),
+        Some(json!({ "provider": "codex", "model": null, "effort": null })),
+    )
+    .await;
+    assert_eq!(
+        st_clear_codex,
+        StatusCode::OK,
+        "clearing effort with null: {body_clear_codex}"
+    );
+    assert!(body_clear_codex["effort"].is_null());
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn p2_5_queue_drain_retries_transient_db_errors_with_bounded_backoff() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_c = Arc::clone(&attempts);
@@ -3329,6 +3483,47 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
     }))
     .await;
     assert_eq!(lab.gh_calls(""), calls);
+}
+
+#[tokio::test]
+async fn archive_checks_published_work_for_every_provider() {
+    let lab = CleanupLab::new("publish-providers", "first-seen");
+    let provider = "first-seen";
+    let cases = [
+        (provider, "open", "kept_changes"),
+        (provider, "done", "removed"),
+    ];
+    let folders = run_bounded(&cases, 6, |&(provider, kind, status)| {
+        let name = format!("{kind}-{provider}");
+        let folder = lab.folder_for_provider(&name, provider);
+        folder.commit("pushed");
+        folder.push_to(&folder.branch);
+        let pulls = match kind {
+            "open" => folder.pull("OPEN", &folder.branch),
+            _ => json!([]),
+        };
+        lab.answer(&name, "open", &pulls);
+        (provider, kind, status, folder)
+    });
+    let server = lab.start_server().await;
+    let port = server.port;
+    for (provider, kind, status, folder) in &folders {
+        let path = format!("/api/sessions/{}/archive", folder.session_id);
+        let (_, body) = http_req(port, Method::POST, &path, None).await;
+        assert_eq!(
+            body["session"]["provider"], *provider,
+            "provider={provider} kind={kind}: {body}"
+        );
+        assert_eq!(
+            body["worktree"]["status"], *status,
+            "provider={provider} kind={kind}: {body}"
+        );
+        assert_eq!(
+            folder.path.exists(),
+            *kind == "open",
+            "provider={provider} kind={kind}: {body}"
+        );
+    }
 }
 
 #[tokio::test]

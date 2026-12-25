@@ -1622,41 +1622,6 @@ fn is_process_alive(pid: u32) -> bool {
         })
 }
 
-async fn assert_verdict_for_provider(
-    provider: SupportedProvider,
-    work: &str,
-    returned: i64,
-    provider_calls: i64,
-    status: &str,
-    reason: Option<&str>,
-) {
-    let who = provider.id();
-    let chat = Chat::start(
-        &format!("matrix-{who}"),
-        json!([CHECK_PASSES_WHEN_FIXED]),
-        work,
-    )
-    .await;
-    let session = chat.ask(who, "full").await;
-    let chains = chat.reported(&session, 1).await;
-    chat.turns_settled(&session).await;
-    let chain = &chains[0];
-    assert_eq!(chain.status.as_deref(), Some(status), "{who}: {chain:?}");
-    assert_eq!(chain.reason.as_deref(), reason, "{who}: {chain:?}");
-    assert_eq!(chain.returned_count, returned, "{who}: {chain:?}");
-    assert_eq!(chain.auto_turn_ids().len() as i64, returned, "{who}");
-    assert_eq!(chat.provider_calls(), provider_calls, "{who}");
-    assert_eq!(chat.chains(&session).len(), 1, "{who}");
-    if provider == SupportedProvider::Claude {
-        let usage = chat.db.usage_session(&session).expect("usage");
-        let turns = usage
-            .completion_checks
-            .map(|auto| (auto.turns, auto.unknown_turns));
-        assert_eq!(turns, (returned > 0).then_some((returned, 0)));
-    }
-    chat.stop().await;
-}
-
 async fn assert_same_verdict_for_every_provider(
     work: &str,
     returned: i64,
@@ -1664,9 +1629,37 @@ async fn assert_same_verdict_for_every_provider(
     status: &str,
     reason: Option<&str>,
 ) {
-    futures_util::future::join_all(SupportedProvider::ALL.into_iter().map(|provider| {
-        assert_verdict_for_provider(provider, work, returned, provider_calls, status, reason)
-    }))
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let who = provider.id();
+                let chat = Chat::start(
+                    &format!("matrix-{who}"),
+                    json!([CHECK_PASSES_WHEN_FIXED]),
+                    work,
+                )
+                .await;
+                let session = chat.ask(who, "full").await;
+                let chains = chat.reported(&session, 1).await;
+                chat.turns_settled(&session).await;
+                let chain = &chains[0];
+                assert_eq!(chain.status.as_deref(), Some(status), "{who}: {chain:?}");
+                assert_eq!(chain.reason.as_deref(), reason, "{who}: {chain:?}");
+                assert_eq!(chain.returned_count, returned, "{who}: {chain:?}");
+                assert_eq!(chain.auto_turn_ids().len() as i64, returned, "{who}");
+                assert_eq!(chat.provider_calls(), provider_calls, "{who}");
+                assert_eq!(chat.chains(&session).len(), 1, "{who}");
+                if provider == SupportedProvider::Claude {
+                    let usage = chat.db.usage_session(&session).expect("usage");
+                    let turns = usage
+                        .completion_checks
+                        .map(|auto| (auto.turns, auto.unknown_turns));
+                    assert_eq!(turns, (returned > 0).then_some((returned, 0)));
+                }
+                chat.stop().await;
+            }),
+    )
     .await;
 }
 
@@ -1942,28 +1935,36 @@ async fn a_retry_turn_that_changes_nothing_ends_with_no_progress() {
 
 #[tokio::test]
 async fn a_retry_turn_that_breaks_off_is_neither_checked_nor_retried() {
-    let who = SupportedProvider::ALL[0].id();
-    let chat = Chat::start(
-        &format!("broken-retry-{who}"),
-        json!(["echo run >> .git/check-runs; exit 1"]),
-        "touch \"$REPO/$calls.txt\"; if [ \"$calls\" -ge 2 ]; then kill -KILL \"$PPID\"; fi",
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let who = provider.id();
+                let chat = Chat::start(
+            &format!("broken-retry-{who}"),
+            json!(["echo run >> .git/check-runs; exit 1"]),
+            "touch \"$REPO/$calls.txt\"; if [ \"$calls\" -ge 2 ]; then kill -KILL \"$PPID\"; fi",
+        )
+        .await;
+                let session = chat.ask(who, "full").await;
+                let chains = chat.reported(&session, 1).await;
+                chat.turns_settled(&session).await;
+                let chain = &chains[0];
+                assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
+                assert_eq!(
+                    chain.reason.as_deref(),
+                    Some(REASON_INTERRUPTED),
+                    "{who}: {chain:?}"
+                );
+                assert_eq!(chain.returned_count, 1, "{who}: {chain:?}");
+                assert!(chat.repo.join("2.txt").exists(), "{who}");
+                let runs =
+                    fs::read_to_string(chat.repo.join(".git/check-runs")).expect("check runs");
+                assert_eq!(runs.lines().count(), 1, "{who}");
+                chat.stop().await;
+            }),
     )
     .await;
-    let session = chat.ask(who, "full").await;
-    let chains = chat.reported(&session, 1).await;
-    chat.turns_settled(&session).await;
-    let chain = &chains[0];
-    assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
-    assert_eq!(
-        chain.reason.as_deref(),
-        Some(REASON_INTERRUPTED),
-        "{who}: {chain:?}"
-    );
-    assert_eq!(chain.returned_count, 1, "{who}: {chain:?}");
-    assert!(chat.repo.join("2.txt").exists(), "{who}");
-    let runs = fs::read_to_string(chat.repo.join(".git/check-runs")).expect("check runs");
-    assert_eq!(runs.lines().count(), 1, "{who}");
-    chat.stop().await;
 }
 
 #[tokio::test]
@@ -2747,42 +2748,49 @@ async fn a_policy_denial_stops_the_waiting_retry_with_its_code() {
 
 #[tokio::test]
 async fn every_provider_only_reports_the_check_while_the_switch_is_off() {
-    let who = SupportedProvider::ALL[0].id();
-    let chat = Chat::start(
-        &format!("switch-off-{who}"),
-        json!([CHECK_PASSES_WHEN_FIXED]),
-        WORK_FIXES_ON_THIRD_TURN,
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let who = provider.id();
+                let chat = Chat::start(
+                    &format!("switch-off-{who}"),
+                    json!([CHECK_PASSES_WHEN_FIXED]),
+                    WORK_FIXES_ON_THIRD_TURN,
+                )
+                .await;
+                let session = chat
+                    .ask_with(who, json!({ "untilChecksPass": false }))
+                    .await;
+                let chains = chat.reported(&session, 1).await;
+                chat.turns_settled(&session).await;
+                let chain = &chains[0];
+                assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
+                assert_eq!(
+                    chain.reason.as_deref(),
+                    Some(REASON_RETRY_UNAVAILABLE),
+                    "{who}: {chain:?}"
+                );
+                assert_eq!(
+                    chain.stop_detail.as_deref(),
+                    Some(DETAIL_AUTO_RETRY_OFF),
+                    "{who}: {chain:?}"
+                );
+                assert!(chain.auto_turn_ids().is_empty(), "{who}");
+                assert_eq!(chat.provider_calls(), 1, "{who}");
+
+                chat.patch(&session, json!({ "untilChecksPass": true }))
+                    .await;
+                chat.say(&session).await;
+                let chains = chat.reported(&session, 2).await;
+                chat.turns_settled(&session).await;
+                assert_eq!(chains[1].status.as_deref(), Some(STATUS_PASSED), "{who}");
+                assert_eq!(chains[1].returned_count, 1, "{who}: {:?}", chains[1]);
+                assert_eq!(chat.provider_calls(), 3, "{who}");
+                chat.stop().await;
+            }),
     )
     .await;
-    let session = chat
-        .ask_with(who, json!({ "untilChecksPass": false }))
-        .await;
-    let chains = chat.reported(&session, 1).await;
-    chat.turns_settled(&session).await;
-    let chain = &chains[0];
-    assert_eq!(chain.status.as_deref(), Some(STATUS_FAILED), "{who}");
-    assert_eq!(
-        chain.reason.as_deref(),
-        Some(REASON_RETRY_UNAVAILABLE),
-        "{who}: {chain:?}"
-    );
-    assert_eq!(
-        chain.stop_detail.as_deref(),
-        Some(DETAIL_AUTO_RETRY_OFF),
-        "{who}: {chain:?}"
-    );
-    assert!(chain.auto_turn_ids().is_empty(), "{who}");
-    assert_eq!(chat.provider_calls(), 1, "{who}");
-
-    chat.patch(&session, json!({ "untilChecksPass": true }))
-        .await;
-    chat.say(&session).await;
-    let chains = chat.reported(&session, 2).await;
-    chat.turns_settled(&session).await;
-    assert_eq!(chains[1].status.as_deref(), Some(STATUS_PASSED), "{who}");
-    assert_eq!(chains[1].returned_count, 1, "{who}: {:?}", chains[1]);
-    assert_eq!(chat.provider_calls(), 3, "{who}");
-    chat.stop().await;
 }
 
 #[tokio::test]

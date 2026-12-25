@@ -1132,7 +1132,20 @@ run_stage_10() {
 
   if [ "$run_all" -eq 1 ] || stage10_substep_is_selected web_server_e2e; then
     if [ "${AF_CI_SKIP_PLAYWRIGHT_INSTALL:-0}" != "1" ]; then
-      pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || return 1
+      local pw_attempt=1 pw_rc=0
+      while true; do
+        pw_rc=0
+        pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || pw_rc=$?
+        if [ "$pw_rc" -eq 0 ]; then
+          break
+        fi
+        if [ "$pw_attempt" -ge 3 ]; then
+          return "$pw_rc"
+        fi
+        echo "[stage 10/${TOTAL_STAGES}] playwright install chromium failed (attempt ${pw_attempt}/3, exit ${pw_rc}); retrying..." >&2
+        sleep $((pw_attempt * 5))
+        pw_attempt=$((pw_attempt + 1))
+      done
     fi
     AFDESK_SERVER_BIN="$desk_server_bin" \
       pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright test e2e/bots-c55-memory-live.spec.ts || return 1

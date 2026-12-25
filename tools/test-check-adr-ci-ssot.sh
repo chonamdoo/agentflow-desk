@@ -818,6 +818,11 @@ EOF
 exit 0
 EOF
 
+  cat > "$box/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
   cat > "$box/bin/git" <<'EOF'
 #!/bin/sh
 set -eu
@@ -878,6 +883,7 @@ EOF
     "$box/bin/node" \
     "$box/bin/pnpm" \
     "$box/bin/bun" \
+    "$box/bin/sleep" \
     "$box/bin/git"
 }
 
@@ -1342,7 +1348,7 @@ run_neg_spec() {
   local spec="$1"
   local prefix="$2"
   local label mut_kind fail_stage reached_stage stop_before_stage expected_substr raw_args
-  local case_dir case_box case_log case_tmpdir mut_ssot_out
+  local case_dir case_box case_log case_tmpdir mut_ssot_out pw_calls
   local -a cli_args
 
   IFS='|' read -r label mut_kind fail_stage reached_stage stop_before_stage expected_substr raw_args <<< "$spec"
@@ -1366,6 +1372,14 @@ run_neg_spec() {
   else
     read -r -a cli_args <<< "$raw_args"
     assert_fails "$label" "$case_box" "$case_log" "$case_tmpdir" "$fail_stage" "$reached_stage" "$stop_before_stage" "$expected_substr" "${cli_args[@]}"
+    if [ "$label" = "neg_stage_10_web_browser" ]; then
+      pw_calls="$(grep -c 'exec playwright install chromium' "$case_log" || true)"
+      if [ "$pw_calls" -ne 3 ]; then
+        echo "FAIL ($label): expected 3 playwright install attempts, got ${pw_calls}" >&2
+        rm -rf "$case_dir"
+        exit 1
+      fi
+    fi
   fi
 
   rm -rf "$case_dir"
@@ -1571,9 +1585,34 @@ node -e '
     console.error("FAIL: rust-crates missing components: rustfmt");
     process.exit(1);
   }
-  if (!cratesSection.includes("pnpm install --frozen-lockfile")) {
-    console.error("FAIL: rust-crates missing pnpm install --frozen-lockfile");
-    process.exit(1);
+  const assertRetryStep = (label, stepText, cmd, extra = []) => {
+    const required = [
+      cmd,
+      "|| rc=$?",
+      "[ \"$attempt\" -ge 3 ]",
+      "exit \"$rc\"",
+      "sleep $((attempt * 5))",
+      ...extra,
+    ];
+    for (const token of required) {
+      if (!stepText.includes(token)) {
+        console.error(`FAIL: ${label} missing required retry/fail-closed clause: ${token}`);
+        process.exit(1);
+      }
+    }
+  };
+  const webSection = adrYml.split("web-and-e2e:")[1]?.split("release-and-journeys:")[0] || "";
+  for (const [name, sec] of [["rust-crates", cratesSection], ["web-and-e2e", webSection]]) {
+    const steps = sec.split(/\n\s*-\s+name:\s*/);
+    const cacheStep = steps.find((s) => s.startsWith("Setup pnpm cache")) || "";
+    const installStep = steps.find((s) => s.startsWith("Install app dependencies")) || "";
+    assertRetryStep(`${name} Setup pnpm cache`, cacheStep, "pnpm --dir app store path --silent", [
+      "shell: bash",
+      "[ -n \"$store_dir\" ]",
+    ]);
+    assertRetryStep(`${name} Install app dependencies`, installStep, "pnpm install --frozen-lockfile", [
+      "shell: bash",
+    ]);
   }
   const shardSection = adrYml.split("rust-test-shard:")[1]?.split("web-and-e2e:")[0] || "";
   if (!shardSection.includes("dtolnay/rust-toolchain@")) {
@@ -1592,7 +1631,30 @@ node -e '
     console.error("FAIL: skills-overlap-ci.yml missing skillevaluator --version guard");
     process.exit(1);
   }
-' "$EXPECTED_SSOT" "$PLAN_JSON" "$WORKFLOW_ADR" "$WORKFLOW_SKILLS"
+  const skillsSteps = skillsYml.split(/\n\s*-\s+name:\s*/);
+  const gitleaksStep = skillsSteps.find((s) => s.startsWith("Install Gitleaks")) || "";
+  if (!gitleaksStep.includes("curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 120") || !gitleaksStep.includes("sha256sum -c -")) {
+    console.error("FAIL: skills-overlap-ci.yml gitleaks step missing retry flags or sha256sum verification");
+    process.exit(1);
+  }
+  const skillEvalStep = skillsSteps.find((s) => s.startsWith("Install pinned NVIDIA SkillEvaluator CLI")) || "";
+  assertRetryStep("skills-overlap-ci.yml SkillEvaluator", skillEvalStep, "uv tool install --python 3.13 --force \"skillevaluator==1.2.1\"", [
+    "skillevaluator\" --version",
+  ]);
+  const ciSh = fs.readFileSync(process.argv[5], "utf8");
+  for (const token of [
+    "playwright install chromium",
+    "|| pw_rc=$?",
+    "[ \"$pw_attempt\" -ge 3 ]",
+    "return \"$pw_rc\"",
+    "sleep $((pw_attempt * 5))",
+  ]) {
+    if (!ciSh.includes(token)) {
+      console.error(`FAIL: check-adr-ci.sh missing playwright retry/fail-closed clause: ${token}`);
+      process.exit(1);
+    }
+  }
+' "$EXPECTED_SSOT" "$PLAN_JSON" "$WORKFLOW_ADR" "$WORKFLOW_SKILLS" "$CI_SCRIPT"
 
 PLAN_BOX="$TMP_DIR/plan-box"
 mkdir -p \

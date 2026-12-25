@@ -125,22 +125,6 @@ impl SessionRuntimeState {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn pm_work_busy_interval(&self) -> Option<Duration> {
-        self.pm_work_busy_interval
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn running_output_interval(&self) -> Option<Duration> {
-        self.running_output_interval
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
-    }
-
     pub fn nudge_work_tasks(&self) {
         if let Some(host) = self.work_tasks_host.get() {
             host.nudge();
@@ -153,6 +137,22 @@ impl SessionRuntimeState {
 
     pub fn progress_heartbeat_interval(&self) -> Duration {
         self.env.progress_heartbeat_interval()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pm_work_busy_interval(&self) -> Option<Duration> {
+        self.pm_work_busy_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn running_output_interval(&self) -> Option<Duration> {
+        self.running_output_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     pub fn notify_estop_sweep(&self) {

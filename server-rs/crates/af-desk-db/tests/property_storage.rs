@@ -139,14 +139,21 @@ fn p06_qa_lease_evidence() {
     let evidence_fixture = QaEvidenceFixture::new();
     let finite = (0..12).map(|evidence| [0, 0, evidence, 0]).chain([
         [0, 1, 0, 0],
+        [0, 1, 1, 0],
         [0, 2, 0, 0],
+        [0, 2, 11, 0],
         [1, 0, 0, 0],
+        [1, 0, 1, 0],
+        [1, 1, 0, 0],
+        [1, 1, 1, 0],
+        [1, 2, 0, 0],
+        [1, 2, 5, 0],
     ]);
     runner::check(
         "P-06",
         finite,
         [2, 3, 12, u64::MAX],
-        0,
+        8,
         |[late, lease, evidence, salt]| {
             let temp_db = TempDb::open(db_dir.path(), &migrations, &db_seq);
             let db = temp_db.db();

@@ -249,6 +249,29 @@ async fn every_provider_shows_the_same_live_to_do_list() {
 }
 
 #[tokio::test]
+async fn a_refused_to_do_call_changes_nothing_on_any_provider() {
+    let kept = json!([{ "content": "Kept", "status": "completed" }]);
+    let refused = json!([{ "content": "Refused", "status": "completed" }]);
+    let as_steps = |entries: &Value| json!([{ "title": entries[0]["content"], "status": "done" }]);
+    let shown = json!([{ "text": "Kept", "status": "completed" }]);
+    let mut acp = update_steps_call("steps-1", &as_steps(&kept), "completed").to_vec();
+    acp.extend(update_steps_call("steps-2", &as_steps(&refused), "failed"));
+    let mut claude = claude_todo_write("todo-1", &kept, false).to_vec();
+    claude.extend(claude_todo_write("todo-2", &refused, true));
+
+    assert_every_provider_shows(
+        "todo-refused",
+        &Signals {
+            acp,
+            codex: vec![codex_plan(&kept)],
+            claude,
+        },
+        Some(&shown),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_provider_without_to_do_signals_finishes_without_a_list() {
     assert_every_provider_shows(
         "todo-none",
