@@ -121,8 +121,8 @@ export function useSubagentStop(
         after.invalidateSubagentControl(sessionId, item.id, liveControlId);
       }
       const latestItem = after.byId[sessionId]?.items[item.id]?.item;
-      const isStaleControl =
-        after.subagentStopStatus[sessionId]?.[item.id]?.controlId !== liveControlId;
+      const currentControlId = after.subagentStopStatus[sessionId]?.[item.id]?.controlId;
+      const isStaleControl = currentControlId !== undefined && currentControlId !== liveControlId;
       after.setSubagentStopStatus(sessionId, item.id, null, liveControlId);
       if (
         isStaleControl &&

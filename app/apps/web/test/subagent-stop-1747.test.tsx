@@ -2,7 +2,7 @@ import type { ItemOf, Session, SessionSnapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubagentCard } from "@/components/thread/cards/subagent-card";
-import { CONNECTION_ID_HEADER } from "@/lib/api/http";
+import { ApiRequestError, CONNECTION_ID_HEADER } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { mockExportSession } from "@/lib/api/mock/export-session";
@@ -562,5 +562,24 @@ describe("subagent individual stop (#1747)", () => {
       }),
     );
     expect(toast.info).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows why a stop failed even when losing access already cleared the controls", async () => {
+    const child = makeSubagent({ id: "sub-1", childThreadId: "th-1", controlId: "ctrl-1" });
+    useTranscriptsStore.getState().load(makeSnapshot(session, [child], 10));
+    const client = createMockClient();
+    vi.spyOn(client, "stopSubagent").mockImplementationOnce(async () => {
+      useTranscriptsStore.getState().clearSubagentControls();
+      throw new ApiRequestError(403, "readonly_forbidden", "forbidden");
+    });
+
+    renderWithClient(<SubagentCard item={child} sessionId={session.id} />, client);
+    fireEvent.click(screen.getByTestId("subagent-stop-button"));
+
+    await waitFor(() =>
+      expect(
+        vi.mocked(toast.error).mock.calls.length + vi.mocked(toast.warning).mock.calls.length,
+      ).toBe(1),
+    );
   });
 });
