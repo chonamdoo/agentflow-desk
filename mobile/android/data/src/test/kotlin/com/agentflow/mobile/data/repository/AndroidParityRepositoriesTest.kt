@@ -274,6 +274,38 @@ class AndroidParityRepositoriesTest {
     }
 
     @Test
+    fun decisionUpdateSendsExpectedVersionWhenPresent() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {"botId":"b1","decisionItems":[{"itemId":"d1","title":"t","reason":"","status":"resolved",
+                      "evidenceLinks":[],"updatedAt":2}],"decisionsVersion":"v2"}
+                    """.trimIndent(),
+                ),
+            )
+            val saved = h.botRepo.updateDecisions(
+                h.host,
+                "b1",
+                listOf(BotDashboardDecisionDraft(itemId = "d1", title = "t", status = "resolved")),
+                expectedDecisionsVersion = "v1",
+            )
+            assertEquals("resolved", saved.getOrThrow().single().status)
+            val request = server.takeRequest()
+            assertEquals("/api/bots/b1/dashboard/decisions", request.path)
+            assertEquals(
+                """{"decisionItems":[{"itemId":"d1","title":"t","status":"resolved"}],"expectedDecisionsVersion":"v1"}""",
+                request.body.readUtf8(),
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun sessionCompactDecodesReceiptWithNullTurnId() = runTest {
         val server = MockWebServer()
         server.start()
