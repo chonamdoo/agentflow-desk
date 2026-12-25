@@ -854,6 +854,7 @@ data class ProjectSessionSummary(
     val updatedAtEpochMs: Long = 0L,
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
+    val isSideChat: Boolean = false,
 ) {
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
@@ -914,6 +915,8 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val turnId: String? = null,
+    val turnStatus: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)
@@ -1048,12 +1051,23 @@ object InlineA2UiFences {
 }
 
 @Immutable
+data class SessionQueuedMessage(
+    val id: String,
+    val sessionId: String,
+    val text: String,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean? = null,
+)
+
+@Immutable
 data class ProjectSessionDetail(
     val session: ProjectSessionSummary,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
+    val queuedMessages: ImmutableList<SessionQueuedMessage> = persistentListOf(),
 )
 
 @Immutable

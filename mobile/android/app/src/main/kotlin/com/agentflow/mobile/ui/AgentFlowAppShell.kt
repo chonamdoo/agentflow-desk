@@ -113,9 +113,13 @@ import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.ui.components.CompactionPolicyUiAction
+import com.agentflow.mobile.ui.components.LocalCompactionPolicyAction
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
+import com.agentflow.mobile.ui.screens.GlobalToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SessionCompactAction
+import com.agentflow.mobile.ui.screens.SessionQueuedMessagesSection
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
@@ -263,6 +267,11 @@ fun AgentFlowAppShell(
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.estopChanges.collect { active ->
             personalAssistantViewModel.onEstopChanged(active)
+            homeViewModel.refresh()
+        }
+    }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.roomChanges.collect {
             homeViewModel.refresh()
         }
     }
@@ -671,6 +680,13 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeHost?.id, realtimeConnected) {
                         if (realtimeConnected) homeViewModel.refresh()
                     }
+                    LaunchedEffect(activeHost, realtimeConnected, snapshot?.generatedAt) {
+                        if (realtimeConnected && activeHost != null) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(activeHost)
+                        } else if (activeHost == null || homeState.authExpired) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(null)
+                        }
+                    }
                     BoardScreen(
                         state = homeState,
                         unreadCount = unread,
@@ -692,6 +708,32 @@ fun AgentFlowAppShell(
                         activeScope = actionScope,
                         isResumingHost = qaState.isResumingHost,
                         pendingQaCount = qaState.pendingApprovalCount,
+                        pendingToolApprovalCount = sessionParityState.globalToolApprovals.size,
+                        toolApprovalsSlot = {
+                            GlobalToolApprovalsSection(
+                                approvals = sessionParityState.globalToolApprovals,
+                                loading = sessionParityState.loadingGlobalApprovals,
+                                busyIds = sessionParityState.busyGlobalApprovalIds,
+                                scope = actionScope,
+                                nowMs = nowMs,
+                                errorMessage = sessionParityState.globalApprovalsError,
+                                noticeMessage = sessionParityState.globalApprovalNotice,
+                                offline = homeState.isHostOffline,
+                                authExpired = homeState.authExpired,
+                                onRefresh = { sessionParityViewModel.refreshGlobalToolApprovals(activeHost) },
+                                onDecide = { approval, decision ->
+                                    sessionParityViewModel.decideGlobalToolApproval(
+                                        host = activeHost,
+                                        approval = approval,
+                                        decision = decision,
+                                        onSettled = homeViewModel::refresh,
+                                    )
+                                },
+                                onOpenSession = { targetSessionId ->
+                                    openSession(targetSessionId, "")
+                                },
+                            )
+                        },
                         onResumeHost = qaViewModel::resumeHost,
                         onOpenHostDetail = { push(AppDestination.HostModeDetail) },
                         onOpenQaList = {
@@ -858,73 +900,151 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    ProjectSessionScreen(
-                        state = projectSessionState,
-                        scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
-                        estopActive = snapshot?.estop?.active == true,
-                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
-                        authExpired = homeState.authExpired,
-                        isOffline = sessionOffline,
-                        sessionSynced = sessionSynced,
-                        onEditInput = projectSessionViewModel::editInput,
-                        onAddAttachment = projectSessionViewModel::addAttachment,
-                        onRemoveAttachment = projectSessionViewModel::removeAttachment,
-                        onAttachmentError = projectSessionViewModel::reportAttachmentError,
-                        onSendMessage = projectSessionViewModel::sendMessage,
-                        onChoiceSelected = projectSessionViewModel::submitChoice,
-                        onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
-                        onLoadModels = projectSessionViewModel::loadModels,
-                        onSelectModel = projectSessionViewModel::selectModel,
-                        onRetry = {
-                            homeViewModel.refresh()
-                            projectSessionViewModel.refresh()
-                        },
-                        onBack = ::pop,
-                        workItemsActions = projectSessionViewModel.workItemsActions,
-                        starterActions = projectSessionViewModel.starterActions,
-                        recallActions = projectSessionViewModel.recallActions,
-                        subagentActions = projectSessionViewModel.subagentActions,
-                        onOpenExistingSession = openSession,
-                        compactAction = {
-                            SessionCompactAction(
-                                enabled = allowEdit && sessionSynced && !sessionOffline &&
-                                    snapshot?.estop?.active != true,
-                                isCompacting = sessionParityState.isCompacting,
-                                noticeMessage = sessionParityState.noticeMessage,
-                                errorMessage = sessionParityState.compactError,
-                                onCompact = {
-                                    sessionParityViewModel.compactSession {
-                                        projectSessionViewModel.refresh()
-                                    }
-                                },
-                            )
-                        },
-                        toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
-                            {
-                                SessionToolApprovalsSection(
-                                    state = sessionParityState,
-                                    scope = actionScope,
-                                    nowMs = nowMs,
-                                    onRefresh = sessionParityViewModel::refreshToolApprovals,
-                                    onDecide = { approval, decision ->
-                                        sessionParityViewModel.decideToolApproval(approval, decision)
+                    LaunchedEffect(key.sessionId, projectSessionState.messages.size, projectSessionState.session?.status) {
+                        if (sessionParityState.sessionId == key.sessionId) {
+                            sessionParityViewModel.refreshQueue()
+                        }
+                    }
+                    val sessionArchived = projectSessionState.session?.isArchived == true
+                    val sessionActionBlockedReason = when {
+                        homeState.authExpired -> "기기 인증이 만료됐거나 해제됐어요. 다시 연결해 주세요."
+                        sessionOffline -> "연결이 끊겨 지금은 바꿀 수 없어요."
+                        snapshot?.estop?.active == true -> "전체 정지 중에는 바꿀 수 없어요."
+                        sessionArchived -> "보관된 대화에서는 바꿀 수 없어요."
+                        !allowEdit -> "보기만 권한에서는 바꿀 수 없어요."
+                        !sessionSynced -> "대화 상태를 확인하고 있어요."
+                        else -> null
+                    }
+                    val canMutateSession = allowEdit && sessionSynced && !sessionOffline &&
+                        snapshot?.estop?.active != true && !sessionArchived
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        LocalCompactionPolicyAction provides CompactionPolicyUiAction(
+                            canEdit = canMutateSession,
+                            blockedReason = sessionActionBlockedReason,
+                            isSaving = sessionParityState.savingCompactionPolicy,
+                            noticeMessage = sessionParityState.compactionPolicyNotice,
+                            errorMessage = sessionParityState.compactionPolicyError,
+                            onSave = { mode, thresholdPercent ->
+                                sessionParityViewModel.saveCompactionPolicy(mode, thresholdPercent) {
+                                    projectSessionViewModel.refresh()
+                                }
+                            },
+                        ),
+                    ) {
+                        ProjectSessionScreen(
+                            state = projectSessionState,
+                            scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
+                            estopActive = snapshot?.estop?.active == true,
+                            hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                            authExpired = homeState.authExpired,
+                            isOffline = sessionOffline,
+                            sessionSynced = sessionSynced,
+                            onEditInput = projectSessionViewModel::editInput,
+                            onAddAttachment = projectSessionViewModel::addAttachment,
+                            onRemoveAttachment = projectSessionViewModel::removeAttachment,
+                            onAttachmentError = projectSessionViewModel::reportAttachmentError,
+                            onSendMessage = projectSessionViewModel::sendMessage,
+                            onChoiceSelected = projectSessionViewModel::submitChoice,
+                            onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
+                            onLoadModels = projectSessionViewModel::loadModels,
+                            onSelectModel = projectSessionViewModel::selectModel,
+                            onRetry = {
+                                homeViewModel.refresh()
+                                projectSessionViewModel.refresh()
+                            },
+                            onBack = ::pop,
+                            workItemsActions = projectSessionViewModel.workItemsActions,
+                            starterActions = projectSessionViewModel.starterActions,
+                            recallActions = projectSessionViewModel.recallActions,
+                            subagentActions = projectSessionViewModel.subagentActions,
+                            onOpenExistingSession = openSession,
+                            compactAction = {
+                                SessionCompactAction(
+                                    enabled = canMutateSession,
+                                    blockedReason = sessionActionBlockedReason,
+                                    isCompacting = sessionParityState.isCompacting,
+                                    noticeMessage = sessionParityState.noticeMessage,
+                                    errorMessage = sessionParityState.compactError,
+                                    onCompact = {
+                                        sessionParityViewModel.compactSession {
+                                            projectSessionViewModel.refresh()
+                                        }
                                     },
-                                    offline = sessionOffline,
-                                    authExpired = homeState.authExpired,
                                 )
-                            }
-                        } else {
-                            null
-                        },
-                        parityState = sessionParityState,
-                        onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
-                            { requestId, answers ->
-                                sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
-                            }
-                        } else {
-                            null
-                        },
-                    )
+                            },
+                            toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
+                                {
+                                    SessionToolApprovalsSection(
+                                        state = sessionParityState,
+                                        scope = actionScope,
+                                        nowMs = nowMs,
+                                        onRefresh = sessionParityViewModel::refreshToolApprovals,
+                                        onDecide = { approval, decision ->
+                                            sessionParityViewModel.decideToolApproval(approval, decision)
+                                        },
+                                        offline = sessionOffline,
+                                        authExpired = homeState.authExpired,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            queuedMessagesSlot = if (sessionParityState.sessionId == key.sessionId) {
+                                {
+                                    SessionQueuedMessagesSection(
+                                        messages = sessionParityState.queuedMessages,
+                                        busyIds = sessionParityState.busyQueueIds,
+                                        canEdit = canMutateSession,
+                                        blockedReason = sessionActionBlockedReason,
+                                        noticeMessage = sessionParityState.queueNotice,
+                                        errorMessage = sessionParityState.queueError,
+                                        onSendNow = { messageId ->
+                                            sessionParityViewModel.sendQueuedMessageNow(messageId) {
+                                                projectSessionViewModel.refresh()
+                                            }
+                                        },
+                                        onDelete = { messageId ->
+                                            sessionParityViewModel.deleteQueuedMessage(messageId) {
+                                                projectSessionViewModel.refresh()
+                                            }
+                                        },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            parityState = sessionParityState,
+                            onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
+                                { requestId, answers ->
+                                    sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                                }
+                            } else {
+                                null
+                            },
+                            onCreateSideChat = if (sessionParityState.sessionId == key.sessionId) {
+                                { turnId, question ->
+                                    sessionParityViewModel.createSideChat(turnId, question) { childSessionId ->
+                                        openSession(childSessionId, key.projectName)
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            onTellPm = if (sessionParityState.sessionId == key.sessionId) {
+                                { projectId, sessionTitle, answerText ->
+                                    sessionParityViewModel.tellPm(projectId, sessionTitle, answerText)
+                                }
+                            } else {
+                                null
+                            },
+                            onExportSessionJson = if (sessionParityState.sessionId == key.sessionId) {
+                                sessionParityViewModel::exportSessionJson
+                            } else {
+                                null
+                            },
+                            onDismissAnswerMenuNotice = sessionParityViewModel::clearAnswerMenuNotice,
+                        )
+                    }
                 }
                 entry<AppDestination.Bots> {
                     LaunchedEffect(connected) {
@@ -1199,6 +1319,11 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Approval> { key ->
+                    LaunchedEffect(activeHost, realtimeConnected, key.approvalId) {
+                        if (realtimeConnected && activeHost != null) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(activeHost)
+                        }
+                    }
                     ApprovalScreen(
                         item = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId },
                         inbox = inboxState,
@@ -1210,6 +1335,31 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
                         onRetry = homeViewModel::refresh,
+                        toolApprovalsSlot = {
+                            GlobalToolApprovalsSection(
+                                approvals = sessionParityState.globalToolApprovals,
+                                loading = sessionParityState.loadingGlobalApprovals,
+                                busyIds = sessionParityState.busyGlobalApprovalIds,
+                                scope = actionScope,
+                                nowMs = nowMs,
+                                errorMessage = sessionParityState.globalApprovalsError,
+                                noticeMessage = sessionParityState.globalApprovalNotice,
+                                offline = homeState.isHostOffline,
+                                authExpired = homeState.authExpired,
+                                onRefresh = { sessionParityViewModel.refreshGlobalToolApprovals(activeHost) },
+                                onDecide = { approval, decision ->
+                                    sessionParityViewModel.decideGlobalToolApproval(
+                                        host = activeHost,
+                                        approval = approval,
+                                        decision = decision,
+                                        onSettled = homeViewModel::refresh,
+                                    )
+                                },
+                                onOpenSession = { targetSessionId ->
+                                    openSession(targetSessionId, "")
+                                },
+                            )
+                        },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->

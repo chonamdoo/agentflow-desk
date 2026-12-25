@@ -3428,6 +3428,8 @@ class SettingsViewModel @Inject constructor(
     private val devicePrefs: DevicePrefs,
     private val hostRepository: HostConnectionRepository,
     private val notifier: OngoingStatusNotifier,
+    private val approvalNotifier: ApprovalNotifier,
+    private val pushRegistrar: PushRegistrar,
     private val accountFailoverRepository: AccountFailoverRepository,
     private val deskRealtime: DeskRealtimeRepository,
 ) : ViewModel() {
@@ -3448,6 +3450,9 @@ class SettingsViewModel @Inject constructor(
     private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
 
+    private val roomChangesChannel = Channel<Unit>(Channel.CONFLATED)
+    val roomChanges: Flow<Unit> = roomChangesChannel.receiveAsFlow()
+
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
@@ -3455,7 +3460,19 @@ class SettingsViewModel @Inject constructor(
     private var loadGeneration = 0L
     private var connectionEpoch = 0L
 
-    fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
+    fun setNotifications(value: Boolean) {
+        devicePrefs.setNotifications(value)
+        if (!value) {
+            notifier.clear()
+            approvalNotifier.clearAll(devicePrefs.notifiedApprovalIds())
+            devicePrefs.setNotifiedApprovalIds(emptySet())
+            if (pushRegistrar.enabled) {
+                viewModelScope.launch { pushRegistrar.unregister() }
+            }
+        } else if (pushRegistrar.enabled) {
+            viewModelScope.launch { pushRegistrar.sync() }
+        }
+    }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
     fun setQuietHours(value: Boolean) = devicePrefs.setQuietHours(value)
     fun setQuietRange(start: LocalTime, end: LocalTime) = devicePrefs.setQuietRange(start, end)
@@ -3465,7 +3482,12 @@ class SettingsViewModel @Inject constructor(
     fun signOut() {
         viewModelScope.launch {
             hostRepository.signOutActiveDevice()
-                .onSuccess { notifier.clear(); effectChannel.trySend("이 기기의 연결을 끊었습니다") }
+                .onSuccess {
+                    notifier.clear()
+                    approvalNotifier.clearAll(devicePrefs.notifiedApprovalIds())
+                    devicePrefs.setNotifiedApprovalIds(emptySet())
+                    effectChannel.trySend("이 기기의 연결을 끊었습니다")
+                }
                 .onFailure { effectChannel.trySend(it.message ?: "연결을 끊지 못했습니다") }
         }
     }
@@ -3479,6 +3501,12 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
+                    is DeskRealtimeEvent.RoomUpdated,
+                    is DeskRealtimeEvent.RoomMessageReceived,
+                    is DeskRealtimeEvent.RoomCompleted,
+                    is DeskRealtimeEvent.RoomHalted,
+                    is DeskRealtimeEvent.Reconnected,
+                    -> roomChangesChannel.trySend(Unit)
                     else -> Unit
                 }
             }

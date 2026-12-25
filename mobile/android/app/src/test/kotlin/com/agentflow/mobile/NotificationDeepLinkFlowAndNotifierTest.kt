@@ -745,4 +745,26 @@ class NotificationDeepLinkFlowAndNotifierTest {
         vm.setForeground(false)
         runCurrent()
     }
+
+    @Test
+    fun clearAllCancelsPostedAndDeferredApprovalNotifications() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(app)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = Shadows.shadowOf(nm)
+        nm.cancelAll()
+        val notifier = ApprovalNotifier(app)
+        shadowApp.grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val posted = sampleApproval("apr_clear_posted")
+        assertTrue(notifier.post(posted))
+        assertEquals(1, shadowNm.allNotifications.size)
+        shadowApp.denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val deferred = sampleApproval("apr_clear_deferred")
+        assertFalse(notifier.post(deferred))
+        assertTrue("apr_clear_deferred" in notifier.deferredIds())
+
+        notifier.clearAll(setOf(posted.approvalId))
+        assertTrue(notifier.deferredIds().isEmpty())
+        assertEquals(0, shadowNm.allNotifications.size)
+    }
 }

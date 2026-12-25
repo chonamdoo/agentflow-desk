@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.ProjectAddReceipt
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionCompactReceipt
+import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionToolApproval
 
 class ParityFailureException(
@@ -75,6 +76,45 @@ interface BotParityRepository {
 
 interface SessionParityRepository {
     suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt>
+    suspend fun updateCompactionPolicy(
+        host: HostProfile,
+        sessionId: String,
+        mode: String,
+        thresholdPercent: Int?,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("updateCompactionPolicy not implemented"))
+    suspend fun listQueuedMessages(
+        host: HostProfile,
+        sessionId: String,
+    ): Result<List<SessionQueuedMessage>> = Result.failure(UnsupportedOperationException("listQueuedMessages not implemented"))
+    suspend fun deleteQueuedMessage(
+        host: HostProfile,
+        sessionId: String,
+        messageId: String,
+    ): Result<List<SessionQueuedMessage>> = Result.failure(UnsupportedOperationException("deleteQueuedMessage not implemented"))
+    suspend fun sendQueuedMessageNow(
+        host: HostProfile,
+        sessionId: String,
+        messageId: String,
+    ): Result<List<SessionQueuedMessage>> = Result.failure(UnsupportedOperationException("sendQueuedMessageNow not implemented"))
+    suspend fun createSideChat(
+        host: HostProfile,
+        sessionId: String,
+        turnId: String?,
+        question: String?,
+    ): Result<String> = Result.failure(UnsupportedOperationException("createSideChat not implemented"))
+    suspend fun exportSessionJson(
+        host: HostProfile,
+        sessionId: String,
+    ): Result<String> = Result.failure(UnsupportedOperationException("exportSessionJson not implemented"))
+    suspend fun tellPm(
+        host: HostProfile,
+        projectId: String,
+        text: String,
+    ): Result<String> = Result.failure(UnsupportedOperationException("tellPm not implemented"))
+    suspend fun listAllToolApprovals(
+        host: HostProfile,
+        status: String? = "pending",
+    ): Result<List<SessionToolApproval>> = Result.failure(UnsupportedOperationException("listAllToolApprovals not implemented"))
     suspend fun listToolApprovals(
         host: HostProfile,
         sessionId: String,

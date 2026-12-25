@@ -543,6 +543,7 @@ class RoomThreadViewModel @Inject constructor(
             messageChannel.trySend("그룹 대화는 2명 이상의 봇이 필요합니다")
             return
         }
+        val expectedTurnSeq = current.room?.turnSeq
         mutableState.value = RoomThreadReducer.updateStarted(current, roomId = roomId)
         viewModelScope.launch {
             roomRepository.updateRoom(
@@ -550,6 +551,7 @@ class RoomThreadViewModel @Inject constructor(
                 name = name,
                 botIds = botIds,
                 mode = mode,
+                turnSeq = expectedTurnSeq,
             )
                 .onSuccess { updated ->
                     mutableState.value = RoomThreadReducer.updateSucceeded(mutableState.value, updated, roomId = roomId)
@@ -561,6 +563,9 @@ class RoomThreadViewModel @Inject constructor(
                     mutableState.value = RoomThreadReducer.updateFailed(mutableState.value, msg, roomId = roomId)
                     if (mutableState.value.roomId == roomId) {
                         messageChannel.trySend(msg)
+                        if (msg.contains("다른 기기") || msg.contains("순서가 바뀌")) {
+                            refresh()
+                        }
                     }
                 }
         }

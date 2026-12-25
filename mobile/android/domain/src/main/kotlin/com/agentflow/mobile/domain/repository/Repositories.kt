@@ -438,6 +438,15 @@ interface RoomRepository {
         maxHops: Int? = null,
         coordinatorBotId: String? = null,
     ): Result<RoomSummary>
+    suspend fun updateRoom(
+        roomId: String,
+        name: String? = null,
+        botIds: List<String>? = null,
+        mode: String? = null,
+        maxHops: Int? = null,
+        coordinatorBotId: String? = null,
+        turnSeq: Int?,
+    ): Result<RoomSummary> = updateRoom(roomId, name, botIds, mode, maxHops, coordinatorBotId)
     suspend fun openThread(roomId: String): Result<RoomThreadSnapshot>
     fun isCurrentDelivery(context: RoomDeliveryContext): Boolean
     suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult>

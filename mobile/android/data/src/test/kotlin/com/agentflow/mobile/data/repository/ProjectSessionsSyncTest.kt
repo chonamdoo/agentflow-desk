@@ -744,6 +744,57 @@ class ProjectSessionsSyncTest {
         assertTrue(readonlyRepo.interruptSession("ff9e4068").isFailure)
     }
 
+    @Test
+    fun mappersExcludeSideChatsFromProjectListAndSeparateQueuedTurns() {
+        val projects = listOf(
+            ProjectDto(id = "p1", name = "Main", path = "/tmp/p1"),
+        )
+        val sessions = listOf(
+            SessionDto(id = "s-main", projectId = "p1", title = "일반 대화", status = "idle"),
+            SessionDto(
+                id = "s-side",
+                projectId = "p1",
+                title = "곁가지 대화",
+                status = "idle",
+                forkedFrom = com.agentflow.mobile.core.network.dto.SessionForkedFromDto(
+                    sessionId = "s-main",
+                    kind = "side_chat",
+                ),
+            ),
+        )
+        val mappedProjects = DeskMappers.mapRegisteredProjects(projects, sessions)
+        assertEquals(listOf("s-main"), mappedProjects.single().sessions.map { it.sessionId })
+        assertTrue(DeskMappers.mapProjectSession(sessions[1]).isSideChat)
+
+        val json = NetworkModule.provideJson()
+        val detailDto = json.decodeFromString(
+            SessionDetailResponseDto.serializer(),
+            """
+            {
+              "session": {"id": "s-main", "projectId": "p1", "status": "running"},
+              "turns": [
+                {"id": "t-done", "sessionId": "s-main", "status": "completed"},
+                {"id": "t-queued", "sessionId": "s-main", "status": "queued"},
+                {"id": "t-cancelled", "sessionId": "s-main", "status": "cancelled"}
+              ],
+              "queuedMessages": [
+                {"id": "turn-t-queued", "sessionId": "s-main", "input": {"text": "줄 선 질문"}, "sender": "user", "createdAt": "2026-01-01T00:00:00Z"}
+              ],
+              "items": [
+                {"sessionId": "s-main", "turnId": "t-done", "position": 1, "item": {"kind": "user_message", "id": "m1", "input": {"text": "보낸 질문"}}},
+                {"sessionId": "s-main", "turnId": "t-queued", "position": 2, "item": {"kind": "user_message", "id": "m2", "input": {"text": "줄 선 질문"}}},
+                {"sessionId": "s-main", "turnId": "t-cancelled", "position": 3, "item": {"kind": "user_message", "id": "m3", "input": {"text": "취소된 질문"}}}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val detail = DeskMappers.mapSessionDetail(detailDto, "s-main")
+        assertEquals(listOf("m1", "m3"), detail.messages.map { it.messageId })
+        assertEquals("completed", detail.messages[0].turnStatus)
+        assertEquals("cancelled", detail.messages[1].turnStatus)
+        assertEquals(listOf("turn-t-queued"), detail.queuedMessages.map { it.id })
+    }
+
     private class FakeHostRepo(scope: String) : HostConnectionRepository {
         private val profile = HostProfile(
             id = "pair-1",
