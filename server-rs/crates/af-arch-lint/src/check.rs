@@ -8,18 +8,20 @@ use af_adr_lint::diff::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterInvocation, resolve_contained_path, resolve_contained_write_path, run_check_adapter,
-    run_graph_adapter,
+    AdapterInvocation, map_concurrently, parse_check_payload, parse_graph_payload,
+    resolve_contained_path, resolve_contained_write_path, run_contained_adapter,
 };
 use crate::baseline::load_baseline;
 use crate::fixtures::{FixtureVerificationReport, verify_all_rule_fixtures};
 use crate::glob::normalize_posix_path;
 use crate::graph::evaluate_graph_rule;
 use crate::meta_guard::{MetaGuardInput, check_meta_policy_weakening};
-use crate::schema::{ArchRulesConfig, ArchViolation, RuleKind, RuleMode, validate_config};
+use crate::schema::{
+    ArchRulesConfig, ArchViolation, RuleConfig, RuleKind, RuleMode, validate_config,
+};
 use crate::toml_io::parse_rules_toml;
 use crate::universal::{
-    evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree, is_excluded,
+    evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree_cached, is_excluded,
 };
 
 #[derive(Debug, Clone)]
@@ -184,13 +186,39 @@ fn evaluate_all_rules(
     file_diffs: Option<&[FileDiff]>,
     diff_added_lines: &BTreeMap<String, BTreeSet<usize>>,
 ) -> Result<Vec<ArchViolation>, CheckFailClosedError> {
+    let mut graph_commands = BTreeSet::new();
+    let planned: Vec<(&RuleConfig, bool)> = config
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .map(|rule| {
+            let starts_adapter = match rule.kind {
+                RuleKind::CheckAdapter => true,
+                RuleKind::GraphAdapter => graph_commands.insert(&rule.command),
+                RuleKind::SecretFileHygiene | RuleKind::FrozenPath | RuleKind::DiffTokenRatchet => {
+                    false
+                }
+            };
+            (rule, starts_adapter)
+        })
+        .collect();
+    let outputs = map_concurrently(&planned, |&(rule, starts_adapter)| {
+        starts_adapter.then(|| {
+            run_contained_adapter(&AdapterInvocation {
+                repo_root,
+                target_dir: repo_root,
+                rule_id: &rule.id,
+                command: &rule.command,
+                timeout_sec: rule.timeout_sec,
+            })
+        })
+    });
+
     let mut violations = Vec::new();
     let mut graph_cache: BTreeMap<Vec<String>, crate::adapter::GraphPayload> = BTreeMap::new();
+    let mut line_cache = BTreeMap::new();
 
-    for rule in &config.rules {
-        if !rule.enabled {
-            continue;
-        }
+    for ((rule, _), output) in planned.into_iter().zip(outputs) {
         match rule.kind {
             RuleKind::SecretFileHygiene | RuleKind::FrozenPath | RuleKind::DiffTokenRatchet => {
                 if let (Some(source), Some(diffs)) = (diff_source, file_diffs) {
@@ -202,30 +230,26 @@ fn evaluate_all_rules(
                     );
                     violations.extend(found);
                 } else {
-                    let found = evaluate_universal_rule_on_tree(
+                    let found = evaluate_universal_rule_on_tree_cached(
                         rule,
                         &config.repo.exclude_globs,
                         repo_root,
+                        &mut line_cache,
                     );
                     violations.extend(found);
                 }
             }
             RuleKind::GraphAdapter => {
-                let payload = if let Some(cached) = graph_cache.get(&rule.command) {
-                    cached.clone()
-                } else {
-                    let fetched = run_graph_adapter(&AdapterInvocation {
-                        repo_root,
-                        target_dir: repo_root,
-                        rule_id: &rule.id,
-                        command: &rule.command,
-                        timeout_sec: rule.timeout_sec,
-                    })
-                    .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
-                    graph_cache.insert(rule.command.clone(), fetched.clone());
-                    fetched
-                };
-                let found = evaluate_graph_rule(rule, &payload);
+                if let Some(output) = output {
+                    let payload = output
+                        .and_then(|stdout| parse_graph_payload(&stdout))
+                        .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
+                    graph_cache.insert(rule.command.clone(), payload);
+                }
+                let payload = graph_cache
+                    .get(&rule.command)
+                    .ok_or_else(|| adapter_not_run(rule))?;
+                let found = evaluate_graph_rule(rule, payload);
                 for v in found {
                     if is_excluded(&v.path, &config.repo.exclude_globs, &rule.exclude_globs) {
                         continue;
@@ -240,14 +264,10 @@ fn evaluate_all_rules(
                 }
             }
             RuleKind::CheckAdapter => {
-                let payload = run_check_adapter(&AdapterInvocation {
-                    repo_root,
-                    target_dir: repo_root,
-                    rule_id: &rule.id,
-                    command: &rule.command,
-                    timeout_sec: rule.timeout_sec,
-                })
-                .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
+                let payload = output
+                    .ok_or_else(|| adapter_not_run(rule))?
+                    .and_then(|stdout| parse_check_payload(&stdout))
+                    .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
                 for raw_v in payload.violations {
                     if raw_v.rule_id != rule.id {
                         continue;
@@ -278,6 +298,13 @@ fn evaluate_all_rules(
     }
 
     Ok(violations)
+}
+
+fn adapter_not_run(rule: &RuleConfig) -> CheckFailClosedError {
+    CheckFailClosedError::new(
+        "adapter_not_run",
+        format!("rule '{}' has no adapter result", rule.id),
+    )
 }
 
 fn build_added_lines_map(file_diffs: Option<&[FileDiff]>) -> BTreeMap<String, BTreeSet<usize>> {

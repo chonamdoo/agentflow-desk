@@ -4733,6 +4733,54 @@ async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_
     live_guard.disarm();
 }
 
+#[cfg(unix)]
+fn identity_as_recorded_by_the_previous_version(pgid: u32) -> ProcessIdentity {
+    let read = |bin: &str, args: &[&str]| {
+        let out = StdCommand::new(bin)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()
+            .expect("read process record");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let pid = pgid.to_string();
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|raw| raw.trim().to_string())
+        .unwrap_or_else(|_| read("/usr/sbin/sysctl", &["-n", "kern.boottime"]));
+    ProcessIdentity {
+        pgid,
+        lstart: read("/bin/ps", &["-p", &pid, "-o", "lstart="]),
+        exe: read("/bin/ps", &["-p", &pid, "-o", "comm="]),
+        boot_id,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_process_recorded_by_the_previous_version_is_still_recognized_and_reaped() {
+    let mut child = StdCommand::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn child");
+    let recorded = identity_as_recorded_by_the_previous_version(child.id());
+    let mut guard = PgidDropGuard::with_identity(recorded.clone());
+    assert!(verify_process_identity(&recorded), "{recorded:?}");
+    let reaper = std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    assert_eq!(
+        reap_verified_process_group_async(&recorded, Duration::from_secs(2)).await,
+        ReapOutcome::Reaped
+    );
+    let _ = reaper.join();
+    assert!(!is_process_group_alive(recorded.pgid));
+    guard.disarm();
+}
+
 fn cancel_acks_for(state: &Arc<Mutex<MockDeskState>>, request_id: &str) -> Vec<Value> {
     state
         .lock()

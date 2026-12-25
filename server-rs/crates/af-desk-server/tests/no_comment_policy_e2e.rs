@@ -23,8 +23,8 @@ use af_desk_server::comment_policy::{
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::features::af_cli::attach::{
-    AfAttachConfig, build_headless_worker_argv_with_policy,
-    resolve_attach_project_no_comment_policy, resolve_project_no_comment_policy_from_db,
+    AfAttachConfig, build_headless_worker_argv_with_policy, find_attach_project,
+    resolve_project_no_comment_policy_from_db,
 };
 use af_desk_server::features::af_cli::attach_plan::{
     AttachDecision, LocalAttachState, parse_all_board_snapshot, plan_attach,
@@ -644,36 +644,15 @@ async fn instruction_injection_is_memory_only_and_scoped_by_role_and_attach_rule
         sample_project_record("p-dup-1", "/repo/dup", true, None),
         sample_project_record("p-dup-2", "/repo/dup", false, None),
     ];
-    assert!(resolve_attach_project_no_comment_policy(
-        &projects,
-        "p-active-on",
-        None
-    ));
-    assert!(!resolve_attach_project_no_comment_policy(
-        &projects,
-        "p-archived-on",
-        Some("/repo/a")
-    ));
-    assert!(resolve_attach_project_no_comment_policy(
-        &projects,
-        "af-board-id",
-        Some("/repo/a")
-    ));
-    assert!(!resolve_attach_project_no_comment_policy(
-        &projects,
-        "af-board-id",
-        Some("/repo/archived")
-    ));
-    assert!(resolve_attach_project_no_comment_policy(
-        &projects,
-        "af-board-id",
-        Some("/repo/readded")
-    ));
-    assert!(!resolve_attach_project_no_comment_policy(
-        &projects,
-        "af-board-id",
-        Some("/repo/dup")
-    ));
+    let attach_policy = |id: &str, path: Option<&str>| {
+        find_attach_project(&projects, id, path).is_some_and(|proj| proj.no_comment_policy)
+    };
+    assert!(attach_policy("p-active-on", None));
+    assert!(!attach_policy("p-archived-on", Some("/repo/a")));
+    assert!(attach_policy("af-board-id", Some("/repo/a")));
+    assert!(!attach_policy("af-board-id", Some("/repo/archived")));
+    assert!(attach_policy("af-board-id", Some("/repo/readded")));
+    assert!(!attach_policy("af-board-id", Some("/repo/dup")));
 
     assert!(resolve_project_no_comment_policy_from_db(
         &db,

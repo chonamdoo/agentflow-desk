@@ -210,7 +210,13 @@ function Results({
   }
   if (unauthorized) return <UnauthorizedScreen />;
   if (offline) {
-    return <EmptyState icon={<SearchX />} title={t("ambient.offline")} className="py-16" />;
+    return (
+      <EmptyState
+        icon={<SearchX />}
+        title={t("ambient.offline")}
+        className="py-[calc(var(--s7u)+var(--s7u))]"
+      />
+    );
   }
   if (error) {
     return (

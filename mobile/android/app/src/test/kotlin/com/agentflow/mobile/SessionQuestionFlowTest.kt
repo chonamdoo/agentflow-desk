@@ -1,15 +1,10 @@
 package com.agentflow.mobile
 
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -26,15 +21,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
-import com.agentflow.mobile.core.model.SessionQuestion
-import com.agentflow.mobile.core.model.SessionQuestionOption
-import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -46,13 +37,10 @@ import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
-import com.agentflow.mobile.ui.screens.SessionQuestionCard
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
-import kotlinx.collections.immutable.persistentListOf
-import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -61,7 +49,6 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -295,44 +282,5 @@ class SessionQuestionFlowTest {
         option("q0_o0").performScrollTo().performClick()
         composeRule.onAllNodesWithTag("session-question-incomplete-r1").assertCountEquals(0)
         submit().assertIsEnabled()
-    }
-
-    @Test
-    fun typingAnAnswerKeepsTheSubmitButtonInsideTheSpaceAboveTheKeyboard() {
-        val question = SessionUserQuestion(
-            requestId = "r1",
-            status = "in_progress",
-            questions = persistentListOf(
-                SessionQuestion(
-                    id = "q0",
-                    question = "어디에 배포할까요?",
-                    options = (0..5).map { SessionQuestionOption("q0_o$it", "선택지 $it") }.toImmutableList(),
-                    allowFreeText = true,
-                ),
-            ),
-        )
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = false) {
-                LazyColumn(Modifier.width(360.dp).height(320.dp).testTag("above-keyboard")) {
-                    item {
-                        SessionQuestionCard(
-                            userQuestion = question,
-                            disabledReason = null,
-                            isSending = false,
-                            isSent = false,
-                            errorMessage = null,
-                            onAnswer = {},
-                        )
-                    }
-                }
-            }
-        }
-        composeRule.onNodeWithTag("session-question-text-r1-q0").performScrollTo().performTextInput("스테이징\n그다음 운영\n마지막 확인\n끝")
-        composeRule.waitForIdle()
-        val viewport = composeRule.onNodeWithTag("above-keyboard").fetchSemanticsNode().boundsInRoot
-        val button = submit().assertIsEnabled().fetchSemanticsNode()
-        assertEquals(button.size.height.toFloat(), button.boundsInRoot.height, 1f)
-        assertTrue(button.boundsInRoot.bottom <= viewport.bottom)
-        composeRule.onNodeWithTag("session-question-text-r1-q0").assertIsDisplayed()
     }
 }

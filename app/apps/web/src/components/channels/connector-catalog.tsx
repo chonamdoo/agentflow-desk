@@ -21,6 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { serverOrigin, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
+import { useProviderChoices } from "@/lib/provider-choices";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { type CatalogCopy, getCatalogCopy } from "./catalog-i18n";
 import {
@@ -132,7 +133,9 @@ export function ConnectorCatalog({
 
   const [selectedPreset, setSelectedPreset] = useState<McpSlotPreset | null>(null);
   const [mcpName, setMcpName] = useState("");
-  const [mcpProvider, setMcpProvider] = useState<"claude" | "codex">("claude");
+  const [mcpProvider, setMcpProvider] = useState<string | null>(null);
+  const mcpProviderChoices = useProviderChoices({});
+  const mcpProviderId = mcpProvider ?? mcpProviderChoices.first;
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpCommand, setMcpCommand] = useState("");
   const [mcpArgs, setMcpArgs] = useState("");
@@ -166,7 +169,7 @@ export function ConnectorCatalog({
   });
 
   const upsertMutation = useMutation({
-    mutationFn: (input: { name: string; provider: "claude" | "codex"; spec: McpServerSpec }) =>
+    mutationFn: (input: { name: string; provider: string; spec: McpServerSpec }) =>
       client.agentConfig.upsertMcp({
         provider: input.provider,
         scope: "user",
@@ -223,7 +226,7 @@ export function ConnectorCatalog({
   const openPresetForm = (preset: McpSlotPreset) => {
     setSelectedPreset(preset);
     if (preset.transport === "sse") {
-      setMcpProvider("claude");
+      setMcpProvider(null);
     }
     setMcpName(preset.defaultName);
     setMcpUrl(preset.defaultUrl);
@@ -252,7 +255,7 @@ export function ConnectorCatalog({
         .filter((part) => part.length > 0);
       upsertMutation.mutate({
         name: trimmedName,
-        provider: mcpProvider,
+        provider: mcpProviderId,
         spec: {
           type: "stdio",
           command: trimmedCmd,
@@ -273,7 +276,7 @@ export function ConnectorCatalog({
       setMcpFormError(copy.mcpFormInvalidUrl);
       return;
     }
-    const effectiveProvider = selectedPreset.transport === "sse" ? "claude" : mcpProvider;
+    const effectiveProvider = selectedPreset.transport === "sse" ? "claude" : mcpProviderId;
     upsertMutation.mutate({
       name: trimmedName,
       provider: effectiveProvider,
@@ -741,16 +744,17 @@ export function ConnectorCatalog({
                   <select
                     id="catalog-mcp-provider"
                     data-testid="catalog-mcp-provider-select"
-                    value={selectedPreset.transport === "sse" ? "claude" : mcpProvider}
-                    onChange={(e) =>
-                      setMcpProvider(e.target.value === "codex" ? "codex" : "claude")
-                    }
+                    value={selectedPreset.transport === "sse" ? "claude" : mcpProviderId}
+                    onChange={(e) => setMcpProvider(e.target.value)}
                     className="h-9 rounded-md border border-line bg-bg px-2.5 text-xs text-fg"
                   >
-                    <option value="claude">claude</option>
-                    {selectedPreset.transport !== "sse" ? (
-                      <option value="codex">codex</option>
-                    ) : null}
+                    {(selectedPreset.transport === "sse" ? ["claude"] : mcpProviderChoices.ids).map(
+                      (id) => (
+                        <option key={id} value={id}>
+                          {id}
+                        </option>
+                      ),
+                    )}
                   </select>
                 </div>
               </div>

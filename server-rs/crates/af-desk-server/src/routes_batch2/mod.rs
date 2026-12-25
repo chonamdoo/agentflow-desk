@@ -1,6 +1,7 @@
 pub use crate::features::af_cli::cli as af_cli;
 pub use crate::features::af_cli::compositions as af_compositions;
 pub mod automations_github_qa;
+mod empty_project;
 pub mod network_mobile_config;
 pub mod projects_settings;
 pub mod providers_secrets;
@@ -727,10 +728,12 @@ impl Batch2State {
             "biometricKeyRegistered": bounded_biometric_key.is_some(),
             "biometricPublicKey": bounded_biometric_key,
         });
-        if let (Some(nid), Some(obj)) = (bound_node_id.as_ref(), device_record.as_object_mut()) {
-            obj.insert("nodeId".to_string(), json!(nid));
-            obj.insert("projectIds".to_string(), json!(allowed_project_ids));
-            obj.insert("platforms".to_string(), json!(allowed_platforms));
+        if bound_node_id.is_some() || !allowed_project_ids.is_empty() {
+            device_record["projectIds"] = json!(allowed_project_ids);
+        }
+        if let Some(nid) = &bound_node_id {
+            device_record["nodeId"] = json!(nid);
+            device_record["platforms"] = json!(allowed_platforms);
         }
 
         persist(&device_record).map_err(PairExchangeTxError::Persist)?;
@@ -1286,6 +1289,7 @@ impl<'a> Batch2Context<'a> {
                 |token| self.state.verify_cds_token(token),
             ),
             subagent_control: None,
+            work_tasks: None,
         }
     }
 }
@@ -1455,6 +1459,12 @@ pub async fn try_handle_batch2(
         return Some(resp);
     }
     if let Some(resp) = crate::project_materials::handle(method, trimmed, ctx).await {
+        return Some(resp);
+    }
+    if trimmed == "/projects/empty" && *method == Method::POST {
+        return Some(empty_project::create(ctx).await);
+    }
+    if let Some(resp) = crate::completion_checks::handle(method, trimmed, ctx).await {
         return Some(resp);
     }
     if trimmed == "/projects"

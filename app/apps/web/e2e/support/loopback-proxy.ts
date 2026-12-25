@@ -72,12 +72,20 @@ export interface WebSocketCloseOptions {
   match?: (pathname: string) => boolean;
 }
 
+export interface ServerMessageContext {
+  readonly text: string;
+  send(text: string): void;
+}
+
+export type ServerMessageHook = (ctx: ServerMessageContext) => "drop" | undefined;
+
 export interface LoopbackProxyOptions {
   target: string | (() => string);
   preserveHost?: boolean;
   keepAlive?: boolean;
   onRequest?: ProxyHttpHook;
   onUpgrade?: ProxyUpgradeHook;
+  onServerMessage?: ServerMessageHook;
 }
 
 export interface LoopbackProxy {
@@ -98,6 +106,88 @@ function wsCloseFrame(code: number, reason: string): Buffer {
   payload.writeUInt16BE(code, 0);
   reasonBytes.copy(payload, 2);
   return Buffer.concat([Buffer.from([0x88, payload.length]), payload]);
+}
+
+function wsTextFrame(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const size = payload.length;
+  const header = Buffer.alloc(size < 126 ? 2 : size < 65_536 ? 4 : 10);
+  header[0] = 0x81;
+  if (size < 126) header[1] = size;
+  else if (size < 65_536) {
+    header[1] = 126;
+    header.writeUInt16BE(size, 2);
+  } else {
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(size), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function serverFrameAt(buffer: Buffer) {
+  const first = buffer[0];
+  const second = buffer[1];
+  if (first === undefined || second === undefined) return null;
+  const short = second & 0x7f;
+  const start = short === 126 ? 4 : short === 127 ? 10 : 2;
+  if (buffer.length < start) return null;
+  const size =
+    short === 126
+      ? buffer.readUInt16BE(2)
+      : short === 127
+        ? Number(buffer.readBigUInt64BE(2))
+        : short;
+  if (buffer.length < start + size) return null;
+  return {
+    final: (first & 0x80) !== 0,
+    opcode: first & 0x0f,
+    payload: buffer.subarray(start, start + size),
+    end: start + size,
+  };
+}
+
+function pipeServerMessages(upstream: Socket, client: Socket, hook: ServerMessageHook) {
+  let buffered: Buffer = Buffer.alloc(0);
+  let upgraded = false;
+  let raw: Buffer[] = [];
+  let text: Buffer[] = [];
+  const send = (message: string) => {
+    if (!client.writableEnded) client.write(wsTextFrame(message));
+  };
+  const relay = (chunk: Buffer) => {
+    if (client.writableEnded) return;
+    buffered = Buffer.concat([buffered, chunk]);
+    if (!upgraded) {
+      const end = buffered.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      if (buffered.subarray(0, 12).toString("latin1") !== "HTTP/1.1 101") {
+        upstream.off("data", relay);
+        client.write(buffered);
+        upstream.pipe(client);
+        return;
+      }
+      client.write(buffered.subarray(0, end + 4));
+      buffered = buffered.subarray(end + 4);
+      upgraded = true;
+    }
+    for (let frame = serverFrameAt(buffered); frame; frame = serverFrameAt(buffered)) {
+      const bytes = buffered.subarray(0, frame.end);
+      buffered = buffered.subarray(frame.end);
+      if (frame.opcode !== 1 && !(frame.opcode === 0 && raw.length > 0)) {
+        client.write(bytes);
+        continue;
+      }
+      raw.push(bytes);
+      text.push(frame.payload);
+      if (!frame.final) continue;
+      const kept = hook({ text: Buffer.concat(text).toString("utf8"), send }) !== "drop";
+      if (kept) client.write(Buffer.concat(raw));
+      raw = [];
+      text = [];
+    }
+  };
+  upstream.on("data", relay);
+  upstream.on("end", () => client.end());
 }
 
 function isDestroy(result: ProxyResult): result is ProxyDestroy {
@@ -332,11 +422,14 @@ export async function startLoopbackProxy(options: LoopbackProxyOptions): Promise
         let raw = `${req.method} ${reqUrl} HTTP/${req.httpVersion}\r\n`;
         for (const [key, value] of Object.entries(forwardHeaders(req.headers, upstream.host))) {
           if (value === undefined) continue;
+          if (options.onServerMessage && key === "sec-websocket-extensions") continue;
           for (const item of Array.isArray(value) ? value : [value]) raw += `${key}: ${item}\r\n`;
         }
         socket.write(`${raw}\r\n`);
         if (head.length > 0) socket.write(head);
-        socket.pipe(clientSocket);
+        if (options.onServerMessage) {
+          pipeServerMessages(socket, clientSocket, options.onServerMessage);
+        } else socket.pipe(clientSocket);
         clientSocket.pipe(socket);
       });
       upSocket = socket;

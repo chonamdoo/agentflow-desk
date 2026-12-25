@@ -5,6 +5,7 @@ import {
   type NetworkAddress,
   type NetworkStatus,
   type RemoteDevice,
+  type TailscalePairRequest,
   type TailscalePairResponse,
   type TailscaleServeState,
   type TailscaleStatus,
@@ -22,7 +23,6 @@ import {
   Radio,
   RefreshCw,
   Smartphone,
-  Wifi,
   X,
 } from "lucide-react";
 import { type CSSProperties, useState } from "react";
@@ -41,6 +41,13 @@ import { cn } from "@/lib/utils";
 import { DeviceQuerySupport } from "./device-query-support";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { PersonalStyleDevices } from "./personal-style-devices";
+import {
+  QA_NODES_KEY,
+  QaNodeProjects,
+  QaNodes,
+  qaNodeCommand,
+  useConnectedQaNodes,
+} from "./qa-nodes";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 export const TAILSCALE_KEY = ["network", "tailscale"] as const;
@@ -129,6 +136,7 @@ const TAILSCALE_STATE_KEY: Record<TailscaleServeState, MessageKey> = {
 const TAILSCALE_SCOPE_KEY: Partial<Record<MobileScope, MessageKey>> = {
   "mobile:standard": "settings.network.tsScopeStandard",
   "mobile:readonly": "settings.network.tsScopeReadonly",
+  "qa:node": "settings.qaNodes.title",
 };
 
 const KIND_KEY: Record<NetworkAddress["kind"], MessageKey> = {
@@ -167,15 +175,12 @@ export function deviceName(userAgent: string): string {
   return browser ? `${device} · ${browser}` : device;
 }
 
-function AddressCard({ address, live }: { address: NetworkAddress; live: boolean }) {
+function AddressCard({ address }: { address: NetworkAddress }) {
   const { t } = useI18n();
   const scannable = address.kind !== "local";
   const kindLabel = t(KIND_KEY[address.kind]);
   return (
-    <div
-      className={cn("card flex flex-col gap-2.5 p-3.5", !live && "opacity-60")}
-      data-testid="network-address"
-    >
+    <div className="card flex flex-col gap-2.5 p-3.5" data-testid="network-address">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="chip t-3xs py-px px-2">{kindLabel}</span>
@@ -237,7 +242,7 @@ function DeviceRow({
           {device.scope === "desktop:attach" && (
             <span
               data-testid="ssh-attach-badge"
-              className="shrink-0 rounded-full bg-[var(--s2)] px-2 py-px text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line)]"
+              className="shrink-0 rounded-full bg-[var(--s2)] px-2 py-0 text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line)]"
             >
               desktop:attach
             </span>
@@ -265,15 +270,22 @@ function DeviceRow({
   );
 }
 
+type PairGrant = Pick<TailscalePairRequest, "scope" | "projectIds">;
+type OpenPairing = TailscalePairResponse & PairGrant;
+
 function PairingCard({
   pairing,
   deeplink,
+  command,
+  projectNames,
   renewing,
   onRenew,
   onHide,
 }: {
   pairing: TailscalePairResponse;
   deeplink: string | null;
+  command: string | null;
+  projectNames: readonly string[];
   renewing: boolean;
   onRenew: () => void;
   onHide: () => void;
@@ -287,7 +299,9 @@ function PairingCard({
         className="flex flex-wrap items-center gap-2 rounded-[var(--r-lg)] border border-border bg-card p-4"
         data-testid="tailscale-pairing-expired"
       >
-        <span className="t-ui min-w-0 flex-1">{t("settings.network.tsExpired")}</span>
+        <span className="t-ui min-w-0 flex-1">
+          {t(command ? "settings.qaNodes.commandExpired" : "settings.network.tsExpired")}
+        </span>
         <Button size="sm" disabled={renewing} onClick={onRenew}>
           <QrCodeIcon /> {t("settings.network.tsRenew")}
         </Button>
@@ -302,14 +316,18 @@ function PairingCard({
       className="flex flex-col gap-4 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] p-4 shadow-[var(--lift-2)] sm:flex-row sm:items-center"
       data-testid="tailscale-pairing-card"
     >
-      <QrCode
-        value={pairing.qrUri}
-        label="Tailscale mobile pairing QR code"
-        className="size-36 shrink-0 p-1.5"
-      />
+      {!command && (
+        <QrCode
+          value={pairing.qrUri}
+          label="Tailscale mobile pairing QR code"
+          className="size-36 shrink-0 p-1.5"
+        />
+      )}
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="t-ui font-semibold">{t("settings.network.tsScanHeading")}</span>
+          <span className="t-ui font-semibold">
+            {t(command ? "settings.qaNodes.commandHeading" : "settings.network.tsScanHeading")}
+          </span>
           <span className="chip t-3xs px-2 py-[var(--s0_5u)]">
             {(() => {
               const scopeKey = TAILSCALE_SCOPE_KEY[pairing.scope];
@@ -323,9 +341,15 @@ function PairingCard({
         <dl className="kv">
           <dt>{t("settings.network.tsHost")}</dt>
           <dd>{pairing.host}</dd>
+          {command && (
+            <>
+              <dt>{t("settings.qaNodes.projects")}</dt>
+              <dd>{projectNames.join(", ")}</dd>
+            </>
+          )}
         </dl>
         <code className="cmd block select-all" data-testid="tailscale-pair-uri">
-          {pairing.qrUri}
+          {command ?? pairing.qrUri}
         </code>
         {deeplink && (
           <code
@@ -341,10 +365,13 @@ function PairingCard({
             variant="outline"
             data-testid="tailscale-copy-uri"
             onClick={() =>
-              void copyWithFeedback(pairing.qrUri, t("settings.network.tsCopyUriToast"))
+              void copyWithFeedback(
+                command ?? pairing.qrUri,
+                t(command ? "settings.qaNodes.commandCopied" : "settings.network.tsCopyUriToast"),
+              )
             }
           >
-            <Copy /> {t("settings.network.tsCopyUri")}
+            <Copy /> {t(command ? "settings.qaNodes.copyCommand" : "settings.network.tsCopyUri")}
           </Button>
           {deeplink && (
             <Button
@@ -388,7 +415,11 @@ function TailscaleMobileSection({
   const { lang, t } = useI18n();
   const serverVersion = useSnapshotData((s) => s.serverVersion, CODEDEN_VERSION);
   const [scope, setScope] = useState<MobileScope>("mobile:standard");
-  const [pairing, setPairing] = useState<TailscalePairResponse | null>(null);
+  const [pairing, setPairing] = useState<OpenPairing | null>(null);
+  const projects = useSnapshotData((s) => s.projects, []);
+  const [leftOut, setLeftOut] = useState<readonly string[]>([]);
+  const testable = projects.filter((p) => p.archivedAt === null);
+  const chosen = testable.map((p) => p.id).filter((id) => !leftOut.includes(id));
 
   const {
     data: tsStatus,
@@ -430,14 +461,21 @@ function TailscaleMobileSection({
   });
 
   const createPairing = useMutation({
-    mutationFn: (selectedScope: MobileScope) =>
-      client.network.tailscale.pair({ scope: selectedScope }),
-    onSuccess: (res) => {
-      setPairing(res);
+    mutationFn: (grant: PairGrant) => client.network.tailscale.pair(grant),
+    onSuccess: (res, grant) => {
+      setPairing({ ...res, projectIds: grant.projectIds });
       void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
-      toast.success(t("settings.network.tsQrToast"));
+      toast.success(t(res.nodeId ? "settings.qaNodes.commandToast" : "settings.network.tsQrToast"));
     },
-    onError: (e) => toast.error(t("settings.network.tsQrError"), { description: e.message }),
+    onError: (e, grant) =>
+      toast.error(
+        t(
+          grant.scope === "qa:node"
+            ? "settings.qaNodes.commandError"
+            : "settings.network.tsQrError",
+        ),
+        { description: e.message },
+      ),
   });
 
   const pairedDevicesList = (
@@ -447,7 +485,7 @@ function TailscaleMobileSection({
         <span>기기 연결 해제는 모바일 기기 세션만 끊으며 호스트 CLI 로그인은 유지됩니다.</span>
       </div>
       {devices.length === 0 ? (
-        <p className="px-4 pb-3.5 text-[13px] text-muted-foreground">
+        <p className="px-4 pb-3.5 text-[length:var(--t-ui)] text-muted-foreground">
           {t("settings.network.tsNoPairedDevices")}
         </p>
       ) : (
@@ -459,7 +497,10 @@ function TailscaleMobileSection({
           >
             <Smartphone className="size-4 shrink-0 text-muted-foreground" />
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[13.5px] font-medium" title={device.label}>
+              <div
+                className="truncate text-[length:var(--t-body)] font-medium"
+                title={device.label}
+              >
                 {device.label || deviceName(device.label)}
               </div>
               <div className="truncate text-2xs text-muted-foreground">
@@ -524,9 +565,11 @@ function TailscaleMobileSection({
 
   const badgeMeta = tailscaleStateStyle(tsStatus.state);
   const BadgeIcon = badgeMeta.icon;
-  const mobilePairUri = pairing
-    ? buildAgentFlowPairUri(pairing, tsStatus.baseUrl, serverVersion)
-    : null;
+  const nodeCommand = pairing && qaNodeCommand(pairing, tsStatus.baseUrl);
+  const mobilePairUri =
+    pairing && !nodeCommand
+      ? buildAgentFlowPairUri(pairing, tsStatus.baseUrl, serverVersion)
+      : null;
 
   return (
     <div data-testid="tailscale-mobile-section">
@@ -637,9 +680,24 @@ function TailscaleMobileSection({
           <SettingRow
             label={t("settings.network.tsPairDevice")}
             stacked
-            help={t("settings.network.tsPairDeviceHelp")}
+            help={t(
+              scope === "qa:node"
+                ? "settings.qaNodes.commandHelp"
+                : "settings.network.tsPairDeviceHelp",
+            )}
           >
             <div className="space-y-3">
+              {scope === "qa:node" && (
+                <QaNodeProjects
+                  projects={testable}
+                  selected={chosen}
+                  onToggle={(id) =>
+                    setLeftOut((ids) =>
+                      ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id],
+                    )
+                  }
+                />
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   aria-label={t("settings.network.tsScopeAria")}
@@ -658,14 +716,24 @@ function TailscaleMobileSection({
                       TAILSCALE_SCOPE_KEY["mobile:readonly"] ?? "settings.network.tsScopeReadonly",
                     )}
                   </option>
+                  <option value="qa:node">{t("settings.qaNodes.title")}</option>
                 </select>
                 <Button
                   size="sm"
                   data-testid="tailscale-pair-button"
-                  disabled={createPairing.isPending}
-                  onClick={() => createPairing.mutate(scope)}
+                  disabled={createPairing.isPending || (scope === "qa:node" && chosen.length === 0)}
+                  onClick={() =>
+                    createPairing.mutate(
+                      scope === "qa:node" ? { scope, projectIds: chosen } : { scope },
+                    )
+                  }
                 >
-                  <QrCodeIcon /> {t("settings.network.tsGenerateQr")}
+                  {scope === "qa:node" ? <Monitor /> : <QrCodeIcon />}
+                  {t(
+                    scope === "qa:node"
+                      ? "settings.qaNodes.makeCommand"
+                      : "settings.network.tsGenerateQr",
+                  )}
                 </Button>
               </div>
 
@@ -673,8 +741,14 @@ function TailscaleMobileSection({
                 <PairingCard
                   pairing={pairing}
                   deeplink={mobilePairUri}
+                  command={nodeCommand}
+                  projectNames={projects
+                    .filter((p) => pairing.projectIds?.includes(p.id))
+                    .map((p) => p.name)}
                   renewing={createPairing.isPending}
-                  onRenew={() => createPairing.mutate(scope)}
+                  onRenew={() =>
+                    createPairing.mutate({ scope: pairing.scope, projectIds: pairing.projectIds })
+                  }
                   onHide={() => setPairing(null)}
                 />
               )}
@@ -695,12 +769,13 @@ function TailscaleMobileSection({
 export function NetworkSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { lang, t } = useI18n();
+  const { t } = useI18n();
   const { data: status, error } = useQuery({
     queryKey: NETWORK_KEY,
     queryFn: () => client.network.status(),
     refetchInterval: 15_000,
   });
+  const qaNodes = useConnectedQaNodes(status);
   const apply = (next: NetworkStatus) => {
     queryClient.setQueryData(NETWORK_KEY, next);
     void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
@@ -738,6 +813,7 @@ export function NetworkSettings() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
       void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+      void queryClient.invalidateQueries({ queryKey: QA_NODES_KEY });
     },
     onError: (e) => toast.error(t("settings.network.signOutError"), { description: e.message }),
   });
@@ -751,10 +827,12 @@ export function NetworkSettings() {
   }
   if (!status) return null;
   const remote = status.remote;
-  const addresses = status.enabled ? status.addresses : status.candidates;
-  const mobileDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "mobile");
-  const sshAttachDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "ssh-attach");
-  const lanDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "lan");
+  const addresses = status.addresses.filter((a) => a.kind !== "lan");
+  const qaNodeSessions = new Set(qaNodes.map((node) => node.sessionId));
+  const devices = status.devices.filter((d) => !qaNodeSessions.has(d.id));
+  const mobileDevices = devices.filter((d) => classifyRemoteDevice(d) === "mobile");
+  const sshAttachDevices = devices.filter((d) => classifyRemoteDevice(d) === "ssh-attach");
+  const lanDevices = devices.filter((d) => classifyRemoteDevice(d) === "lan");
   const nonMobileDevices = [...sshAttachDevices, ...lanDevices];
 
   return (
@@ -765,28 +843,18 @@ export function NetworkSettings() {
         revoking={signOut.isPending}
         onRevokeDevice={(id) => signOut.mutate(id)}
       />
+      <QaNodes nodes={qaNodes} />
 
       {!remote && !signOut.isPending && <PersonalStyleDevices status={status} />}
       {!remote && !signOut.isPending && <DeviceQuerySupport status={status} />}
 
       <SettingsSection title={t("settings.network.title")} description={t("settings.network.desc")}>
-        <SettingRow
-          label={t("settings.network.allow")}
-          help={
-            remote
-              ? t("settings.network.allowRemoteHelp")
-              : status.enabled
-                ? t("settings.network.allowOnHelp")
-                : status.passwordSet
-                  ? t("settings.network.allowOffHelp")
-                  : t("settings.network.allowNeedPassword")
-          }
-        >
+        <SettingRow label={t("settings.network.allow")} help={t("settings.network.allowOffHelp")}>
           <Switch
             aria-label={t("settings.network.allow")}
             data-testid="network-toggle"
-            checked={status.enabled}
-            disabled={remote || !status.passwordSet || toggle.isPending}
+            checked={false}
+            disabled
             onCheckedChange={(enabled) => toggle.mutate(enabled)}
           />
         </SettingRow>
@@ -794,13 +862,13 @@ export function NetworkSettings() {
           <SettingRow
             label={t("settings.network.password")}
             stacked
-            help={
-              status.passwordSetAt
-                ? t("settings.network.passwordSetHelp", { ago: ago(status.passwordSetAt, lang) })
-                : t("settings.network.passwordUnsetHelp")
-            }
+            help={t(
+              status.passwordSet
+                ? "settings.network.passwordSetHelp"
+                : "settings.network.passwordUnsetHelp",
+            )}
           >
-            <NetworkPassword passwordSet={status.passwordSet} />
+            <NetworkPassword passwordSet={status.passwordSet} off />
           </SettingRow>
         )}
       </SettingsSection>
@@ -808,21 +876,16 @@ export function NetworkSettings() {
       <SettingsSection
         title={t("settings.network.addresses")}
         description={
-          status.enabled
+          addresses.some((a) => a.kind === "vpn")
             ? t("settings.network.addressesOnDesc")
             : t("settings.network.addressesOffDesc")
         }
       >
         <div className="grid gap-3 p-4 sm:grid-cols-3">
           {addresses.map((a) => (
-            <AddressCard key={a.url} address={a} live={status.enabled || a.kind === "local"} />
+            <AddressCard key={a.url} address={a} />
           ))}
         </div>
-        {status.candidates.length === 1 && (
-          <p className="flex items-center gap-2 px-4 py-3 text-2xs text-muted-foreground">
-            <Wifi className="size-3.5" /> {t("settings.network.notOnNetwork")}
-          </p>
-        )}
         <p className="px-4 py-3 text-2xs leading-relaxed text-muted-foreground">
           {t("settings.network.vpnTip")}
         </p>
@@ -832,11 +895,14 @@ export function NetworkSettings() {
         title={t("settings.network.signedInDevices")}
         description={t("settings.network.signedInDevicesDesc")}
       >
-        {nonMobileDevices.length === 0 ? (
+        {nonMobileDevices.length === 0 && (
           <p className="px-4 py-3.5 text-[13px] text-muted-foreground">
-            {t("settings.network.noDevices")}
+            {t(
+              qaNodes.length === 0 ? "settings.network.noDevices" : "settings.qaNodes.othersAbove",
+            )}
           </p>
-        ) : (
+        )}
+        {nonMobileDevices.length + qaNodes.length > 0 && (
           <>
             {sshAttachDevices.map((d) => (
               <DeviceRow

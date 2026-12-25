@@ -33,6 +33,7 @@ pub mod file_evidence;
 pub mod genui;
 pub mod health_studio;
 pub mod inbox;
+pub mod incident_approvals;
 pub mod inline_genui;
 mod live_game;
 pub mod liveness;
