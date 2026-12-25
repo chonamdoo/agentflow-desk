@@ -55,6 +55,7 @@ export function useProviderCliUpdate(providerId: string, enabled: boolean) {
     queryKey: providerCliUpdateKey(providerId),
     queryFn: () => client.getProviderCliUpdate(providerId),
     enabled,
+    staleTime: (query) => (query.state.data?.state === "updating" ? 0 : 60_000),
     refetchInterval: (query) => (query.state.data?.state === "updating" ? 700 : false),
     refetchOnWindowFocus: false,
   });
@@ -266,7 +267,7 @@ export function ProviderCliUpdateRow({
       className={cn(
         showHeaderTitle
           ? "flex flex-wrap items-start gap-[var(--s3u)] py-[var(--s3u)]"
-          : "wrow sub flex-wrap gap-y-[var(--s2u)]",
+          : "wrow sub max-sm:flex max-sm:flex-wrap max-sm:items-start max-sm:gap-x-[var(--s3u)] max-sm:gap-y-[var(--s2u)] max-sm:px-[var(--s4u)] max-sm:py-[var(--s3u)]",
       )}
       data-check={`${providerId}-cli-update`}
       data-testid={`provider-cli-update-row-${providerId}`}
@@ -576,7 +577,7 @@ export function ProviderCliUpdateRow({
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-[var(--s2u)]">
+      <div className="flex shrink-0 items-center gap-[var(--s2u)] max-sm:basis-full max-sm:flex-wrap max-sm:pl-[calc(var(--s6u)+var(--s3u))]">
         <Button
           size="xs"
           variant="ghost"

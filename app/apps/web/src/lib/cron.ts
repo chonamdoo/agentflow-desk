@@ -125,15 +125,6 @@ export function nextRuns(
   }
 }
 
-/** Common schedules offered as presets in the trigger editor. */
-export const CRON_PRESETS: { label: string; expression: string }[] = [
-  { label: "Hourly", expression: "0 * * * *" },
-  { label: "Daily 03:00", expression: "0 3 * * *" },
-  { label: "Weekdays 09:00", expression: "0 9 * * 1-5" },
-  { label: "Mondays 03:00", expression: "0 3 * * 1" },
-  { label: "Monthly", expression: "0 4 1 * *" },
-];
-
 export function timezoneOffsetMinutes(timezone: string, at: Date = new Date()): number {
   try {
     const name = new Intl.DateTimeFormat("en-US", {

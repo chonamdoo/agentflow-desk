@@ -24,7 +24,8 @@ export function VisualDecisionPanel({
   blocked: boolean;
 }) {
   const client = useClient();
-  const ko = useI18n().lang === "ko";
+  const { lang, t } = useI18n();
+  const ko = lang === "ko";
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState("direction");
   const game = localPage && mode !== "direction";
@@ -345,9 +346,7 @@ export function VisualDecisionPanel({
                 >
                   <option value="">
                     {models.isFetching
-                      ? ko
-                        ? "불러오는 중"
-                        : "Loading"
+                      ? t("automations.problem.loading")
                       : ko
                         ? "구독 모델 선택"
                         : "Select subscription"}

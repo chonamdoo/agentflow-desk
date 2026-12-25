@@ -85,6 +85,7 @@ export function SuggestionMenu({
   title,
   items,
   active,
+  loading = false,
   isSlash = false,
   commandGroupLabel,
   skillGroupLabel,
@@ -95,6 +96,7 @@ export function SuggestionMenu({
   title: string;
   items: Suggestion[];
   active: number;
+  loading?: boolean;
   isSlash?: boolean;
   commandGroupLabel?: string;
   skillGroupLabel?: string;
@@ -124,11 +126,17 @@ export function SuggestionMenu({
       >
         {orderedItems.length === 0 && (
           <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
-            <p>{t("composer.noMatches")}</p>
-            {isSlash && (
-              <p className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
-                {t("composer.manageSkillsHint")}
-              </p>
+            {loading ? (
+              <p>{t("stopAll.loading")}</p>
+            ) : (
+              <>
+                <p>{t("composer.noMatches")}</p>
+                {isSlash && (
+                  <p className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
+                    {t("composer.manageSkillsHint")}
+                  </p>
+                )}
+              </>
             )}
           </div>
         )}

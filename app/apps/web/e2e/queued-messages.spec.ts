@@ -20,8 +20,16 @@ const argTags = [...args.join(" ").matchAll(/AFX-([A-Z0-9]+)/g)];
 let input;
 const readInput = () =>
   (input ??= createInterface({input: process.stdin, crlfDelay: Infinity})[Symbol.asyncIterator]());
-const firstLine = argTags.length > 0 ? "" : ((await readInput().next()).value ?? "");
-const tags = argTags.length > 0 ? argTags : [...firstLine.matchAll(/AFX-([A-Z0-9]+)/g)];
+const streamInput = args.some((a, i) => a === "--input-format" && args[i + 1] === "stream-json");
+let stdinText = "";
+if (argTags.length === 0) {
+  if (streamInput) {
+    stdinText = (await readInput().next()).value ?? "";
+  } else {
+    for await (const line of readInput()) stdinText += line + "\n";
+  }
+}
+const tags = argTags.length > 0 ? argTags : [...stdinText.matchAll(/AFX-([A-Z0-9]+)/g)];
 const tag = tags.at(-1)?.[1] ?? "NONE";
 const dir = dirname(process.argv[1]);
 const mark = (msg) => appendFileSync(join(dir, "hits"), msg + "\n");
@@ -193,7 +201,9 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
       await expect(rows.nth(1)).toContainText("Then update the docs AFX-DOCS");
       await expect(rows.nth(2)).toContainText("3rd");
       await expect(rows.nth(2)).toContainText("Then open a PR AFX-PR");
-      await expect(tray(page).getByRole("button", { name: "Send now" })).toHaveCount(3);
+      await expect(
+        tray(page).getByRole("button", { name: /^(Send now|지금 보내기)$/ }),
+      ).toHaveCount(3);
       const listed = await api<{ messages: { id: string }[] }>(
         `/sessions/${started.sessionId}/queue`,
       );
@@ -205,12 +215,20 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
 
     await test.step("edit the first and delete the second", async () => {
       const rows = tray(page).getByTestId("queued-message");
-      await rows.nth(0).getByRole("button", { name: "Edit" }).click();
-      const box = tray(page).getByRole("textbox", { name: "Edit queued message" });
+      await rows
+        .nth(0)
+        .getByRole("button", { name: /^(Edit|수정)$/ })
+        .click();
+      const box = tray(page).getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ });
       await box.fill("Then run the whole test suite AFX-SUITE");
-      await tray(page).getByRole("button", { name: "Save" }).click();
+      await tray(page)
+        .getByRole("button", { name: /^(Save|저장)$/ })
+        .click();
       await expect(rows.nth(0)).toContainText("Then run the whole test suite AFX-SUITE");
-      await rows.nth(1).getByRole("button", { name: "Delete" }).click();
+      await rows
+        .nth(1)
+        .getByRole("button", { name: /^(Delete|삭제)$/ })
+        .click();
       await expect(rows).toHaveCount(2);
       await expect(tray(page)).not.toContainText("Then update the docs AFX-DOCS");
       expect(hits()).toEqual(["APPROVE"]);
@@ -270,8 +288,11 @@ test("send now stops the current answer and sends the chosen message first", asy
 
     const rows = tray(page).getByTestId("queued-message");
     await expect(rows).toHaveCount(2);
-    await rows.nth(1).getByRole("button", { name: "Send now" }).click();
-    await expect(page.getByText("Sent now", { exact: true })).toBeVisible();
+    await rows
+      .nth(1)
+      .getByRole("button", { name: /^(Send now|지금 보내기)$/ })
+      .click();
+    await expect(page.getByText(/^(Sent now|지금 보냈어요)$/)).toBeVisible();
 
     await expect.poll(hits, { timeout: 30_000 }).toEqual(["NOWHOLD", "URGENT", "LATER"]);
     await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
@@ -315,7 +336,7 @@ test("messages left by archiving are sent or deleted one at a time after unarchi
     await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
     const rows = tray(page).getByTestId("queued-message");
     await expect(rows).toHaveCount(3);
-    await expect(rows.getByRole("button", { name: "Send now" })).toHaveCount(3);
+    await expect(rows.getByRole("button", { name: /^(Send now|지금 보내기)$/ })).toHaveCount(3);
     for (const [lang, width] of [
       ["ko", 1440],
       ["en", 390],
@@ -330,7 +351,10 @@ test("messages left by archiving are sent or deleted one at a time after unarchi
       });
     }
 
-    await rows.nth(0).getByRole("button", { name: "Delete" }).click();
+    await rows
+      .nth(0)
+      .getByRole("button", { name: /^(Delete|삭제)$/ })
+      .click();
     await expect(rows).toHaveCount(2);
     await page.reload();
     await expect(rows).toHaveCount(2);
@@ -338,7 +362,10 @@ test("messages left by archiving are sent or deleted one at a time after unarchi
     await expect(rows.nth(1)).toContainText("AFX-CHOSEN");
     expect(hits()).toEqual(["LEFTHOLD"]);
 
-    await rows.nth(1).getByRole("button", { name: "Send now" }).click();
+    await rows
+      .nth(1)
+      .getByRole("button", { name: /^(Send now|지금 보내기)$/ })
+      .click();
     await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN", "KEPT"]);
     await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
     for (const text of ["reply CHOSEN", "reply KEPT"]) {

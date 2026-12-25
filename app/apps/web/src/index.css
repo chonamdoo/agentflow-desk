@@ -173,7 +173,6 @@
   --recovery-stroke: var(--border-hairline);
 
   --e-out: cubic-bezier(0.2, 0, 0, 1);
-  --e-in: cubic-bezier(0.3, 0, 1, 1);
   --e-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   --radius: 0.75rem;
@@ -861,71 +860,6 @@
     background: var(--sunk);
     box-shadow: inset 0 0 0 1px var(--line);
   }
-  .diff-head {
-    display: flex;
-    align-items: center;
-    gap: var(--s2u);
-    padding: 9px var(--s3u);
-    background: var(--s1);
-    box-shadow: inset 0 -1px 0 var(--line);
-    font-size: var(--t-2xs);
-    font-weight: 620;
-  }
-  .diff-body {
-    font-family: var(--font-mono);
-    font-size: var(--t-2xs);
-    line-height: 1.75;
-  }
-  .diff-line {
-    display: grid;
-    grid-template-columns: 46px 16px minmax(0, 1fr);
-    align-items: start;
-  }
-  .diff-line > .ln {
-    text-align: right;
-    padding-right: 9px;
-    color: var(--fg4);
-    font-size: var(--t-3xs);
-    user-select: none;
-    padding-top: 2px;
-  }
-  .diff-line > .sg {
-    text-align: center;
-    color: var(--fg4);
-    user-select: none;
-  }
-  .diff-line > .tx {
-    padding-right: var(--s3u);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .diff-line.add {
-    background: color-mix(in oklch, var(--diff-add) 14%, transparent);
-  }
-  .diff-line.add > .sg,
-  .diff-line.add > .tx {
-    color: var(--diff-add);
-  }
-  .diff-line.del {
-    background: color-mix(in oklch, var(--diff-del) 14%, transparent);
-  }
-  .diff-line.del > .sg,
-  .diff-line.del > .tx {
-    color: var(--diff-del);
-  }
-  .diff-note {
-    margin: 7px var(--s3u) 11px 62px;
-    padding: 9px 11px;
-    border-radius: var(--r-md);
-    background: var(--s2);
-    box-shadow:
-      inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
-    font-family: var(--font-sans);
-    font-size: var(--t-2xs);
-    line-height: 1.6;
-    color: var(--fg2);
-  }
 
   .code {
     border-radius: var(--r-lg);
@@ -998,13 +932,6 @@
     margin-top: 1px;
   }
 
-  .swatch {
-    block-size: 46px;
-    border-radius: var(--r-md);
-    box-shadow:
-      inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
-  }
   .meter {
     block-size: 8px;
     border-radius: var(--r-pill);
@@ -2419,36 +2346,6 @@
     color: var(--refusal);
   }
 
-  .qshots {
-    display: flex;
-    gap: 9px;
-    overflow-x: auto;
-  }
-  .qshot {
-    flex: none;
-    inline-size: 92px;
-  }
-  .qshot > .f {
-    block-size: 164px;
-    border-radius: var(--r-md);
-    background: var(--sunk);
-    box-shadow: inset 0 0 0 1px var(--line);
-  }
-  .qshot[data-fail] > .f {
-    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--failed) 52%, transparent);
-  }
-  .qshot > .c {
-    margin-top: 6px;
-    font-size: 9.5px;
-    color: var(--fg4);
-    font-family: var(--font-mono);
-  }
-  .qshot > .l {
-    font-size: var(--t-3xs);
-    color: var(--fg3);
-    line-height: 1.4;
-  }
-
   .spin {
     inline-size: 14px;
     block-size: 14px;
@@ -2634,14 +2531,6 @@
   }
   .wk-note[data-k="info"] > .g {
     color: var(--fg4);
-  }
-  .wk-ft {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 11px 15px;
-    background: var(--sunk);
-    box-shadow: inset 0 1px 0 var(--line);
   }
 
   .wk-room {
@@ -3503,27 +3392,16 @@
   --set-compact-row-inset: calc(var(--s3u) + var(--shell-stroke));
   --shell-nav-height: calc(var(--sz-control-md) + var(--s1u));
   --shell-child-gap: calc(var(--s2u) + var(--shell-stroke));
-  --paper: var(--bg);
   --rail: var(--sunk);
-  --soft: var(--s2);
-  --ink: var(--fg);
   --e810-accent: var(--ember);
   --wash: color-mix(in oklch, var(--ember) 14%, transparent);
   --on-wash: var(--fg);
-  --good: var(--done);
-  --good-bg: color-mix(in oklch, var(--done) 12%, transparent);
-  --good-line: color-mix(in oklch, var(--done) 34%, transparent);
   --warn: var(--needs);
   --warn-bg: color-mix(in oklch, var(--needs) 12%, transparent);
   --warn-line: color-mix(in oklch, var(--needs) 34%, transparent);
-  --bad: var(--failed);
-  --danger-bg: color-mix(in oklch, var(--failed) 12%, transparent);
-  --danger-ink: var(--failed);
-  --danger-line: color-mix(in oklch, var(--failed) 34%, transparent);
   --halt-bg: color-mix(in oklch, var(--failed) 14%, transparent);
   --halt-ink: var(--failed);
   --halt-line: color-mix(in oklch, var(--failed) 38%, transparent);
-  --aqua: var(--running);
   --composer-bg: var(--s1);
   --composer-line: color-mix(in srgb, var(--fg4) 80%, var(--composer-bg));
   --r-composer: var(--sz-composer-radius);
