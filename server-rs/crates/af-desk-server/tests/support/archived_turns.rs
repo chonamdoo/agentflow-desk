@@ -140,17 +140,16 @@ fn open_db(root: &Path) -> DeskDb {
     .expect("open db")
 }
 
-fn reopen_role_session_row(root: &Path, sid: &str) {
-    open_db(root)
-        .with_conn(|conn| {
-            let changed = conn.execute(
-                "UPDATE sessions SET archived_at = NULL, status = 'idle' WHERE id = ?1",
-                [sid],
-            )?;
-            assert_eq!(changed, 1);
-            Ok(())
-        })
-        .expect("reopen role session row");
+fn reopen_role_session_row(db: &DeskDb, sid: &str) {
+    db.with_conn(|conn| {
+        let changed = conn.execute(
+            "UPDATE sessions SET archived_at = NULL, status = 'idle' WHERE id = ?1",
+            [sid],
+        )?;
+        assert_eq!(changed, 1);
+        Ok(())
+    })
+    .expect("reopen role session row");
 }
 
 fn stored_turn_statuses(db: &DeskDb, sid: &str) -> Vec<String> {
@@ -321,6 +320,7 @@ async fn archiving_while_answering_ends_the_turn_for_every_provider() {
 async fn starting_fresh_while_answering_ends_the_archived_role_turn() {
     let root = unique_temp_dir("fresh-turn");
     let srv = spawn_test_server(&root, None).await;
+    let db = open_db(&root);
     let project_id = create_project(&srv, &root, "fresh").await;
 
     for provider in role_providers(&root) {
@@ -343,7 +343,7 @@ async fn starting_fresh_while_answering_ends_the_archived_role_turn() {
             assert_sending_is_refused(&srv, &old_sid, "role_session_archived", &label).await;
 
             install_ok_cli(&srv, &root, &label);
-            reopen_role_session_row(&root, &old_sid);
+            reopen_role_session_row(&db, &old_sid);
             post_ok(
                 &srv,
                 &format!("/api/sessions/{old_sid}/messages"),
@@ -368,6 +368,7 @@ async fn starting_fresh_while_answering_ends_the_archived_role_turn() {
 async fn starting_fresh_ends_the_turn_of_every_open_role_session() {
     let root = unique_temp_dir("fresh-many");
     let srv = spawn_test_server(&root, None).await;
+    let db = open_db(&root);
     let project_id = create_project(&srv, &root, "many").await;
 
     for provider in role_providers(&root) {
@@ -376,7 +377,7 @@ async fn starting_fresh_ends_the_turn_of_every_open_role_session() {
             let label = format!("{role}-{id}");
             let (first, _) = start_fresh(&srv, &path, id).await;
             let (second, _) = start_fresh(&srv, &path, id).await;
-            reopen_role_session_row(&root, &first);
+            reopen_role_session_row(&db, &first);
             let first_pids = answer_slowly(&srv, &root, &first, &format!("{label}-1")).await;
             let second_pids = answer_slowly(&srv, &root, &second, &format!("{label}-2")).await;
             assert_eq!(srv.active_turn_count(), 2, "{label}");
@@ -501,6 +502,7 @@ async fn starting_fresh_archives_only_while_it_holds_the_session() {
 async fn starting_fresh_waits_for_a_role_session_opened_after_it_took_the_others() {
     let root = unique_temp_dir("fresh-late");
     let srv = spawn_test_server(&root, None).await;
+    let db = open_db(&root);
     let project_id = create_project(&srv, &root, "late").await;
 
     for provider in role_providers(&root) {
@@ -519,7 +521,7 @@ async fn starting_fresh_waits_for_a_role_session_opened_after_it_took_the_others
                 "{label}: archived without holding the first session"
             );
 
-            reopen_role_session_row(&root, &late);
+            reopen_role_session_row(&db, &late);
             let late_pids = answer_slowly(&srv, &root, &late, &format!("{label}-2")).await;
             let held_late = srv.hold_test_session_lock(&late).await;
             drop(held_first);
