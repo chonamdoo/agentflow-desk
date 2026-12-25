@@ -15,16 +15,16 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use super::records::{
+    build_ask_fix_attachments_json, format_ask_fix_prompt, format_request_json, format_result_json,
+    format_state_json, persist_result_and_artifacts, read_workspace_code_state,
+    stage_photo_uploads, sweep_waiting_and_notify,
+};
 use crate::approved_recall::{RecallProjectScope, recall_scope_for_request};
 use crate::capability::{Capability, Reason, unavailable_response_with_message};
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
 use crate::human_checks::ask;
-use crate::human_checks::store::{
-    build_ask_fix_attachments_json, format_ask_fix_prompt, format_request_json, format_result_json,
-    format_state_json, persist_result_and_artifacts, read_workspace_code_state,
-    stage_photo_uploads, sweep_waiting_and_notify,
-};
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::SCOPE_MOBILE_STANDARD;
@@ -260,11 +260,31 @@ async fn prepare_send_request(
     Ok((session, recall_scope, request_id))
 }
 
-fn reply_duplicate(ctx: &Batch3Context<'_>, req: &HumanCheckRequestRecord, ok: bool) -> Reply {
+fn reply_duplicate(ctx: &Batch3Context<'_>, req: &HumanCheckRequestRecord) -> Reply {
+    let ok = req.status != HumanCheckRequestStatus::Failed;
     reply_json(
         ctx,
         StatusCode::OK,
         &json!({ "ok": ok, "duplicate": true, "request": format_request_json(req), "isRunDoneTruth": false }),
+    )
+}
+
+fn reply_dispatched(
+    ctx: &Batch3Context<'_>,
+    req: &HumanCheckRequestRecord,
+    turn_val: Value,
+    existing: bool,
+) -> Reply {
+    let is_dup = existing || turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
+    let status = if is_dup {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    reply_json(
+        ctx,
+        status,
+        &json!({ "ok": true, "duplicate": is_dup, "request": format_request_json(req), "turn": turn_val, "isRunDoneTruth": false }),
     )
 }
 
@@ -357,7 +377,7 @@ async fn handle_create_list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply 
         ReserveHumanCheckListOutcome::Existing(req)
             if req.status != HumanCheckRequestStatus::Waiting =>
         {
-            return reply_duplicate(ctx, &req, true);
+            return reply_duplicate(ctx, &req);
         }
         ReserveHumanCheckListOutcome::Existing(req) => (req, true),
     };
@@ -366,17 +386,7 @@ async fn handle_create_list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply 
         Ok(val) => val,
         Err(resp) => return resp,
     };
-    let is_dup = existing || turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
-    let status = if is_dup {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-    reply_json(
-        ctx,
-        status,
-        &json!({ "ok": true, "duplicate": is_dup, "request": format_request_json(&req), "turn": turn_val, "isRunDoneTruth": false }),
-    )
+    reply_dispatched(ctx, &req, turn_val, existing)
 }
 
 async fn handle_put_result(session_id: &str, check_id: &str, ctx: &Batch3Context<'_>) -> Reply {
@@ -528,7 +538,7 @@ async fn handle_ask_fix(session_id: &str, check_id: &str, ctx: &Batch3Context<'_
         ReserveHumanCheckAskFixOutcome::Existing(req)
             if req.status != HumanCheckRequestStatus::Waiting =>
         {
-            return reply_duplicate(ctx, &req, req.status != HumanCheckRequestStatus::Failed);
+            return reply_duplicate(ctx, &req);
         }
         ReserveHumanCheckAskFixOutcome::Existing(req) => {
             match load_ask_fix_target(ctx.db, &session.id, check_id, &req).await {
@@ -572,15 +582,5 @@ async fn handle_ask_fix(session_id: &str, check_id: &str, ctx: &Batch3Context<'_
         Ok(u) => u.request,
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
     };
-    let is_dup = existing || turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
-    let status = if is_dup {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-    reply_json(
-        ctx,
-        status,
-        &json!({ "ok": true, "duplicate": is_dup, "request": format_request_json(&updated), "turn": turn_val, "isRunDoneTruth": false }),
-    )
+    reply_dispatched(ctx, &updated, turn_val, existing)
 }

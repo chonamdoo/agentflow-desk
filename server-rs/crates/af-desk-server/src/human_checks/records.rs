@@ -71,11 +71,6 @@ pub async fn read_workspace_code_state(session: &SessionRecord) -> WorkspaceCode
     }
 }
 
-pub fn compute_stale(saved: Option<&str>, current: Option<&str>) -> Option<bool> {
-    let (saved, current) = (saved?, current?);
-    Some(saved != current)
-}
-
 pub fn format_request_json(req: &HumanCheckRequestRecord) -> Value {
     json!({
         "requestId": req.request_id, "status": req.status.as_str(), "reason": req.reason,
@@ -89,7 +84,8 @@ pub fn format_result_json(r: &HumanCheckResultRecord, current_code_state: Option
         "id": r.id, "result": r.result.as_str(), "note": r.note,
         "attachmentIds": r.attachment_ids, "commitSha": r.commit_sha, "codeState": r.code_state,
         "approvedBy": r.approved_by, "approvedByKind": r.approved_by_kind.as_str(),
-        "createdAt": r.created_at, "stale": compute_stale(r.code_state.as_deref(), current_code_state),
+        "createdAt": r.created_at,
+        "stale": r.code_state.as_deref().zip(current_code_state).map(|(saved, cur)| saved != cur),
     })
 }
 

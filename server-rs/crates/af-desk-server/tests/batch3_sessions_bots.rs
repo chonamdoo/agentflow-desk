@@ -657,6 +657,3 @@ async fn c02_3_archived_worker_rejects_writes_with_409_distinguished_from_pm_409
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
-
-#[path = "support/human_checks.rs"]
-mod human_checks;

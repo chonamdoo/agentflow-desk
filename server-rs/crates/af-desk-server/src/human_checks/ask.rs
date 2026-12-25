@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::decision_grounding_scalars::fence_closes;
 use crate::event_hub::Batch4State;
-use crate::human_checks::store::{
+use crate::human_checks::records::{
     fail_request_and_notify, find_waiting_request_for_turn, save_list_and_notify,
 };
 

@@ -236,6 +236,18 @@ async fn human_checks_ask_differs_photo_ask_fix_dedup_and_bot_forbidden() {
         "확인해요.\n```human-check\n{\"extra\":1,\"items\":[{\"question\":\"저장 버튼이 보이나요?\",\"how\":\"하단을 눌러 보세요.\",\"device\":\"iPhone\",\"drop\":true}]}\n```",
     );
     let ask_path = format!("/api/sessions/{sid}/human-checks");
+    let (st, bad_req_id) = http_call(
+        port,
+        Method::POST,
+        &ask_path,
+        Some(json!({ "requestId": "" })),
+    )
+    .await;
+    assert_eq!(
+        (st, &bad_req_id["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_request_id")),
+        "{bad_req_id}"
+    );
     let (st, asked) = http_call(
         port,
         Method::POST,
@@ -285,9 +297,60 @@ async fn human_checks_ask_differs_photo_ask_fix_dedup_and_bot_forbidden() {
     assert_eq!(item["question"], "저장 버튼이 보이나요?");
     assert!(item.get("drop").is_none());
     let check_id = item["id"].as_str().expect("check_id").to_string();
+    let result_path = format!("{ask_path}/{check_id}/result");
+    let fix_path = format!("{ask_path}/{check_id}/ask-fix");
+
+    let (err_st, err_body) = http_call(
+        port,
+        Method::PUT,
+        &result_path,
+        Some(json!({ "result": "invalid" })),
+    )
+    .await;
+    assert_eq!(
+        (err_st, &err_body["error"]["code"]),
+        (
+            StatusCode::BAD_REQUEST,
+            &json!("invalid_human_check_result")
+        ),
+        "{err_body}"
+    );
+    let (err_st, err_body) = http_call(port, Method::PUT, &result_path, Some(json!({ "result": "matches", "attachments": [{ "name": "n.txt", "mimeType": "text/plain", "dataBase64": "aGVsbG8=" }] }))).await;
+    assert_eq!(
+        (err_st, &err_body["error"]["code"]),
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &json!("unsupported_attachment_type")
+        ),
+        "{err_body}"
+    );
+    let (err_st, err_body) = http_call(
+        port,
+        Method::PUT,
+        &format!("{ask_path}/missing-check/result"),
+        Some(json!({ "result": "matches" })),
+    )
+    .await;
+    assert_eq!(
+        (err_st, &err_body["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("human_check_not_found")),
+        "{err_body}"
+    );
+    let (err_st, err_body) = http_call(
+        port,
+        Method::POST,
+        &fix_path,
+        Some(json!({ "requestId": "fix-before-differs" })),
+    )
+    .await;
+    assert_eq!(
+        (err_st, &err_body["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("check_not_differs")),
+        "{err_body}"
+    );
 
     let (st, saved) = http_call(
-        port, Method::PUT, &format!("{ask_path}/{check_id}/result"),
+        port, Method::PUT, &result_path,
         Some(json!({ "result": "differs", "note": "버튼이 가려져요", "codeState": code_state, "approvedBy": "spoofed", "attachments": [{ "name": "shot.png", "mimeType": "image/png", "dataBase64": PNG_1X1_B64 }] })),
     ).await;
     assert_eq!(st, StatusCode::OK, "{saved}");
@@ -309,7 +372,6 @@ async fn human_checks_ask_differs_photo_ask_fix_dedup_and_bot_forbidden() {
     );
     assert_eq!(call_count(&fake_state), 1);
 
-    let fix_path = format!("{ask_path}/{check_id}/ask-fix");
     let (st, fix) = http_call(
         port,
         Method::POST,
@@ -340,6 +402,18 @@ async fn human_checks_ask_differs_photo_ask_fix_dedup_and_bot_forbidden() {
         (st, &dup_fix["duplicate"]),
         (StatusCode::OK, &json!(true)),
         "{dup_fix}"
+    );
+    let (st, conflict_fix) = http_call(
+        port,
+        Method::POST,
+        &format!("{ask_path}/other-check/ask-fix"),
+        Some(json!({ "requestId": "fix-1" })),
+    )
+    .await;
+    assert_eq!(
+        (st, &conflict_fix["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("human_check_request_conflict")),
+        "{conflict_fix}"
     );
     assert_eq!(call_count(&fake_state), 2);
 
