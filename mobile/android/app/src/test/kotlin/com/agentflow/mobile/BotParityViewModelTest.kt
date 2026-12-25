@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.BotParityRepository
 import com.agentflow.mobile.domain.repository.ParityFailureException
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +56,7 @@ class BotParityViewModelTest {
     )
     private val hostB = hostA.copy(id = "h2", displayName = "Host B", baseUrl = "https://host-b.ts.net")
 
-    private open class FakeBotParityRepo : BotParityRepository {
+    internal open class FakeBotParityRepo : BotParityRepository {
         override suspend fun loadTone(host: HostProfile, botId: String): Result<BotToneSnapshot> =
             Result.success(BotToneSnapshot(botId, null))
         override suspend fun updateTone(host: HostProfile, botId: String, fileName: String, content: String): Result<BotToneSnapshot> =
@@ -100,8 +101,12 @@ class BotParityViewModelTest {
             error("unused")
         override suspend fun confirmDashboard(host: HostProfile, botId: String, previewSha256: String, requestId: String?, milestones: List<BotDashboardMilestoneDraft>?): Result<BotDashboardConfirmReceipt> =
             error("unused")
-        override suspend fun updateDecisions(host: HostProfile, botId: String, items: List<BotDashboardDecisionDraft>): Result<List<BotDashboardDecisionItem>> =
-            error("unused")
+        override suspend fun updateDecisions(
+            host: HostProfile,
+            botId: String,
+            items: List<BotDashboardDecisionDraft>,
+            expectedVersion: String?,
+        ): Result<List<BotDashboardDecisionItem>> = error("unused")
         override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> =
             Result.success(emptyList())
         override suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt> =
@@ -350,13 +355,16 @@ class BotParityViewModelTest {
     private fun decision(id: String, status: String = "open", links: List<BotDashboardEvidence> = emptyList()) =
         BotDashboardDecisionItem(id, "title-$id", "reason-$id", status, links, 1L)
 
-    private class DecisionRepo(var stored: List<BotDashboardDecisionItem>) : FakeBotParityRepo() {
+    internal class DecisionRepo(var stored: List<BotDashboardDecisionItem>) : FakeBotParityRepo() {
         var loadFailure: Throwable? = null
         var writeFailure: Throwable? = null
         var slowRead: CompletableDeferred<Unit>? = null
         var slowTone: CompletableDeferred<Unit>? = null
         var slowWrite: CompletableDeferred<Unit>? = null
         val writes = mutableListOf<List<BotDashboardDecisionDraft>>()
+        val versions = mutableListOf<String?>()
+        var version: String? = null
+        var savedElsewhere: (() -> Unit)? = null
 
         override suspend fun loadTone(host: HostProfile, botId: String): Result<BotToneSnapshot> {
             slowTone?.let {
@@ -374,7 +382,7 @@ class BotParityViewModelTest {
                 it.await()
             }
             return super.loadDashboard(host, botId).map {
-                (it as BotDashboardSnapshot.Active).copy(decisionItems = read)
+                (it as BotDashboardSnapshot.Active).copy(decisionItems = read, decisionsVersion = version)
             }
         }
 
@@ -382,11 +390,18 @@ class BotParityViewModelTest {
             host: HostProfile,
             botId: String,
             items: List<BotDashboardDecisionDraft>,
+            expectedVersion: String?,
         ): Result<List<BotDashboardDecisionItem>> {
             writes += items
+            versions += expectedVersion
             slowWrite?.let {
                 slowWrite = null
                 it.await()
+            }
+            savedElsewhere?.let {
+                savedElsewhere = null
+                it()
+                return Result.failure(ParityFailureException("dashboard_decisions_conflict", "changed", httpStatus = 409, isConflict = true))
             }
             writeFailure?.let { return Result.failure(it) }
             stored = items.map {
@@ -595,6 +610,131 @@ class BotParityViewModelTest {
             assertEquals(failure, vm.state.value.dashboardError)
             assertFalse(vm.state.value.loading)
         }
+    }
+
+    @Test
+    fun aListChangedBetweenReadingAndSavingIsShownAgainAndNotSentTwice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        repo.version = "v1"
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = {
+            repo.stored = listOf(decision("a"), decision("b"))
+            repo.version = "v2"
+        }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals(1, repo.writes.size)
+        assertEquals(listOf("a" to "open", "b" to "open"), shownDecisions(vm).map { it.itemId to it.status })
+        assertEquals("그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.", vm.state.value.dashboardError)
+        assertFalse(vm.state.value.mutatingDashboard)
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals(listOf<String?>("v1", "v2"), repo.versions)
+        assertEquals(listOf("resolved", "open"), shownDecisions(vm).map { it.status })
+    }
+
+    @Test
+    fun aSecondPressAfterAConflictSendsTheNewVersionAndClearsTheNotice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        repo.version = "v1"
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = { repo.version = "v2" }
+
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
+
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertNotNull(vm.state.value.dashboardError)
+
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
+
+        assertEquals(listOf<String?>("v1", "v2"), repo.versions)
+        assertEquals("resolved", shownDecisions(vm).single().status)
+        assertNull(vm.state.value.dashboardError)
+    }
+
+    @Test
+    fun aConflictFollowedByAnExpiredLoginKeepsTheLoginNotice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = { repo.loadFailure = UnauthorizedSessionException() }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals(UnauthorizedSessionException().message, vm.state.value.dashboardError)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun aConflictFollowedByARefusalKeepsTheRefusalNotice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("forbidden", "이 기기 권한으로는 접근할 수 없습니다.", httpStatus = 403)
+        }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals("이 기기 권한으로는 접근할 수 없습니다.", vm.state.value.dashboardError)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun aConflictFollowedByAServerErrorSaysTheNewListWasNotRead() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("http_502", "대시보드를 불러오지 못했습니다 (HTTP 502)", httpStatus = 502)
+        }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
+        assertEquals("open", shownDecisions(vm).single().status)
+    }
+
+    @Test
+    fun aConflictWhoseNewListCannotBeReadKeepsTheShownList() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.")
+        }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.mutatingDashboard)
     }
 
     @Test

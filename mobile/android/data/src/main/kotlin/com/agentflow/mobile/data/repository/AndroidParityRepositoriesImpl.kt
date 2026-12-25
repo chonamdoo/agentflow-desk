@@ -409,6 +409,7 @@ class BotParityRepositoryImpl @Inject constructor(
         host: HostProfile,
         botId: String,
         items: List<BotDashboardDecisionDraft>,
+        expectedVersion: String?,
     ): Result<List<BotDashboardDecisionItem>> = guard.execute(host, write = true) { binding ->
         val cleanBot = requireCleanId(botId, "봇")
         val body = guard.unwrap(
@@ -416,6 +417,7 @@ class BotParityRepositoryImpl @Inject constructor(
                 binding,
                 cleanBot,
                 DashboardDecisionsRequestDto(
+                    expectedDecisionsVersion = expectedVersion,
                     decisionItems = items.map {
                         DashboardDecisionInputDto(
                             itemId = it.itemId?.trim()?.takeIf { id -> id.isNotEmpty() },

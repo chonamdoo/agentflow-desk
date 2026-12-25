@@ -314,6 +314,7 @@ object AndroidParityMappers {
             confirmedBy = dto.confirmedBy,
             metrics = requireValue(dto.metrics, "metrics").map(::mapMetric),
             decisionItems = requireValue(dto.decisionItems, "decisionItems").map(::mapDecision),
+            decisionsVersion = dto.decisionsVersion,
             pendingApprovalsCount = requireValue(dto.pendingApprovalsCount, "pendingApprovalsCount"),
             staleAfterSec = requireValue(dto.staleAfterSec, "staleAfterSec"),
             lastDataUpdatedAt = dto.lastDataUpdatedAt,

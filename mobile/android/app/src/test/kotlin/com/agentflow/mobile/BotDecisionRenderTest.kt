@@ -1,7 +1,10 @@
 package com.agentflow.mobile
 
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -16,8 +19,13 @@ import com.agentflow.mobile.core.model.BotDashboardFreshness
 import com.agentflow.mobile.core.model.BotDashboardMetric
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStateKind
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.viewmodel.BotParityUiState
+import com.agentflow.mobile.viewmodel.BotParityViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -138,6 +146,65 @@ class BotDecisionRenderTest {
     fun confirmIsDisabledWhileSaving() {
         show(mutating = true)
         compose.onNodeWithTag("bot-decision-confirm-a").assertIsNotEnabled()
+    }
+
+    private fun pressOpenItemOnTheRealScreen(repo: BotParityViewModelTest.DecisionRepo) {
+        val host = HostProfile(
+            id = "h1",
+            displayName = "Host A",
+            baseUrl = "https://host-a.ts.net",
+            scope = MobileScope.MOBILE_STANDARD.wire,
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            pairedAtEpochMs = 1L,
+        )
+        val vm = BotParityViewModel(repo).apply { bind(host, "b1") }
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                BotParitySection(
+                    state = state,
+                    onRefresh = {},
+                    onOpenPage = {},
+                    onClosePage = {},
+                    onRevokePage = {},
+                    onConfirmDashboard = {},
+                    onConfirmDecision = vm::confirmDecision,
+                    onEditMemoryDraft = {},
+                    onSaveMemoryDraft = {},
+                    onApproveMemory = {},
+                    onForgetMemory = {},
+                    onToggleChecklistItem = { _, _, _ -> },
+                )
+            }
+        }
+        compose.onNodeWithTag("bot-decision-confirm-a").performClick()
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun aListChangedElsewhereIsSaidOnTheScreenWithTheNewList() {
+        val repo = BotParityViewModelTest.DecisionRepo(listOf(item("a", "open")))
+        repo.savedElsewhere = { repo.stored = listOf(item("a", "open"), item("b", "open")) }
+
+        pressOpenItemOnTheRealScreen(repo)
+
+        compose.onNodeWithText("그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.").assertIsDisplayed()
+        compose.onNodeWithText("일정 b").assertExists()
+    }
+
+    @Test
+    fun aNewListThatCannotBeReadIsSaidOnTheScreenWithTheShownList() {
+        val repo = BotParityViewModelTest.DecisionRepo(listOf(item("a", "open")))
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.")
+        }
+
+        pressOpenItemOnTheRealScreen(repo)
+
+        compose.onNodeWithText(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요.",
+        ).assertIsDisplayed()
+        compose.onNodeWithText("일정 a").assertExists()
     }
 
     @Test

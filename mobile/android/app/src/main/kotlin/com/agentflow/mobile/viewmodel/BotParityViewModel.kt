@@ -471,7 +471,8 @@ class BotParityViewModel private constructor(
                 }
                 if (!isCurrentBinding(expectedBinding, host, botId)) return@launch
                 _state.update { it.copy(dashboard = latest) }
-                val items = (latest as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
+                val active = latest as? BotDashboardSnapshot.Active
+                val items = active?.decisionItems.orEmpty()
                 val position = items.indices.filter { items[it].looksLike(shown) }.singleOrNull()
                 if (position == null || shown.status != "open") {
                     _state.update { it.copy(dashboardError = whyDecisionCannotBeConfirmed(shown, items)) }
@@ -489,14 +490,22 @@ class BotParityViewModel private constructor(
                             evidenceLinks = item.evidenceLinks,
                         )
                     },
+                    active?.decisionsVersion,
                 ).getOrElse { err ->
-                    showDashboardFailure(expectedBinding, host, botId, err)
+                    if (BotDecisionConflict.matches(err)) {
+                        showDecisionsAgain(expectedBinding, host, botId)
+                    } else {
+                        showDashboardFailure(expectedBinding, host, botId, err)
+                    }
                     return@launch
                 }
                 if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { current ->
-                        val active = current.dashboard as? BotDashboardSnapshot.Active
-                        current.copy(dashboard = active?.copy(decisionItems = updated) ?: current.dashboard)
+                        val shownNow = current.dashboard as? BotDashboardSnapshot.Active
+                        current.copy(
+                            dashboard = shownNow?.copy(decisionItems = updated)
+                                ?: current.dashboard,
+                        )
                     }
                 }
             } finally {
@@ -506,6 +515,18 @@ class BotParityViewModel private constructor(
                 }
             }
         }
+    }
+
+    private suspend fun showDecisionsAgain(expectedBinding: Long, host: HostProfile, botId: String) {
+        val latest = repository.loadDashboard(host, botId).getOrElse { err ->
+            showDashboardFailure(expectedBinding, host, botId, err)
+            if (isCurrentBinding(expectedBinding, host, botId) && BotDecisionConflict.leftUnread(err)) {
+                _state.update { it.copy(dashboardError = BotDecisionConflict.NOT_READ_AGAIN) }
+            }
+            return
+        }
+        if (!isCurrentBinding(expectedBinding, host, botId)) return
+        _state.update { it.copy(dashboard = latest, dashboardError = BotDecisionConflict.SHOWN_AGAIN) }
     }
 
     private fun BotDashboardDecisionItem.looksLike(shown: BotDashboardDecisionItem): Boolean =

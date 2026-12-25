@@ -45,11 +45,12 @@ class DashboardMemoryMapperTest {
                {"metricId":"m2","label":"Latency","value":null,"valueState":"unknown","isZero":false,"unit":"ms",
                 "updatedAt":null,"staleAfterSec":60,"freshness":"unknown","stale":true}
              ],
-             "decisionItems":[],"pendingApprovalsCount":0,"staleAfterSec":60,
+             "decisionItems":[],"decisionsVersion":"v-1","pendingApprovalsCount":0,"staleAfterSec":60,
              "freshness":"fresh","stale":false,"completionTruth":"bot_milestone"}
         """.trimIndent()
         val dto = json.decodeFromString<DashboardResponseDto>(raw)
         val active = AndroidParityMappers.mapDashboard(dto, "b1") as BotDashboardSnapshot.Active
+        assertEquals("v-1", active.decisionsVersion)
         assertEquals(BotDashboardStateKind.CONFIRMED, active.state)
         assertTrue(active.metrics[0].isKnownZero)
         assertEquals(0.0, active.metrics[0].value)
