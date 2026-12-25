@@ -3162,7 +3162,7 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
             plan_id: Some(plan_id.to_string()),
             plan_sha: Some(plan_sha.to_string()),
             authorized_estop_epoch: 0,
-            request_id: plan_slice_request_id(plan_id, "work", index),
+            request_id: plan_slice_request_id(plan_id, slice_id, index),
             pinned_provider: provider.to_string(),
             pinned_model: "default".to_string(),
             pinned_effort: None,
