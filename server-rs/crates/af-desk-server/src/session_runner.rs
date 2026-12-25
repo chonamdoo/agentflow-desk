@@ -6649,6 +6649,7 @@ struct LiveProgressDrainReport {
     turn_closed_dropped_count: usize,
     db_error_count: usize,
     last_db_error: Option<String>,
+    loop_warning_count: usize,
     timed_out: bool,
 }
 
