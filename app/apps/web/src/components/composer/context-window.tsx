@@ -6,7 +6,7 @@ import type {
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { FoldVertical } from "lucide-react";
+import { ChevronDown, FoldVertical } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { Button, Input } from "@/components/ui/design-system";
@@ -26,14 +26,21 @@ import {
   useLiveSessionUsage,
 } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
-import { COMPACTION_SETTINGS_ANCHOR, useCompactSession } from "@/lib/compact-session";
+import {
+  COMPACTION_SETTINGS_ANCHOR,
+  COMPACTION_THRESHOLD_MAX,
+  COMPACTION_THRESHOLD_MIN,
+  formatCompactionThresholdError,
+  parseCompactionPercent,
+  useCompactSession,
+} from "@/lib/compact-session";
 import { compact } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { ComposerToolsMenu, type ComposerToolsOverflow } from "./composer-frame";
 
 function CompactNow({ session }: { session: Session }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [open, setOpen] = useState(false);
   const reasonId = useId();
@@ -52,6 +59,7 @@ function CompactNow({ session }: { session: Session }) {
           aria-describedby={action.blocked ? reasonId : undefined}
           title={action.blocked ?? info}
           data-testid="compact-now"
+          className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         >
           <FoldVertical />{" "}
           {action.pending
@@ -78,7 +86,7 @@ function CompactNow({ session }: { session: Session }) {
         {action.blocked && <p role="status">{action.blocked}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-            {isKo ? "취소" : "Cancel"}
+            {t("ambient.cancel")}
           </Button>
           <Button
             type="button"
@@ -138,14 +146,6 @@ function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean
     : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`;
 }
 
-function parseCompactionThresholdPercent(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
-  return value;
-}
-
 function SessionCompactionControls({
   session,
   compaction,
@@ -175,12 +175,18 @@ function SessionCompactionControls({
     },
     onError: (err) => {
       toast.error(isKo ? "압축 정책을 저장하지 못했습니다" : "Could not update compaction policy", {
-        description: err instanceof Error ? err.message : String(err),
+        description:
+          formatCompactionThresholdError(err, lang) ??
+          (err instanceof Error ? err.message : String(err)),
       });
     },
   });
 
-  const parsedPct = parseCompactionThresholdPercent(draftPct);
+  const parsedPct = parseCompactionPercent(
+    draftPct,
+    COMPACTION_THRESHOLD_MIN,
+    COMPACTION_THRESHOLD_MAX,
+  );
   const validPct = parsedPct !== null;
   const hasSessionOverride =
     compaction.source === "session_override" || compaction.source === "session_provider_delegation";
@@ -192,15 +198,15 @@ function SessionCompactionControls({
     >
       <Input
         type="number"
-        min={1}
-        max={100}
+        min={COMPACTION_THRESHOLD_MIN}
+        max={COMPACTION_THRESHOLD_MAX}
         step={1}
         aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
         data-testid="compaction-threshold-input"
         value={draftPct}
         onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
         disabled={updatePolicy.isPending}
-        className="h-7 w-16 px-(--s2u) py-0 text-2xs tabular-nums md:text-2xs"
+        className="h-7 w-16 px-(--s2u) py-0 text-2xs tabular-nums md:text-2xs pointer-coarse:min-h-[var(--sz-control-lg)]"
       />
       <Button
         type="button"
@@ -208,6 +214,7 @@ function SessionCompactionControls({
         variant="outline"
         data-testid="compaction-apply-custom"
         disabled={!validPct || updatePolicy.isPending}
+        className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         onClick={() => {
           if (parsedPct === null) return;
           updatePolicy.mutate({
@@ -224,6 +231,7 @@ function SessionCompactionControls({
         variant="ghost"
         data-testid="compaction-delegate-provider"
         disabled={updatePolicy.isPending || compaction.source === "session_provider_delegation"}
+        className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         onClick={() => updatePolicy.mutate({ autoCompactMode: "provider" })}
       >
         {isKo ? "프로바이더 위임" : "Provider"}
@@ -234,6 +242,7 @@ function SessionCompactionControls({
         variant="ghost"
         data-testid="compaction-release-override"
         disabled={updatePolicy.isPending || !hasSessionOverride}
+        className="pointer-coarse:min-h-[var(--sz-control-lg)]"
         onClick={() => updatePolicy.mutate({ autoCompactMode: "inherit" })}
       >
         {isKo ? "해제" : "Release"}
@@ -500,7 +509,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
           params={{ section: "general" }}
           hash={COMPACTION_SETTINGS_ANCHOR}
           data-testid="open-compaction-settings"
-          className="inline-flex text-2xs text-primary hover:underline"
+          className="inline-flex items-center text-2xs text-primary hover:underline pointer-coarse:min-h-[var(--sz-control-lg)]"
         >
           {isKo ? "압축 설정 열기" : "Open compaction settings"}
         </Link>
@@ -554,7 +563,19 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
             </div>
           )}
           {session && !session.archivedAt && (
-            <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
+            <details key={session.id} className="group pt-(--s0_5u)">
+              <summary
+                data-testid="session-compaction-toggle"
+                className="inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
+              >
+                <ChevronDown
+                  aria-hidden="true"
+                  className="size-[var(--sz-icon-sm)] shrink-0 transition-transform group-open:rotate-180"
+                />
+                {isKo ? "이 대화만 다르게" : "This conversation only"}
+              </summary>
+              <SessionCompactionControls session={session} compaction={compaction} />
+            </details>
           )}
         </div>
       )}

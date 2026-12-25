@@ -2213,6 +2213,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_mobile_settings_patch(patch)?;
     validate_provider_policy_patch(patch)?;
     validate_compaction_settings_patch(patch)?;
+    crate::idle_compaction::validate_idle_compaction_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
     if let Some(providers) = patch.get("providers") {
         let Some(obj) = providers.as_object() else {
@@ -2932,6 +2933,10 @@ pub fn default_settings_json() -> Value {
         "mobile": {
             "allowConversationAccountSwitch": false
         },
+        "compaction": {
+            "idleCompactEnabled": false,
+            "idleCompactMinUsedPercent": crate::idle_compaction::IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT
+        },
         "projects": {}
     })
 }
@@ -3058,6 +3063,7 @@ pub fn project_settings_for_read(raw: &Value) -> Value {
     normalize_af_attach_in_place(&mut view);
     normalize_account_failover_in_place(&mut view);
     normalize_projects_in_place(&mut view);
+    crate::idle_compaction::normalize_idle_compaction_fields(&mut view);
     sync_appearance_fields(&mut view, None);
     sync_setup_completion_fields(&mut view, None, false);
     crate::settings_contract::sanitize_settings_contract_for_read(&mut view);
@@ -6209,6 +6215,28 @@ mod tests {
             view["af"]["workflowDefaults"]["wf-unknown"]["provider"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn image_quality_auto_is_read_as_low_until_a_patch_saves_it() {
+        let dir = temp_dir("image-quality-auto");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"imageGeneration":{"quality":"auto"}}"#,
+        )
+        .expect("write old settings");
+
+        let old = try_read_settings_json(&dir).expect("read old settings");
+        assert_eq!(old["imageGeneration"]["quality"], json!("low"));
+
+        let saved = db
+            .patch_settings_json(&dir, &json!({"imageGeneration":{"quality":"auto"}}))
+            .expect("pick auto");
+        assert_eq!(saved["imageGeneration"]["quality"], json!("auto"));
+        let reread = try_read_settings_json(&dir).expect("read picked settings");
+        assert_eq!(reread["imageGeneration"]["quality"], json!("auto"));
+        assert!(reread["imageGeneration"].get("qualityChosen").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

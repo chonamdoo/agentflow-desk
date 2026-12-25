@@ -14,7 +14,6 @@ app/apps/web/src/components/composer/use-suggestions.ts 1
 app/apps/web/src/components/mcp-marketplace/mcp-install-state.ts 3
 app/apps/web/src/components/settings/add-account-dialog.tsx 4
 app/apps/web/src/components/settings/code-review-policy-state.ts 5
-app/apps/web/src/components/settings/image-controls.tsx 1
 app/apps/web/src/components/settings/provider-diagnostics.tsx 4
 app/apps/web/src/components/settings/skill-evaluation.tsx 3
 app/apps/web/src/components/setup/checklist.tsx 1
@@ -41,7 +40,7 @@ app/apps/web/src/routes/setup.tsx 1
 app/packages/contracts/src/agent-config.ts 6
 app/packages/contracts/src/api.ts 2
 app/packages/contracts/src/harness-progress.ts 7
-app/packages/contracts/src/images-api.ts 2
+app/packages/contracts/src/images-api.ts 1
 app/packages/contracts/src/settings.ts 1
 app/packages/contracts/src/skill-evaluation.ts 3
 app/packages/contracts/src/usage.ts 5

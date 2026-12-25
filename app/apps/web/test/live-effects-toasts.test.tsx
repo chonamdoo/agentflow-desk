@@ -1,11 +1,4 @@
-import type {
-  CodedenDesktopApi,
-  EventEnvelope,
-  InboxItem,
-  Session,
-  Settings,
-  Snapshot,
-} from "@codeden/contracts";
+import type { EventEnvelope, InboxItem, Session, Settings, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { Toaster, toast } from "sonner";
@@ -13,48 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { LiveEffects } from "@/components/shell/live-effects";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import type { PlatformBridge } from "@/lib/platform";
-import { createDesktopPlatform } from "@/lib/platform-desktop";
 import { created, inboxItem, snapshot } from "./attention-fixtures";
-
-interface TestNotificationOptions {
-  title: string;
-  body: string;
-  silent: boolean;
-}
-
-function createTagTrackingNotifier(onClick: (tag: string | undefined) => void) {
-  const onScreen = new Map<string, { close(): void }>();
-  const shown: Array<{ opts: TestNotificationOptions; onScreen: boolean; click(): void }> = [];
-
-  return {
-    shown,
-    show({ title, body, tag }: { title: string; body: string; tag?: string }) {
-      const previous = tag === undefined ? undefined : onScreen.get(tag);
-      const entry = {
-        opts: { title, body, silent: previous !== undefined },
-        onScreen: true,
-        close: () => {
-          entry.onScreen = false;
-        },
-        click: () => {
-          if (tag === undefined) {
-            onClick(undefined);
-            return;
-          }
-          if (onScreen.get(tag) !== entry) return;
-          onScreen.delete(tag);
-          onClick(tag);
-        },
-      };
-      if (tag !== undefined) {
-        onScreen.delete(tag);
-        onScreen.set(tag, entry);
-      }
-      previous?.close();
-      shown.push(entry);
-    },
-  };
-}
 
 /**
  * Issue #97: the toasts `LiveEffects` raises while a dark factory runs. Renders the real toaster
@@ -159,32 +111,39 @@ afterEach(() => {
   act(() => toast.dismiss());
   navigate.mockReset();
   live.platform = null;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
-/**
- * The desktop app in the background, end to end below the UI: the real desktop platform
- * bridge, the preload's click channel, and the main process's notifier over fake native
- * notifications.
- */
-function backgroundDesktop() {
-  const clickListeners: Array<(tag: string) => void> = [];
-  const notifier = createTagTrackingNotifier((tag) => {
-    if (tag) for (const l of clickListeners) l(tag);
-  });
-  const api = {
-    notify: (n: { title: string; body?: string; tag?: string }) =>
-      notifier.show({ title: n.title, body: n.body ?? "", tag: n.tag }),
-    onNotificationClick: (l: (tag: string) => void) => {
-      clickListeners.push(l);
-      return () => {};
-    },
-  } as unknown as CodedenDesktopApi;
-  const web = { isFocused: () => false, capabilities: {} } as unknown as PlatformBridge;
-  live.platform = createDesktopPlatform(api, web);
-  return {
-    shown: notifier.shown,
-    onScreen: () => notifier.shown.filter((n) => n.onScreen),
-  };
+/** An unfocused tab: the real web platform bridge over a browser that replaces same-tag notifications. */
+async function backgroundTab() {
+  const shown: FakeNotification[] = [];
+  class FakeNotification {
+    static permission = "granted";
+    onScreen = true;
+    onclick: (() => void) | null = null;
+    constructor(
+      readonly title: string,
+      readonly options: NotificationOptions = {},
+    ) {
+      for (const previous of shown) {
+        if (options.tag && previous.options.tag === options.tag) previous.close();
+      }
+      shown.push(this);
+    }
+    close() {
+      this.onScreen = false;
+    }
+    click() {
+      if (this.onScreen) this.onclick?.();
+    }
+  }
+  vi.stubGlobal("Notification", FakeNotification);
+  vi.spyOn(window, "focus").mockImplementation(() => {});
+  const { createWebPlatform } =
+    await vi.importActual<typeof import("@/lib/platform")>("@/lib/platform");
+  live.platform = { ...createWebPlatform(), isFocused: () => false };
+  return { shown, onScreen: () => shown.filter((n) => n.onScreen) };
 }
 
 describe("toasts while a dark factory runs (#97)", () => {
@@ -241,8 +200,8 @@ describe("toasts while a dark factory runs (#97)", () => {
     const { emit } = setup();
     for (let i = 1; i <= 5; i++) emit(created(i + 1, runFailed(agent(`s-b${i}`, "failed"))));
     expect(await toastCount()).toBe(1);
-    expect(screen.getByText("5 failures need a look")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open inbox" }));
+    expect(screen.getByText(/^(5 failures need a look|확인할 실패 5건)$/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^(Open inbox|확인함 열기)$/ }));
     expect(navigate).toHaveBeenCalledWith({ to: "/inbox", search: {} });
   });
 
@@ -251,7 +210,7 @@ describe("toasts while a dark factory runs (#97)", () => {
     emit(created(2, runFailed(agent("s-b1", "failed"))));
     expect(await screen.findByText("Run failed: Fix bug in s-b1")).toBeTruthy();
     expect(screen.getByText("The agent stopped after a failed command.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    fireEvent.click(screen.getByRole("button", { name: /^(Open|열기)$/ }));
     expect(navigate).toHaveBeenCalledWith({
       to: "/sessions/$sessionId",
       params: { sessionId: "s-b1" },
@@ -277,34 +236,36 @@ describe("toasts while a dark factory runs (#97)", () => {
         }),
       ),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^(Open|열기)$/ }));
     expect(navigate).toHaveBeenCalledWith({
       to: "/inbox",
       search: { item: "inbox:factory-ready:f1" },
     });
   });
 
-  it("keeps a burst as one system notification in the background desktop app, and opens it once", async () => {
-    const desktop = backgroundDesktop();
+  it("keeps a burst as one system notification in a background tab, and opens it once", async () => {
+    const tab = await backgroundTab();
     const { emit } = setup({ browser: true });
     for (let i = 1; i <= 5; i++) emit(created(i + 1, runFailed(agent(`s-b${i}`, "failed"))));
-    expect(desktop.shown).toHaveLength(5);
-    expect(desktop.onScreen().map((n) => n.opts.title)).toEqual(["5 failures need a look"]);
+    expect(tab.shown).toHaveLength(5);
+    expect(tab.onScreen().map((n) => n.title)).toEqual([
+      expect.stringMatching(/^(5 failures need a look|확인할 실패 5건)$/),
+    ]);
     // A replaced notification does nothing; the one on screen opens the inbox, once.
-    desktop.shown[0]?.click();
+    tab.shown[0]?.click();
     expect(navigate).not.toHaveBeenCalled();
-    desktop.shown[4]?.click();
-    desktop.shown[4]?.click();
+    tab.shown[4]?.click();
+    tab.shown[4]?.click();
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(navigate).toHaveBeenCalledWith({ to: "/inbox", search: {} });
   });
 
   it("sends a single failure's system notification to its session", async () => {
-    const desktop = backgroundDesktop();
+    const tab = await backgroundTab();
     const { emit } = setup({ browser: true });
     emit(created(2, runFailed(agent("s-b1", "failed"))));
-    expect(desktop.onScreen().map((n) => n.opts.title)).toEqual(["Run failed: Fix bug in s-b1"]);
-    desktop.shown[0]?.click();
+    expect(tab.onScreen().map((n) => n.title)).toEqual(["Run failed: Fix bug in s-b1"]);
+    tab.shown[0]?.click();
     expect(navigate).toHaveBeenCalledWith({
       to: "/sessions/$sessionId",
       params: { sessionId: "s-b1" },

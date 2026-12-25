@@ -57,7 +57,7 @@ function HideHistoryRow({ provider }: { provider: ProviderInfo }) {
 }
 
 function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onClose: () => void }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const app = `the ${provider.displayName} app`;
   const preview = useQuery({
@@ -142,7 +142,7 @@ function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onCl
 
         <DialogFooter>
           <Button variant="ghost" size="sm" onClick={onClose}>
-            {done ? "Close" : "Cancel"}
+            {t(done ? "common.close" : "ambient.cancel")}
           </Button>
           {!done && (
             <Button

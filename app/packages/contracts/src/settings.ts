@@ -388,7 +388,7 @@ const SettingsObject = z.object({
       /** `auto`: Codex when logged in, else the first engine with a key; `none` hides the tool. */
       engine: ImageEngineSetting.default("auto"),
       defaultSize: z.string().default("1024x1024"),
-      quality: z.enum(["auto", "low", "medium", "high"]).default("auto"),
+      quality: z.enum(["auto", "low", "medium", "high"]).default("low"),
       /** Images per day across all projects (0 turns generation off). */
       dailyCap: z.int().nonnegative().default(50),
       /** Overrides by project id. */
@@ -421,9 +421,14 @@ const SettingsObject = z.object({
   factory: z
     .object({
       enabled: z.boolean().default(false),
-      lessonsAutoInject: z.boolean().default(false),
       killSwitch: z.boolean().default(false),
       killSwitchRevision: z.int().nonnegative().optional(),
+    })
+    .prefault({}),
+  selfImprovement: z
+    .object({
+      enabled: z.boolean().default(false),
+      captureReviewLessons: z.boolean().default(false),
     })
     .prefault({}),
   /**
@@ -485,19 +490,11 @@ const SettingsObject = z.object({
       })
       .prefault({}),
   ),
-  /** The desktop app (§17). Read by the desktop app only; `npx codeden` ignores it. */
   desktop: z
     .object({
-      /** Start CodeDen (in the tray, window hidden) when you log in. */
       launchAtLogin: z.boolean().default(false),
-      /** Closing the window keeps CodeDen running in the tray / menu bar; Quit really quits. */
       closeToTray: z.boolean().default(true),
-      /** Keep the computer from sleeping while an agent is running. */
       keepAwake: z.boolean().default(true),
-      /**
-       * Show session browsers as native browser views in the app (§17 Phase 2) instead of the
-       * screencast. Applies to browsers opened from then on; off falls back to the screencast.
-       */
       nativeBrowser: z.boolean().default(true),
     })
     .prefault({}),

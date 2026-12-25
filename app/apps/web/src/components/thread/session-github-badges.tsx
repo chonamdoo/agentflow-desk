@@ -5,7 +5,10 @@ import { ChecksBadge } from "@/components/github/github-bits";
 import { useClient } from "@/lib/api";
 import { useProject } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useWindowWidth } from "@/lib/viewport";
 import { useLayoutStore } from "@/stores/layout";
+
+const THREAD_HEADER_44REM_AT_16PX_REM = 44 * 16;
 
 /**
  * Issue and PR badges in the thread header, with the PR's live checks from
@@ -21,7 +24,12 @@ export function SessionGithubBadges({
   const client = useClient();
   const project = useProject(session.projectId);
   const openTab = useLayoutStore((s) => s.openRightTab);
-  const enabled = project?.kind === "github" && session.role === "agent";
+  const windowWidth = useWindowWidth();
+  const enabled =
+    project?.kind === "github" &&
+    session.role === "agent" &&
+    session.archivedAt === null &&
+    windowWidth >= THREAD_HEADER_44REM_AT_16PX_REM;
   const { data } = useQuery({
     queryKey: ["github", "session", session.id],
     queryFn: () => client.github.session(session.id),

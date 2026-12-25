@@ -17,7 +17,7 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { type CSSProperties, useCallback, useRef, useState } from "react";
+import { type CSSProperties, memo, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
@@ -508,17 +508,35 @@ export interface ProjectDrag {
   isDragging: boolean;
 }
 
-export function ProjectGroup({
-  project,
-  sessions,
-  drag,
-  position,
-}: {
+interface ProjectGroupProps {
   project: Project;
   sessions: Session[];
+  waitingCount?: number;
   drag?: ProjectDrag;
   position: GroupPosition;
-}) {
+}
+
+function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): boolean {
+  return (
+    a.project === b.project &&
+    a.sessions === b.sessions &&
+    a.waitingCount === b.waitingCount &&
+    a.position.index === b.position.index &&
+    a.position.count === b.position.count &&
+    Boolean(a.drag) === Boolean(b.drag) &&
+    a.drag?.isDragging === b.drag?.isDragging &&
+    a.drag?.style.transform === b.drag?.style.transform &&
+    a.drag?.style.transition === b.drag?.style.transition
+  );
+}
+
+export const ProjectGroup = memo(function ProjectGroup({
+  project,
+  sessions,
+  waitingCount: waitingCountProp,
+  drag,
+  position,
+}: ProjectGroupProps) {
   const { t } = useI18n();
   const navigate = useNavigate();
   const active = useIsActive(`/projects/${project.id}`, false);
@@ -559,13 +577,15 @@ export function ProjectGroup({
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
-  const waitingCount = countWaiting(
-    withToolApprovals(inbox, toolApprovals, sessions).filter(
-      (item) => item.projectId === project.id,
-    ),
-    conflicts.filter((c) => c.projectId === project.id),
-    0,
-  );
+  const waitingCount =
+    waitingCountProp ??
+    countWaiting(
+      withToolApprovals(inbox, toolApprovals, sessions).filter(
+        (item) => item.projectId === project.id,
+      ),
+      conflicts.filter((c) => c.projectId === project.id),
+      0,
+    );
   const needsCount = Math.max(waitingCount, needsCardCount, waitingSessions);
   const readyToMerge = afCards.some((c) => c.card_state === "READY_TO_MERGE");
   const workingCardCount = afCards.filter((c) => c.card_state === "WORKING").length;
@@ -768,4 +788,4 @@ export function ProjectGroup({
       />
     </div>
   );
-}
+}, sameProjectGroupProps);

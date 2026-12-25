@@ -541,3 +541,26 @@ describe("Settings §50.1 opt-in feature preferences", () => {
     }
   });
 });
+
+describe("desktop settings", () => {
+  it("defaults to close-to-tray and keep-awake, not launch at login", () => {
+    expect(defaultSettings().desktop).toEqual({
+      launchAtLogin: false,
+      closeToTray: true,
+      keepAwake: true,
+      nativeBrowser: true,
+    });
+  });
+
+  it("keeps older settings files valid and round-trips changes", () => {
+    const parsed = Settings.parse({ desktop: { launchAtLogin: true } });
+    expect(parsed.desktop).toEqual({
+      launchAtLogin: true,
+      closeToTray: true,
+      keepAwake: true,
+      nativeBrowser: true,
+    });
+    expect(Settings.parse({ desktop: { nativeBrowser: false } }).desktop.nativeBrowser).toBe(false);
+    expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+  });
+});

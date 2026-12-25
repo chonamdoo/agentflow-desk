@@ -42,6 +42,8 @@ mod doctor_probe;
 mod factory_schema;
 #[path = "../global_search_pagination.rs"]
 mod global_search_pagination;
+#[path = "../idle_compaction.rs"]
+mod idle_compaction;
 #[path = "../migrations_location.rs"]
 mod migrations_location;
 #[path = "../no_comment_policy_db.rs"]
