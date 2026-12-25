@@ -480,6 +480,23 @@ mod unix_pty {
         exit_status
     }
 
+    async fn reap_while_discarding_output(
+        reap: impl Future<Output = Option<ExitStatus>>,
+        pty_read: &mut pty_process::OwnedReadPty,
+        mut pty_eof: bool,
+    ) -> Option<ExitStatus> {
+        let mut buf = [0u8; PTY_READ_BUF_BYTES];
+        tokio::pin!(reap);
+        loop {
+            tokio::select! {
+                status = &mut reap => return status,
+                read_res = pty_read.read(&mut buf), if !pty_eof => {
+                    pty_eof = !matches!(read_res, Ok(n) if n > 0);
+                }
+            }
+        }
+    }
+
     async fn deliver_output_to_client(state: &Arc<Mutex<PtySessionSharedState>>, text: String) {
         if text.is_empty() {
             return;
@@ -691,12 +708,16 @@ mod unix_pty {
             if !pre_pids.is_empty() || !pre_pgids.is_empty() {
                 signal_targets(&pre_pids, &pre_pgids, "TERM");
             }
-            let reaped_status = reap_pty_and_descendants(
-                &mut child,
-                pid,
-                tty_for_reap.as_deref(),
-                &pre_pids,
-                &pre_pgids,
+            let reaped_status = reap_while_discarding_output(
+                reap_pty_and_descendants(
+                    &mut child,
+                    pid,
+                    tty_for_reap.as_deref(),
+                    &pre_pids,
+                    &pre_pgids,
+                ),
+                &mut pty_read,
+                pty_eof,
             )
             .await;
             guard.disarm();
@@ -725,12 +746,16 @@ mod unix_pty {
         }
 
         if exit_status.is_none() {
-            exit_status = reap_pty_and_descendants(
-                &mut child,
-                pid,
-                tty_for_reap.as_deref(),
-                &pre_pids,
-                &pre_pgids,
+            exit_status = reap_while_discarding_output(
+                reap_pty_and_descendants(
+                    &mut child,
+                    pid,
+                    tty_for_reap.as_deref(),
+                    &pre_pids,
+                    &pre_pgids,
+                ),
+                &mut pty_read,
+                pty_eof,
             )
             .await;
         } else if !pre_pids.is_empty() || !pre_pgids.is_empty() {
@@ -1387,7 +1412,7 @@ mod unix_pty {
 
             let (pty, pts) = pty_process::open().expect("open pty");
             let child = pty_process::Command::new("/bin/sh")
-                .args(["-c", "sleep 30"])
+                .args(["-c", "trap '' HUP TERM; exec yes"])
                 .kill_on_drop(true)
                 .spawn(pts)
                 .expect("spawn pty");
