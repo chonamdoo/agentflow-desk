@@ -355,7 +355,7 @@ async fn handle_action(
         None
     };
 
-    if decision.tool != BrowserTool::BrowserClose {
+    if run_id.is_some() || decision.tool != BrowserTool::BrowserClose {
         let current_wall = guard.as_ref().and_then(|s| s.active_wall.as_ref());
         let effective_state = run_state.as_deref().unwrap_or("RUNNING");
         if let Err(err) = guard_browser_interaction(effective_state, current_wall) {
