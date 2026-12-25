@@ -9,12 +9,12 @@ import {
   type WorkTaskBoard,
   type WorkTaskStatus,
 } from "@codeden/contracts";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import type { DsStatusTone } from "@/components/ui/design-system";
 import { unreadAnswers, useWorkSeenStore } from "@/stores/work-seen";
 import { ApiRequestError, useClient } from "./api";
 import type { WorkTasksApi } from "./api/work-tasks-api";
-import { useCapabilities } from "./capabilities";
+import { isCapabilityAvailable, useCapabilities } from "./capabilities";
 import type { MessageKey, MessageParams } from "./i18n";
 import { workTasksKey } from "./work-task-events";
 
@@ -53,15 +53,19 @@ const isMissingBoard = (error: unknown) =>
 
 export function useWorkBoard(session: Session | undefined): WorkBoardView {
   const client = useClient();
-  const available = useWorkTasksAvailable();
+  const capabilities = useCapabilities();
+  const available = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
   const api = client.workTasks;
   const ownerId = available && api ? workBoardOwnerId(session) : null;
   const query = useQuery({
     queryKey: workTasksKey(ownerId ?? ""),
-    queryFn: () => {
-      if (!api || !ownerId) throw new Error("Work tasks are unavailable");
-      return api.board(ownerId);
-    },
+    queryFn:
+      available && ownerId !== null
+        ? () => {
+            if (!api || !ownerId) throw new Error("Work tasks are unavailable");
+            return api.board(ownerId);
+          }
+        : skipToken,
     enabled: ownerId !== null,
     staleTime: Number.POSITIVE_INFINITY,
     retry: (count, error) => !isMissingBoard(error) && count < 2,

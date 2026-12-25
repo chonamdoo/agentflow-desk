@@ -6,6 +6,7 @@ import { ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import { isWorkTaskDoneError } from "@/lib/api/work-tasks-api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { useRightPanelView } from "@/lib/right-panel";
@@ -31,12 +32,14 @@ export function WorkSessionHeader({ session }: { session: Session }) {
   const unread = useUnreadAnswers(board, session.id === ownerId);
   const task = taskForSession(board, session.id);
   const taskId = task?.id;
+  const capabilities = useCapabilities();
+  const available = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
   const resume = useMutation({
     networkMode: "always",
     retry: false,
     mutationFn: () => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      if (!client.workTasks || !ownerId || !taskId) {
+      if (!available || !client.workTasks || !ownerId || !taskId) {
         return Promise.reject(new Error(t("work.loadError")));
       }
       return client.workTasks.resume(ownerId, taskId);

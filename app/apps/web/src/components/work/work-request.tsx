@@ -8,11 +8,12 @@ import {
   WorkTaskResult,
   WorkTaskSend,
 } from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { Button, Textarea } from "@/components/ui/design-system";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { workTaskDetailKey, workTasksKey } from "@/lib/work-task-events";
@@ -319,16 +320,20 @@ function WorkRequestCard({
   const client = useClient();
   const queryClient = useQueryClient();
   const locked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
+  const capabilities = useCapabilities();
+  const available = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
   const detail = useQuery({
     queryKey: [...workTaskDetailKey(ownerId, task.id), request.id],
-    queryFn: async () => {
-      if (!client.workTasks) throw new Error("Work tasks are unavailable");
-      const loaded = await client.workTasks.detail(ownerId, task.id);
-      if (loaded.request?.id !== request.id) {
-        void queryClient.invalidateQueries({ queryKey: workTasksKey(ownerId), exact: true });
-      }
-      return loaded;
-    },
+    queryFn: available
+      ? async () => {
+          if (!client.workTasks) throw new Error("Work tasks are unavailable");
+          const loaded = await client.workTasks.detail(ownerId, task.id);
+          if (loaded.request?.id !== request.id) {
+            void queryClient.invalidateQueries({ queryKey: workTasksKey(ownerId), exact: true });
+          }
+          return loaded;
+        }
+      : skipToken,
   });
   const answer = useMutation({
     networkMode: "always",
