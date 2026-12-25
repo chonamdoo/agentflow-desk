@@ -13,7 +13,7 @@ use af_factory_core::{
 
 const LATER: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
-fn parent_sha(num: u64) -> String {
+pub(super) fn parent_sha(num: u64) -> String {
     format!("a{num:039}")
 }
 
@@ -90,7 +90,7 @@ fn set_revert(env: &BuildEnv, snapshot: PrSnapshot) {
     env.gh.upsert_pr(&env.repo, snapshot);
 }
 
-fn revertable(env: &BuildEnv, num: u64) {
+pub(super) fn revertable(env: &BuildEnv, num: u64) {
     let (sha, parent) = (merge_sha(num), parent_sha(num));
     let data = &env.gh.revert_data;
     let commit = Commit {
@@ -128,7 +128,7 @@ async fn restart(env: &BuildEnv) {
     env.restarted_pass(HostMode::Normal, inbox, true).await;
 }
 
-fn drafts(env: &BuildEnv) -> Vec<DraftRevert> {
+pub(super) fn drafts(env: &BuildEnv) -> Vec<DraftRevert> {
     env.gh
         .revert_data
         .calls()
@@ -157,7 +157,7 @@ fn check(env: &BuildEnv, num: u64) -> Option<RevertCheck> {
     record(env, num).revert.map(|revert| revert.check)
 }
 
-fn reason(env: &BuildEnv, num: u64) -> Option<HumanReason> {
+pub(super) fn reason(env: &BuildEnv, num: u64) -> Option<HumanReason> {
     record(env, num).human_reason
 }
 
@@ -858,14 +858,14 @@ async fn regression_revert_behaves_the_same_for_every_provider() {
     env.finish().await;
 }
 
-struct FakeGh {
+pub(super) struct FakeGh {
     root: PathBuf,
-    gh: GhCli,
-    repo: RepoRef,
+    pub(super) gh: GhCli,
+    pub(super) repo: RepoRef,
 }
 
 impl FakeGh {
-    fn new(label: &str, replies: &[(&str, Value)]) -> Self {
+    pub(super) fn new(label: &str, replies: &[(&str, Value)]) -> Self {
         let root = unique_temp_dir(label);
         let mut cases = String::new();
         for (index, (args, reply)) in replies.iter().enumerate() {
@@ -892,7 +892,7 @@ impl FakeGh {
         }
     }
 
-    fn log(&self) -> String {
+    pub(super) fn log(&self) -> String {
         fs::read_to_string(self.root.join("gh.log")).unwrap_or_default()
     }
 }

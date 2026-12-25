@@ -822,8 +822,8 @@ pub fn resolve_parent_cap_by_id(
         if !visited.insert(pid.clone()) {
             break;
         }
-        let Ok(parent) = db.get_session(&pid) else {
-            break;
+        let Ok(parent) = db.get_session_for_permission_cap(&pid) else {
+            return AutonomyLevel::ReadOnly;
         };
         let parent_req =
             crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, &parent);
@@ -967,7 +967,7 @@ pub fn build_fork_session_autonomy_input(
         actor_grant,
         parent_for_cap,
     );
-    if body.get("autonomy").and_then(Value::as_str).is_none() {
+    if af_desk_db::settings::requested_autonomy(body).is_none() {
         let (source_eff, _) = evaluate_session_autonomy_on_db(db, settings, source, None, None);
         input.requested = source_eff;
     }
@@ -1053,9 +1053,22 @@ pub fn build_session_autonomy_input(
         &session.provider,
         model_for_bb.as_deref(),
     );
+    let requested =
+        AutonomyLevel::from_str_lossy(Some(requested_raw)).unwrap_or(AutonomyLevel::WorkspaceAuto);
+    let requested = match db.running_auto_turn_origin_autonomy(&session.id) {
+        Ok(None) => requested,
+        Ok(Some(origin)) => {
+            let cap = crate::completion_checks::parse_autonomy_level_fail_closed(&origin);
+            if cap.rank() < requested.rank() {
+                cap
+            } else {
+                requested
+            }
+        }
+        Err(_) => AutonomyLevel::ReadOnly,
+    };
     AutonomyInput {
-        requested: AutonomyLevel::from_str_lossy(Some(requested_raw))
-            .unwrap_or(AutonomyLevel::WorkspaceAuto),
+        requested,
         owner_cap: read_owner_cap_level(settings),
         unattended_cap: read_unattended_cap_level(settings),
         shape_cap,
@@ -1356,7 +1369,7 @@ impl WriteTargetsInput {
     }
 }
 
-fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
+pub(crate) fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
     let mut env_vars = Vec::new();
     for descriptor in crate::providers::registered_descriptors() {
         let entry = (
@@ -1377,7 +1390,7 @@ fn is_macos_private_path(folded: &str) -> bool {
             .any(|root| path_equals_or_under_folded(folded, root))
 }
 
-fn login_name_key(path: &Path) -> String {
+pub(crate) fn login_name_key(path: &Path) -> String {
     let name = normalize_lexical_path(path);
     let folded = usual_path_spelling(Path::new(&name)).map_or_else(
         || fold_path_case(&name),
@@ -1424,6 +1437,12 @@ impl LoginGuard {
         for dir in
             collect_protected_login_dirs_with_env(Some(data_dir), None, provider_home_env_values)
         {
+            if !resolved_dirs.contains(&dir) {
+                resolved_dirs.push(dir);
+            }
+        }
+        for root in crate::providers::login_dirs::LoginDirs::for_data_dir(data_dir).roots() {
+            let dir = normalize_slash_path(&root.to_string_lossy());
             if !resolved_dirs.contains(&dir) {
                 resolved_dirs.push(dir);
             }
@@ -2308,9 +2327,12 @@ pub fn bot_requested_harness_and_model(
     bot_id: &str,
 ) -> (Option<String>, Option<String>, Option<String>, bool) {
     let bot_paused = is_bot_scope_paused(db, bot_id);
-    match db.get_bot_provider_preference(bot_id) {
-        Ok(Some(pref)) => (pref.harness, pref.model, pref.account_id, bot_paused),
-        _ => (None, None, None, bot_paused),
+    match db.bot_answer_selection(bot_id) {
+        Ok(answer) => {
+            let pref = answer.into_installed_preference();
+            (pref.harness, pref.model, pref.account_id, bot_paused)
+        }
+        Err(_) => (None, None, None, bot_paused),
     }
 }
 
@@ -2540,6 +2562,39 @@ pub fn provider_contract_input_on_db(
     requested_account: Option<&str>,
 ) -> ProviderContractInput {
     provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
+}
+
+pub(crate) fn account_row_exists(db: &DeskDb, account_id: &str) -> bool {
+    !matches!(
+        db.get_provider_account(account_id),
+        Err(af_desk_db::DbError::NotFound { .. })
+    )
+}
+
+pub(crate) fn precheck_account<'a>(
+    db: &DeskDb,
+    provider: &str,
+    account: Option<&'a str>,
+) -> Option<&'a str> {
+    precheck_account_with(|id| account_row_exists(db, id), provider, account)
+}
+
+pub(crate) fn precheck_account_with<'a>(
+    is_stored: impl FnOnce(&str) -> bool,
+    provider: &str,
+    account: Option<&'a str>,
+) -> Option<&'a str> {
+    let provider = normalize_provider_key(provider);
+    let names_host_login = account.is_some_and(|id| {
+        id.strip_prefix("default:") == Some(provider.as_str())
+            && crate::capability::Capability::for_direct_api_runtime(&provider).is_none()
+            && !is_stored(id)
+    });
+    if names_host_login {
+        Some("default")
+    } else {
+        account
+    }
 }
 
 pub(crate) fn session_target_model_not_allowed(
@@ -2912,6 +2967,7 @@ pub async fn activate_estop_and_sweep(
         state.tool_approvals.notify_decided(aid);
     }
     state.notify_estop_sweep();
+    crate::completion_checks::abort_running_checks_if_stopped(db, state).await;
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
@@ -2996,6 +3052,72 @@ mod login_guard_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unstored_default_login_id_of_its_own_provider_is_checked_as_the_default_entry() {
+        let allowing = |entries: &[(&str, &str, &str)]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(provider, model, account)| {
+                    serde_json::json!({
+                        "provider": provider, "model": model, "account": account
+                    })
+                })
+                .collect();
+            serde_json::json!({ "providers": { "allowlist": entries } })
+        };
+        for (provider, other) in [("claude", "codex"), ("codex", "agy"), ("agy", "claude")] {
+            let own = format!("default:{provider}");
+            let foreign = format!("default:{other}");
+            assert_eq!(
+                super::precheck_account_with(|_| false, provider, Some(&own)),
+                Some("default")
+            );
+            assert_eq!(
+                super::precheck_account_with(|_| true, provider, Some(&own)),
+                Some(own.as_str())
+            );
+            assert_eq!(
+                super::precheck_account_with(|_| false, provider, Some(&foreign)),
+                Some(foreign.as_str())
+            );
+            assert_eq!(
+                super::precheck_account_with(|_| false, provider, Some("acc-a")),
+                Some("acc-a")
+            );
+            assert_eq!(
+                super::precheck_account_with(|_| false, provider, None),
+                None
+            );
+
+            let denied = |settings: &serde_json::Value, model: &str, stored: bool| {
+                super::session_target_model_not_allowed(
+                    settings,
+                    provider,
+                    Some(model),
+                    super::precheck_account_with(|_| stored, provider, Some(&own)),
+                )
+            };
+            let one_model = allowing(&[(provider, "opus", "default")]);
+            assert!(!denied(&one_model, "opus", false), "{provider}");
+            assert!(denied(&one_model, "sonnet", false), "{provider}");
+            assert!(denied(&one_model, "opus", true), "{provider}");
+            let no_default_entry =
+                allowing(&[(provider, "opus", "acc-a"), (other, "opus", "default")]);
+            assert!(denied(&no_default_entry, "opus", false), "{provider}");
+        }
+        for direct in [
+            "anthropic-messages",
+            "openai-responses",
+            "google-generate-content",
+        ] {
+            let own = format!("default:{direct}");
+            assert_eq!(
+                super::precheck_account_with(|_| false, direct, Some(&own)),
+                Some(own.as_str())
+            );
+        }
+    }
 
     #[test]
     fn claimed_parent_differs_only_when_body_names_another_parent() {
@@ -3790,6 +3912,126 @@ mod tests {
                     }
                     assert!(!raises_read_only_chat(&chat, None));
                     assert!(!raises_read_only_chat(&chat, Some("not-a-level")));
+                }
+            }
+        }
+    }
+
+    fn session_stored_as(db: &DeskDb, provider: &str, mut body: Value) -> SessionRecord {
+        body["provider"] = json!(af_desk_db::KNOWN_PROVIDER_IDS[0]);
+        let (created, _) = db
+            .create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                [created.id.as_str(), provider],
+            )?)
+        })
+        .expect("store provider");
+        let stored = db.get_session(&created.id).expect("read session");
+        assert_eq!(stored.provider, provider);
+        stored
+    }
+
+    #[test]
+    fn a_fork_checks_and_stores_the_same_permission() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        let actors = [
+            ElevationGrant::Owner,
+            ElevationGrant::MobileStandard,
+            ElevationGrant::BotOrSessionToken,
+        ];
+        let mut different = Vec::new();
+        for provider in providers {
+            for saved in ["read_only", "supervised", "auto", "full"] {
+                let source = session_stored_as(
+                    &db,
+                    provider,
+                    json!({
+                        "role": "agent",
+                        "cwd": "/tmp",
+                        "autonomy": saved,
+                        "startMeta": { "autonomyExplicit": true },
+                    }),
+                );
+                for mut body in [
+                    json!({}),
+                    json!({ "autonomy": "supervised" }),
+                    json!({ "autonomy": "not-a-level" }),
+                    json!({ "autonomy": "workspace_auto" }),
+                ] {
+                    if crate::providers::SupportedProvider::from_id(provider).is_err() {
+                        body["provider"] = json!(af_desk_db::KNOWN_PROVIDER_IDS[0]);
+                    }
+                    let (fork, _) = db
+                        .fork_session(&source.id, &body, af_desk_db::UsageInitiatorKind::Unknown)
+                        .expect("fork");
+                    assert_eq!(
+                        db.get_session(&fork.id).expect("read fork").provider,
+                        body["provider"].as_str().unwrap_or(provider)
+                    );
+                    let stored = AutonomyLevel::from_str_lossy(Some(&fork.autonomy));
+                    for actor in actors {
+                        let (input, _) = build_fork_session_autonomy_input(
+                            &db, &settings, &source, &body, &body, "agent", actor,
+                        );
+                        if stored != Some(input.requested) {
+                            different.push(format!(
+                                "{provider} {saved} {body} {actor:?}: {:?} -> {stored:?}",
+                                input.requested
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(different.is_empty(), "{different:#?}");
+    }
+
+    #[test]
+    fn only_the_owner_widens_who_approved_a_permission() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            for stored in ["absent", "mobile_standard", "bot_or_session_token"] {
+                let chat = session_stored_as(
+                    &db,
+                    provider,
+                    json!({
+                        "role": "agent",
+                        "cwd": "/tmp",
+                        "autonomy": "full",
+                        "startMeta": { "autonomyExplicit": true, "elevationGrant": stored },
+                    }),
+                );
+                for actor in [
+                    ElevationGrant::Absent,
+                    ElevationGrant::RequestBody,
+                    ElevationGrant::MobileStandard,
+                    ElevationGrant::BotOrSessionToken,
+                    ElevationGrant::Owner,
+                ] {
+                    let (input, grant) = build_session_patch_autonomy_input(
+                        &db, &settings, &chat, "full", None, actor,
+                    );
+                    let is_owner = actor == ElevationGrant::Owner;
+                    let label = format!("{provider} {stored} {actor:?}");
+                    assert_eq!(grant == ElevationGrant::Owner, is_owner, "{label}");
+                    assert_eq!(
+                        effective_autonomy(&input).0 == AutonomyLevel::Full,
+                        is_owner,
+                        "{label}"
+                    );
                 }
             }
         }
