@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "support/child_server.rs"]
+#[path = "../support/child_server.rs"]
 mod child_server;
 
 use child_server::ChildServer;
