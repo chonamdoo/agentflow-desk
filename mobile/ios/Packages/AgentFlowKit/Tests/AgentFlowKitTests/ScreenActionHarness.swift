@@ -183,6 +183,9 @@ final class HostedScreen {
             let next = queue.removeFirst()
             if let element = next as? NSAccessibilityElementProtocol { found.append(element) }
             queue += (next as AnyObject).accessibilityChildren?() ?? []
+            if let table = next as? NSTableView {
+                queue += (0..<table.numberOfRows).compactMap { table.rowView(atRow: $0, makeIfNecessary: true) }
+            }
         }
         return found
     }
