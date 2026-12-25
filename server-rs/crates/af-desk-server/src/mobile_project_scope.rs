@@ -382,6 +382,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
+        "/api/updates/deployment",
+        "/api/updates/deployment",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
         "/api/updates/notes",
         "/api/updates/notes",
         MobileReadScopePolicy::GlobalSafeNoProjectData,

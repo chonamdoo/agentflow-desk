@@ -2205,8 +2205,8 @@ async fn start_scope_fixture(label: &str) -> ScopeFixture {
                     "pub-bravosecret": {"orchestrator": {"provider": "claude"}}
                 }},
                 "imageGeneration": {"projects": {
-                    "pub-alpha": {"dailyLimit": 3},
-                    "proj-bravosecret": {"dailyLimit": 4}
+                    "pub-alpha": {"dailyCap": 3},
+                    "proj-bravosecret": {"dailyCap": 4}
                 }},
                 "tokenSaver": {"projects": {
                     "proj-alpha": {"level": "lite"},
@@ -2392,7 +2392,7 @@ async fn scoped_phone_settings_and_runners_hide_foreign_projects() {
                 "{context}"
             );
             assert_eq!(
-                settings["imageGeneration"]["projects"]["pub-alpha"]["dailyLimit"], 3,
+                settings["imageGeneration"]["projects"]["pub-alpha"]["dailyCap"], 3,
                 "{context}"
             );
             assert_eq!(
