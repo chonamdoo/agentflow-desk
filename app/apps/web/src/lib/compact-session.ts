@@ -1,6 +1,7 @@
 import type { ProviderInfo, Session, UiLanguage } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { usageKeys } from "@/components/usage/api";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
 import { ApiRequestError } from "./api/http";
@@ -100,6 +101,7 @@ export function useCompactSession(session: Session) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const client = useClient();
+  const queryClient = useQueryClient();
   const provider = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider),
     undefined,
@@ -111,7 +113,10 @@ export function useCompactSession(session: Session) {
   });
   const compact = useMutation({
     mutationFn: () => client.compactSession(session.id),
-    onSuccess: () => toast(isKo ? "문맥 압축을 요청했습니다" : "Compaction requested"),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: usageKeys.session(session.id) });
+      toast(isKo ? "문맥 압축을 요청했습니다" : "Compaction requested");
+    },
     onError: (error) =>
       toast.error(isKo ? "문맥 압축을 요청하지 못했습니다" : "Couldn't compact the session", {
         description: message(error),

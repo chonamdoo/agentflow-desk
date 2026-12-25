@@ -103,7 +103,12 @@ import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
-import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
+import {
+  onBotChatMessageEvent,
+  onBotEvent,
+  onLiveEvent,
+  onRoomProgressEvent,
+} from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
 import { subscribeBotConversationAuthAndScope } from "@/stores/bot-conversation-scope";
@@ -1221,12 +1226,25 @@ function ScopedBotsPage({
           });
           break;
         }
+        case "bot.dashboard.previewed":
+        case "bot.dashboard.confirmed":
+        case "bot.dashboard.deleted":
+        case "bot.dashboard.restored":
+        case "bot.dashboard.revoked":
+        case "bot.skill.pinned":
+        case "bot.skill.unpinned":
+        case "bot.skill.installed":
+        case "bot.skill.activated":
+          return;
         case "bot.approval_created":
         case "bot.deliverable_sealed":
-        case "bot.workflow_updated":
         case "bot.browser.step":
         case "bot.browser.screenshot":
         case "bot.browser.wall":
+        case "bot.routine.created":
+        case "bot.routine.updated":
+        case "bot.routine.deleted":
+        case "bot.routine.wake_claimed":
           break;
       }
 
@@ -1263,16 +1281,37 @@ function ScopedBotsPage({
   useEffect(() => {
     const offBot = onBotEvent(handleLiveBotEvent);
     const offBotChatMessage = onBotChatMessageEvent(handleBotChatMessageEvent);
+    const offRoomProgress = onRoomProgressEvent((event) => {
+      if (event.payload.roomId === selectedRoomIdRef.current && !event.payload.heartbeat) {
+        void loadRoomDetail(event.payload.roomId);
+      }
+    });
     const offLive = onLiveEvent((env) => {
       if (
         env.type === "room.updated" ||
         env.type === "room.completed" ||
-        env.type === "room.chain_completed"
+        env.type === "room.chain_completed" ||
+        env.type === "room.message" ||
+        env.type === "room.halted" ||
+        env.type === "room.halted_budget" ||
+        env.type === "room.halted_loop"
       ) {
-        if (env.payload.roomId === selectedRoomIdRef.current) {
-          if (env.type !== "room.updated")
-            checkReplyChain.current = { roomId: env.payload.roomId, chainId: env.payload.chainId };
-          void loadRoomDetail(env.payload.roomId);
+        if (
+          env.payload.roomId === selectedRoomIdRef.current &&
+          env.type !== "room.updated" &&
+          env.type !== "room.message"
+        ) {
+          checkReplyChain.current = {
+            roomId: env.payload.roomId,
+            chainId: "chainId" in env.payload ? env.payload.chainId : undefined,
+          };
+        }
+        scheduleLiveRefresh();
+        return;
+      }
+      if (env.type === "schedule.updated") {
+        if (env.payload.botId || env.payload.routineId || env.payload.estop != null) {
+          scheduleLiveRefresh();
         }
         return;
       }
@@ -1302,6 +1341,7 @@ function ScopedBotsPage({
     return () => {
       offBot();
       offBotChatMessage();
+      offRoomProgress();
       offLive();
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibility);
