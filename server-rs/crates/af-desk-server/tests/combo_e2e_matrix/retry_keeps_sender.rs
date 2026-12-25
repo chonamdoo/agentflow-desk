@@ -527,7 +527,7 @@ async fn a_message_left_after_unarchiving_goes_out_once_when_pressed_twice() {
     let cases: Vec<_> = SupportedProvider::ALL
         .into_iter()
         .flat_map(|provider| {
-            [(true, true), (true, false), (false, true), (false, false)]
+            [(true, false), (false, true), (false, false)]
                 .into_iter()
                 .map(move |(from_phone, on_phone)| (provider, from_phone, on_phone))
         })

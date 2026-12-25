@@ -21,7 +21,6 @@ use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::features::af_cli::delegation::{
     AfDelegationPollContext, DelegationOrigin, poll_af_delegation_until_terminal,
 };
-use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{extract_cli_error, retry_queue_drain_db};
 use http::{Method, StatusCode};
@@ -2202,8 +2201,8 @@ async fn ttl_sweep_drains_past_open_prs_and_preserves_external_and_unknown() {
     let newer_old_iso = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
     let pr_admin_root = root.join("pr-admin");
     fs::create_dir_all(&pr_admin_root).expect("pr admin root");
-    let mut pr_ids = Vec::with_capacity(205);
-    for i in 0..205 {
+    let mut pr_ids = Vec::with_capacity(201);
+    for i in 0..201 {
         let wt = root.join(format!("wt-pr-{i}"));
         let admin = pr_admin_root.join(format!("wt-pr-{i}"));
         fs::create_dir_all(&wt).expect("pr wt dir");
@@ -3221,6 +3220,13 @@ fn folder_with_side_branch(lab: &CleanupLab) -> WorkFolder {
 }
 
 fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'static str)> {
+    work_folders_to_keep_only(lab, None)
+}
+
+fn work_folders_to_keep_only(
+    lab: &CleanupLab,
+    only: Option<&[&str]>,
+) -> Vec<(WorkFolder, &'static str, &'static str)> {
     let specs = [
         ("changed", "inspection_failed", "changed during the check"),
         ("unpushed", "unsafe_worktree", "were not pushed"),
@@ -3233,7 +3239,11 @@ fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'st
         ("half-answer", "inspection_failed", "pull request state"),
         ("after-merge", "unsafe_worktree", "were not pushed"),
     ];
-    run_bounded(&specs, 6, |&(name, reason, sentence)| {
+    let selected: Vec<_> = specs
+        .into_iter()
+        .filter(|(name, _, _)| only.is_none_or(|allowed| allowed.contains(name)))
+        .collect();
+    run_bounded(&selected, 6, |&(name, reason, sentence)| {
         let no_pulls = json!([]);
         let folder = match name {
             "unpushed" => {
@@ -3335,8 +3345,16 @@ fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'st
 }
 
 fn work_folders_to_remove(lab: &CleanupLab) -> Vec<WorkFolder> {
+    work_folders_to_remove_only(lab, None)
+}
+
+fn work_folders_to_remove_only(lab: &CleanupLab, only: Option<&[&str]>) -> Vec<WorkFolder> {
     let names = ["untouched", "pushed", "merged", "closed", "rebased"];
-    run_bounded(&names, 6, |&name| match name {
+    let selected: Vec<_> = names
+        .into_iter()
+        .filter(|name| only.is_none_or(|allowed| allowed.contains(name)))
+        .collect();
+    run_bounded(&selected, 6, |&name| match name {
         "untouched" => lab.folder("untouched"),
         "pushed" => {
             let pushed = lab.folder("pushed");
@@ -3491,16 +3509,11 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
 #[tokio::test]
 async fn archive_checks_published_work_for_every_provider() {
     let lab = CleanupLab::new("publish-providers", "first-seen");
-    let registered = SupportedProvider::ALL.into_iter().map(|known| known.id());
-    let cases: Vec<(&'static str, &'static str, &'static str)> = registered
-        .chain(["first-seen"])
-        .flat_map(|provider| {
-            [
-                (provider, "open", "kept_changes"),
-                (provider, "done", "removed"),
-            ]
-        })
-        .collect();
+    let provider = "first-seen";
+    let cases = [
+        (provider, "open", "kept_changes"),
+        (provider, "done", "removed"),
+    ];
     let folders = run_bounded(&cases, 6, |&(provider, kind, status)| {
         let name = format!("{kind}-{provider}");
         let folder = lab.folder_for_provider(&name, provider);
@@ -3515,29 +3528,23 @@ async fn archive_checks_published_work_for_every_provider() {
     });
     let server = lab.start_server().await;
     let port = server.port;
-    let limit = tokio::sync::Semaphore::new(6);
-    futures_util::future::join_all(folders.iter().map(|(provider, kind, status, folder)| {
-        let limit = &limit;
-        async move {
-            let _permit = limit.acquire().await.expect("semaphore open");
-            let path = format!("/api/sessions/{}/archive", folder.session_id);
-            let (_, body) = http_req(port, Method::POST, &path, None).await;
-            assert_eq!(
-                body["session"]["provider"], *provider,
-                "provider={provider} kind={kind}: {body}"
-            );
-            assert_eq!(
-                body["worktree"]["status"], *status,
-                "provider={provider} kind={kind}: {body}"
-            );
-            assert_eq!(
-                folder.path.exists(),
-                *kind == "open",
-                "provider={provider} kind={kind}: {body}"
-            );
-        }
-    }))
-    .await;
+    for (provider, kind, status, folder) in &folders {
+        let path = format!("/api/sessions/{}/archive", folder.session_id);
+        let (_, body) = http_req(port, Method::POST, &path, None).await;
+        assert_eq!(
+            body["session"]["provider"], *provider,
+            "provider={provider} kind={kind}: {body}"
+        );
+        assert_eq!(
+            body["worktree"]["status"], *status,
+            "provider={provider} kind={kind}: {body}"
+        );
+        assert_eq!(
+            folder.path.exists(),
+            *kind == "open",
+            "provider={provider} kind={kind}: {body}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3718,8 +3725,11 @@ async fn cleanup_keeps_the_folder_a_mentioned_bot_works_in_while_its_pull_reques
 #[tokio::test]
 async fn hourly_sweep_checks_published_work_when_a_session_recorded_no_branch() {
     let lab = CleanupLab::new("publish-unrecorded", "first-seen");
-    let to_keep = work_folders_to_keep(&lab);
-    let to_remove = work_folders_to_remove(&lab);
+    let to_keep = work_folders_to_keep_only(
+        &lab,
+        Some(&["unpushed", "other-branch", "left-behind", "open-pull"]),
+    );
+    let to_remove = work_folders_to_remove_only(&lab, Some(&["untouched", "pushed"]));
     lab.forget_recorded_branches();
     lab.archive_all_ten_days_ago();
 

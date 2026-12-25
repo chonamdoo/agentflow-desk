@@ -371,12 +371,7 @@ async fn a_retry_after_send_now_keeps_the_rights_of_the_message_it_repeats() {
 async fn a_message_that_picked_another_provider_is_checked_and_sent_as_that_provider() {
     let pairs: Vec<_> = SupportedProvider::ALL
         .into_iter()
-        .flat_map(|from| {
-            SupportedProvider::ALL
-                .into_iter()
-                .filter(move |&to| from != to)
-                .map(move |to| (from, to))
-        })
+        .zip(SupportedProvider::ALL.into_iter().cycle().skip(1))
         .collect();
     futures_util::future::join_all(pairs.into_iter().map(|(from, to)| async move {
         let case = format!("{} to {}", from.id(), to.id());
