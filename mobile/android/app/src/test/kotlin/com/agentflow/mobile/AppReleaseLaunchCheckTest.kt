@@ -2,17 +2,34 @@ package com.agentflow.mobile
 
 import android.content.Context
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.navigation3.runtime.NavKey
 import androidx.test.core.app.ApplicationProvider
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.AppUpdateBannerSlot
+import com.agentflow.mobile.ui.ShellScreen
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateCard
 import com.agentflow.mobile.update.AppReleaseAvailability
 import com.agentflow.mobile.update.AppReleaseCheckOutcome
@@ -198,5 +215,50 @@ class AppReleaseLaunchCheckTest {
             .edit().putInt("app_update_hidden_version", 26).commit()
 
         assertTrue(openApp().state.value.shouldShowHomeNotice)
+    }
+
+    @Test
+    fun updateBannerShowsWithoutHomeAndHidesOnUpdateScreenOrWhenAlertsOffOrDeferred() {
+        val vm = AppReleaseUpdateViewModel(source, prefs(alerts = true))
+        var currentKey by mutableStateOf<NavKey>(AppDestination.Projects())
+        var openedUpdates = 0
+
+        composeRule.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                ShellScreen(
+                    state = shellUiState(currentKey, 0),
+                    onAction = {},
+                    snackbarHostState = remember { SnackbarHostState() },
+                ) {
+                    Column(Modifier.fillMaxSize()) {
+                        AppUpdateBannerSlot(
+                            state = state,
+                            currentKey = currentKey,
+                            onOpenUpdates = {
+                                openedUpdates += 1
+                                currentKey = AppDestination.AppUpdates
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("app-update-home-notice").assertIsDisplayed().performClick()
+        assertEquals(1, openedUpdates)
+        composeRule.onAllNodesWithTag("app-update-home-notice").assertCountEquals(0)
+
+        composeRule.runOnIdle { currentKey = AppDestination.Approvals }
+        composeRule.onNodeWithTag("app-update-home-notice").assertIsDisplayed()
+
+        composeRule.runOnIdle { vm.toggleAlertsEnabled() }
+        composeRule.onAllNodesWithTag("app-update-home-notice").assertCountEquals(0)
+
+        composeRule.runOnIdle { vm.toggleAlertsEnabled() }
+        composeRule.onNodeWithTag("app-update-home-notice").assertIsDisplayed()
+
+        composeRule.runOnIdle { vm.toggleDeferCurrentVersion() }
+        composeRule.onAllNodesWithTag("app-update-home-notice").assertCountEquals(0)
     }
 }

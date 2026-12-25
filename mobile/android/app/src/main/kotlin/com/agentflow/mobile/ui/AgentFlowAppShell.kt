@@ -4,6 +4,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
@@ -26,6 +27,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
@@ -97,6 +99,7 @@ import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
 import com.agentflow.mobile.ui.screens.visibleApprovals
 import com.agentflow.mobile.ui.screens.visibleBoardCards
 import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
+import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -135,6 +138,22 @@ internal fun HomeUiState.actionScope(reported: String): String = when {
     activeHost == null || authExpired || connectionLost || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
     MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
     else -> reported
+}
+
+@Composable
+internal fun AppUpdateBannerSlot(
+    state: AppReleaseUpdateUiState,
+    currentKey: NavKey,
+    onOpenUpdates: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val release = state.availableRelease ?: return
+    if (!state.shouldShowHomeNotice || currentKey == AppDestination.AppUpdates) return
+    AppUpdateHomeNoticeBanner(
+        versionName = release.versionName,
+        onOpenUpdates = onOpenUpdates,
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -550,7 +569,15 @@ fun AgentFlowAppShell(
         },
         snackbarHostState = snackbarHostState,
     ) { splitProjects ->
-        Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            AppUpdateBannerSlot(
+                state = appReleaseUpdateState,
+                currentKey = currentKey,
+                onOpenUpdates = { push(AppDestination.AppUpdates) },
+                modifier = Modifier
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             androidx.compose.runtime.CompositionLocalProvider(
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
                     host = activeHost?.takeUnless { homeState.authExpired || homeState.connectionLost },
@@ -607,76 +634,64 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    val homeUpdateRelease = appReleaseUpdateState.availableRelease
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        if (appReleaseUpdateState.shouldShowHomeNotice && homeUpdateRelease != null) {
-                            AppUpdateHomeNoticeBanner(
-                                versionName = homeUpdateRelease.versionName,
-                                onOpenUpdates = { push(AppDestination.AppUpdates) },
-                                modifier = Modifier
-                                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                    BriefingScreen(
+                        home = homeState,
+                        state = briefingState,
+                        unreadCount = unread,
+                        pendingConfirmCount = pendingConfirmCount,
+                        estopActive = snapshot?.estop?.active == true,
+                        nowMs = nowMs,
+                        onEdit = briefingViewModel::edit,
+                        onSend = { sid -> briefingViewModel.send(sid, activeProjects) },
+                        onRetry = {
+                            homeViewModel.refresh()
+                            briefingViewModel.refresh()
+                        },
+                        onOpenSettings = { push(AppDestination.Settings()) },
+                        onOpenNotifications = { push(AppDestination.Notifications) },
+                        onOpenHalt = { push(AppDestination.GlobalHalt) },
+                        onOpenPairing = { push(AppDestination.Pairing) },
+                        onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
+                        hostStatus = effectiveHostStatus,
+                        activeScope = actionScope,
+                        isResumingHost = qaState.isResumingHost,
+                        pendingQaCount = qaState.pendingApprovalCount,
+                        onResumeHost = qaViewModel::resumeHost,
+                        onOpenHostDetail = { push(AppDestination.HostModeDetail) },
+                        onOpenQaList = {
+                            qaViewModel.loadRequests()
+                            push(AppDestination.QaList)
+                        },
+                        onOpenProjects = { selectTab(TopLevelTab.PROJECTS) },
+                        onOpenSearch = { push(AppDestination.Search) },
+                        showFollowUps = prefs.followUps,
+                        onOpenBots = { push(AppDestination.Bots) },
+                        onLoadModels = briefingViewModel::loadModels,
+                        onRecentSessionLogin = briefingViewModel::recentSessionLogin,
+                        onReadMaterial = briefingViewModel::recentProjectMaterial,
+                        onSelectModel = briefingViewModel::selectModel,
+                        projects = activeProjects,
+                        onSelectProjectTarget = briefingViewModel::selectProjectTarget,
+                        onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
+                        onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
+                        onAddAttachment = briefingViewModel::addAttachment,
+                        onRemoveAttachment = briefingViewModel::removeAttachment,
+                        onAttachmentError = briefingViewModel::reportAttachmentError,
+                        onApplyStarter = briefingViewModel::applyStarter,
+                        onUndoStarter = briefingViewModel::undoStarter,
+                        onDismissUndo = briefingViewModel::dismissUndo,
+                        onChoiceSelected = { choice ->
+                            briefingViewModel.submitChoice(snapshot?.orchestratorSessionId, choice)
+                        },
+                        onOpenProjectSession = { _, projectName, targetSessionId ->
+                            push(
+                                AppDestination.ProjectSession(
+                                    sessionId = targetSessionId,
+                                    projectName = projectName,
+                                ),
                             )
-                        }
-                        BriefingScreen(
-                            home = homeState,
-                            state = briefingState,
-                            unreadCount = unread,
-                            pendingConfirmCount = pendingConfirmCount,
-                            estopActive = snapshot?.estop?.active == true,
-                            nowMs = nowMs,
-                            onEdit = briefingViewModel::edit,
-                            onSend = { sid -> briefingViewModel.send(sid, activeProjects) },
-                            onRetry = {
-                                homeViewModel.refresh()
-                                briefingViewModel.refresh()
-                            },
-                            onOpenSettings = { push(AppDestination.Settings()) },
-                            onOpenNotifications = { push(AppDestination.Notifications) },
-                            onOpenHalt = { push(AppDestination.GlobalHalt) },
-                            onOpenPairing = { push(AppDestination.Pairing) },
-                            onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
-                            hostStatus = effectiveHostStatus,
-                            activeScope = actionScope,
-                            isResumingHost = qaState.isResumingHost,
-                            pendingQaCount = qaState.pendingApprovalCount,
-                            onResumeHost = qaViewModel::resumeHost,
-                            onOpenHostDetail = { push(AppDestination.HostModeDetail) },
-                            onOpenQaList = {
-                                qaViewModel.loadRequests()
-                                push(AppDestination.QaList)
-                            },
-                            onOpenProjects = { selectTab(TopLevelTab.PROJECTS) },
-                            onOpenSearch = { push(AppDestination.Search) },
-                            showFollowUps = prefs.followUps,
-                            onOpenBots = { push(AppDestination.Bots) },
-                            onLoadModels = briefingViewModel::loadModels,
-                            onRecentSessionLogin = briefingViewModel::recentSessionLogin,
-                            onReadMaterial = briefingViewModel::recentProjectMaterial,
-                            onSelectModel = briefingViewModel::selectModel,
-                            projects = activeProjects,
-                            onSelectProjectTarget = briefingViewModel::selectProjectTarget,
-                            onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
-                            onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
-                            onAddAttachment = briefingViewModel::addAttachment,
-                            onRemoveAttachment = briefingViewModel::removeAttachment,
-                            onAttachmentError = briefingViewModel::reportAttachmentError,
-                            onApplyStarter = briefingViewModel::applyStarter,
-                            onUndoStarter = briefingViewModel::undoStarter,
-                            onDismissUndo = briefingViewModel::dismissUndo,
-                            onChoiceSelected = { choice ->
-                                briefingViewModel.submitChoice(snapshot?.orchestratorSessionId, choice)
-                            },
-                            onOpenProjectSession = { _, projectName, targetSessionId ->
-                                push(
-                                    AppDestination.ProjectSession(
-                                        sessionId = targetSessionId,
-                                        projectName = projectName,
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                        },
+                    )
                 }
                 entry<AppDestination.Approvals> {
                     LaunchedEffect(activeHost?.id, realtimeConnected) {
@@ -1650,6 +1665,7 @@ fun AgentFlowAppShell(
                         .align(Alignment.TopCenter)
                         .padding(AgentFlowSpacing.s4u),
                 )
+            }
             }
         }
     }
