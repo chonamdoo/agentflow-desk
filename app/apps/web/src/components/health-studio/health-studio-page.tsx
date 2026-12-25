@@ -4,7 +4,9 @@ import { RefreshCw } from "lucide-react";
 import { useCallback, useState } from "react";
 import { Button, DsIcon, FilterChip } from "@/components/ui/design-system";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
+import type { Translate } from "@/lib/request-error";
 import { PageHeader } from "@/routes/page-header";
 import { BotHealthPanel } from "./bot-health-panel";
 import {
@@ -12,11 +14,13 @@ import {
   createOncallReproPlan,
   DEFAULT_HEALTH_WINDOW_DAYS,
   decideOncallReproRun,
+  describeStudioError,
   fetchBotSkillHealthSummary,
   fetchHillClimbRuns,
   fetchOncallReproRuns,
   HEALTH_WINDOW_OPTIONS,
   type HealthWindowDays,
+  isReproAttemptOpen,
   type OncallReproPlan,
   type OncallReproRunsResponse,
   type StartHillClimbInput,
@@ -31,15 +35,15 @@ export type HealthStudioTab = "health" | "repro" | "hill-climb";
 const HEALTH_SUMMARY_KEY = (days: HealthWindowDays) =>
   ["health-studio", "bot-skill-health", days] as const;
 const REPRO_RUNS_KEY = ["health-studio", "oncall-repro-runs"] as const;
+const REPRO_POLL_MS = 5_000;
 const HILL_CLIMB_RUNS_KEY = ["health-studio", "hill-climb-runs"] as const;
 
 export interface HealthStudioPageProps {
   readonly initialTab?: HealthStudioTab;
 }
 
-function errorMessage(err: unknown): string | null {
-  if (!err) return null;
-  return err instanceof Error ? err.message : String(err);
+function errorMessage(err: unknown, t: Translate): string | null {
+  return err ? describeStudioError(err, t) : null;
 }
 
 interface ReproControllerData {
@@ -65,6 +69,7 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const reproAvailable = isCapabilityAvailable(capabilities, "oncall.repro");
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const [reproCreateError, setReproCreateError] = useState<string | null>(null);
   const [reproDecisionError, setReproDecisionError] = useState<string | null>(null);
   const [submittingPlan, setSubmittingPlan] = useState(false);
@@ -79,6 +84,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const reproQuery = useQuery({
     queryKey: REPRO_RUNS_KEY,
     queryFn: reproAvailable ? () => fetchOncallReproRuns() : skipToken,
+    refetchInterval: (query) =>
+      query.state.data?.runs.some(isReproAttemptOpen) ? REPRO_POLL_MS : false,
     retry: false,
   });
   const { refetch: refetchRepro } = reproQuery;
@@ -100,13 +107,13 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
         await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
         return created;
       } catch (err) {
-        setReproCreateError(errorMessage(err));
+        setReproCreateError(errorMessage(err, t));
         return null;
       } finally {
         setSubmittingPlan(false);
       }
     },
-    [queryClient, reproAvailable],
+    [queryClient, reproAvailable, t],
   );
 
   const handleDecidePlan = useCallback(
@@ -119,13 +126,13 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
         await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
         return true;
       } catch (err) {
-        setReproDecisionError(errorMessage(err));
+        setReproDecisionError(errorMessage(err, t));
         return false;
       } finally {
         setDecidingPlanId(null);
       }
     },
-    [queryClient, reproAvailable],
+    [queryClient, reproAvailable, t],
   );
 
   return (
@@ -138,7 +145,7 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
               loading: reproQuery.isPending,
               fetching: reproQuery.isFetching,
               createError: reproCreateError,
-              loadError: errorMessage(reproQuery.error),
+              loadError: errorMessage(reproQuery.error, t),
               decisionError: reproDecisionError,
               submitting: submittingPlan,
               decidingPlanId,
@@ -176,6 +183,7 @@ function HealthStudioPageView({
   readonly onRefreshRepro: () => Promise<unknown>;
 }) {
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const navigate = useNavigate();
   function selectTab(tab: HealthStudioTab) {
     void navigate({ to: "/health-studio", search: tab === "health" ? {} : { tab } });
@@ -210,13 +218,13 @@ function HealthStudioPageView({
         await queryClient.invalidateQueries({ queryKey: HILL_CLIMB_RUNS_KEY });
         return started;
       } catch (err) {
-        setHillClimbStartError(errorMessage(err));
+        setHillClimbStartError(errorMessage(err, t));
         return null;
       } finally {
         setStartingHillClimb(false);
       }
     },
-    [queryClient],
+    [queryClient, t],
   );
 
   const healthSummary = healthQuery.data ?? null;
@@ -315,7 +323,7 @@ function HealthStudioPageView({
             <BotHealthPanel
               summary={healthSummary}
               loading={healthQuery.isPending}
-              error={errorMessage(healthQuery.error)}
+              error={errorMessage(healthQuery.error, t)}
             />
           )}
           {activeTab === "repro" && (
@@ -329,13 +337,14 @@ function HealthStudioPageView({
               decidingPlanId={repro?.decidingPlanId ?? null}
               onCreatePlan={repro ? repro.onCreatePlan : unavailableCreateReproPlan}
               onDecidePlan={repro ? repro.onDecidePlan : unavailableDecideReproPlan}
+              onRunChanged={() => queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY })}
             />
           )}
           {activeTab === "hill-climb" && (
             <HillClimbPanel
               data={hillClimbRuns}
               loading={hillClimbQuery.isPending}
-              error={errorMessage(hillClimbQuery.error)}
+              error={errorMessage(hillClimbQuery.error, t)}
               starting={startingHillClimb}
               startError={hillClimbStartError}
               onStartRun={handleStartHillClimb}
