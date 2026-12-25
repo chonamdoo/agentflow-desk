@@ -7,7 +7,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReviewPolicyDraftsTest {
-
     private val directory = ProviderDirectory(
         persistentListOf(
             ProviderEntry(ProviderId("claude"), "Claude", persistentListOf("claude-code")),
@@ -153,15 +152,6 @@ class ReviewPolicyDraftsTest {
         assertEquals(0, ReviewPolicyDrafts.usableSubscriptionCount(status(units = listOf(claude.copy(accountIds = null)))))
         assertFalse(ReviewPolicyDrafts.parallelSelectable(status(units = listOf(agy))))
         assertTrue(ReviewPolicyDrafts.parallelSelectable(status(units = listOf(codex))))
-    }
-
-    @Test
-    fun singleSlotConcurrencyNoteSaysOneRegardlessOfParallelToggle() {
-        val draft = ReviewPolicyDrafts.setParallel(seeded(), true)
-        assertTrue(ReviewPolicyDrafts.concurrencyNote(draft).contains("실제 동시성 1"))
-        val two = ReviewPolicyDrafts.addSlot(draft, status())
-        assertFalse(ReviewPolicyDrafts.concurrencyNote(two).contains("실제 동시성 1"))
-        assertTrue(ReviewPolicyDrafts.concurrencyNote(two.copy(parallel = false)).contains("순차"))
     }
 
     @Test

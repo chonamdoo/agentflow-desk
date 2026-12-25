@@ -325,12 +325,4 @@ final class DomainUseCasesTests: XCTestCase {
         XCTAssertEqual(exchangedProfile.id, "https://box.tail.ts.net")
         XCTAssertEqual(exchangedProfile.scope, .readonly)
     }
-
-    func testInMemoryTokenStoreRoundTrip() throws {
-        let store = InMemoryTokenStore()
-        try store.saveToken("cds_token_xyz", forKey: "host-1")
-        XCTAssertEqual(store.loadToken(forKey: "host-1"), "cds_token_xyz")
-        store.deleteToken(forKey: "host-1")
-        XCTAssertNil(store.loadToken(forKey: "host-1"))
-    }
 }

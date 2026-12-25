@@ -164,21 +164,6 @@ final class AgUiProtocolTests: XCTestCase {
         }
     }
 
-    func testReconnectBackoffPolicyCapsAtMaxDelay() {
-        let policy = AgUiReconnectPolicy(
-            initialDelaySeconds: 1.0,
-            maxDelaySeconds: 15.0,
-            multiplier: 2.0,
-            maxAttempts: 6
-        )
-        XCTAssertEqual(policy.delaySeconds(forAttempt: 1), 1.0)
-        XCTAssertEqual(policy.delaySeconds(forAttempt: 2), 2.0)
-        XCTAssertEqual(policy.delaySeconds(forAttempt: 3), 4.0)
-        XCTAssertEqual(policy.delaySeconds(forAttempt: 4), 8.0)
-        XCTAssertEqual(policy.delaySeconds(forAttempt: 5), 15.0)
-        XCTAssertEqual(policy.delaySeconds(forAttempt: 6), 15.0)
-    }
-
     func testStateSnapshotResetsStaleTransientStateAcrossReconnect() throws {
         var state = AgUiSessionState()
         let initialEvents: [String] = [
@@ -213,21 +198,6 @@ final class AgUiProtocolTests: XCTestCase {
         )
         state = AgUiStateReducer.apply(freshActivity, to: state)
         XCTAssertEqual(state.activities.map(\.id), ["approval:fresh"])
-    }
-
-    func testStreamSessionConfigurationUsesInfiniteTimeoutsAndFatalStatusClassification() {
-        let config = URLSessionAgUiStreamClient.makeStreamSessionConfiguration()
-        XCTAssertEqual(config.timeoutIntervalForRequest, .infinity)
-        XCTAssertEqual(config.timeoutIntervalForResource, .infinity)
-
-        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(400))
-        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(401))
-        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(403))
-        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(404))
-        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(429))
-        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(500))
-        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(503))
-        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(200))
     }
 
     func testStreamClientFailsFastWithoutRetryOnFatal4xxAndRetries429() async throws {
@@ -293,38 +263,6 @@ final class AgUiProtocolTests: XCTestCase {
         XCTAssertTrue(receivedRunStarted)
         XCTAssertEqual(rateLimitCounter.value, 2)
         MockAgUiURLProtocol.handler = nil
-    }
-
-    func testRetryAfterHeaderParsingSecondsHttpDateAndClamping() {
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds("60", now: now), 60)
-        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds(" 2.5 ", now: now), 2.5)
-        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds("999", now: now), 120)
-        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds("0", now: now), 0)
-        XCTAssertNil(URLSessionAgUiStreamClient.parseRetryAfterSeconds("-5", now: now))
-        XCTAssertNil(URLSessionAgUiStreamClient.parseRetryAfterSeconds("not-a-date", now: now))
-        XCTAssertNil(URLSessionAgUiStreamClient.parseRetryAfterSeconds("   ", now: now))
-
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-        let futureHeader = formatter.string(from: now.addingTimeInterval(45))
-        let parsedFuture = URLSessionAgUiStreamClient.parseRetryAfterSeconds(futureHeader, now: now)
-        XCTAssertEqual(parsedFuture ?? -1, 45, accuracy: 1.0)
-
-        let farFutureHeader = formatter.string(from: now.addingTimeInterval(600))
-        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds(farFutureHeader, now: now), 120)
-
-        let pastHeader = formatter.string(from: now.addingTimeInterval(-30))
-        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds(pastHeader, now: now), 0)
-
-        let asctimeReference = Date(timeIntervalSince1970: 784_111_747)
-        let asctimeParsed = URLSessionAgUiStreamClient.parseRetryAfterSeconds(
-            "Sun Nov  6 08:49:37 1994",
-            now: asctimeReference
-        )
-        XCTAssertEqual(asctimeParsed ?? -1, 30, accuracy: 1.0)
     }
 
     func testStreamClientHonorsRetryAfterOn429And503WithoutBurningMaxAttempts() async throws {

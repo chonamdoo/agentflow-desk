@@ -142,6 +142,7 @@ pub struct SocketContext {
     pub data_dir: Option<PathBuf>,
     pub personal: Option<crate::personal_access::PersonalSocket>,
     pub subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
+    pub project_scope: crate::approved_recall::RecallProjectScope,
 }
 
 pub async fn serve_socket(
@@ -153,27 +154,13 @@ pub async fn serve_socket(
     raw_query: Option<String>,
     socket: SocketContext,
 ) {
-    let SocketContext {
-        data_dir,
-        personal,
-        subagent_control,
-    } = socket;
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
         "/ws" => {
-            run_main_ws(
-                &mut ws,
-                db,
-                realtime,
-                server_version,
-                data_dir,
-                personal,
-                subagent_control,
-            )
-            .await
+            run_main_ws(&mut ws, db, realtime, server_version, socket).await;
         }
         "/ws/pty" => {
-            super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, data_dir).await
+            super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, socket.data_dir).await
         }
         _ => {
             let _ = ws.close(None).await;
@@ -181,16 +168,21 @@ pub async fn serve_socket(
     }
 }
 
+struct DrainWsContext<'a> {
+    db: &'a Arc<DeskDb>,
+    data_dir: Option<&'a PathBuf>,
+    subagent_control: Option<&'a Arc<crate::subagent_control::WsSubagentControl>>,
+    project_scope: &'a crate::approved_recall::RecallProjectScope,
+}
+
 async fn drain_ws_events_to_head(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
-    db: &Arc<DeskDb>,
-    data_dir: Option<&PathBuf>,
+    ctx: &DrainWsContext<'_>,
     cursor_seq: &mut i64,
     progress_gate: &mut TerminalProgressGate,
-    subagent_control: Option<&Arc<crate::subagent_control::WsSubagentControl>>,
     is_replay: bool,
 ) -> Result<(), ()> {
-    let Ok((target, min_seq)) = run_db(db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await
+    let Ok((target, min_seq)) = run_db(ctx.db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await
     else {
         return Ok(());
     };
@@ -237,11 +229,24 @@ async fn drain_ws_events_to_head(
 
     while *cursor_seq < target {
         let since = *cursor_seq;
-        let drain_data_dir = data_dir.cloned();
-        let drain_subagent_control = subagent_control.cloned();
-        let events = match run_db(db, move |d| {
+        let drain_data_dir = ctx.data_dir.cloned();
+        let drain_subagent_control = ctx.subagent_control.cloned();
+        let drain_scope = ctx.project_scope.clone();
+        let (events, last_raw_seq, page_len) = match run_db(ctx.db, move |d| {
             let mut events = d.list_events_in_range(since, target, EVENT_DRAIN_PAGE_SIZE)?;
+            let page_len = events.len();
+            let last_raw_seq = events.last().map(|ev| ev.seq);
             let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+            if drain_scope.is_restricted() {
+                events.retain_mut(|ev| {
+                    crate::mobile_project_scope::filter_persisted_ws_event(
+                        d,
+                        &aliases,
+                        &drain_scope,
+                        ev,
+                    )
+                });
+            }
             crate::subagent_control::SubagentControlCoordinator::enrich_ws_events(
                 d,
                 drain_data_dir.as_deref(),
@@ -251,11 +256,11 @@ async fn drain_ws_events_to_head(
                 is_replay,
             );
             crate::features::read_api::registry::Registry::events(d, &mut events)?;
-            Ok(events)
+            Ok((events, last_raw_seq, page_len))
         })
         .await
         {
-            Ok(events) => events,
+            Ok(batch) => batch,
             Err(err) => {
                 eprintln!("WS event drain failed at {since}: {err}");
                 let frame = json!({
@@ -268,38 +273,34 @@ async fn drain_ws_events_to_head(
                 return Err(());
             }
         };
-        if events.is_empty() {
+        if page_len == 0 {
             *cursor_seq = target;
             break;
         }
-        let page_len = events.len();
         let deduped: Vec<EventRecord> = events.into_iter().filter(|ev| ev.seq > since).collect();
-        if let Some(last) = deduped.last() {
-            let last_seq = last.seq;
-            let mut visible = Vec::with_capacity(deduped.len());
-            for mut ev in deduped {
-                if af_desk_db::models::normalize_session_event_payload(
-                    &ev.event_type,
-                    &mut ev.payload,
-                ) {
-                    visible.push(ev);
-                }
+        let mut visible = Vec::with_capacity(deduped.len());
+        for mut ev in deduped {
+            if af_desk_db::models::normalize_session_event_payload(&ev.event_type, &mut ev.payload)
+            {
+                visible.push(ev);
             }
-            if !visible.is_empty() {
-                progress_gate.record_persisted(&visible);
-                let frame = json!({
-                    "type": "events",
-                    "events": visible
-                });
-                if ws
-                    .send(Message::Text(frame.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    return Err(());
-                }
+        }
+        if !visible.is_empty() {
+            progress_gate.record_persisted(&visible);
+            let frame = json!({
+                "type": "events",
+                "events": visible
+            });
+            if ws
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
+                return Err(());
             }
-            *cursor_seq = last_seq;
+        }
+        if let Some(last_seq) = last_raw_seq {
+            *cursor_seq = (*cursor_seq).max(last_seq);
         }
         if page_len < EVENT_DRAIN_PAGE_SIZE {
             *cursor_seq = (*cursor_seq).max(target);
@@ -316,10 +317,14 @@ async fn run_main_ws(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
-    data_dir: Option<PathBuf>,
-    mut personal: Option<crate::personal_access::PersonalSocket>,
-    subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
+    socket: SocketContext,
 ) {
+    let SocketContext {
+        data_dir,
+        mut personal,
+        subagent_control,
+        project_scope,
+    } = socket;
     let mut db_rx = realtime.db_notify_tx.subscribe();
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
     let mut frame_rx = realtime.subscribe_frames();
@@ -355,6 +360,13 @@ async fn run_main_ws(
     let mut reconcile_ticker = tokio::time::interval(reconcile_interval);
     reconcile_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconcile_ticker.tick().await;
+
+    let drain_ctx = DrainWsContext {
+        db: &db,
+        data_dir: data_dir.as_ref(),
+        subagent_control: subagent_control.as_ref(),
+        project_scope: &project_scope,
+    };
 
     loop {
         tokio::select! {
@@ -423,11 +435,9 @@ async fn run_main_ws(
                             cursor_seq = from_seq;
                             if drain_ws_events_to_head(
                                 ws,
-                                &db,
-                                data_dir.as_ref(),
+                                &drain_ctx,
                                 &mut cursor_seq,
                                 &mut progress_gate,
-                                subagent_control.as_ref(),
                                 true,
                             )
                             .await
@@ -458,11 +468,9 @@ async fn run_main_ws(
                     Ok(()) | Err(RecvError::Lagged(_)) => {
                         if drain_ws_events_to_head(
                             ws,
-                            &db,
-                            data_dir.as_ref(),
+                            &drain_ctx,
                             &mut cursor_seq,
                             &mut progress_gate,
-                            subagent_control.as_ref(),
                             false,
                         )
                         .await
@@ -486,6 +494,15 @@ async fn run_main_ws(
                         if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
                             continue;
                         }
+                        if !crate::mobile_project_scope::ephemeral_event_in_scope(
+                            &db,
+                            &project_scope,
+                            &ev,
+                        )
+                        .await
+                        {
+                            continue;
+                        }
                         let frame = json!({
                             "type": "events",
                             "events": [{
@@ -503,11 +520,9 @@ async fn run_main_ws(
                     Err(RecvError::Lagged(_)) => {
                         if drain_ws_events_to_head(
                             ws,
-                            &db,
-                            data_dir.as_ref(),
+                            &drain_ctx,
                             &mut cursor_seq,
                             &mut progress_gate,
-                            subagent_control.as_ref(),
                             true,
                         )
                         .await
@@ -522,7 +537,28 @@ async fn run_main_ws(
             frame = frame_rx.recv() => {
                 match frame {
                     Ok(text) => {
-                        if ws.send(Message::Text(text.as_ref().into())).await.is_err() {
+                        let outbound = if project_scope.is_restricted() {
+                            let check_scope = project_scope.clone();
+                            let raw = text.to_string();
+                            run_db(&db, move |d| {
+                                let aliases =
+                                    crate::features::read_api::registry::Registry::aliases(d)?;
+                                Ok(crate::mobile_project_scope::filter_raw_ws_frame(
+                                    d,
+                                    &aliases,
+                                    &check_scope,
+                                    &raw,
+                                ))
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        } else {
+                            Some(text.to_string())
+                        };
+                        if let Some(payload) = outbound
+                            && ws.send(Message::Text(payload.into())).await.is_err()
+                        {
                             break;
                         }
                     }
@@ -542,11 +578,9 @@ async fn run_main_ws(
             _ = reconcile_ticker.tick() => {
                 if drain_ws_events_to_head(
                     ws,
-                    &db,
-                    data_dir.as_ref(),
+                    &drain_ctx,
                     &mut cursor_seq,
                     &mut progress_gate,
-                    subagent_control.as_ref(),
                     false,
                 )
                 .await

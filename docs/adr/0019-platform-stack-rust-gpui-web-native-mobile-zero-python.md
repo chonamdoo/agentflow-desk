@@ -35,6 +35,7 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 - 앱에 들어가거나 제품이 실행 중에 부르는 Python은 금지한다. VM 배포 스크립트(`deploy/vm/`)에 남은 인라인 `python3`는 §2.2의 잔여분이며 Rust로 옮길 대상이다.
 - 개발과 시험에만 쓰는 Python 스크립트는 `tools/check-adr-ci.sh`의 `STAGE10_DEV_PYTHON_FILES`에 적은 정확한 경로만 허용한다. 이 배열이 목록의 정본이다. 폴더나 와일드카드로 적지 않는다.
+- **VM 배포 도구 예외(소유자 결정 2026-12-23, `#2576`):** `deploy/vm/afdesk-release.py`는 서버 VM에서 root로 도는 도구라 개발용이 아니지만 Python으로 둔다. 예외는 이 파일과 그 시험 `deploy/vm/test-release.py` 두 개뿐이고, 같은 배열에 정확한 경로로 적는다. `deploy/vm/`의 다른 파일로 넓히지 않는다. `ADR-0017` D4에서 `deploy/vm`을 Rust로 바꿀 때 두 파일과 목록의 두 줄을 지운다.
 
 | 허용 경로 | 쓰는 때 |
 |---|---|
@@ -44,6 +45,7 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 | `tools/generate-bot-profiles.py` | 시안의 봇 프로필 자산 생성 |
 | `tools/run-android-shell-approvals-v9.py` | Android 실서버 시험 실행 |
 | `native/computer-use-macos/IntegrationTests/background_button.py`, `replay_background.py` | 컴퓨터 사용 도구의 실기기 시험 |
+| `deploy/vm/afdesk-release.py`, `deploy/vm/test-release.py` | 위의 VM 배포 도구 예외와 그 시험. 앱 묶음에는 담지 않는다 |
 
 - `tools/check-adr-ci.sh` Stage 10은 목록에 없는 추적 `.py`가 있거나 목록의 파일이 추적되지 않거나 없으면 즉시 실패(종료 코드 `1`)하고, 이어서 `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`를 실행한다.
 - `experiments/desk-gpui/scripts/check-mac-signature.sh`는 만든 앱 묶음 안에 `.py`나 `.pyc`(대소문자 무관)가 있으면 실패한다.

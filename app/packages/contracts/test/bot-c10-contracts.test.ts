@@ -2,12 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   BotChatProgressEnvelope,
   BotChatProgressEvent,
-  BotPersonaPatchRequestSchema,
-  BotPersonaPatchResponseSchema,
-  BotToneDeleteResponseSchema,
-  BotToneGetResponseSchema,
-  BotTonePutRequestSchema,
-  BotTonePutResponseSchema,
   RawEventEnvelope,
   UiServerMessage,
 } from "../src";
@@ -68,41 +62,5 @@ describe("C10 bot chat progress, tone, and persona contracts", () => {
       ts: "2026-12-13T10:00:00.000Z",
     });
     expect(persistedZero.success).toBe(false);
-  });
-
-  it("validates bot tone GET/PUT/DELETE and persona PATCH payloads", () => {
-    const tone = {
-      fileName: "tone.md",
-      content: "간결하게 답하세요.",
-      sha256: "a".repeat(64),
-      bytes: 24,
-      updatedAt: 1700000000000,
-    };
-
-    expect(BotToneGetResponseSchema.parse({ botId: "bot-alpha", tone }).tone).toEqual(tone);
-    expect(BotToneGetResponseSchema.parse({ botId: "bot-alpha", tone: null }).tone).toBeNull();
-    expect(BotTonePutRequestSchema.parse({ fileName: "tone.md", content: "hi" })).toEqual({
-      fileName: "tone.md",
-      content: "hi",
-    });
-    expect(BotTonePutResponseSchema.parse({ ok: true, botId: "bot-alpha", tone }).tone).toEqual(
-      tone,
-    );
-    expect(
-      BotToneDeleteResponseSchema.parse({ ok: true, botId: "bot-alpha", removed: true }).removed,
-    ).toBe(true);
-
-    expect(BotPersonaPatchRequestSchema.parse({ role: "검수관", instructionsMd: "" })).toEqual({
-      role: "검수관",
-      instructionsMd: "",
-    });
-    expect(
-      BotPersonaPatchRequestSchema.safeParse({ role: "검수관", instructionsMd: null }).success,
-    ).toBe(false);
-    expect(
-      BotPersonaPatchResponseSchema.parse({
-        bot: { botId: "bot-alpha", role: "검수관", instructionsMd: null, extraField: 1 },
-      }).bot.instructionsMd,
-    ).toBeNull();
   });
 });

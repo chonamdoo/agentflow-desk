@@ -170,6 +170,20 @@ pub fn normalize_session_event_payload(event_type: &str, payload: &mut Value) ->
     true
 }
 
+fn serialize_shown_checks<S: serde::Serializer>(
+    checks: &Option<Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    checks
+        .as_ref()
+        .filter(|checks| {
+            checks["commands"]
+                .as_array()
+                .is_some_and(|commands| !commands.is_empty())
+        })
+        .serialize(serializer)
+}
+
 fn serialize_session_role<S: serde::Serializer>(
     role: &str,
     serializer: S,
@@ -200,6 +214,7 @@ pub struct SessionRecord {
     pub effort: Option<String>,
     pub autonomy: String,
     pub plan_mode: bool,
+    #[serde(serialize_with = "serialize_shown_checks")]
     pub checks: Option<Value>,
     pub status: String,
     pub cwd: String,
@@ -237,6 +252,15 @@ pub struct SessionRecord {
 }
 
 pub const AF_SESSION_ID_PREFIX: &str = "af:";
+
+pub fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
+    matches!(
+        forked_from
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str),
+        Some("review" | "side_chat")
+    )
+}
 
 impl SessionRecord {
     pub fn wire_role(&self) -> Option<SessionWireRole> {
@@ -297,6 +321,16 @@ pub struct TranscriptPage {
     pub threads: Vec<ThreadRecord>,
     pub turns: Vec<TurnRecord>,
     pub items: Vec<ItemRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetail {
+    pub session: SessionRecord,
+    pub threads: Vec<ThreadRecord>,
+    pub turns: Vec<TurnRecord>,
+    pub items: Vec<ItemRecord>,
+    pub queued_messages: Vec<QueuedMessageRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -704,6 +738,17 @@ pub struct UsageSessionSummary {
     pub latest_turn_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<SessionContextUsageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_checks: Option<SessionCheckUsageSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCheckUsageSummary {
+    pub turns: i64,
+    pub unknown_turns: i64,
+    pub usage_status: String,
+    pub totals: Option<TokenCountsSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
