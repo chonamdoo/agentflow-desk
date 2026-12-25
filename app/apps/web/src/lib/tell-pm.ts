@@ -6,9 +6,11 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
+import { useRef } from "react";
 import { toast } from "sonner";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useClient } from "./api";
+import { createClientMessageId, shouldPreserveClientMessageIdOnError } from "./client-message-id";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
 import { useProjectArchived } from "./queries";
@@ -53,18 +55,38 @@ export function useTellPm(session: Session) {
     filters: { mutationKey, status: "success" },
     select: (sent) => (sent.state.variables as TellPmInput).answerId,
   });
+  const failedIdsRef = useRef<Map<string, string>>(new Map());
   const tell = useMutation({
     networkMode: "always",
     retry: false,
     mutationKey,
     gcTime: Number.POSITIVE_INFINITY,
     onMutate: () => ({ epoch: getComposerDraftAuthEpoch() }),
-    mutationFn: async ({ kind, about, answer }: TellPmInput) => {
+    mutationFn: async ({ kind, about, answer, answerId }: TellPmInput) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       const lead = t(kind === "task" ? "tellPm.taskLead" : "tellPm.noteLead");
       const source = t("tellPm.source", { title: about.title ?? about.purpose, id: about.id });
       const text = `${lead}\n\n${source}\n\n${quoteText(answer)}`;
-      return client.orchestration.send("pm", projectId, { text }, "queue");
+      const retryKey = JSON.stringify([
+        session.id,
+        projectId ?? null,
+        kind,
+        about.id,
+        answerId ?? null,
+        text,
+      ]);
+      const clientMessageId = failedIdsRef.current.get(retryKey) ?? createClientMessageId();
+      failedIdsRef.current.delete(retryKey);
+      try {
+        return await client.orchestration.send("pm", projectId, { text }, "queue", {
+          clientMessageId,
+        });
+      } catch (error) {
+        if (shouldPreserveClientMessageIdOnError(error)) {
+          failedIdsRef.current.set(retryKey, clientMessageId);
+        }
+        throw error;
+      }
     },
     onSuccess: ({ status }, { kind }, { epoch }) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;

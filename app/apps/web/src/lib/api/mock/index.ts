@@ -899,7 +899,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     ...mockFeatureApis(world),
     ...mockAfCompositionsApi(world),
     ...mockOrchestration(world, {
-      sendMessage: (id, input, mode) => client.sendMessage(id, input, mode),
+      sendMessage: (id, input, mode, opts) => client.sendMessage(id, input, mode, opts),
       createSession,
     }),
     providerAccounts: createMockProviderAccountsApi(),

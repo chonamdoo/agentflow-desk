@@ -725,7 +725,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       session.id,
       expect.objectContaining({ text: "이 자료 기준으로 정리해 주세요" }),
       "send",
-      { materialRef },
+      { materialRef, clientMessageId: expect.any(String) },
     );
     expect(getDraft(useComposerStore.getState(), session.id).text).toBe(
       "이 자료 기준으로 정리해 주세요",
