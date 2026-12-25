@@ -702,6 +702,15 @@ pub fn authorize_request_with_verifiers_and_mode(
 
     if is_cds_bearer {
         if has_upstream {
+            if matches_path_prefix(&decoded_path, "/ws/pty") {
+                return AuthDecision::Respond(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "This endpoint is not permitted for this mobile session.",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
             return AuthDecision::ProxyOnly {
                 strip_query_token: false,
                 resolved_path,
@@ -1030,7 +1039,7 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
         || matches_path_prefix(path, "/api/network/devices")
 }
 
-fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
     if scope == "qa:node" {
         let allowed =
@@ -1041,6 +1050,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/mcp")
         || matches_path_prefix(path, "/runner")
         || matches_path_prefix(path, "/ws/browser-host")
+        || matches_path_prefix(path, "/ws/pty")
         || matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")
         || matches_path_prefix(path, "/api/shutdown")
@@ -1053,6 +1063,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
+        || matches_path_prefix(path, "/api/updates/deployment")
         || is_provider_update_path(path)
     {
         return true;
@@ -1070,6 +1081,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if !is_read
+        && !crate::phone_send::phone_may_send(method, path, scope)
         && (matches_path_prefix(path, "/api/connectors")
             || matches_path_prefix(path, "/api/channels/connectors")
             || matches_path_prefix(path, "/api/channels/tickets")
@@ -1090,9 +1102,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     {
         return true;
     }
-    if scope == "mobile:readonly"
-        && (matches_path_prefix(path, "/ws/browser") || matches_path_prefix(path, "/ws/pty"))
-    {
+    if scope == "mobile:readonly" && matches_path_prefix(path, "/ws/browser") {
         return true;
     }
     if scope == "mobile:readonly" && matches_path_prefix(path, "/api/recall/memories") {
@@ -1274,6 +1284,13 @@ pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .map_or(start, |idx| idx + 1);
     &bytes[start..end]
+}
+
+pub(crate) fn presented_bearer(parts: &Parts) -> Option<String> {
+    match extract_bearer_header(parts, false) {
+        BearerHeader::Present(bearer) => bearer,
+        BearerHeader::Absent => None,
+    }
 }
 
 fn extract_bearer_header(parts: &Parts, is_ws_upgrade: bool) -> BearerHeader {
@@ -1732,8 +1749,14 @@ fn html_response(
 
 #[cfg(test)]
 mod cds_denied_path_tests {
-    use super::{is_cds_denied_path, is_ssh_attach_denied_path};
-    use http::Method;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use http::header::{AUTHORIZATION, HOST};
+    use http::{Method, StatusCode};
+
+    use super::{
+        AuthConfig, AuthDecision, authorize_request, is_cds_denied_path, is_ssh_attach_denied_path,
+    };
 
     #[test]
     fn trust_key_registration_is_never_open_to_a_mobile_session() {
@@ -1763,6 +1786,17 @@ mod cds_denied_path_tests {
                 scope
             ));
         }
+    }
+
+    #[test]
+    fn deleting_a_conversation_is_closed_to_read_only_phones() {
+        let path = "/api/sessions/s-1";
+        assert!(is_cds_denied_path(&Method::DELETE, path, "mobile:readonly"));
+        assert!(!is_cds_denied_path(
+            &Method::DELETE,
+            path,
+            "mobile:standard"
+        ));
     }
 
     #[test]
@@ -2062,7 +2096,6 @@ mod cds_denied_path_tests {
                 (Method::POST, "/api/connectors/gmail-1/oauth/start"),
                 (Method::POST, "/api/connectors/gmail-1/oauth/complete"),
                 (Method::POST, "/api/connectors/slack-1/send-request"),
-                (Method::POST, "/api/connectors/slack-1/send-execute"),
                 (Method::PUT, "/api/connectors/bots/bot-1/bindings/slack-1"),
                 (
                     Method::DELETE,
@@ -2084,7 +2117,20 @@ mod cds_denied_path_tests {
                 );
             }
         }
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/connectors/slack-1/send-execute",
+            "mobile:readonly"
+        ));
+        for method in [Method::PUT, Method::DELETE, Method::PATCH] {
+            assert!(is_cds_denied_path(
+                &method,
+                "/api/connectors/slack-1/send-execute",
+                "mobile:standard"
+            ));
+        }
         for (method, path) in [
+            (Method::POST, "/api/connectors/slack-1/send-execute"),
             (Method::GET, "/api/channels/tickets"),
             (Method::GET, "/api/channels/ingress"),
             (Method::GET, "/api/channels/status"),
@@ -2165,6 +2211,26 @@ mod cds_denied_path_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn server_deployment_is_denied_to_mobile_and_qa_node_but_other_update_reads_stay() {
+        for method in [Method::GET, Method::HEAD] {
+            for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+                assert!(is_cds_denied_path(
+                    &method,
+                    "/api/updates/deployment",
+                    scope
+                ));
+            }
+            for scope in ["mobile:standard", "mobile:readonly"] {
+                assert!(!is_cds_denied_path(&method, "/api/updates", scope));
+            }
+        }
+        assert!(!is_ssh_attach_denied_path(
+            &Method::GET,
+            "/api/updates/deployment"
+        ));
     }
 
     #[test]
@@ -2287,6 +2353,10 @@ mod cds_denied_path_tests {
         }
 
         for (method, path) in [
+            (Method::GET, "/ws/pty"),
+            (Method::HEAD, "/ws/pty"),
+            (Method::POST, "/ws/pty"),
+            (Method::GET, "/ws/pty/attach"),
             (Method::GET, "/ws/browser-host"),
             (Method::GET, "/runner"),
             (Method::GET, "/runner/status"),
@@ -2316,11 +2386,55 @@ mod cds_denied_path_tests {
             "/ws/browser",
             "mobile:standard"
         ));
-        assert!(!is_cds_denied_path(
-            &Method::GET,
-            "/ws/pty",
-            "mobile:standard"
-        ));
+        for (method, path) in [
+            (Method::POST, "/api/auth/ws-ticket"),
+            (Method::POST, "/api/sessions/s-1/git/commit"),
+            (Method::POST, "/api/sessions/s-1/git/push"),
+            (Method::POST, "/api/prs/p-1:7/merge"),
+        ] {
+            assert!(
+                !is_cds_denied_path(&method, path, "mobile:standard"),
+                "mobile:standard must keep {method} {path}"
+            );
+        }
         assert!(!is_cds_denied_path(&Method::GET, "/api/health", "qa:node"));
+        assert!(!is_ssh_attach_denied_path(&Method::GET, "/ws/pty"));
+    }
+
+    #[test]
+    fn mobile_terminal_is_denied_when_requests_are_proxied_upstream() {
+        let config = AuthConfig::new("owner-token".to_string(), 4310, &[]);
+        let decide = |method: Method, uri: &str, bearer: &str| {
+            let (parts, ()) = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(HOST, "127.0.0.1:4310")
+                .header(AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(())
+                .expect("request")
+                .into_parts();
+            authorize_request(&parts, IpAddr::V4(Ipv4Addr::LOCALHOST), &config, true)
+        };
+        for (method, uri) in [
+            (Method::GET, "/ws/pty?command=/bin/sh"),
+            (Method::HEAD, "/ws/pty"),
+            (Method::GET, "/ws/%70ty"),
+            (Method::GET, "/ws/x/../pty"),
+            (Method::GET, "/ws/pty/attach"),
+            (Method::GET, "/ws/pty?ticket=any"),
+        ] {
+            let AuthDecision::Respond(response) = decide(method.clone(), uri, "cds_phone") else {
+                panic!("{method} {uri} must be answered locally");
+            };
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        assert!(matches!(
+            decide(Method::GET, "/ws", "cds_phone"),
+            AuthDecision::ProxyOnly { .. }
+        ));
+        assert!(matches!(
+            decide(Method::GET, "/ws/pty", "owner-token"),
+            AuthDecision::Allow { .. }
+        ));
     }
 }

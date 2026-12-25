@@ -2,6 +2,8 @@
 
 #[path = "support/child_server.rs"]
 mod child_server;
+#[path = "support/prebuilt_bin.rs"]
+mod prebuilt_bin;
 
 use std::fs;
 #[cfg(unix)]
@@ -39,6 +41,9 @@ const RESTART_PROJECT_ID: &str = "proj-restart";
 fn qa_node_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
+        if let Some(prebuilt) = prebuilt_bin::from_env("AFDESK_QA_NODE_BIN") {
+            return prebuilt;
+        }
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
         let build = Command::new(env!("CARGO"))
             .args([

@@ -468,7 +468,7 @@ async fn routine_run_now_executes_fake_cli_completes_run_records_chat_and_allows
     write_fake_cli(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              printf '%s\\n' \"$*\" >> \"{}\"\n\
              printf '%s\\n' '{{\"thread_id\":\"rt-e2e\",\"last_agent_message\":\"Routine execution finished cleanly\"}}'\n",
@@ -677,7 +677,7 @@ async fn routine_run_failure_and_empty_prompt_fallback_clear_active_guard() {
     write_fake_cli(
         &failing_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              printf '%s\\n' \"$*\" >> \"{}\"\n\
              echo 'simulated provider failure' >&2\n\
              exit 1\n",
@@ -1198,7 +1198,7 @@ async fn routine_power_gate_defers_queued_and_post_prepare_without_chat_failure(
     write_fake_cli(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              last=\"\"\n\
              for arg in \"$@\"; do last=\"$arg\"; done\n\
@@ -1415,7 +1415,7 @@ async fn routine_policies_e2e_enforces_overlap_quiet_first_chat_and_workflow() {
     write_fake_cli(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              last=\"\"\n\
              for arg in \"$@\"; do last=\"$arg\"; done\n\
@@ -1654,4 +1654,215 @@ async fn routine_policies_e2e_enforces_overlap_quiet_first_chat_and_workflow() {
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+struct StoppedRoutineRun {
+    root: PathBuf,
+    server: RunningServer,
+    bot_id: String,
+    routine_id: String,
+    run_id: String,
+    calls: PathBuf,
+}
+
+#[cfg(unix)]
+impl StoppedRoutineRun {
+    async fn start(label: &str, state: &str) -> Self {
+        let root = temp_dir(label);
+        let calls = root.join("calls.log");
+        let fake_cli = root.join("fake-cli.sh");
+        write_fake_cli(
+            &fake_cli,
+            &format!(
+                "#!/bin/sh\nset -eu\nprintf '{{\"invoked\":true}}\\n' >> \"{}\"\nprintf '%s\\n' '{{\"thread_id\":\"stopped\",\"last_agent_message\":\"ok\"}}'\n",
+                calls.display()
+            ),
+        );
+        let server = spawn_test_server(&root, Some(fake_cli)).await;
+        let port = server.port();
+        let bot_id = create_codex_bot(port, "Moved Bot").await;
+        let routine_id = create_routine_ok(
+            port,
+            &bot_id,
+            json!({
+                "routineId": "moved-brief",
+                "title": "Moved brief",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "Asia/Seoul",
+                "paused": false,
+                "promptMd": "Write the brief"
+            }),
+        )
+        .await;
+        let mut stopped = Self {
+            root,
+            server,
+            bot_id,
+            routine_id,
+            run_id: String::new(),
+            calls,
+        };
+        let (st, started) = stopped.run_routine().await;
+        assert_eq!(st, StatusCode::CREATED, "{started}");
+        stopped.run_id = started["runId"].as_str().expect("runId").to_string();
+        wait_for_run_terminal_state(port, &stopped.bot_id, &stopped.run_id, "DONE").await;
+        stopped
+            .db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bot_runs SET state = ?2, finished_at = NULL WHERE run_id = ?1",
+                    [stopped.run_id.as_str(), state],
+                )?;
+                Ok(())
+            })
+            .expect("leave the run unfinished");
+        stopped
+    }
+
+    fn db(&self) -> DeskDb {
+        DeskDb::open(
+            &self.root.join("data").join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open db")
+    }
+
+    fn run_and_open_approvals(&self) -> (String, Option<i64>, i64) {
+        self.db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT r.state, r.finished_at, \
+                            (SELECT COUNT(*) FROM bot_approvals a \
+                             WHERE a.run_id = r.run_id AND a.status = 'pending' \
+                               AND a.consumed_at IS NULL) \
+                     FROM bot_runs r WHERE r.run_id = ?1",
+                    [&self.run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read run")
+    }
+
+    async fn run_routine(&self) -> (StatusCode, Value) {
+        post_auth(
+            self.server.port(),
+            &format!("/api/bots/{}/routines/{}/run", self.bot_id, self.routine_id),
+            json!({}),
+        )
+        .await
+    }
+
+    async fn approve_resume(&self) -> Value {
+        let (st, approval) = post_auth(
+            self.server.port(),
+            &format!("/api/bots/{}/approvals", self.bot_id),
+            json!({
+                "runId": self.run_id,
+                "stepId": "resume",
+                "actionClass": "resume_run"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{approval}");
+        approval
+    }
+
+    async fn answer(&self, selected: &str, approval: &Value) -> (StatusCode, Value) {
+        post_auth(
+            self.server.port(),
+            "/api/bots/tickets/dispatch",
+            json!({
+                "kind": "answer",
+                "botId": self.bot_id,
+                "runId": self.run_id,
+                "selectedOption": selected,
+                "approvalId": approval["approvalId"],
+                "payloadSha256": approval["payloadSha256"],
+                "policyEpoch": approval["policyEpoch"]
+            }),
+        )
+        .await
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn continuing_a_stopped_run_is_refused_and_changes_nothing() {
+    let stopped = StoppedRoutineRun::start("stopped-refused", "NEEDS_YOU").await;
+    let approval = stopped.approve_resume().await;
+    let before = stopped.run_and_open_approvals();
+    assert_eq!(before, ("NEEDS_YOU".to_string(), None, 1));
+
+    let (st, refused) = stopped.answer("continue", &approval).await;
+
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "action_unavailable");
+    assert_eq!(stopped.run_and_open_approvals(), before);
+    assert_eq!(read_invocation_lines(&stopped.calls).len(), 1);
+    stopped.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_run_can_be_cancelled_after_continue_is_refused() {
+    let stopped = StoppedRoutineRun::start("stopped-cancelled", "NEEDS_YOU").await;
+    let approval = stopped.approve_resume().await;
+    let (st, refused) = stopped.answer("continue", &approval).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+
+    let (st, cancelled) = stopped.answer("cancel", &approval).await;
+
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["status"], "CANCELLED");
+    let (state, finished_at, open_approvals) = stopped.run_and_open_approvals();
+    assert_eq!(state, "CANCELLED");
+    assert!(finished_at.is_some());
+    assert_eq!(open_approvals, 0);
+    stopped.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_same_routine_runs_again_after_continuing_a_stopped_run() {
+    let stopped = StoppedRoutineRun::start("stopped-rerun", "NEEDS_YOU").await;
+    let approval = stopped.approve_resume().await;
+    stopped.answer("continue", &approval).await;
+
+    let (st, again) = stopped.run_routine().await;
+
+    assert_eq!(st, StatusCode::CREATED, "{again}");
+    let again_id = again["runId"].as_str().expect("runId");
+    wait_for_run_terminal_state(stopped.server.port(), &stopped.bot_id, again_id, "DONE").await;
+    assert_eq!(read_invocation_lines(&stopped.calls).len(), 2);
+    stopped.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_left_running_is_released_when_the_server_starts_again() {
+    let mut stopped = StoppedRoutineRun::start("left-running", "RUNNING").await;
+    let (st, blocked) = stopped.run_routine().await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "routine_run_active");
+
+    let fake_cli = stopped.root.join("fake-cli.sh");
+    stopped.server.shutdown().await;
+    stopped.server = spawn_test_server(&stopped.root, Some(fake_cli)).await;
+
+    let (state, finished_at, _) = stopped.run_and_open_approvals();
+    assert_eq!(state, "FAILED");
+    assert!(finished_at.is_some());
+    let (st, again) = stopped.run_routine().await;
+    assert_eq!(st, StatusCode::CREATED, "{again}");
+    let again_id = again["runId"].as_str().expect("runId");
+    wait_for_run_terminal_state(stopped.server.port(), &stopped.bot_id, again_id, "DONE").await;
+    stopped.finish().await;
 }

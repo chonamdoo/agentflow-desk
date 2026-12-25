@@ -141,6 +141,18 @@ impl ProjectionReader {
         Ok(Some(rows))
     }
 
+    pub fn projects_of_run(&self, run: &str) -> Result<Vec<String>, DbError> {
+        let Some(conn) = self.try_open_readonly()? else {
+            return Ok(Vec::new());
+        };
+        require_projection_tables(&conn, false)?;
+        let mut stmt = conn.prepare("SELECT project FROM runs WHERE run = ?1 ORDER BY project")?;
+        let projects = stmt
+            .query_map([run], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(projects)
+    }
+
     pub fn read_run_completion_map(&self) -> ProjectedRunCompletionMap {
         let Some(conn) = self.open_readonly() else {
             return ProjectedRunCompletionMap::default();
@@ -275,6 +287,14 @@ impl ProjectionReader {
     }
 
     pub fn list_needs_you_board_entries(&self) -> Vec<ProjectedNeedsYouRun> {
+        self.board_entries(|card| card.card_state.as_deref() == Some("NEEDS_YOU"))
+    }
+
+    pub fn list_board_entries(&self) -> Vec<ProjectedNeedsYouRun> {
+        self.board_entries(|_| true)
+    }
+
+    fn board_entries(&self, keep: impl Fn(&ProjectionCard) -> bool) -> Vec<ProjectedNeedsYouRun> {
         let Some(conn) = self.open_readonly() else {
             return Vec::new();
         };
@@ -291,7 +311,7 @@ impl ProjectionReader {
         }
         let mut out = Vec::new();
         for card in cards_raw {
-            if card.card_state.as_deref() != Some("NEEDS_YOU") {
+            if !keep(&card) {
                 continue;
             }
             let row_json = card.run.as_ref().and_then(|run_id| {

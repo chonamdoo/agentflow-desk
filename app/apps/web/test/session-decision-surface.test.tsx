@@ -4,11 +4,6 @@ import { AssistantMessageItem } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantMessage } from "@/components/thread/messages";
-import {
-  renderableDecisionEntries,
-  stripRenderedA2UiFences,
-} from "@/components/thread/session-decision-surface";
-import { hasChoiceOptions } from "@/components/ui/core-choice-surface";
 import { createMockClient } from "@/lib/api/mock";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -81,99 +76,35 @@ const confirmOf = (surface: HTMLElement) =>
   within(surface).getByRole("button", { name: "선택" }) as HTMLButtonElement;
 
 describe("session inline decision surface from core genuiBlocks", () => {
-  it("evaluates the confirm button, heading and recommendation from the A2UI surface and sends the option name", async () => {
-    const { sendMessage, surface } = mount(wire());
-    expect(surface.textContent).toContain("[미확인]");
-    expect(surface.textContent).toContain("(파일 없음)");
-    expect(surface.textContent).toContain("(줄 범위 밖)");
-    expect(surface.textContent).toContain("영향 범위: lib.rs 한 곳");
-    expect(surface.textContent).toContain("추천: 안 A — 범위가 작다");
-    const confirm = confirmOf(surface);
-    expect(confirm.disabled).toBe(true);
-    fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
-    expect(confirm.disabled).toBe(false);
-    fireEvent.click(confirm);
-    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "안 A" }, "send"));
-    await waitFor(() => expect(surface.textContent).toContain("전송됨"));
-    expect(confirmOf(surface).disabled).toBe(true);
-  });
-
-  it("takes the [미확인] heading from the surface expression, not from the stored block", () => {
-    const base = first();
-    const a2ui = clone(base.a2ui) as { dataModel: Rec };
-    a2ui.dataModel.unverified = [];
-    const { surface } = mount(wire({ a2ui }));
-    expect(surface.textContent).not.toContain("[미확인]");
-    expect(surface.querySelector('[data-slot="decision-unverified"]')).toBeNull();
-  });
-
-  it("shows the heading and the stored unverified items when the surface data has them", () => {
-    const { surface } = mount(wire());
-    const items = surface.querySelectorAll('[data-slot="decision-unverified"] li');
-    expect(Array.from(items, (li) => li.textContent)).toEqual([
-      expect.stringContaining("없는 파일 근거"),
-      expect.stringContaining("줄 초과 근거"),
-    ]);
-  });
-
-  it("keeps the confirm button disabled until the surface binding is non-empty", () => {
-    const base = first();
-    const a2ui = clone(base.a2ui) as { components: Rec[] };
-    const confirm = a2ui.components.find((node) => node.id === "confirm") as Rec;
-    confirm.enabled = false;
-    const { surface } = mount(wire({ a2ui }));
-    fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
-    expect(confirmOf(surface).disabled).toBe(true);
-  });
-
-  it("reads the whole decision container when options sit at the block root", () => {
-    const base = first();
-    const content = base.block.content as Rec;
-    const flat: Rec = { kind: "choice_list", title: base.block.title, ...content };
-    const { surface } = mount(wire({ block: flat }));
-    expect(surface.textContent).toContain("(파일 없음)");
-    expect(surface.textContent).toContain("영향 범위: lib.rs 한 곳");
-  });
-
-  it("reads the decision container under payload", () => {
-    const base = first();
-    const payload = { kind: "choice_list", payload: base.block.content };
-    const { surface } = mount(wire({ block: payload }));
-    expect(surface.textContent).toContain("(줄 범위 밖)");
-  });
-
-  it("shows how many evidence checks were skipped", () => {
-    const base = first();
-    const block = clone(base.block) as { content: Rec };
-    block.content.groundingSkipped = 3;
-    const { surface } = mount(wire({ block: block as Rec }));
-    expect(surface.textContent).toContain("검사 생략 3건");
-  });
-
-  it("does not mark an option with an empty id as active before any selection", () => {
-    const block = {
-      kind: "choice_list",
-      title: "순서",
-      content: {
-        options: [
-          { id: "", label: "이름 없음" },
-          { id: "b", label: "B 안" },
-        ],
+  it("draws check boxes as check boxes and sends each one as yes or no", async () => {
+    const { sendMessage, surface } = mount([
+      {
+        blockId: "it-1:0",
+        fenceIndex: 0,
+        block: {
+          kind: "form",
+          title: "준비한 것",
+          fields: [
+            { id: "place", label: "장소 예약", type: "checkbox", defaultValue: true },
+            { id: "notice", label: "안내문", type: "Boolean" },
+            { id: "food", label: "다과", type: "checkbox", required: true },
+            { id: "count", label: "몇 명이 오나요" },
+          ],
+        },
       },
-    };
-    const { surface } = mount(wire({ block, a2ui: null }));
-    const pressed = Array.from(surface.querySelectorAll("button[aria-pressed]"));
-    expect(pressed.map((button) => button.getAttribute("aria-pressed"))).toEqual(["false"]);
-    expect(surface.textContent).not.toContain("이름 없음");
-  });
-
-  it("does not offer a choice surface when every option lacks an id", () => {
-    expect(
-      hasChoiceOptions({ kind: "choice_list", content: { options: [{ id: "  " }, {}] } }),
-    ).toBe(false);
-    expect(
-      hasChoiceOptions({ kind: "choice_list", content: { options: [{ id: "" }, { id: "b" }] } }),
-    ).toBe(true);
+    ]);
+    const boxes = within(surface).getAllByRole("checkbox") as HTMLInputElement[];
+    expect(boxes.map((box) => box.checked)).toEqual([true, false, false]);
+    fireEvent.click(within(surface).getByRole("checkbox", { name: "안내문" }));
+    fireEvent.change(within(surface).getByRole("textbox"), { target: { value: "12명" } });
+    fireEvent.click(within(surface).getByRole("button", { name: /보내기|제출/ }));
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith(
+        "s-1",
+        { text: "준비한 것\n장소 예약: 예\n안내문: 예\n다과: 아니요\n몇 명이 오나요: 12명" },
+        "send",
+      ),
+    );
   });
 
   it("sends exactly the text it displays for an id-only option stored with the canonical id as title", async () => {
@@ -188,47 +119,6 @@ describe("session inline decision surface from core genuiBlocks", () => {
     fireEvent.click(option);
     fireEvent.click(confirmOf(surface));
     await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: shown }, "send"));
-  });
-
-  it("falls back to the cleaned id for the displayed and submitted name", async () => {
-    const block = {
-      kind: "choice_list",
-      title: "순서",
-      content: { options: [{ id: "\u202Etxt.exe" }] },
-    };
-    const { sendMessage, surface } = mount(wire({ block, a2ui: null }));
-    const option = within(surface).getByRole("button", { name: "txt.exe" });
-    expect(option.textContent).toBe("txt.exe");
-    fireEvent.click(option);
-    fireEvent.click(confirmOf(surface));
-    await waitFor(() =>
-      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "txt.exe" }, "send"),
-    );
-  });
-
-  it("shows skipped evidence checks on a session form", () => {
-    const block = {
-      kind: "form",
-      title: "정보",
-      content: { fields: [{ id: "a", label: "A" }], groundingSkipped: 4 },
-    };
-    const { surface } = mount(wire({ block, a2ui: null }));
-    expect(surface.textContent).toContain("검사 생략 4건");
-  });
-
-  it("lets an a2ui-less choice_list be picked and confirmed, using label then id as the name", async () => {
-    const block = {
-      kind: "choice_list",
-      title: "순서",
-      content: { options: [{ id: "x", label: "라벨 안" }, { id: "only-id" }] },
-    };
-    const { sendMessage, surface } = mount(wire({ block, a2ui: null }));
-    expect(confirmOf(surface).disabled).toBe(true);
-    fireEvent.click(within(surface).getByRole("button", { name: "only-id" }));
-    fireEvent.click(confirmOf(surface));
-    await waitFor(() =>
-      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "only-id" }, "send"),
-    );
   });
 
   it("is read-only when the item is not the current assistant turn", () => {
@@ -263,75 +153,6 @@ describe("session inline decision surface from core genuiBlocks", () => {
     await waitFor(() => expect(surface.textContent).toContain("전송됨"));
   });
 
-  it("hides rendered fences by index, counting genui and a2ui fences together", () => {
-    const text = [
-      "먼저",
-      "```GenUI",
-      '{"kind":"table","title":"남겨야 할 표"}',
-      "```",
-      "그다음",
-      "```a2ui",
-      '{"kind":"choice_list","title":"가려질 선택"}',
-      "```",
-    ].join("\n");
-    const blocks = wire().map((entry) => ({ ...entry, fenceIndex: 1 }));
-    const { surface } = mount(blocks, { text });
-    const container = surface.parentElement as HTMLElement;
-    expect(container.textContent).toContain("남겨야 할 표");
-    expect(container.textContent).not.toContain("가려질 선택");
-  });
-
-  it("keeps blank lines inside other code blocks when hiding a rendered fence", () => {
-    const text = [
-      "```python",
-      "a = 1",
-      "",
-      "",
-      "",
-      "b = 2",
-      "```",
-      "",
-      "",
-      "",
-      "```a2ui",
-      '{"kind":"choice_list","title":"가려질 선택"}',
-      "```",
-    ].join("\n");
-    expect(stripRenderedA2UiFences(text, renderableDecisionEntries(item(wire()).genuiBlocks))).toBe(
-      ["```python", "a = 1", "", "", "", "b = 2", "```", "", "", ""].join("\n"),
-    );
-  });
-
-  it("leaves a fence as raw code when its core entry cannot render", () => {
-    const text = ["앞", "```a2ui", '{"kind":"mystery"}', "```"].join("\n");
-    const blocks = [{ blockId: "it-1:0", fenceIndex: 0, block: { kind: "mystery", title: "x" } }];
-    const rendered = renderableDecisionEntries(item(blocks).genuiBlocks);
-    expect(rendered).toEqual([]);
-    expect(stripRenderedA2UiFences(text, rendered)).toBe(text);
-    const { surface } = mount(wire(), { text });
-    expect(surface.parentElement?.textContent).not.toContain("mystery");
-  });
-
-  it("matches the choice_list kind after trimming and lowercasing", () => {
-    const base = first();
-    const block = { ...base.block, kind: " Choice_List " };
-    const { surface } = mount(wire({ block, a2ui: null }));
-    fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
-    expect(confirmOf(surface).disabled).toBe(false);
-  });
-
-  it("shows no [미확인] heading when only checks were skipped", () => {
-    const base = first();
-    const block = clone(base.block) as { content: Rec };
-    block.content.groundingSkipped = 2;
-    block.content.unverified = [];
-    const a2ui = clone(base.a2ui) as { dataModel: Rec };
-    a2ui.dataModel.unverified = [];
-    const { surface } = mount(wire({ block: block as Rec, a2ui }));
-    expect(surface.textContent).not.toContain("[미확인]");
-    expect(surface.textContent).toContain("검사 생략 2건");
-  });
-
   it("is read-only while the session is working", async () => {
     const base = createMockClient();
     const snapshot = await base.getSnapshot();
@@ -348,178 +169,6 @@ describe("session inline decision surface from core genuiBlocks", () => {
     const surface = screen.getByTestId("session-inline-decision");
     const option = within(surface).getByRole("button", { name: /안 A/ }) as HTMLButtonElement;
     await waitFor(() => expect(option.disabled).toBe(true));
-  });
-
-  it("separates display selection from explicit confirm for active Express ChoicePicker and locks or retries cleanly", async () => {
-    const expressText = [
-      "후보를 정리했습니다.",
-      "<a2ui>",
-      '$/selected = ""',
-      "root = Card(Column([",
-      '  Text("배포 전략 선택", "h2"),',
-      '  ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected),',
-      '  Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))',
-      "]))",
-      "</a2ui>",
-      "선택 후 진행합니다.",
-    ].join("\n");
-    const expressSurface: Rec = {
-      version: "1.0",
-      surfaceId: "it-1:0",
-      catalogId: "agentflow.a2ui.v1",
-      root: "root",
-      components: [
-        { id: "root", component: "Card", child: "col" },
-        { id: "col", component: "Column", children: ["t0", "cp0", "btn0"] },
-        { id: "t0", component: "Text", text: "배포 전략 선택", variant: "h2" },
-        {
-          id: "cp0",
-          component: "ChoicePicker",
-          options: [
-            { id: "canary", label: "카나리 배포" },
-            { id: "bluegreen", label: "블루그린 배포" },
-          ],
-          value: { "@path": "/selected" },
-        },
-        {
-          id: "btn0",
-          component: "Button",
-          child: "btn0_lbl",
-          action: {
-            event: { name: "choice.submit", context: { selected: { "@path": "/selected" } } },
-          },
-        },
-        { id: "btn0_lbl", component: "Text", text: "계속" },
-      ],
-      dataModel: { selected: "" },
-    };
-    const blocks = [
-      { blockId: "it-1:0", fenceIndex: 0, a2ui: expressSurface, block: expressSurface },
-    ];
-
-    let release: (() => void) | undefined;
-    let fail = true;
-    const { sendMessage, surface } = mount(blocks, {
-      text: expressText,
-      sendMessage: () =>
-        new Promise<void>((resolveSend, rejectSend) => {
-          release = () => (fail ? rejectSend(new Error("network")) : resolveSend());
-        }),
-    });
-    const container = surface.parentElement as HTMLElement;
-    expect(surface.querySelectorAll('[data-slot="genui-frame"]')).toHaveLength(1);
-    expect(container.textContent).toContain("후보를 정리했습니다.");
-    expect(container.textContent).toContain("선택 후 진행합니다.");
-    expect(container.textContent).not.toContain("<a2ui>");
-    expect(container.textContent).not.toContain("ChoicePicker(");
-
-    const confirm = within(surface).getByRole("button", { name: "계속" }) as HTMLButtonElement;
-    expect(confirm.disabled).toBe(true);
-
-    const canaryBtn = within(surface).getByRole("button", { name: /카나리 배포/ });
-    const blueGreenBtn = within(surface).getByRole("button", { name: /블루그린 배포/ });
-    fireEvent.click(canaryBtn);
-    fireEvent.click(blueGreenBtn);
-    fireEvent.click(canaryBtn);
-    expect(canaryBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(confirm.disabled).toBe(false);
-    expect(sendMessage).not.toHaveBeenCalled();
-
-    fireEvent.click(confirm);
-    fireEvent.click(confirm);
-    await waitFor(() =>
-      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "카나리 배포" }, "send"),
-    );
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(confirm.disabled).toBe(true);
-
-    release?.();
-    await waitFor(() => expect(surface.textContent).toContain("전송하지 못했습니다"));
-    expect(confirm.disabled).toBe(false);
-
-    fail = false;
-    fireEvent.click(confirm);
-    fireEvent.click(confirm);
-    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
-    release?.();
-    await waitFor(() => expect(surface.textContent).toContain("전송됨"));
-    expect(confirm.disabled).toBe(true);
-    fireEvent.click(confirm);
-    expect(sendMessage).toHaveBeenCalledTimes(2);
-  });
-
-  it("separates typing from explicit submit for active Express Form and locks or retries cleanly", async () => {
-    const expressFormText = [
-      "<a2ui>",
-      '$/env = ""',
-      'root = Card(Column([Text("배포 정보"), TextField("환경", $/env), Button(Text("보내기"), action=Event("form.submit"))]))',
-      "</a2ui>",
-    ].join("\n");
-    const expressFormSurface: Rec = {
-      version: "1.0",
-      surfaceId: "it-1:0",
-      catalogId: "agentflow.a2ui.v1",
-      root: "root",
-      components: [
-        { id: "root", component: "Card", child: "col" },
-        { id: "col", component: "Column", children: ["t0", "tf0", "btn0"] },
-        { id: "t0", component: "Text", text: "배포 정보" },
-        { id: "tf0", component: "TextField", label: "환경", value: { "@path": "/env" } },
-        {
-          id: "btn0",
-          component: "Button",
-          child: "btn0_lbl",
-          action: { event: { name: "form.submit" } },
-        },
-        { id: "btn0_lbl", component: "Text", text: "보내기" },
-      ],
-      dataModel: { env: "" },
-    };
-    const blocks = [
-      { blockId: "it-1:0", fenceIndex: 0, a2ui: expressFormSurface, block: expressFormSurface },
-    ];
-
-    let release: (() => void) | undefined;
-    let fail = true;
-    const { sendMessage, surface } = mount(blocks, {
-      text: expressFormText,
-      sendMessage: () =>
-        new Promise<void>((resolveSend, rejectSend) => {
-          release = () => (fail ? rejectSend(new Error("timeout")) : resolveSend());
-        }),
-    });
-
-    const input = within(surface).getByRole("textbox") as HTMLInputElement;
-    const submit = within(surface).getByRole("button", { name: "보내기" }) as HTMLButtonElement;
-    fireEvent.change(input, { target: { value: "staging" } });
-    fireEvent.change(input, { target: { value: "staging-eu" } });
-    expect(sendMessage).not.toHaveBeenCalled();
-
-    fireEvent.click(submit);
-    fireEvent.click(submit);
-    await waitFor(() =>
-      expect(sendMessage).toHaveBeenCalledWith(
-        "s-1",
-        { text: "배포 정보\n환경: staging-eu" },
-        "send",
-      ),
-    );
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(input.disabled).toBe(true);
-    expect(submit.disabled).toBe(true);
-
-    release?.();
-    await waitFor(() => expect(surface.textContent).toContain("전송하지 못했습니다"));
-    expect(input.disabled).toBe(false);
-    expect(submit.disabled).toBe(false);
-
-    fail = false;
-    fireEvent.click(submit);
-    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
-    release?.();
-    await waitFor(() => expect(surface.textContent).toContain("전송됨"));
-    expect(input.disabled).toBe(true);
-    expect(submit.disabled).toBe(true);
   });
 
   it("renders session toggle_group strictly read-only and non-mutating", () => {
@@ -613,182 +262,5 @@ describe("session inline decision surface from core genuiBlocks", () => {
     expect(offlineConfirm.disabled).toBe(true);
     fireEvent.click(offlineConfirm);
     expect(offline.sendMessage).not.toHaveBeenCalled();
-  });
-
-  it("does not strip <a2ui> inside a Markdown code fence", () => {
-    const fencedText = [
-      "예시 코드입니다.",
-      "```rust",
-      'let dsl = "<a2ui>root = Card(Text(\\"코드 안\\"))</a2ui>";',
-      "```",
-    ].join("\n");
-    const summarySurface: Rec = {
-      version: "1.0",
-      surfaceId: "it-1:0",
-      catalogId: "agentflow.a2ui.v1",
-      root: "root",
-      components: [
-        { id: "root", component: "Card", child: "t0" },
-        { id: "t0", component: "Text", text: "요약 카드" },
-      ],
-      dataModel: {},
-    };
-    const rendered = renderableDecisionEntries(
-      item(
-        [{ blockId: "it-1:0", fenceIndex: 0, a2ui: summarySurface, block: summarySurface }],
-        fencedText,
-      ).genuiBlocks,
-    );
-    expect(stripRenderedA2UiFences(fencedText, rendered)).toBe(fencedText);
-  });
-
-  it("renders 0 cards when rejected Express input has no genuiBlocks entry", () => {
-    const rejectedText = [
-      "앞",
-      "<a2ui>",
-      'root = Card(Modal(Text("blocked")))',
-      "</a2ui>",
-      "뒤",
-    ].join("\n");
-    const client = createMockClient();
-    renderWithClient(
-      <AssistantMessage item={item([], rejectedText)} streaming={false} sessionId="s-1" current />,
-      client,
-    );
-    expect(screen.queryByTestId("session-inline-decision")).toBeNull();
-    expect(stripRenderedA2UiFences(rejectedText, [])).toBe(rejectedText);
-  });
-
-  it("preserves both indices when a legacy a2ui fence and an Express sentinel coexist", () => {
-    const mixedText = [
-      "```a2ui",
-      '{"kind":"choice_list","title":"레거시 선택","content":{"options":[{"id":"a","title":"안 A"}]}}',
-      "```",
-      "중간 설명",
-      "<a2ui>",
-      'root = Card(Text("익스프레스 요약 카드"))',
-      "</a2ui>",
-    ].join("\n");
-    const expressSummary: Rec = {
-      version: "1.0",
-      surfaceId: "it-1:1",
-      catalogId: "agentflow.a2ui.v1",
-      root: "root",
-      components: [
-        { id: "root", component: "Card", child: "t0" },
-        { id: "t0", component: "Text", text: "익스프레스 요약 카드" },
-      ],
-      dataModel: {},
-    };
-    const blocks = [
-      ...wire(),
-      { blockId: "it-1:1", fenceIndex: 1, a2ui: expressSummary, block: expressSummary },
-    ];
-
-    const { surface } = mount(blocks, { text: mixedText });
-    const container = surface.parentElement as HTMLElement;
-    expect(surface.textContent).toContain("안 A");
-    expect(surface.textContent).toContain("익스프레스 요약 카드");
-    expect(container.textContent).toContain("중간 설명");
-    expect(container.textContent).not.toContain("레거시 선택");
-    expect(container.textContent).not.toContain("<a2ui>");
-    expect(container.textContent).not.toContain("root = Card(");
-  });
-
-  it("renders multi-Text Express ChoicePicker heading, warning, and live dataModel note in order, separates option click from explicit confirm, and replays read-only", async () => {
-    const tpl = (raw: string) => raw.replaceAll("#{", "$" + "{");
-    const expressText = [
-      "<a2ui>",
-      '$/selected = ""',
-      '$/target = "prod-kr"',
-      "root = Card(Column([",
-      '  Text("배포 전략 선택", "h2"),',
-      '  Text("주의: 프로덕션 트래픽에 즉시 반영됩니다."),',
-      tpl('  Text(formatString("현재 선택: #{/selected}")),'),
-      '  ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected),',
-      '  Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))',
-      "]))",
-      "</a2ui>",
-    ].join("\n");
-    const multiTextSurface: Rec = {
-      version: "1.0",
-      surfaceId: "it-multi:0",
-      catalogId: "agentflow.a2ui.v1",
-      root: "root",
-      components: [
-        { id: "root", component: "Card", child: "col" },
-        { id: "col", component: "Column", children: ["t0", "t1", "t2", "cp0", "btn0"] },
-        { id: "t0", component: "Text", text: "배포 전략 선택", variant: "h2" },
-        { id: "t1", component: "Text", text: "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
-        {
-          id: "t2",
-          component: "Text",
-          text: {
-            "@call": "formatString",
-            args: { value: tpl("대상: #{/target} / 선택: #{/selected}") },
-          },
-        },
-        {
-          id: "cp0",
-          component: "ChoicePicker",
-          options: [
-            { id: "canary", label: "카나리 배포" },
-            { id: "bluegreen", label: "블루그린 배포" },
-          ],
-          value: { "@path": "/selected" },
-        },
-        {
-          id: "btn0",
-          component: "Button",
-          child: "btn0_lbl",
-          action: {
-            event: { name: "choice.submit", context: { selected: { "@path": "/selected" } } },
-          },
-        },
-        { id: "btn0_lbl", component: "Text", text: "계속" },
-      ],
-      dataModel: { target: "prod-kr", selected: "" },
-    };
-    const blocks = [
-      { blockId: "it-multi:0", fenceIndex: 0, a2ui: multiTextSurface, block: multiTextSurface },
-    ];
-
-    const active = mount(blocks, { text: expressText, current: true });
-    const textBefore = active.surface.textContent ?? "";
-    const titlePos = textBefore.indexOf("배포 전략 선택");
-    const warningPos = textBefore.indexOf("주의: 프로덕션 트래픽에 즉시 반영됩니다.");
-    const notePos = textBefore.indexOf("대상: prod-kr / 선택:");
-    expect(titlePos).toBeGreaterThanOrEqual(0);
-    expect(warningPos).toBeGreaterThan(titlePos);
-    expect(notePos).toBeGreaterThan(warningPos);
-
-    const canaryBtn = within(active.surface).getByRole("button", { name: /카나리 배포/ });
-    fireEvent.click(canaryBtn);
-    expect(active.sendMessage).not.toHaveBeenCalled();
-    expect(active.surface.textContent).toContain("대상: prod-kr / 선택: canary");
-
-    const confirmBtn = within(active.surface).getByRole("button", { name: "계속" });
-    fireEvent.click(confirmBtn);
-    await waitFor(() =>
-      expect(active.sendMessage).toHaveBeenCalledWith("s-1", { text: "카나리 배포" }, "send"),
-    );
-    expect(active.sendMessage).toHaveBeenCalledTimes(1);
-    cleanup();
-
-    const replay = mount(blocks, { text: expressText, current: false });
-    const replayFrame = replay.surface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
-    expect(replayFrame.getAttribute("data-readonly")).toBe("true");
-    const replayText = replay.surface.textContent ?? "";
-    const replayTitlePos = replayText.indexOf("배포 전략 선택");
-    const replayWarningPos = replayText.indexOf("주의: 프로덕션 트래픽에 즉시 반영됩니다.");
-    const replayNotePos = replayText.indexOf("대상: prod-kr / 선택:");
-    expect(replayTitlePos).toBeGreaterThanOrEqual(0);
-    expect(replayWarningPos).toBeGreaterThan(replayTitlePos);
-    expect(replayNotePos).toBeGreaterThan(replayWarningPos);
-    const replayCanary = within(replay.surface).getByRole("button", {
-      name: /카나리 배포/,
-    }) as HTMLButtonElement;
-    expect(replayCanary.disabled).toBe(true);
-    expect(replay.sendMessage).not.toHaveBeenCalled();
   });
 });

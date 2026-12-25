@@ -176,12 +176,14 @@ class ReviewConfigRepositoryImplTest {
         MockWebServer().use { server ->
             val h = Harness(server)
             server.enqueue(MockResponse().setBody("""{"projects":[{"id":"p1","name":"Alpha","path":"/a"},{"id":"p2","path":"/b","archivedAt":"2026-01-01"}],
+                "providers":[{"id":"aurora","displayName":"오로라","aliases":["aurora-cli"],"loginCommand":null}],
                 "capabilities":{"schema":1,"items":{"af.parallel_review":{"state":"unavailable","reason":"disabled"}}}}"""))
             val locked = h.repo.overview(h.host).getOrThrow()
             assertFalse(locked.capabilityAvailable)
             assertEquals("disabled", locked.capabilityReason)
             assertEquals(listOf("p1"), locked.projects.map { it.id })
             assertEquals("Alpha", locked.projects.single().name)
+            assertEquals("aurora", locked.providers.keyOf("aurora-cli"))
             server.enqueue(MockResponse().setBody("""{"projects":[],"capabilities":{"schema":1,"items":{"af.parallel_review":{"state":"available"}}}}"""))
             assertTrue(h.repo.overview(h.host).getOrThrow().capabilityAvailable)
             server.enqueue(MockResponse().setBody("""{"projects":[]}"""))

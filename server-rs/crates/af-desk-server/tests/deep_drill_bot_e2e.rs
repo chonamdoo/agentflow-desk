@@ -175,6 +175,7 @@ impl Fixture {
 
 fn write_fake_provider(path: &Path) {
     fs::write(path, r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 root=${0%/*}
 count=0
@@ -1014,6 +1015,10 @@ async fn bot_instructions_mention_does_not_auto_delegate_and_explicit_korean_men
     );
     let direct_prompt = fixture.invocation(1, "prompt");
     assert!(
+        direct_prompt.contains("B2B SaaS 온보딩 시장 조사"),
+        "{direct_prompt}"
+    );
+    assert!(
         !direct_prompt.contains("[협업 봇 @딥 드릴 분석 결과]"),
         "{direct_prompt}"
     );
@@ -1552,6 +1557,10 @@ async fn structured_memory_dedup_config_preservation_and_delegation_isolation_ac
     )
     .await;
     let delegated_argv = fixture.invocation(3, "argv");
+    assert!(
+        delegated_argv.contains("delegate memory check"),
+        "{delegated_argv}"
+    );
     for forbidden in [
         "OWN54",
         "BOUND_MEM54",
@@ -1588,6 +1597,7 @@ async fn structured_memory_dedup_config_preservation_and_delegation_isolation_ac
     )
     .await;
     let spoof_argv = fixture.invocation(5, "argv");
+    assert!(spoof_argv.contains("native question two"), "{spoof_argv}");
     for forbidden in [
         "OWN54",
         "BOUND_MEM54",
@@ -1658,4 +1668,51 @@ async fn structured_memory_dedup_config_preservation_and_delegation_isolation_ac
         );
     }
     fixture.finish().await;
+}
+
+#[tokio::test]
+async fn bot_reply_language_follows_the_app_language() {
+    for (language, expected, other) in [
+        (
+            "ko",
+            "Answer in Korean unless the user asks otherwise.",
+            "Answer in English unless",
+        ),
+        (
+            "en",
+            "Answer in English unless the user asks otherwise.",
+            "Answer in Korean unless",
+        ),
+    ] {
+        let fixture = Fixture::start().await;
+        fixture.create_bot().await;
+        if language == "en" {
+            let (status, body) = fixture
+                .request(
+                    Method::PATCH,
+                    "/api/settings",
+                    json!({"appearance": {"language": "en"}}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let mut ws = fixture.ws().await;
+        let (status, created) = fixture
+            .request(
+                Method::POST,
+                CHAT,
+                json!({"clientMessageId": "language-1", "content": "Audit the original delivery ledger"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        fixture.release_rewrite();
+        read_chat_phases(&mut ws, &created["assistantMessage"]["messageId"], "done").await;
+        for number in [1, 2] {
+            let sent = fixture.invocation(number, "argv");
+            assert!(sent.contains(expected), "{language} pass{number}: {sent}");
+            assert!(!sent.contains(other), "{language} pass{number}: {sent}");
+        }
+        drop(ws);
+        fixture.finish().await;
+    }
 }
