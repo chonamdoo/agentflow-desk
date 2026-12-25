@@ -158,6 +158,9 @@ function sessionRecordQuery(client: CodeDenClient, sessionId: string, enabled: b
   };
 }
 
+type ListedSession = { readonly ready: boolean; readonly listed: Session | undefined };
+const SNAPSHOT_NOT_READY: ListedSession = { ready: false, listed: undefined };
+
 /**
  * A session by id, from the snapshot, or fetched when the snapshot doesn't carry it: one
  * archived before its recent window, opened from a link, a search hit or a factory item (§6).
@@ -169,13 +172,15 @@ export function useSessionLookup(sessionId: string | undefined): {
   lookupFailed: boolean;
 } {
   const client = useClient();
-  const { data: snapshot } = useSnapshot();
-  const listed = sessionId ? snapshot?.sessions.find((x) => x.id === sessionId) : undefined;
-  const fetch = Boolean(sessionId && snapshot && !listed);
+  const { ready, listed } = useSnapshotData<ListedSession>(
+    (s) => ({ ready: true, listed: s.sessions.find((x) => x.id === sessionId) }),
+    SNAPSHOT_NOT_READY,
+  );
+  const fetch = Boolean(sessionId && ready && !listed);
   const record = useQuery(sessionRecordQuery(client, sessionId ?? "", fetch));
   return {
     session: listed ?? (fetch ? (record.data ?? undefined) : undefined),
-    loading: Boolean(sessionId) && (!snapshot || (fetch && record.isLoading)),
+    loading: Boolean(sessionId) && (!ready || (fetch && record.isLoading)),
     lookupFailed: fetch && record.isError,
   };
 }
