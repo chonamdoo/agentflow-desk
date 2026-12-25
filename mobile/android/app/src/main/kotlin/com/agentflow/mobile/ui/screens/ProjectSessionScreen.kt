@@ -371,6 +371,11 @@ fun ProjectSessionScreen(
                     toolApprovalsSlot()
                 }
             }
+            state.continuedSessionId?.let { next ->
+                item(key = "continued-conversation") {
+                    ContinuedConversationCard { onOpenExistingSession?.invoke(next, state.projectName) }
+                }
+            }
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
                     var uploadSeconds by remember(state.sessionId, state.sendingAttachmentCount) {

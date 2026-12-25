@@ -323,6 +323,20 @@ interface ProjectSessionRepository {
         excludeMemoryIds: List<String>,
         clientMessageId: String?,
     ): Result<String>
+    suspend fun deliverMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
+    ): Result<SentMessage> =
+        if (quoteRefs.isEmpty() && excludeMemoryIds.isEmpty() && clientMessageId == null) {
+            sendMessage(sessionId, text, selection, attachments)
+        } else {
+            sendMessage(sessionId, text, selection, attachments, quoteRefs, excludeMemoryIds, clientMessageId)
+        }.map { SentMessage(it, null) }
     suspend fun interruptSession(sessionId: String): Result<String>
     suspend fun stopSubagent(
         sessionId: String,
