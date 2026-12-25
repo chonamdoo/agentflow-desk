@@ -806,6 +806,7 @@ fn hangul_trigram_fts_search_matches_independent_scan_with_cursors() {
     let s2_archived = make_session("p1");
     let s3_deleted = make_session("p1");
     let s4_other_proj = make_session("p2");
+    let filler_session = make_session("p1");
 
     let insert_item = |conn: &rusqlite::Connection,
                        sid: &str,
@@ -925,10 +926,10 @@ fn hangul_trigram_fts_search_matches_independent_scan_with_cursors() {
         )?;
 
         conn.execute_batch("BEGIN")?;
-        for idx in 0..560 {
+        for idx in 0..2700 {
             let iid = format!("filler-{idx}");
             let text = format!("zzq {idx}");
-            insert_item(conn, &s1, &iid, next_pos(), &text, Some(-1))?;
+            insert_item(conn, &filler_session, &iid, next_pos(), &text, Some(-1))?;
         }
         conn.execute_batch("COMMIT")?;
 
@@ -976,13 +977,18 @@ fn hangul_trigram_fts_search_matches_independent_scan_with_cursors() {
         "\"unterminated",
         "가\u{0305}나다",
     ];
-    let scopes: [(Option<&'static str>, bool); 3] =
-        [(None, false), (None, true), (Some("p1"), true)];
+    let scopes: [(Option<&str>, Option<&str>, bool); 4] = [
+        (None, None, false),
+        (None, None, true),
+        (Some("p1"), None, true),
+        (None, Some(s1.as_str()), true),
+    ];
 
-    for (project_id, exclude_archived) in scopes {
+    for (project_id, session_id, exclude_archived) in scopes {
         for (query, page_limit) in queries.iter().flat_map(|q| [(*q, 2usize), (*q, 25)]) {
             let expected_scope = TranscriptSearchScope {
                 project_id,
+                session_id,
                 exclude_archived,
                 ..Default::default()
             };
@@ -998,6 +1004,7 @@ fn hangul_trigram_fts_search_matches_independent_scan_with_cursors() {
                         query,
                         TranscriptSearchScope {
                             project_id,
+                            session_id,
                             exclude_archived,
                             ..Default::default()
                         },

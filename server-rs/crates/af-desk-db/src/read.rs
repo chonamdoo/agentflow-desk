@@ -1584,7 +1584,7 @@ impl DeskDb {
                 })?,
             };
             let floor = top.saturating_sub(head_limit);
-            if run_transcript_scan(conn, &scope, Some(top), Some(floor), &mut acc)? {
+            if run_transcript_scan(conn, &scope, cursor, Some(floor), &mut acc)? {
                 return Ok(acc.finish());
             }
             if !run_indexed_transcript_candidates(conn, &scope, Some(floor), trigram, &mut acc)? {
@@ -4208,6 +4208,8 @@ const SEARCH_FROM_JOINS: &str = "FROM items i
     LEFT JOIN item_search isrc
       ON isrc.session_id = i.session_id AND isrc.item_id = i.id";
 const MAX_DIACRITIC_VOCAB_TERMS: usize = 1000;
+const SCOPE_SCAN_MIN_ROWS: i64 = 2048;
+const SCOPE_SCAN_MAX_ROWS: i64 = 20_000;
 const GREEK_IOTA_FOLD: char = '\u{03B9}';
 
 type SearchRowData = (
@@ -4463,6 +4465,36 @@ fn build_hangul_fts_match(conn: &Connection, trigram: [char; 3]) -> Option<Strin
     Some(clauses.join(" OR "))
 }
 
+fn scope_prefers_scan(
+    conn: &Connection,
+    scope: &crate::models::TranscriptSearchScope<'_>,
+    cursor: Option<i64>,
+    match_expr: &str,
+) -> Result<bool, rusqlite::Error> {
+    if scope.session_id.is_none() && scope.project_id.is_none() && scope.role.is_none() {
+        return Ok(false);
+    }
+    let (where_sql, args) = build_transcript_search_where(scope, cursor);
+    let scoped_rows_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM sessions s CROSS JOIN items i ON i.session_id = s.id WHERE {where_sql} LIMIT {})",
+        SCOPE_SCAN_MAX_ROWS + 1
+    );
+    let scoped_rows: i64 =
+        conn.query_row(&scoped_rows_sql, params_from_iter(args), |r| r.get(0))?;
+    if scoped_rows <= SCOPE_SCAN_MIN_ROWS {
+        return Ok(true);
+    }
+    if scoped_rows > SCOPE_SCAN_MAX_ROWS {
+        return Ok(false);
+    }
+    let fts_hits: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM item_search_fts WHERE item_search_fts MATCH ?1 LIMIT ?2)",
+        params![match_expr, scoped_rows],
+        |r| r.get(0),
+    )?;
+    Ok(fts_hits >= scoped_rows)
+}
+
 fn run_indexed_transcript_candidates<F: FnMut(Option<&str>) -> bool>(
     conn: &Connection,
     scope: &crate::models::TranscriptSearchScope<'_>,
@@ -4473,6 +4505,10 @@ fn run_indexed_transcript_candidates<F: FnMut(Option<&str>) -> bool>(
     let Some(match_expr) = build_hangul_fts_match(conn, trigram) else {
         return Ok(false);
     };
+    match scope_prefers_scan(conn, scope, cursor, &match_expr) {
+        Ok(true) | Err(_) => return Ok(false),
+        Ok(false) => {}
+    }
     let (where_sql, mut args) = build_transcript_search_where(scope, cursor);
     args.push(SqlValue::Text(match_expr));
     let match_param = args.len();
