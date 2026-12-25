@@ -666,8 +666,13 @@ function ScopedBotsPage({
         ) {
           return;
         }
-        if (hydrated.status) {
-          setStatus(hydrated.status);
+        const loaded = hydrated.status;
+        if (loaded) {
+          setStatus((prev) =>
+            prev && (prev.estopEpoch ?? 0) > (loaded.estopEpoch ?? 0)
+              ? { ...loaded, estop: prev.estop, estopEpoch: prev.estopEpoch }
+              : loaded,
+          );
         }
         if (hydrated.bots !== null && (hydrated.bots.length > 0 || initialBots.length === 0)) {
           const mapped = hydrated.bots.map(mapApiBotToRosterItem);

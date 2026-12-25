@@ -1005,7 +1005,9 @@ it("reopens the side chat sheet on the first shortcut press after adding an answ
   fireEvent.click(await within(sidePanel).findByRole("button", { name: "본 대화에 넣기" }));
   expect(panel()).not.toBeNull();
   expect(useLayoutStore.getState().rightOpen).toBe(true);
-  const wideBox = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+  const wideBox = screen
+    .getAllByRole("combobox", { name: "메시지" })
+    .find((box) => !sidePanel.contains(box)) as HTMLTextAreaElement;
   expect(wideBox.value).toBe(`데스크톱 초안\n\n${reply}`);
   await waitFor(() => expect(document.activeElement).toBe(wideBox));
 });
