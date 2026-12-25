@@ -171,6 +171,35 @@ describe("work tasks outside the panel", () => {
     expect(startFresh.mock.calls.map((call) => call[3])).toEqual(["stop", undefined]);
   });
 
+  it("does not start fresh when the first dialog is closed while checking open tasks", async () => {
+    const { client, pm } = await splitClient();
+    const api = client.workTasks;
+    const board = await api?.board(pm.id);
+    if (!api || !board) throw new Error("expected a work task board");
+    let finishLookup: (value: typeof board) => void = () => {};
+    const readBoard = vi.spyOn(api, "board").mockReturnValue(
+      new Promise<typeof board>((resolve) => {
+        finishLookup = resolve;
+      }),
+    );
+    const startFresh = vi
+      .spyOn(client.orchestration, "startFresh")
+      .mockResolvedValue({ session: { ...pm, id: "s-pm-next" }, archivedSessionId: pm.id });
+    renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
+      withRouter: true,
+    });
+    await openStartFresh();
+    fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
+    await waitFor(() => expect(readBoard).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await act(async () => {
+      finishLookup({ ...board, tasks: [] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(startFresh).not.toHaveBeenCalled();
+  });
+
   it("keeps retrying a failed task possible while the list is beside the conversation", async () => {
     const { client, pm } = await splitClient();
     const projectId = pm.projectId as string;
@@ -281,6 +310,38 @@ describe("work tasks outside the panel", () => {
     expect(load.mock.calls.length).toBeGreaterThan(1);
     expect(failed).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["needs_review", "no_result"],
+    ["failed", "turn_failed"],
+  ] as const)(
+    "offers resume and calls it once when the server allows it for %s/%s",
+    async (status, reason) => {
+      const { client, pm } = await splitClient();
+      const api = client.workTasks;
+      const board = await api?.board(pm.id);
+      const session = (await client.getSnapshot()).sessions.find(isWorkTaskSession);
+      if (!api || !board || !session) throw new Error("expected a task session");
+      const target = board.tasks.find((task) => task.sessionId === session.id);
+      if (!target) throw new Error("expected a task for the session");
+      vi.spyOn(api, "board").mockResolvedValue({
+        ...board,
+        tasks: board.tasks.map((task) =>
+          task.id === target.id ? { ...task, status, reason, canResume: true } : task,
+        ),
+      });
+      const resume = vi.spyOn(api, "resume").mockResolvedValue({
+        ...target,
+        status: "running",
+        reason: null,
+        canResume: false,
+      });
+      renderWithClient(<WorkSessionHeader session={session} />, client, { withRouter: true });
+      fireEvent.click(await screen.findByRole("button", { name: t("work.resume") }));
+      await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+      expect(resume).toHaveBeenCalledWith(pm.id, target.id);
+    },
+  );
 
   it("shows a task's page or picture without letting it run or load anything", () => {
     renderWithClient(

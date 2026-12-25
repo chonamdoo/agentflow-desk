@@ -174,10 +174,6 @@ export function useStartFresh(session: Session, running: boolean) {
   const workOn = useWorkTasksAvailable();
   const lookUpWork = useMutation({
     mutationFn: () => findOpenWork(client.workTasks, session.id),
-    onSuccess: (work) => {
-      if (work) setOpenWork(work);
-      else mutation.mutate(undefined);
-    },
   });
   const pending = lookUpWork.isPending || mutation.isPending;
   const projectArchived = useProjectArchived(session.projectId);
@@ -194,6 +190,7 @@ export function useStartFresh(session: Session, running: boolean) {
           : startFreshBlocked(session, running, openRequests)
       : null,
     open: () => {
+      lookUpWork.reset();
       setOpenWork(null);
       setConfirming(true);
     },
@@ -201,11 +198,21 @@ export function useStartFresh(session: Session, running: boolean) {
       <StartFreshDialog
         session={session}
         open={confirming}
-        onOpenChange={setConfirming}
+        onOpenChange={(next) => {
+          if (!next) lookUpWork.reset();
+          setConfirming(next);
+        }}
         pending={pending}
         openWork={openWork}
         onAsk={() =>
-          session.role === "pm" && workOn ? lookUpWork.mutate() : mutation.mutate(undefined)
+          session.role === "pm" && workOn
+            ? lookUpWork.mutate(undefined, {
+                onSuccess: (work) => {
+                  if (work) setOpenWork(work);
+                  else mutation.mutate(undefined);
+                },
+              })
+            : mutation.mutate(undefined)
         }
         onConfirm={(workTasks) => mutation.mutate(workTasks)}
       />

@@ -77,7 +77,7 @@ export function WorkSessionHeader({ session }: { session: Session }) {
             {[assigned, task.model, taskLine(task, t)].filter(Boolean).join(" · ")}
           </p>
         </div>
-        {task.status === "paused" && task.canResume ? (
+        {task.canResume ? (
           <Button size="sm" disabled={resume.isPending} onClick={() => resume.mutate()}>
             {t("work.resume")}
           </Button>
