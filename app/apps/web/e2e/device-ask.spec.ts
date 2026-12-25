@@ -118,7 +118,6 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
     slug: "aide",
     role: "engineer",
     agentHarness: "codex",
-    model: "offline-model",
     writeMode: "read_only",
   });
 
@@ -183,7 +182,14 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   await expect(page.getByTestId("device-ask-answer-contact_selected")).toContainText("김하늘");
 
   const chat = async (botId = bot.botId) =>
-    JSON.stringify(await api("GET", `/bots/${encodeURIComponent(botId)}/messages?limit=50`));
+    JSON.stringify(
+      (
+        await api<{ items: unknown[] }>(
+          "GET",
+          `/bots/${encodeURIComponent(botId)}/messages?limit=50`,
+        )
+      ).items,
+    );
   expect(await chat()).not.toContain("휴대폰에서 받은");
   await expect(answer).toContainText("AI 회사로 전달되고 대화 기록에 남아요.");
   await answer.getByRole("button", { name: "이 대화에 넣기" }).click();
