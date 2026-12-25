@@ -3600,16 +3600,18 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
             "input": { "text": first_request },
             "cwd": repo_dir.display().to_string()
         });
-        if !after_a_finished_turn
-            && let Some((rel_path, bytes)) = cut_material
-        {
+        if !after_a_finished_turn && let Some((rel_path, bytes)) = cut_material {
             create_body["materialRef"] =
                 Self::write_material(&repo_dir, &project_id, rel_path, bytes);
         }
-        let (st, created) =
-            http_req(server.port, Method::POST, "/api/sessions", Some(create_body))
-                .await
-                .expect("create session");
+        let (st, created) = http_req(
+            server.port,
+            Method::POST,
+            "/api/sessions",
+            Some(create_body),
+        )
+        .await
+        .expect("create session");
         assert_eq!(st, StatusCode::CREATED);
         let mut chat = Self {
             sid: created["sessionId"].as_str().expect("sid").to_string(),
