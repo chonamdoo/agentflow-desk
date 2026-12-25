@@ -735,7 +735,6 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("trigger /compact");
     assert_eq!(st_compact, StatusCode::OK);
 
-    fs::write(&mode_file, "normal").expect("keep normal mode right after manual compact");
     let (st_t2, _) = http_req(
         srv.port,
         Method::POST,
@@ -814,21 +813,20 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_prompt_matches_open_ledger("post-manual-compact", &post_compact_prompt);
 
     fs::write(&mode_file, "auto_compact_token_drop").expect("set token drop mode");
-    let (st_t2_drop, _) = http_req(
+    let (st_drop_turn, _) = http_req(
         srv.port,
         Method::POST,
         &format!("/api/sessions/{sid}/messages"),
-        Some(json!({ "text": "Resumed turn that experiences CLI token-drop auto-compaction" })),
+        Some(json!({ "text": "Resumed turn whose context tokens drop" })),
     )
     .await
-    .expect("send resumed token drop turn");
-    assert_eq!(st_t2_drop, StatusCode::OK);
-    let _ = wait_for_prompt_file(&calls_dir, 5).await;
-    let snap_after_t2_drop = wait_for_session_idle(srv.port, &sid, false).await;
-    assert_eq!(
-        snap_after_t2_drop["session"]["resumeToken"].as_str(),
-        Some("fake-resume-1"),
-        "resumed token-drop turn must keep fake-resume-1"
+    .expect("send resumed turn with token drop");
+    assert_eq!(st_drop_turn, StatusCode::OK);
+    let token_drop_turn_prompt = wait_for_prompt_file(&calls_dir, 5).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
+    assert!(
+        !token_drop_turn_prompt.contains("[Open Work Items]"),
+        "an unchanged resumed turn must inject 0 bytes: {token_drop_turn_prompt}"
     );
 
     fs::write(&mode_file, "auto_compact_boundary").expect("set compact_boundary mode");
