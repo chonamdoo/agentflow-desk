@@ -365,7 +365,7 @@ export const enPages = {
   "channels.refresh": "Refresh",
   "channels.deviceAsk.title": "Ask your phone once",
   "channels.deviceAsk.desc":
-    "You get an answer only when you allow it on the phone, one time each. The answer shows only here. It is not saved or sent to a bot.",
+    "You get an answer only when you allow it on the phone, one time each. The answer shows only here and is not saved. It goes to a bot only when you press “Add to this chat”.",
   "channels.deviceAsk.noPhone": "No phone is connected. Connect a phone first.",
   "channels.deviceAsk.connectPhone": "Connect a phone",
   "channels.deviceAsk.noBot": "No bot is active. Create a bot first.",
@@ -385,6 +385,17 @@ export const enPages = {
   "channels.deviceAsk.ask": "Ask",
   "channels.deviceAsk.cancel": "Stop asking",
   "channels.deviceAsk.clear": "Clear",
+  "channels.deviceAsk.insert": "Add to this chat",
+  "channels.deviceAsk.insertHelp":
+    "This adds the answer to your chat with the selected bot. It is sent to the AI company and stays in the chat history. The bot replies once right away.",
+  "channels.deviceAsk.inserting": "Adding",
+  "channels.deviceAsk.inserted": "Added to the chat. See the reply on the Bots screen.",
+  "channels.deviceAsk.insertFailed": "Could not add it to the chat. Try again later.",
+  "channels.deviceAsk.insertBlocked": "This bot's AI cannot take it right now. Pick another bot.",
+  "channels.deviceAsk.insertMemoryUnknown":
+    "Not added. It is not yet confirmed that this bot's AI can be kept from remembering what your phone sent. Pick another bot and ask again.",
+  "channels.deviceAsk.insertLost":
+    "This answer can no longer be added, so it was cleared. Ask your phone again.",
   "channels.deviceAsk.preparing": "Phone not ready",
   "channels.deviceAsk.waiting": "Check your phone",
   "channels.deviceAsk.unsupported": "Phone permission needed",
