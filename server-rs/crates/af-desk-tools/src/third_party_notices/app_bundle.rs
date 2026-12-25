@@ -309,11 +309,11 @@ pub(super) fn collect(
         .iter()
         .map(|root| resolve_path(cwd, root))
         .collect();
-    let mut asset_lines = Vec::new();
+    let mut asset_lines = BTreeSet::new();
     for asset in shipped_assets(bundle, cwd)? {
         let name = display_path(&asset, &repo_root);
         let license = asset_license(&asset, &own_roots)?;
-        asset_lines.push(asset_line(&mut collected.unknown, name, license));
+        asset_lines.insert(asset_line(&mut collected.unknown, name, license));
     }
     for (file, id, blocks) in &web.marks {
         let name = format!("{}#{id}", display_path(file, &repo_root));
@@ -322,7 +322,7 @@ pub(super) fn collect(
             _ => web_source::names_mark(blocks, id)
                 .then(|| "(license notice in the same file)".to_string()),
         };
-        asset_lines.push(asset_line(&mut collected.unknown, name, license));
+        asset_lines.insert(asset_line(&mut collected.unknown, name, license));
     }
     push_section(
         &mut collected.sections,

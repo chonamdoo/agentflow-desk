@@ -553,10 +553,11 @@ fn write_dep_info(repo: &Path, binary: &str, sources: &[&str]) {
 
 const SUPPLEMENT_MANIFEST: &str = "experiments/desk-gpui/third-party-licenses/sources.json";
 #[cfg(unix)]
-const RUST_STD_NOTICES: [&str; 3] = [
+const RUST_STD_NOTICES: [&str; 4] = [
     "COPYRIGHT-library.html",
     "licenses/MIT.txt",
     "licenses/Apache-2.0.txt",
+    "licenses/Unicode-3.0.txt",
 ];
 
 #[cfg(unix)]
@@ -1034,6 +1035,13 @@ fn every_recorded_license_file_names_its_source_and_exists() {
 fn mac_app_notices_take_a_missing_license_text_from_the_recorded_repository_file() {
     let fixture = app_fixture("app-notices-supplement");
     ship_a_crate_without_a_license_file(&fixture);
+    write_file(
+        &fixture
+            .tmp
+            .path()
+            .join("registry/bare-crate-1.0.0/LICENSE-MIT"),
+        "../LICENSE-MIT",
+    );
     record_supplement(&fixture, None);
     let text = license_text("2015 Bare Author");
     write_file(
@@ -1095,7 +1103,12 @@ fn mac_app_carries_the_rust_standard_library_notices_or_is_refused() {
     let fixture = app_fixture("app-notices-std");
     bundled_notices(&fixture);
     let shipped = fixture.app.join("Contents/Resources/rust-standard-library");
-    for name in ["COPYRIGHT-library.html", "MIT.txt", "Apache-2.0.txt"] {
+    for name in [
+        "COPYRIGHT-library.html",
+        "MIT.txt",
+        "Apache-2.0.txt",
+        "Unicode-3.0.txt",
+    ] {
         assert!(shipped.join(name).is_file(), "missing {name}");
     }
 

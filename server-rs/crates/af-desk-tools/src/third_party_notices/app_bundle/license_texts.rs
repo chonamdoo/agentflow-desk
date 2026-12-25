@@ -97,7 +97,7 @@ impl LicenseTexts {
         for file in files {
             let text = read_normalized(&file.path)
                 .map_err(|err| format!("{part} (unreadable {}: {err})", file.label))?;
-            if text.is_empty() {
+            if text.is_empty() || names_another_file(&text) {
                 continue;
             }
             has_license_text |= file.of_the_part_itself;
@@ -242,6 +242,10 @@ fn is_license_dir(dir: &Path) -> bool {
             .iter()
             .any(|known| name.eq_ignore_ascii_case(known))
     })
+}
+
+fn names_another_file(text: &str) -> bool {
+    text.contains(['/', '\\']) && !text.contains(char::is_whitespace)
 }
 
 fn read_normalized(path: &Path) -> std::io::Result<String> {

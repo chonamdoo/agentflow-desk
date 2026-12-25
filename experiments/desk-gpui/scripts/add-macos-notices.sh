@@ -81,7 +81,7 @@ fi
 RUST_DOC_DIR="$(cd "$REPO_ROOT" && rustc --print sysroot)/share/doc/rust"
 RUST_NOTICE_DIR="$RESOURCES_DIR/rust-standard-library"
 mkdir -p "$RUST_NOTICE_DIR"
-for notice in COPYRIGHT-library.html licenses/MIT.txt licenses/Apache-2.0.txt; do
+for notice in COPYRIGHT-library.html licenses/MIT.txt licenses/Apache-2.0.txt licenses/Unicode-3.0.txt; do
   if [ ! -s "$RUST_DOC_DIR/$notice" ]; then
     echo "ERROR: unknown license, cannot bundle: Rust standard library ($RUST_DOC_DIR/$notice not found)" >&2
     exit 1
