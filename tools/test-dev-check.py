@@ -1914,5 +1914,335 @@ class GpuiObserveGate(unittest.TestCase):
         self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *args])
 
 
+class BuildPool(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.repo = self.base / "repo"
+        self.pool = self.base / "pool"
+        self.locks = self.base / "locks"
+        self.bin_dir = self.base / "bin"
+        self.cargo_log = self.base / "cargo.log"
+        for d in (self.repo, self.locks, self.bin_dir):
+            d.mkdir(parents=True)
+        (self.repo / ".gitignore").write_text("target/\n*.ignored\n")
+        (self.repo / "server-rs" / "src").mkdir(parents=True)
+        (self.repo / "server-rs" / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n'
+        )
+        (self.repo / "server-rs" / "src" / "lib.rs").write_text("pub fn v() -> i32 { 1 }\n")
+        (self.repo / "server-rs" / "src" / "keep.rs").write_text("pub const K: i32 = 1;\n")
+        (self.repo / "server-rs" / "src" / "drop.rs").write_text("pub const D: i32 = 1;\n")
+        (self.repo / "server-rs" / "run.sh").write_text("echo ok\n")
+        (self.repo / "server-rs" / "run.sh").chmod(0o644)
+        (self.repo / "server-rs" / "tlink").symlink_to("src/keep.rs")
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "base")
+        self.cargo_py = self.base / "fake_cargo.py"
+        self.cargo_py.write_text(
+            "import json, os, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['-V']:\n"
+            "    print('cargo 1.85.0')\n"
+            "    sys.exit(0)\n"
+            "cwd = os.getcwd()\n"
+            "root = pathlib.Path(cwd).parent\n"
+            "rec = {\n"
+            "    'cwd': cwd,\n"
+            "    'root': str(root),\n"
+            "    'args': args,\n"
+            "}\n"
+            "log = os.environ.get('FAKE_CARGO_LOG')\n"
+            "if log:\n"
+            "    pathlib.Path(log).write_text(json.dumps(rec))\n"
+            "if os.environ.get('FAKE_CARGO_READY'):\n"
+            "    print(json.dumps({'ready': cwd}), flush=True)\n"
+            "gate = os.environ.get('FAKE_CARGO_GATE')\n"
+            "if gate:\n"
+            "    while not pathlib.Path(gate).exists():\n"
+            "        time.sleep(0.05)\n"
+            "edit_target = os.environ.get('FAKE_CARGO_MUTATE_CALLER')\n"
+            "if edit_target:\n"
+            "    pathlib.Path(edit_target).write_text('mutated during run')\n"
+            "print('test demo::ok ... ok')\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored;')\n"
+        )
+        cargo_sh = self.bin_dir / "cargo"
+        cargo_sh.write_text('#!/bin/sh\nexec "$FAKE_PYTHON" "$FAKE_CARGO_PY" "$@"\n')
+        cargo_sh.chmod(0o755)
+        rustc_sh = self.bin_dir / "rustc"
+        rustc_sh.write_text("#!/bin/sh\necho 'rustc 1.85.0'\n")
+        rustc_sh.chmod(0o755)
+        env = {
+            "PATH": os.pathsep.join([str(self.bin_dir), "/usr/bin", "/bin"]),
+            "FAKE_PYTHON": sys.executable,
+            "FAKE_CARGO_PY": str(self.cargo_py),
+            "FAKE_CARGO_LOG": str(self.cargo_log),
+            "DEV_CHECK_POOL_DIR": str(self.pool),
+            "DEV_CHECK_POOL_SLOTS": "2",
+        }
+        self.api_patch = patch.dict(API, ROOT=self.repo, pressure=lambda: 1, POOL_MIN_FREE_BYTES=0)
+        self.env_patch = patch.dict(os.environ, env)
+        self.api_patch.start()
+        self.env_patch.start()
+        for key in ("CARGO_TARGET_DIR", "DEV_CHECK_POOL", "FAKE_CARGO_GATE",
+                    "FAKE_CARGO_READY", "FAKE_CARGO_MUTATE_CALLER"):
+            os.environ.pop(key, None)
+        self.addCleanup(self.env_patch.stop)
+        self.addCleanup(self.api_patch.stop)
+
+    def run_task(self, task="server", args=(), wait=0, parallel=False, force=True, root=None):
+        err = io.StringIO()
+        out = io.StringIO()
+        target_root = self.repo if root is None else root
+        with patch.dict(API, ROOT=target_root), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = RUN(task, list(args), wait, parallel, self.locks, force=force)
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        record = json.loads(lines[-1])
+        return code, record, err.getvalue()
+
+    def test_sync_copies_edits_deletions_untracked_exec_and_symlinks(self):
+        (self.repo / "server-rs" / "src" / "lib.rs").write_text("pub fn v() -> i32 { 2 }\n")
+        (self.repo / "server-rs" / "src" / "drop.rs").unlink()
+        (self.repo / "server-rs" / "run.sh").chmod(0o755)
+        (self.repo / "server-rs" / "tlink").unlink()
+        (self.repo / "server-rs" / "tlink").symlink_to("src/lib.rs")
+        (self.repo / "server-rs" / "src" / "extra.rs").write_text("pub const E: i32 = 9;\n")
+        (self.repo / "server-rs" / "ulink").symlink_to("src/extra.rs")
+        (self.repo / "server-rs" / "local.ignored").write_text("skip-me\n")
+
+        code, record, _ = self.run_task("server", ["-p", "demo"])
+        self.assertEqual(code, 0)
+        slot = Path(record["slot"])
+        self.assertNotEqual(slot, self.repo)
+        self.assertEqual(record["caller"], str(self.repo))
+        logged = json.loads(self.cargo_log.read_text())
+        self.assertEqual(Path(logged["cwd"]), slot / "server-rs")
+        self.assertEqual((slot / "server-rs" / "src" / "lib.rs").read_text(), "pub fn v() -> i32 { 2 }\n")
+        self.assertFalse((slot / "server-rs" / "src" / "drop.rs").exists())
+        self.assertTrue(bool((slot / "server-rs" / "run.sh").lstat().st_mode & 0o100))
+        self.assertEqual(os.readlink(slot / "server-rs" / "tlink"), "src/lib.rs")
+        self.assertEqual((slot / "server-rs" / "src" / "extra.rs").read_text(), "pub const E: i32 = 9;\n")
+        self.assertEqual(os.readlink(slot / "server-rs" / "ulink"), "src/extra.rs")
+        self.assertFalse((slot / "server-rs" / "local.ignored").exists())
+
+        (self.repo / "server-rs" / "src" / "extra.rs").unlink()
+        (self.repo / "server-rs" / "ulink").unlink()
+        code2, record2, _ = self.run_task("server", ["-p", "demo"])
+        self.assertEqual(code2, 0)
+        self.assertEqual(Path(record2["slot"]), slot)
+        self.assertFalse((slot / "server-rs" / "src" / "extra.rs").exists())
+        self.assertFalse((slot / "server-rs" / "ulink").exists())
+
+    def test_unchanged_files_keep_mtime_and_rank_prefers_caller_then_closest_commit(self):
+        (self.repo / "server-rs" / "src" / "lib.rs").write_text("pub fn v() -> i32 { 7 }\n")
+        code, rec1, _ = self.run_task("server-check", ["-p", "demo"])
+        self.assertEqual(code, 0)
+        slot1 = Path(rec1["slot"])
+        keep = slot1 / "server-rs" / "src" / "keep.rs"
+        dirty = slot1 / "server-rs" / "src" / "lib.rs"
+        pin = 1_700_000_000_000_000_000
+        os.utime(keep, ns=(pin, pin))
+        os.utime(dirty, ns=(pin, pin))
+
+        (self.repo / "server-rs" / "src" / "extra.rs").write_text("pub const N: i32 = 1;\n")
+        code, rec2, _ = self.run_task("server-check", ["-p", "demo"])
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(rec2["slot"]), slot1)
+        self.assertEqual(keep.stat().st_mtime_ns, pin)
+        self.assertEqual(dirty.stat().st_mtime_ns, pin)
+
+        wt_far = self.base / "wt-far"
+        git(self.repo, "worktree", "add", "-q", "-b", "far", str(wt_far))
+        for i in range(3):
+            (wt_far / "server-rs" / "src" / "keep.rs").write_text(f"pub const K: i32 = {i + 2};\n")
+            git(wt_far, "commit", "-q", "-am", f"far-{i}")
+        with open(slot1.parent / f"{slot1.name}.lock", "r+b", buffering=0) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            code, rec_far, _ = self.run_task("server-check", ["-p", "demo"], root=wt_far)
+        self.assertEqual(code, 0)
+        slot2 = Path(rec_far["slot"])
+        self.assertNotEqual(slot2, slot1)
+
+        wt_near = self.base / "wt-near"
+        git(self.repo, "worktree", "add", "-q", "-b", "near", str(wt_near), "far")
+        code, rec_near, _ = self.run_task("server-check", ["-p", "demo"], root=wt_near)
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(rec_near["slot"]), slot2)
+
+    def test_caller_git_state_untouched_plan_json_and_midrun_edit_not_cached(self):
+        (self.repo / "server-rs" / "src" / "lib.rs").write_text("pub fn v() -> i32 { 3 }\n")
+        git(self.repo, "add", "server-rs/src/lib.rs")
+        (self.repo / "server-rs" / "src" / "keep.rs").write_text("pub const K: i32 = 9;\n")
+        (self.repo / "server-rs" / "src" / "fresh.rs").write_text("pub const F: i32 = 1;\n")
+        git_dir = self.repo / ".git"
+        before = (
+            (git_dir / "HEAD").read_bytes(),
+            (git_dir / "index").read_bytes(),
+            subprocess.check_output(["git", "-C", str(self.repo), "status", "--porcelain=v1", "-z"]),
+            (self.repo / "server-rs" / "src" / "lib.rs").read_text(),
+            (self.repo / "server-rs" / "src" / "keep.rs").read_text(),
+            (self.repo / "server-rs" / "src" / "fresh.rs").read_text(),
+        )
+        code, rec, _ = self.run_task("server", ["-p", "demo"], force=False)
+        self.assertEqual(code, 0)
+        self.assertTrue(rec["slot"])
+        after = (
+            (git_dir / "HEAD").read_bytes(),
+            (git_dir / "index").read_bytes(),
+            subprocess.check_output(["git", "-C", str(self.repo), "status", "--porcelain=v1", "-z"]),
+            (self.repo / "server-rs" / "src" / "lib.rs").read_text(),
+            (self.repo / "server-rs" / "src" / "keep.rs").read_text(),
+            (self.repo / "server-rs" / "src" / "fresh.rs").read_text(),
+        )
+        self.assertEqual(after, before)
+
+        plan_err = io.StringIO()
+        with patch.object(sys, "argv", ["dev-check", "changed"]), \
+                patch.dict(API, changed_files=lambda _: ["server-rs/src/lib.rs"],
+                           run=lambda *a, **kw: 0,
+                           select_server_steps=lambda _: {
+                               "steps": [("server-check", ["-p", "demo"])],
+                               "check_only": True, "unmatched": [], "full_reasons": [],
+                           }), \
+                contextlib.redirect_stderr(plan_err):
+            self.assertEqual(API["main"](), 0)
+        plan = json.loads(plan_err.getvalue().splitlines()[0])
+        self.assertEqual(plan["caller"], str(self.repo))
+        self.assertEqual(plan["slot"], rec["slot"])
+
+        target = self.repo / "server-rs" / "src" / "fresh.rs"
+        target.write_text("before-mid-edit")
+        with patch.dict(os.environ, FAKE_CARGO_MUTATE_CALLER=str(target)):
+            code_mid, _, _ = self.run_task("server", ["-p", "demo"], force=False)
+        self.assertEqual(code_mid, 0)
+        target.write_text("before-mid-edit")
+        code_re, rec_re, _ = self.run_task("server", ["-p", "demo"], force=False)
+        self.assertEqual((code_re, rec_re["cached"]), (0, False))
+
+    def test_fallback_on_tree_mismatch_and_disqualifying_conditions(self):
+        real_hash = API["work_tree_hash"]
+
+        def mismatch(root, genv):
+            return "a" * 40 if Path(root) != self.repo else real_hash(root, genv)
+
+        with patch.dict(API, work_tree_hash=mismatch):
+            code, rec, err = self.run_task("server", ["-p", "demo"])
+        self.assertEqual(code, 0)
+        self.assertIsNone(rec["slot"])
+        self.assertEqual(rec["pool_fallback"], "tree hash mismatch")
+        self.assertIn("pool fallback (tree hash mismatch)", err)
+        self.assertEqual(Path(json.loads(self.cargo_log.read_text())["cwd"]), self.repo / "server-rs")
+
+        for label, extra_env, extra_api, expected in [
+            ("disabled", {"DEV_CHECK_POOL": "0"}, {}, "DEV_CHECK_POOL=0"),
+            ("target-dir", {"CARGO_TARGET_DIR": str(self.base / "custom-target")}, {}, "CARGO_TARGET_DIR is set"),
+            ("low-disk", {}, {"POOL_MIN_FREE_BYTES": 10**18}, "free disk below"),
+        ]:
+            with self.subTest(case=label), patch.dict(os.environ, extra_env), patch.dict(API, **extra_api):
+                code, rec, err = self.run_task("server", ["-p", "demo"])
+            self.assertEqual(code, 0)
+            self.assertIsNone(rec["slot"])
+            self.assertIn(expected, rec["pool_fallback"])
+            self.assertIn("pool fallback", err)
+            self.assertEqual(Path(json.loads(self.cargo_log.read_text())["cwd"]), self.repo / "server-rs")
+
+        (self.repo / ".git" / "MERGE_HEAD").write_text("0" * 40 + "\n")
+        try:
+            code, rec, _ = self.run_task("server", ["-p", "demo"])
+            self.assertEqual(code, 0)
+            self.assertIsNone(rec["slot"])
+            self.assertEqual(rec["pool_fallback"], "git operation in progress")
+        finally:
+            (self.repo / ".git" / "MERGE_HEAD").unlink()
+
+        (self.repo / ".gitmodules").write_text("")
+        try:
+            code, rec, _ = self.run_task("server", ["-p", "demo"])
+            self.assertEqual(code, 0)
+            self.assertIsNone(rec["slot"])
+            self.assertEqual(rec["pool_fallback"], "submodules present")
+        finally:
+            (self.repo / ".gitmodules").unlink()
+
+    def test_two_sessions_use_different_slots_and_third_waits(self):
+        gate = self.base / "gate"
+        child_script = (
+            "import pathlib, runpy, sys\n"
+            "api = runpy.run_path(sys.argv[1])['run'].__globals__\n"
+            "api.update(ROOT=pathlib.Path(sys.argv[2]), pressure=lambda: 1, start_sweep=lambda: None, "
+            "POOL_MIN_FREE_BYTES=0)\n"
+            "sys.exit(api['run']('server', ['-p', 'demo', '--lib'], 5, True, pathlib.Path(sys.argv[3]), force=True))\n"
+        )
+        env1 = dict(os.environ, FAKE_CARGO_GATE=str(gate), FAKE_CARGO_READY="1", FAKE_CARGO_LOG="")
+        with subprocess.Popen(
+            [sys.executable, "-c", child_script, str(SCRIPT), str(self.repo), str(self.locks)],
+            env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc1:
+            ready = json.loads(proc1.stdout.readline())
+            slot1 = Path(ready["ready"]).parent
+            code2, rec2, _ = self.run_task("server", ["-p", "demo", "--lib"], wait=5, parallel=True)
+            self.assertEqual(code2, 0)
+            slot2 = Path(rec2["slot"])
+            self.assertNotEqual(slot2, slot1)
+            with open(slot2.parent / f"{slot2.name}.lock", "r+b", buffering=0) as hold2:
+                fcntl.flock(hold2, fcntl.LOCK_EX)
+                code3, rec3, _ = self.run_task("server", ["-p", "demo", "--lib"], wait=0, parallel=True)
+            self.assertEqual((code3, rec3["waiting_for"]), (75, "pool"))
+            gate.touch()
+            self.assertEqual(proc1.wait(timeout=10), 0)
+
+    def test_crash_recovery_symlink_guard_and_slot_survives_caller_removal(self):
+        wt1 = self.base / "wt1"
+        wt2 = self.base / "wt2"
+        git(self.repo, "worktree", "add", "-q", "-b", "b1", str(wt1))
+        git(self.repo, "worktree", "add", "-q", "-b", "b2", str(wt2))
+
+        code, rec1, _ = self.run_task("server", ["-p", "demo"], root=wt1)
+        self.assertEqual(code, 0)
+        slot1 = Path(rec1["slot"])
+        warm = slot1 / "server-rs" / "target" / "debug" / "warm.bin"
+        warm.parent.mkdir(parents=True)
+        warm.write_bytes(b"warm")
+        slot_gitdir = Path(subprocess.check_output(
+            ["git", "-C", str(slot1), "rev-parse", "--path-format=absolute", "--git-dir"], text=True
+        ).strip())
+        (slot_gitdir / "index.lock").write_text("stale")
+        (slot_gitdir / "index").write_bytes(b"corrupt")
+        (slot1 / "server-rs" / "stray.rs").write_text("stray")
+
+        code, rec2, _ = self.run_task("server", ["-p", "demo"], root=wt1)
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(rec2["slot"]), slot1)
+        self.assertTrue(warm.is_file())
+        self.assertFalse((slot1 / "server-rs" / "stray.rs").exists())
+
+        (slot1 / ".git").write_text("broken")
+        code, rec3, _ = self.run_task("server", ["-p", "demo"], root=wt1)
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(rec3["slot"]), slot1)
+
+        git(self.repo, "worktree", "remove", "--force", str(wt1))
+        self.assertTrue(slot1.is_dir())
+        with patch.dict(API, ROOT=wt2):
+            self.assertIn(slot1, API["linked_worktrees"]())
+        code, rec4, _ = self.run_task("server", ["-p", "demo"], root=wt2)
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(rec4["slot"]), slot1)
+
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "keep.txt").write_text("safe")
+        git(self.repo, "worktree", "remove", "--force", str(slot1))
+        slot1.symlink_to(elsewhere)
+        code, rec5, _ = self.run_task("server", ["-p", "demo"], root=wt2)
+        self.assertEqual(code, 0)
+        self.assertIsNone(rec5["slot"])
+        self.assertIn("unsafe slot path", rec5["pool_fallback"])
+        self.assertEqual((elsewhere / "keep.txt").read_text(), "safe")
+
+
 if __name__ == "__main__":
     unittest.main()

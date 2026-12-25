@@ -103,6 +103,13 @@ CACHE_IDLE = 12 * 3600
 CACHE_GRACE = 3600
 CACHE_BUDGET = 100 * 2**30
 
+POOL_TASKS = ("server", "server-check", "gpui")
+POOL_DEFAULT_SLOTS = 2
+POOL_MIN_FREE_BYTES = 60 * 2**30
+POOL_SLOT_RE = re.compile(r"slot-[1-9]\d*")
+POOL_GIT_IN_PROGRESS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+                        "rebase-merge", "rebase-apply")
+
 
 def rust_slots(cpus, memory):
     return max(2, min(cpus // RUST_SLOT_CPUS, (memory - SYSTEM_BYTES) // RUST_SLOT_BYTES))
@@ -215,14 +222,22 @@ def admit(stack, folder, lane, parallel, deadline, scope=None):
         return level, False
 
 
-def git(*args, feed=b""):
+def clean_git_env():
+    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+
+
+def git_in(root, *args, feed=b"", env=None):
     try:
-        done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
+        done = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "-c", "core.quotepath=off",
                                "-c", "core.fileMode=true", *args],
-                              input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                              input=feed, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return 127, b""
     return done.returncode, done.stdout
+
+
+def git(*args, feed=b""):
+    return git_in(ROOT, *args, feed=feed)
 
 
 def linked_worktrees():
@@ -266,6 +281,13 @@ def in_use(root):
 
 def clean_profile(root, profile, idle):
     with ExitStack() as stack:
+        slot_lock = root.parent / f"{root.name}.lock"
+        if POOL_SLOT_RE.fullmatch(root.name) and slot_lock.is_file() and not slot_lock.is_symlink():
+            slot_handle = stack.enter_context(lock_file(slot_lock, create=False))
+            try:
+                fcntl.flock(slot_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
         folder = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, folder)
         handle = stack.enter_context(lock_file(".cargo-lock", create=False, folder=folder))
@@ -1099,8 +1121,8 @@ def gpui_observe_inputs():
     return inputs
 
 
-def gpui_observe_dest():
-    parent = Path(os.path.realpath(ROOT))
+def gpui_observe_dest(work_root=None):
+    parent = Path(os.path.realpath(ROOT if work_root is None else work_root))
     for part in Path(GPUI_OBSERVE_TARGET).parts:
         parent = parent / part
         if parent.is_symlink():
@@ -1132,13 +1154,14 @@ def same_tree(left, right):
         return False
 
 
-def gpui_observe_args(dest, env):
+def gpui_observe_args(dest, env, work_root=None):
     if dest.is_symlink():
         raise ValueError(f"unsafe gpui-observe directory: {dest}")
-    script = ROOT / GPUI_OBSERVE_SCRIPT
+    base = ROOT if work_root is None else work_root
+    script = base / GPUI_OBSERVE_SCRIPT
     with tempfile.TemporaryDirectory(prefix=f".{dest.name}.tmp-", dir=dest.parent) as tmp:
         stage = Path(tmp) / dest.name
-        done = subprocess.run(["sh", str(script), str(stage)], cwd=ROOT, env=env,
+        done = subprocess.run(["sh", str(script), str(stage)], cwd=base, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
         if done.returncode != 0 or stage.is_symlink() or not (stage / "Cargo.toml").is_file():
             detail = (done.stderr or done.stdout).strip()
@@ -1381,6 +1404,486 @@ def execute(command, cwd, env, capture_stdout=False):
             signal.signal(sig, handler)
 
 
+def pool_base_dir():
+    explicit = os.environ.get("DEV_CHECK_POOL_DIR", "").strip()
+    if explicit:
+        return Path(explicit) if os.path.isabs(explicit) else None
+    for base, tail in ((os.environ.get("XDG_CACHE_HOME", "").strip(), ("agent-flow", "dev-check-pool")),
+                       (os.environ.get("HOME", "").strip(), (".cache", "agent-flow", "dev-check-pool"))):
+        if base and os.path.isabs(base):
+            return Path(base, *tail)
+    return None
+
+
+def pool_slot_count():
+    raw = os.environ.get("DEV_CHECK_POOL_SLOTS", "").strip()
+    if not raw:
+        return min(POOL_DEFAULT_SLOTS, LANE_SLOTS["rust"]), None
+    try:
+        count = int(raw)
+    except ValueError:
+        return 0, "invalid DEV_CHECK_POOL_SLOTS"
+    if count <= 0:
+        return 0, "DEV_CHECK_POOL_SLOTS=0"
+    return min(count, LANE_SLOTS["rust"]), None
+
+
+def disqualifying_pool_args(args, directory):
+    flags = iter(args[:args.index("--")] if "--" in args else args)
+    root_real = os.path.realpath(ROOT)
+    for flag in flags:
+        if flag == "--target-dir" or flag.startswith("--target-dir="):
+            return "--target-dir is set"
+        manifest = None
+        if flag == "--manifest-path":
+            manifest = next(flags, "")
+        elif flag.startswith("--manifest-path="):
+            manifest = flag.split("=", 1)[1]
+        if manifest:
+            if os.path.isabs(manifest):
+                return "absolute --manifest-path"
+            resolved = os.path.normpath(os.path.join(root_real, directory, manifest))
+            if resolved != root_real and not resolved.startswith(root_real + os.sep):
+                return "external --manifest-path"
+    return None
+
+
+def nearest_existing_dir(path):
+    current = Path(path)
+    while not os.path.exists(current) and current != current.parent:
+        current = current.parent
+    return current
+
+
+def pool_eligibility(args, directory):
+    if os.environ.get("DEV_CHECK_POOL", "").strip() == "0":
+        return None, "DEV_CHECK_POOL=0"
+    if os.environ.get("CARGO_TARGET_DIR", "").strip():
+        return None, "CARGO_TARGET_DIR is set"
+    bad_arg = disqualifying_pool_args(args, directory)
+    if bad_arg:
+        return None, bad_arg
+    count, count_err = pool_slot_count()
+    if count_err:
+        return None, count_err
+    base = pool_base_dir()
+    if base is None:
+        return None, "pool directory unavailable"
+    genv = clean_git_env()
+    c1, common_out = git_in(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir", env=genv)
+    c2, gitdir_out = git_in(ROOT, "rev-parse", "--path-format=absolute", "--git-dir", env=genv)
+    if c1 or c2:
+        return None, "not a git repository"
+    c3, head_out = git_in(ROOT, "rev-parse", "--verify", "-q", "HEAD", env=genv)
+    if c3:
+        return None, "no HEAD commit"
+    common_dir = Path(os.path.realpath(os.fsdecode(common_out.rstrip(b"\n"))))
+    git_dir = Path(os.fsdecode(gitdir_out.rstrip(b"\n")))
+    if any((git_dir / marker).exists() for marker in POOL_GIT_IN_PROGRESS):
+        return None, "git operation in progress"
+    ucode, uout = git_in(ROOT, "ls-files", "-u", "-z", env=genv)
+    if ucode or uout:
+        return None, "merge conflict in progress"
+    if os.path.lexists(ROOT / ".gitmodules"):
+        return None, "submodules present"
+    scode, sout = git_in(ROOT, "ls-files", "-s", "-z", env=genv)
+    if scode or any(entry.startswith(b"160000 ") for entry in split(sout)):
+        return None, "submodules present"
+    vcode, vout = git_in(ROOT, "ls-files", "-z", "-v", env=genv)
+    if vcode or any(entry[:1].islower() or entry[:1] == b"S" for entry in split(vout)):
+        return None, "skip-worktree or assume-unchanged entries"
+    repo_id = hashlib.sha256(str(common_dir).encode()).hexdigest()[:16]
+    pool_root = base / repo_id
+    caller_real = os.path.realpath(ROOT)
+    pool_real = os.path.realpath(pool_root)
+    if caller_real == pool_real or caller_real.startswith(pool_real + os.sep):
+        return None, "caller is inside pool"
+    try:
+        free = shutil.disk_usage(nearest_existing_dir(pool_root)).free
+    except OSError as exc:
+        return None, f"disk usage check failed: {exc}"
+    if free < POOL_MIN_FREE_BYTES:
+        return None, f"free disk below {POOL_MIN_FREE_BYTES // 2**30} GiB"
+    return {
+        "pool_root": pool_root,
+        "common_dir": common_dir,
+        "head": head_out.decode().strip(),
+        "caller": caller_real,
+        "count": count,
+        "genv": genv,
+    }, None
+
+
+def ensure_safe_pool_root(pool_root):
+    pool_root.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(pool_root, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(pool_root)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError(f"unsafe pool directory: {pool_root}")
+    real_pool = Path(os.path.realpath(pool_root))
+    real_info = os.lstat(real_pool)
+    if not stat.S_ISDIR(real_info.st_mode) or real_info.st_uid != os.getuid() or real_info.st_mode & 0o077:
+        raise PermissionError(f"unsafe pool directory: {real_pool}")
+    return real_pool
+
+
+def verify_safe_slot_dir(pool_root, slot_dir):
+    if slot_dir.parent != pool_root or not POOL_SLOT_RE.fullmatch(slot_dir.name):
+        raise PermissionError(f"unsafe slot path: {slot_dir}")
+    pool_info = os.lstat(pool_root)
+    if not stat.S_ISDIR(pool_info.st_mode) or pool_info.st_uid != os.getuid() or pool_info.st_mode & 0o077:
+        raise PermissionError(f"unsafe pool directory: {pool_root}")
+    real_pool = Path(os.path.realpath(pool_root))
+    if os.path.lexists(slot_dir):
+        slot_info = os.lstat(slot_dir)
+        if stat.S_ISLNK(slot_info.st_mode) or slot_info.st_uid != os.getuid():
+            raise PermissionError(f"unsafe slot path: {slot_dir}")
+        if Path(os.path.realpath(slot_dir)) != real_pool / slot_dir.name:
+            raise PermissionError(f"unsafe slot path: {slot_dir}")
+
+
+def slot_meta_path(pool_root, idx):
+    return pool_root / f"slot-{idx}.meta.json"
+
+
+def read_slot_meta(pool_root, idx):
+    path = slot_meta_path(pool_root, idx)
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return {}
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_slot_meta(pool_root, idx, data):
+    path = slot_meta_path(pool_root, idx)
+    if path.is_symlink():
+        raise PermissionError(f"unsafe slot metadata: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".slot-{idx}.meta-", dir=pool_root)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def commit_distance(caller_root, left_head, right_head, genv):
+    if left_head == right_head:
+        return 0
+    code, out = git_in(caller_root, "rev-list", "--count", "--left-right", "--max-count=1000",
+                       f"{left_head}...{right_head}", env=genv)
+    if code:
+        return None
+    parts = out.decode().split()
+    return int(parts[0]) + int(parts[1]) if len(parts) == 2 else None
+
+
+def rank_slots(pool_root, count, caller_real, caller_head, genv):
+    ranked = []
+    for idx in range(1, count + 1):
+        meta = read_slot_meta(pool_root, idx)
+        slot_dir = pool_root / f"slot-{idx}"
+        slot_head = None
+        if slot_dir.is_dir() and not slot_dir.is_symlink() and (slot_dir / ".git").is_file():
+            code, out = git_in(slot_dir, "rev-parse", "--verify", "-q", "HEAD", env=genv)
+            if not code:
+                slot_head = out.decode().strip()
+        if not slot_head and isinstance(meta.get("head"), str):
+            slot_head = meta["head"]
+        dist = commit_distance(ROOT, slot_head, caller_head, genv) if slot_head else None
+        if meta.get("caller") == caller_real:
+            key = (0, dist if dist is not None else 10**9, idx)
+        elif dist is not None:
+            key = (1, dist, idx)
+        else:
+            key = (2, 10**9, idx)
+        ranked.append((key, idx))
+    return [idx for _, idx in sorted(ranked)]
+
+
+def clean_stale_slot_gitdir(slot_gitdir, common_dir):
+    worktrees_dir = Path(os.path.realpath(common_dir)) / "worktrees"
+    real_gitdir = Path(os.path.realpath(slot_gitdir))
+    if real_gitdir.parent != worktrees_dir:
+        return
+    for name in ("index.lock", "HEAD.lock", *POOL_GIT_IN_PROGRESS):
+        target = real_gitdir / name
+        if not os.path.lexists(target):
+            continue
+        info = os.lstat(target)
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+
+def ensure_slot_worktree(pool_root, slot_dir, common_dir, caller_head, genv, deadline):
+    verify_safe_slot_dir(pool_root, slot_dir)
+    if slot_dir.is_dir() and (slot_dir / ".git").is_file() and not (slot_dir / ".git").is_symlink():
+        c1, s_common = git_in(slot_dir, "rev-parse", "--path-format=absolute", "--git-common-dir", env=genv)
+        c2, s_gitdir = git_in(slot_dir, "rev-parse", "--path-format=absolute", "--git-dir", env=genv)
+        c3, s_head = git_in(slot_dir, "rev-parse", "--verify", "-q", "HEAD", env=genv)
+        if not (c1 or c2 or c3) and Path(os.path.realpath(os.fsdecode(s_common.rstrip(b"\n")))) == common_dir:
+            slot_gitdir = Path(os.fsdecode(s_gitdir.rstrip(b"\n")))
+            clean_stale_slot_gitdir(slot_gitdir, common_dir)
+            return s_head.decode().strip(), slot_gitdir
+    with lock_file(pool_root / "pool-admin.lock") as admin:
+        acquire_blocking(admin, fcntl.LOCK_EX, "pool", deadline)
+        verify_safe_slot_dir(pool_root, slot_dir)
+        if os.path.lexists(slot_dir):
+            if slot_dir.is_dir():
+                shutil.rmtree(slot_dir)
+            else:
+                slot_dir.unlink()
+        code, _ = git_in(ROOT, "worktree", "add", "--detach", "--force", str(slot_dir), caller_head, env=genv)
+        if code:
+            raise OSError(f"git worktree add failed (exit {code})")
+    c2, s_gitdir = git_in(slot_dir, "rev-parse", "--path-format=absolute", "--git-dir", env=genv)
+    if c2:
+        raise OSError("new slot worktree is missing git dir")
+    return caller_head, Path(os.fsdecode(s_gitdir.rstrip(b"\n")))
+
+
+def safe_rel_parts(raw):
+    rel = os.fsdecode(raw)
+    path = Path(rel)
+    parts = path.parts
+    if not parts or path.is_absolute() or any(part in ("", ".", "..") for part in parts) or parts[0] == ".git":
+        raise OSError(f"unsafe relative path: {rel}")
+    return rel, parts
+
+
+def remove_slot_entry(slot_dir, parts):
+    current = slot_dir
+    for part in parts[:-1]:
+        current = current / part
+        if not os.path.lexists(current):
+            return
+        if current.is_symlink() or not current.is_dir():
+            return
+    target = current / parts[-1]
+    if not os.path.lexists(target):
+        return
+    if target.is_symlink() or not target.is_dir():
+        target.unlink()
+    else:
+        shutil.rmtree(target)
+    parent = current
+    while parent != slot_dir:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def prepare_slot_parent(slot_dir, parts):
+    current = slot_dir
+    for part in parts[:-1]:
+        current = current / part
+        if os.path.lexists(current):
+            if current.is_symlink() or not current.is_dir():
+                current.unlink()
+                current.mkdir()
+        else:
+            current.mkdir()
+    return current / parts[-1]
+
+
+def sync_slot_tree(pool_root, slot_dir, slot_gitdir, common_dir, slot_head, caller_head, prev_synced, genv):
+    verify_safe_slot_dir(pool_root, slot_dir)
+    idx_dirty = slot_head != caller_head or git_in(slot_dir, "diff", "--cached", "--quiet", "HEAD", env=genv)[0] != 0
+    if idx_dirty:
+        if git_in(slot_dir, "update-ref", "--no-deref", "HEAD", caller_head, env=genv)[0]:
+            raise OSError("failed to update slot HEAD")
+        if git_in(slot_dir, "read-tree", "--reset", caller_head, env=genv)[0]:
+            worktrees_dir = Path(os.path.realpath(common_dir)) / "worktrees"
+            real_gitdir = Path(os.path.realpath(slot_gitdir))
+            idx_file = real_gitdir / "index"
+            if real_gitdir.parent == worktrees_dir and idx_file.is_file() and not idx_file.is_symlink():
+                idx_file.unlink()
+            if git_in(slot_dir, "read-tree", "--reset", caller_head, env=genv)[0]:
+                raise OSError("failed to reset slot index")
+    listings = [
+        git_in(ROOT, "ls-tree", "-r", "--name-only", "-z", "HEAD", env=genv),
+        git_in(ROOT, "diff", "--no-renames", "--name-only", "-z", "HEAD", "--", env=genv),
+        git_in(ROOT, "ls-files", "-z", "--others", "--exclude-standard", env=genv),
+        git_in(slot_dir, "diff", "--no-renames", "--name-only", "-z", "HEAD", "--", env=genv),
+        git_in(slot_dir, "ls-files", "-z", "--others", "--exclude-standard", env=genv),
+    ]
+    if any(code for code, _ in listings):
+        raise OSError("git status listing failed during slot sync")
+    head_paths, c_diff, c_untracked, s_diff, s_untracked = (set(split(out)) for _, out in listings)
+    prev_set = {os.fsencode(item) for item in prev_synced if isinstance(item, str)}
+    to_delete = (s_untracked | (prev_set - head_paths)) - c_untracked - c_diff
+    to_sync = set()
+    for raw in c_diff | c_untracked | s_diff:
+        rel, _ = safe_rel_parts(raw)
+        if os.path.lexists(ROOT / rel):
+            to_sync.add(raw)
+        else:
+            to_delete.add(raw)
+    for raw in sorted(to_delete, key=lambda item: (-item.count(b"/"), item)):
+        _, parts = safe_rel_parts(raw)
+        remove_slot_entry(slot_dir, parts)
+    for raw in sorted(to_sync):
+        rel, parts = safe_rel_parts(raw)
+        src = ROOT / rel
+        s_info = src.lstat()
+        dst = prepare_slot_parent(slot_dir, parts)
+        if stat.S_ISLNK(s_info.st_mode):
+            if same_tree(src, dst):
+                continue
+            if os.path.lexists(dst):
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            os.symlink(os.readlink(src), dst)
+        elif stat.S_ISREG(s_info.st_mode):
+            want_exec = bool(s_info.st_mode & 0o100)
+            if same_tree(src, dst):
+                d_info = dst.lstat()
+                if bool(d_info.st_mode & 0o100) != want_exec:
+                    os.chmod(dst, 0o755 if want_exec else 0o644)
+                continue
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst)
+            fd, tmp_name = tempfile.mkstemp(prefix=".af-sync-", dir=dst.parent)
+            try:
+                with src.open("rb") as reader, os.fdopen(fd, "wb") as writer:
+                    shutil.copyfileobj(reader, writer, 65536)
+                os.chmod(tmp_name, 0o755 if want_exec else 0o644)
+                os.replace(tmp_name, dst)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        else:
+            raise OSError(f"unsupported file type: {rel}")
+    if idx_dirty:
+        git_in(slot_dir, "update-index", "-q", "--refresh", env=genv)
+    return sorted(os.fsdecode(item) for item in c_untracked)
+
+
+def work_tree_hash(repo_root, genv):
+    base = ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"]
+    c1, idx_out = git_in(repo_root, *base, "rev-parse", "--path-format=absolute", "--git-path", "index", env=genv)
+    c2, obj_out = git_in(repo_root, *base, "rev-parse", "--path-format=absolute", "--git-path", "objects", env=genv)
+    if c1 or c2:
+        return None
+    idx_path = os.fsdecode(idx_out.rstrip(b"\n"))
+    obj_path = os.fsdecode(obj_out.rstrip(b"\n"))
+    with tempfile.TemporaryDirectory(prefix="af-dev-check-tree-") as tmp:
+        tmp_idx = os.path.join(tmp, "index")
+        tmp_obj = os.path.join(tmp, "objects")
+        os.mkdir(tmp_obj)
+        env = dict(genv, GIT_INDEX_FILE=tmp_idx, GIT_OBJECT_DIRECTORY=tmp_obj,
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=obj_path)
+        if os.path.isfile(idx_path):
+            shutil.copy2(idx_path, tmp_idx)
+        elif git_in(repo_root, *base, "read-tree", "HEAD", env=env)[0]:
+            return None
+        if git_in(repo_root, *base, "add", "-A", env=env)[0]:
+            return None
+        c3, tree_out = git_in(repo_root, *base, "write-tree", env=env)
+        if c3:
+            return None
+        return tree_out.decode().strip()
+
+
+def prepare_pool_slot(stack, task, args, directory, deadline):
+    if task not in POOL_TASKS or directory is None:
+        return ROOT, None, None
+    info, reason = pool_eligibility(args, directory)
+    if reason is not None:
+        return ROOT, None, reason
+    opened = []
+    slot_stack = ExitStack()
+    try:
+        pool_root = ensure_safe_pool_root(info["pool_root"])
+        order = rank_slots(pool_root, info["count"], info["caller"], info["head"], info["genv"])
+        for idx in order:
+            opened.append((idx, lock_file(pool_root / f"slot-{idx}.lock")))
+        won = acquire_any([handle for _, handle in opened], "pool", deadline)
+        chosen = None
+        for idx, handle in opened:
+            if handle is won:
+                chosen = idx
+                slot_stack.enter_context(handle)
+            else:
+                handle.close()
+        opened.clear()
+        slot_dir = pool_root / f"slot-{chosen}"
+        slot_head, slot_gitdir = ensure_slot_worktree(
+            pool_root, slot_dir, info["common_dir"], info["head"], info["genv"], deadline
+        )
+        prev_synced = read_slot_meta(pool_root, chosen).get("synced", [])
+        synced = sync_slot_tree(
+            pool_root, slot_dir, slot_gitdir, info["common_dir"], slot_head, info["head"], prev_synced, info["genv"]
+        )
+        write_slot_meta(pool_root, chosen, {"caller": info["caller"], "head": info["head"], "synced": synced})
+        caller_tree = work_tree_hash(ROOT, info["genv"])
+        slot_tree = work_tree_hash(slot_dir, info["genv"])
+        if not caller_tree or caller_tree != slot_tree:
+            slot_stack.close()
+            return ROOT, None, "tree hash mismatch"
+        stack.enter_context(slot_stack)
+        return slot_dir, {
+            "pool_root": pool_root,
+            "slot_dir": slot_dir,
+            "slot_gitdir": slot_gitdir,
+            "slot_idx": chosen,
+            "common_dir": info["common_dir"],
+            "caller": info["caller"],
+            "head": info["head"],
+            "tree": caller_tree,
+            "genv": info["genv"],
+            "synced_at": time.monotonic(),
+        }, None
+    except TimeoutError:
+        for _, handle in opened:
+            handle.close()
+        slot_stack.close()
+        raise
+    except (OSError, ValueError) as exc:
+        for _, handle in opened:
+            handle.close()
+        slot_stack.close()
+        return ROOT, None, str(exc)
+
+
+def pool_plan_fields(steps):
+    pooled = next(((task, step_args) for task, step_args in steps
+                   if task in POOL_TASKS and TASKS[task][1] is not None), None)
+    if pooled is None:
+        return {"caller": str(ROOT)}
+    task, step_args = pooled
+    info, reason = pool_eligibility(step_args, TASKS[task][1])
+    if reason is not None:
+        return {"caller": str(ROOT), "slot": None, "pool_fallback": reason}
+    pool_root = Path(os.path.realpath(info["pool_root"])) if info["pool_root"].exists() else info["pool_root"]
+    order = (rank_slots(pool_root, info["count"], info["caller"], info["head"], info["genv"])
+             if pool_root.is_dir() else list(range(1, info["count"] + 1)))
+    return {"caller": str(ROOT), "slot": str(pool_root / f"slot-{order[0]}")}
+
+
 def report(**fields):
     print(json.dumps({"event": "af-dev-check", "timestamp": int(time.time()), **fields}),
           file=sys.stderr, flush=True)
@@ -1407,9 +1910,10 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     spent.append(waited)
                 report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
                 return 0
+            work_root, pool_state, pool_fallback = prepare_pool_slot(stack, task, args, directory, start + wait)
             observe_dest = None
             if gpui_observe_required(task, args):
-                observe_dest = gpui_observe_dest()
+                observe_dest = gpui_observe_dest(work_root)
                 lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                 acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
             level, shared = admit(stack, folder, lane, parallel, start + wait, scope=client_scope(task))
@@ -1419,10 +1923,41 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         admitted = time.monotonic()
         if spent is not None:
             spent.append(admitted - start)
+        if pool_state is not None and admitted - pool_state["synced_at"] > 0.05:
+            fresh_tree = work_tree_hash(ROOT, pool_state["genv"])
+            if fresh_tree != pool_state["tree"]:
+                try:
+                    if not fresh_tree:
+                        raise OSError("tree hash mismatch")
+                    c_head, head_out = git_in(ROOT, "rev-parse", "--verify", "-q", "HEAD", env=pool_state["genv"])
+                    if c_head:
+                        raise OSError("no HEAD commit")
+                    fresh_head = head_out.decode().strip()
+                    prev_synced = read_slot_meta(pool_state["pool_root"], pool_state["slot_idx"]).get("synced", [])
+                    synced = sync_slot_tree(
+                        pool_state["pool_root"], pool_state["slot_dir"], pool_state["slot_gitdir"],
+                        pool_state["common_dir"], pool_state["head"], fresh_head, prev_synced, pool_state["genv"],
+                    )
+                    write_slot_meta(pool_state["pool_root"], pool_state["slot_idx"],
+                                    {"caller": pool_state["caller"], "head": fresh_head, "synced": synced})
+                    if work_tree_hash(pool_state["slot_dir"], pool_state["genv"]) != fresh_tree:
+                        raise OSError("tree hash mismatch")
+                    pool_state["head"] = fresh_head
+                    pool_state["tree"] = fresh_tree
+                except (OSError, ValueError) as exc:
+                    if observe_dest is None:
+                        work_root = ROOT
+                        pool_state = None
+                        pool_fallback = str(exc)
+                    else:
+                        raise
+        if pool_fallback is not None:
+            print(f"dev-check: pool fallback ({pool_fallback}); running in {ROOT}", file=sys.stderr, flush=True)
         if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
             record = None
-        extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
-        code, rss, cpu, out = execute(command + extra + args, ROOT / directory if directory else None, env,
+        extra = (gpui_observe_args(observe_dest, env, work_root)
+                 if observe_dest is not None else server_test_features(task, args))
+        code, rss, cpu, out = execute(command + extra + args, work_root / directory if directory else None, env,
                                       capture_stdout=require_passed)
         if require_passed and code == 0:
             missing = missing_passed_filters(out, args)
@@ -1437,9 +1972,20 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 code = 1
         if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
             mark(record)
+        if lane == "rust" and work_root != ROOT:
+            try:
+                for profile in cache_profiles(work_root):
+                    os.utime(profile)
+            except OSError:
+                pass
+    extra_report = {}
+    if pool_state is not None:
+        extra_report = {"caller": str(ROOT), "slot": str(pool_state["slot_dir"])}
+    elif pool_fallback is not None:
+        extra_report = {"caller": str(ROOT), "slot": None, "pool_fallback": pool_fallback}
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
-           cpu_s=cpu, max_rss_bytes=rss)
+           cpu_s=cpu, max_rss_bytes=rss, **extra_report)
     if lane == "rust":
         start_sweep()
     return code
@@ -1464,6 +2010,7 @@ def run_changed(args, wait, force):
         "full_test_reasons": server["full_reasons"],
         "tool_tests": server["tool_tests"],
         "merge_command": MERGE_COMMAND,
+        **pool_plan_fields(steps),
     }), file=sys.stderr, flush=True)
     client_only = bool(steps) and all(TASKS[task][0] == "client" for task, _ in steps)
     if files and not steps and not all(is_doc_file(path) for path in files):
@@ -1482,6 +2029,7 @@ def run_changed(args, wait, force):
 def run_changed_full(args, wait, force):
     files = changed_files(args[0] if args else "origin/main")
     plan = select(files)
+    steps = [(task, CHANGED_ARGS.get(task, [])) for task in plan]
     print(json.dumps({
         "event": "af-dev-check-plan",
         "timestamp": int(time.time()),
@@ -1490,10 +2038,11 @@ def run_changed_full(args, wait, force):
         "files": len(files),
         "tasks": plan,
         "skipped_full_server": False,
+        **pool_plan_fields(steps),
     }), file=sys.stderr, flush=True)
     spent = []
-    for task in plan:
-        code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
+    for task, step_args in steps:
+        code = run(task, step_args, max(0, wait - sum(spent)), False, force=force, spent=spent)
         if code:
             return code
     return 0
