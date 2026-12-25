@@ -26,12 +26,16 @@ export function lazyComponent<P extends object>(
   return withChunkFallback(
     lazy(async () => ({ default: await load() })),
     fallback,
+    errorFallback,
+    onError,
   );
 }
 
 function withChunkFallback<P extends object>(
   Lazy: LazyExoticComponent<ComponentType<P>>,
   fallback: ReactNode,
+  errorFallback: ReactNode,
+  onError: (() => void) | undefined,
 ): ComponentType<P> {
   return function LazyComponent(props: P) {
     return (
