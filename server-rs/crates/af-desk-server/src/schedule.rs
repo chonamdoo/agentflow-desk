@@ -6719,9 +6719,14 @@ mod tests {
         db.pause_bot_run_for_human_wall(
             &bot_id,
             &wall_run_id,
-            "captcha",
-            "verify",
-            "https://example.com",
+            af_desk_db::bot_browser_db::BotHumanWallDetails {
+                wall_kind: "captcha",
+                signal: "verify",
+                url: "https://example.com",
+                origin: "https://example.com",
+                site_etld1: "example.com",
+                message: "verify",
+            },
         )
         .expect("pause for human wall");
         assert_eq!(
