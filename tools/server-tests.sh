@@ -62,6 +62,7 @@ esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
 WARM_JOBS="$FALLBACK_CPUS"
+SCCACHE_MANAGED=0
 unset CARGO_BUILD_BUILD_DIR
 JOBS=(prepare plain server_build server_warm other_build other_warm feature_build server other nested)
 for job in "${JOBS[@]}"; do
@@ -575,9 +576,12 @@ use_sccache() {
   [ "${AFDESK_B_OFF:-0}" != 1 ] || return 0
   [ "${AF_B_OFF:-0}" != 1 ] || return 0
   [ -z "${RUSTC_WRAPPER+x}" ] || return 0
+  [ -z "${CARGO_BUILD_RUSTC_WRAPPER+x}" ] || return 0
   command -v sccache >/dev/null 2>&1 || return 0
   export RUSTC_WRAPPER="sccache"
   export SCCACHE_ALLOW_INCREMENTAL="${SCCACHE_ALLOW_INCREMENTAL:-1}"
+  export SCCACHE_IGNORE_SERVER_IO_ERROR="${SCCACHE_IGNORE_SERVER_IO_ERROR:-1}"
+  SCCACHE_MANAGED=1
 }
 
 list_feature_line() {
@@ -705,7 +709,7 @@ warm_group() {
   if ! jq -ej '[."rust-binaries"[]? | ."binary-path" | select(type == "string")] | unique | map(. + "\u0000") | add' \
       "$built" > "$paths" \
     || [ ! -s "$paths" ] \
-    || ! xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
+    || ! xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec -- "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
     echo "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2
     return 1
   fi
@@ -718,9 +722,12 @@ run_once() {
 test_group() {
   local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
   [ -z "$TEST_TMP_DIR" ] || local -x TMPDIR="$TEST_TMP_DIR"
-  cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
-    --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
-    --profile "$group" --retries 0 --no-tests fail --test-threads "$threads" || rc=$?
+  (
+    [ "$SCCACHE_MANAGED" != 1 ] || unset RUSTC_WRAPPER
+    cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
+      --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
+      --profile "$group" --retries 0 --no-tests fail --test-threads "$threads"
+  ) || rc=$?
   if [ -f "$report/$group/junit.xml" ]; then
     mkdir -p "$report/default"
     cp "$report/$group/junit.xml" "$report/default/junit-$group.xml"

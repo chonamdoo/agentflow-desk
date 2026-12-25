@@ -179,7 +179,7 @@ case "$command" in
       [ "${FAKE_FAIL_WARM:-}" != "$group" ] || exit 101
       finished "warm-$group"
     else
-      [ "${FAKE_FAIL_WARM:-}" != "$group" ] || exit 101
+      [ "${FAKE_FAIL_WARM:-}" != "$group" ] && [ "${FAKE_FAIL_WARM_B:-}" != "$group" ] || exit 101
     fi
     ;;
   metadata)
@@ -204,7 +204,7 @@ case "$command" in
             case "$args" in *"--features af-desk-server/test-support"*) group=server ;; esac
             echo "nextest build $group $args" >> "$FAKE_DIR/calls"
             echo "buildenv nextest-$group builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
-            echo "sccache nextest-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-} inc=${SCCACHE_ALLOW_INCREMENTAL:-}" >> "$FAKE_DIR/calls"
+            echo "sccache nextest-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-} inc=${SCCACHE_ALLOW_INCREMENTAL:-} ioerr=${SCCACHE_IGNORE_SERVER_IO_ERROR:-}" >> "$FAKE_DIR/calls"
             step "build-$group"
             [ "${FAKE_FAIL_BUILD_GROUP:-}" != "$group" ] || exit 101
             if [ "${FAKE_EMPTY_LIST:-}" != "$group" ]; then
@@ -223,23 +223,6 @@ case "$command" in
               fi
             fi
             finished "build-$group"
-            ;;
-          *"--binaries-metadata"*)
-            metadata="" binaries="" previous=""
-            for arg in "$@"; do
-              case "$previous" in
-                --cargo-metadata) metadata="$arg" ;;
-                --binaries-metadata) binaries="$arg" ;;
-              esac
-              previous="$arg"
-            done
-            [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
-            group="${binaries##*/}"
-            group="${group%.binaries.json}"
-            echo "nextest warm $group $args" >> "$FAKE_DIR/calls"
-            step "warm-$group"
-            [ "${FAKE_FAIL_WARM:-}" != "$group" ] || exit 101
-            finished "warm-$group"
             ;;
           *)
             echo "nextest list $args" >> "$FAKE_DIR/calls"
@@ -290,6 +273,7 @@ case "$command" in
         echo "env $group AFDESK=${AFDESK_SERVER_BIN:-} AF_DESK=${AF_DESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
         echo "targetdir $group $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
         echo "buildenv run-$group builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
+        echo "sccache run-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-}" >> "$FAKE_DIR/calls"
         echo "template $group ${AFDESK_TEST_DB_TEMPLATE_DIR:-} $(ls -ld "${AFDESK_TEST_DB_TEMPLATE_DIR:-}" 2>/dev/null | cut -c1-10)" >> "$FAKE_DIR/calls"
         [ -z "${AFDESK_SERVER_BIN:-}" ] || [ ! -f "$AFDESK_SERVER_BIN" ] || echo "bin-exists $group" >> "$FAKE_DIR/calls"
         for variable in AFDESK_DESK_SKILLS_BIN AFDESK_JOURNEY_RUNNER_BIN AFDESK_QA_NODE_BIN; do
@@ -698,7 +682,7 @@ RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
   -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
   -u SERVER_TESTS_MEMORY_DISK_GB -u CARGO_BUILD_BUILD_DIR
-  -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL
+  -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL -u SCCACHE_IGNORE_SERVER_IO_ERROR
   FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT"
   PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
 
@@ -1271,7 +1255,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     run_blocked "$broken=server" "${run[@]}" run
     has "$OUT" "FAIL: 단계 server_build: fail"
     has "$OUT" "FAIL: 단계 server: skipped"
-    lacks "$CALLS" "nextest warm server"
+    lacks "$CALLS" "warm-exec server-"
     [ "$(ran_groups)" = "nested other " ] || fail "groups: $(ran_groups)"
     test_binaries_are nested "other.binaries.json=ready"
 
@@ -1281,7 +1265,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     has "$OUT" "FAIL: 단계 other_build: fail"
     has "$OUT" "FAIL: 단계 other: skipped"
     has "$OUT" "FAIL: 단계 nested: skipped"
-    lacks "$CALLS" "nextest warm other"
+    lacks "$CALLS" "warm-exec other-"
     [ "$(ran_groups)" = "server " ] || fail "groups: $(ran_groups)"
   done
 
@@ -1289,6 +1273,13 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     CASE="$group test executables cannot be run before the tests"
     reset_fixtures
     run_blocked FAKE_FAIL_WARM="$group" "${run[@]}" run
+    has "$OUT" "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다."
+    has "$OUT" "FAIL: 단계 ${group}_warm: fail"
+    [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
+
+    CASE="$group warm fails when only the second binary fails"
+    reset_fixtures
+    run_blocked FAKE_FAIL_WARM_B="$group" "${run[@]}" run
     has "$OUT" "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다."
     has "$OUT" "FAIL: 단계 ${group}_warm: fail"
     [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
@@ -2090,24 +2081,36 @@ af-skills-sync sync_matrix matrix_test'
   chmod +x "$sc_bin/sccache"
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" "${run[@]}" run
-  called "sccache nextest-server wrapper=set:sccache inc=1"
+  called "sccache nextest-server wrapper=set:sccache inc=1 ioerr=1"
+  for group in server other nested; do
+    called "sccache run-$group wrapper=:"
+  done
   reset_fixtures
-  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" SCCACHE_ALLOW_INCREMENTAL=cache "${run[@]}" run
-  called "sccache nextest-server wrapper=set:sccache inc=cache"
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" SCCACHE_ALLOW_INCREMENTAL=cache SCCACHE_IGNORE_SERVER_IO_ERROR=0 "${run[@]}" run
+  called "sccache nextest-server wrapper=set:sccache inc=cache ioerr=0"
   for off in AF_SCCACHE_OFF=1 AFDESK_B_OFF=1 AF_B_OFF=1; do
     reset_fixtures
     run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" "$off" "${run[@]}" run
-    called "sccache nextest-server wrapper=: inc="
+    called "sccache nextest-server wrapper=: inc= ioerr="
   done
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" RUSTC_WRAPPER=custom "${run[@]}" run
-  called "sccache nextest-server wrapper=set:custom inc="
+  called "sccache nextest-server wrapper=set:custom inc= ioerr="
+  for group in server other nested; do
+    called "sccache run-$group wrapper=set:custom"
+  done
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" RUSTC_WRAPPER= "${run[@]}" run
-  called "sccache nextest-server wrapper=set: inc="
+  called "sccache nextest-server wrapper=set: inc= ioerr="
+  reset_fixtures
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" CARGO_BUILD_RUSTC_WRAPPER=custom "${run[@]}" run
+  called "sccache nextest-server wrapper=: inc= ioerr="
+  reset_fixtures
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" CARGO_BUILD_RUSTC_WRAPPER= "${run[@]}" run
+  called "sccache nextest-server wrapper=: inc= ioerr="
   reset_fixtures
   run_ok PATH="$FAKE_BIN:/usr/bin:/bin" "${run[@]}" run
-  called "sccache nextest-server wrapper=: inc="
+  called "sccache nextest-server wrapper=: inc= ioerr="
   rm -rf "$sc_bin"
 
   CASE="other starts while the feature build is still running and nested waits for it"
