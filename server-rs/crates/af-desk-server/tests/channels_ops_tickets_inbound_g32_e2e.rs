@@ -6244,6 +6244,7 @@ async fn channel_text_gets_one_reply_card_and_one_send_for_every_provider() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn channel_text_that_cannot_be_saved_says_why_instead_of_vanishing() {
     let fx = ChannelFixture::start("ch-unsaved").await;
@@ -7477,4 +7478,262 @@ async fn auto_receive_tells_old_from_new_even_when_the_clocks_differ() {
         assert_eq!(fx.connector().cursor["offset"], 202, "{ahead}");
         fx.finish().await;
     }
+}
+
+#[cfg(unix)]
+fn write_scope_checking_provider(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = r#"#!/bin/sh
+input=$(cat)
+case "$input $*" in
+  *scope-marker*) ;;
+  *) exit 1 ;;
+esac
+pwd -P >> "$0.calls"
+waited=0
+while [ -e "$0.hold" ] && [ "$waited" -lt 400 ]; do
+  waited=$((waited + 1))
+  sleep 0.05
+done
+[ -e "$0.hold" ] && exit 1
+printf '{"type":"result","subtype":"success","result":"reply from claude"}\n'
+"#;
+    fs::write(path, script).expect("write fake provider");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake provider");
+}
+
+#[cfg(unix)]
+async fn create_project_bot(fx: &ChannelFixture, bot_id: &str, project: Option<&str>) {
+    create_channel_bot(fx.h.port(), bot_id, "claude").await;
+    if let Some(project) = project {
+        fx.h.db()
+            .update_bot(bot_id, &json!({ "projectId": project }))
+            .expect("bot project");
+    }
+    bind_channel_bot(fx.h.port(), bot_id, true).await;
+}
+
+#[cfg(unix)]
+fn channel_job_outcomes(db: &DeskDb) -> Vec<(String, String, Option<String>)> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT bot_id, status, error_code FROM webhook_bot_wake_jobs \
+             WHERE delivery_key LIKE 'channel.%' ORDER BY bot_id, created_at",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .expect("channel job outcomes")
+}
+
+#[cfg(unix)]
+async fn wait_for_settled_jobs(db: &DeskDb, expected: usize) {
+    wait_until("settled channel jobs", || {
+        let jobs = channel_job_outcomes(db);
+        jobs.len() == expected
+            && jobs
+                .iter()
+                .all(|(_, status, _)| status == "completed" || status == "failed")
+    })
+    .await;
+}
+
+#[cfg(unix)]
+fn completed_job(bot_id: &str) -> (String, String, Option<String>) {
+    (bot_id.to_string(), "completed".to_string(), None)
+}
+
+#[cfg(unix)]
+fn refused_job(bot_id: &str, code: &str) -> (String, String, Option<String>) {
+    (
+        bot_id.to_string(),
+        "failed".to_string(),
+        Some(code.to_string()),
+    )
+}
+
+#[cfg(unix)]
+fn queue_again(db: &DeskDb, bot_id: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE webhook_bot_wake_jobs SET status = 'pending', lease_owner = NULL, \
+             error_code = NULL, claimed_at = NULL, completed_at = NULL WHERE bot_id = ?1",
+            [bot_id],
+        )?;
+        Ok(())
+    })
+    .expect("queue job again");
+}
+
+#[cfg(unix)]
+fn reply_card_bots(db: &DeskDb) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT bot_id FROM bot_approvals")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .expect("reply cards")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn channel_text_reaches_only_bots_inside_the_sender_projects() {
+    let fx = ChannelFixture::start("ch-bot-scope").await;
+    let p = fx.h.port();
+    seed_board(&fx.h);
+    fx.h.server.set_test_webhook_wake_runner(None);
+    let fake = fx.h.data_dir.join("fake-claude");
+    write_scope_checking_provider(&fake);
+    fx.h.server.set_test_provider_bin(Some(fake));
+    pair_telegram_sender(
+        p,
+        CHANNEL_GUEST,
+        true,
+        json!(["board:read"]),
+        json!(["proj-open"]),
+    )
+    .await;
+
+    create_project_bot(&fx, "bot-hidden", Some("proj-hidden")).await;
+    fx.h.db()
+        .update_bot("bot-hidden", &json!({ "state": "paused" }))
+        .expect("pause bot");
+    for (id, text) in [("1", "scope-marker first"), ("2", "/board")] {
+        let (st, _, denied) = fx.inbound(CHANNEL_GUEST, Some(id), text).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{text}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "insufficient_channel_scope",
+            "{text}: {denied}"
+        );
+    }
+    fx.messenger
+        .push_text(701, CHANNEL_GUEST, 3, "scope-marker second");
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 0, "{synced}");
+    assert_eq!(synced["delivery"]["skipped"], 1, "{synced}");
+    assert!(channel_job_outcomes(&fx.h.db()).is_empty());
+
+    fx.h.db()
+        .update_bot("bot-hidden", &json!({ "state": "active" }))
+        .expect("resume bot");
+    create_project_bot(&fx, "bot-open", Some("proj-open")).await;
+    create_project_bot(&fx, "bot-free", None).await;
+    let (st, _, sent) = fx
+        .inbound(CHANNEL_GUEST, Some("4"), "scope-marker third")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let mut queued: Vec<&str> = sent["delivery"]["bots"]
+        .as_array()
+        .expect("bots")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    queued.sort_unstable();
+    assert_eq!(queued, ["bot-free", "bot-open"], "{sent}");
+    wait_for_settled_jobs(&fx.h.db(), 2).await;
+    fx.messenger
+        .push_text(702, CHANNEL_GUEST, 5, "scope-marker fourth");
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 1, "{synced}");
+    wait_for_settled_jobs(&fx.h.db(), 4).await;
+    assert_eq!(
+        channel_job_outcomes(&fx.h.db()),
+        [
+            completed_job("bot-free"),
+            completed_job("bot-free"),
+            completed_job("bot-open"),
+            completed_job("bot-open"),
+        ]
+    );
+    fx.h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_channel_text_is_checked_again_before_it_runs() {
+    let fx = ChannelFixture::start("ch-recheck").await;
+    let p = fx.h.port();
+    seed_board(&fx.h);
+    let guest = pair_telegram_sender(
+        p,
+        CHANNEL_GUEST,
+        true,
+        json!(["board:read"]),
+        json!(["proj-open"]),
+    )
+    .await;
+    create_project_bot(&fx, "bot-open", Some("proj-open")).await;
+    create_project_bot(&fx, "bot-free", None).await;
+    let (st, _, sent) = fx.inbound(CHANNEL_GUEST, Some("1"), "scope-marker").await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    wait_for_settled_jobs(&fx.h.db(), 2).await;
+
+    fx.h.server.set_test_webhook_wake_runner(None);
+    let fake = fx.h.data_dir.join("fake-claude");
+    write_scope_checking_provider(&fake);
+    fx.h.server.set_test_provider_bin(Some(fake.clone()));
+    fx.h.db()
+        .update_bot("bot-open", &json!({ "projectId": "proj-hidden" }))
+        .expect("move bot");
+    queue_again(&fx.h.db(), "bot-free");
+    queue_again(&fx.h.db(), "bot-open");
+    wait_for_settled_jobs(&fx.h.db(), 2).await;
+    assert_eq!(
+        channel_job_outcomes(&fx.h.db()),
+        [
+            completed_job("bot-free"),
+            refused_job("bot-open", "insufficient_channel_scope"),
+        ]
+    );
+
+    assert!(fx.h.db().revoke_channel_pairing(&guest).expect("revoke"));
+    queue_again(&fx.h.db(), "bot-free");
+    wait_for_settled_jobs(&fx.h.db(), 2).await;
+    assert_eq!(
+        channel_job_outcomes(&fx.h.db()),
+        [
+            refused_job("bot-free", "sender_not_paired"),
+            refused_job("bot-open", "insufficient_channel_scope"),
+        ]
+    );
+    assert_eq!(reply_card_bots(&fx.h.db()), ["bot-free"]);
+    let calls = fs::read_to_string(fake.with_extension("calls")).expect("model calls");
+    assert!(!calls.contains("proj-hidden"), "{calls}");
+    fx.h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reply_card_is_not_created_when_the_pairing_ends_during_the_answer() {
+    let fx = ChannelFixture::start("ch-midturn").await;
+    let guest = pair_telegram_sender(
+        fx.h.port(),
+        CHANNEL_GUEST,
+        true,
+        json!(["board:read"]),
+        Value::Null,
+    )
+    .await;
+    create_project_bot(&fx, "bot-channel", None).await;
+    fx.h.server.set_test_webhook_wake_runner(None);
+    let fake = fx.h.data_dir.join("fake-claude");
+    write_scope_checking_provider(&fake);
+    fs::write(fake.with_extension("hold"), "").expect("hold the answer");
+    fx.h.server.set_test_provider_bin(Some(fake.clone()));
+    let (st, _, sent) = fx.inbound(CHANNEL_GUEST, Some("1"), "scope-marker").await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    wait_until("the model call", || fake.with_extension("calls").exists()).await;
+    assert!(fx.h.db().revoke_channel_pairing(&guest).expect("revoke"));
+    fs::remove_file(fake.with_extension("hold")).expect("release the answer");
+    wait_for_settled_jobs(&fx.h.db(), 1).await;
+    assert_eq!(
+        channel_job_outcomes(&fx.h.db()),
+        [refused_job("bot-channel", "sender_not_paired")]
+    );
+    assert!(reply_card_bots(&fx.h.db()).is_empty());
+    fx.h.shutdown().await;
 }

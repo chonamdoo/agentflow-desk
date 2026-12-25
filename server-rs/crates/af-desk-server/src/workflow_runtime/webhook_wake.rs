@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 use super::channel_text::{
     ChannelAsk, board_status_text, channel_conversation_id, channel_job_payload, channel_prompt,
-    request_channel_reply,
+    queued_sender_may_still_reach, request_channel_reply,
 };
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, BotTurnOutcome, execute_bot_turn_with_gate,
@@ -252,6 +252,16 @@ impl WebhookWakeRunner for RealBotWebhookWakeRunner {
     fn execute_wake<'a>(&'a self, job: &'a WebhookBotWakeJobRecord) -> WebhookWakeFuture<'a> {
         Box::pin(async move {
             let channel = channel_job_payload(job);
+            if let Some(payload) = &channel {
+                let queued_job = job.clone();
+                let queued_payload = payload.clone();
+                run_db(&self.runtime.db, move |db| {
+                    queued_sender_may_still_reach(db, &queued_job, &queued_payload)
+                })
+                .await
+                .map_err(|err| ("webhook_wake_prepare_failed".to_string(), err.to_string()))?
+                .map_err(|(code, reason)| (code.to_string(), reason.to_string()))?;
+            }
             let (prompt, conversation_id) = match &channel {
                 Some(payload) => match &payload.ask {
                     ChannelAsk::BoardStatus { projects } => {
