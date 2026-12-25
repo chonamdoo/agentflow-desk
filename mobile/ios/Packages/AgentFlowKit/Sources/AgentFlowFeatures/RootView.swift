@@ -63,9 +63,14 @@ public struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var projectNotes = ProjectNotes()
+    private struct PendingProjectSwitch {
+        let project: ProjectSummary?
+    }
+
     @State private var drawerPresented = false
     @State private var drawerSearching = false
     @State private var switchingProject = false
+    @State private var pendingProjectSwitch: PendingProjectSwitch?
     @State private var showingStatusMenu = false
     private let lastChats = LastChatStore()
     @State private var keyboardVisible = false
@@ -91,7 +96,11 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
-            if previous != scope { router.reconcileProjects([]) }
+            if previous != scope {
+                router.reconcileProjects([])
+                pendingProjectSwitch = nil
+                switchingProject = false
+            }
             projectNotes.select(scope)
         }
     }
@@ -193,6 +202,28 @@ public struct RootView: View {
         router.showChat(.overall)
     }
 
+    private func openProjectSwitcher() {
+        pendingProjectSwitch = nil
+        switchingProject = true
+    }
+
+    private func queueProjectSwitch(_ project: ProjectSummary?) {
+        pendingProjectSwitch = PendingProjectSwitch(project: project)
+        switchingProject = false
+    }
+
+    private func executePendingProjectSwitch() {
+        guard let pending = pendingProjectSwitch else { return }
+        pendingProjectSwitch = nil
+        guard stores.connection.state.activeProfile != nil,
+              !ChatStart.waitsForSend(pending.project, stores.orchestrator.state) else { return }
+        if let project = pending.project,
+           stores.projects.state.projects.contains(where: { $0.id == project.id }) != true {
+            return
+        }
+        switchProject(pending.project)
+    }
+
     private func switchProject(_ project: ProjectSummary?) {
         guard let project else { return openOverallChat() }
         guard let start = ChatStart.resolve([project], last: nil) else { return }
@@ -282,7 +313,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 onOpenDrawer: { drawerPresented = true },
                 onTapPill: openChatStatus,
-                onChooseProject: canSwitch ? { switchingProject = true } : nil
+                onChooseProject: canSwitch ? openProjectSwitcher : nil
             )
             if stores.appUpdates.state.showsHomeNotice,
                let version = stores.appUpdates.state.availableSnapshot?.latestVersion {
@@ -378,7 +409,7 @@ public struct RootView: View {
             estopActive: stores.halt.state.estop.active,
             newChatSelection: newChatSelection,
             onTarget: { router.chat = $0 == nil ? .overall : .newChat },
-            onSwitchProject: switchProject,
+            onOpenProjectSwitcher: openProjectSwitcher,
             onOpenCard: open,
             onOpenConfirmations: { router.selectedTab = .confirmations },
             onOpenProjects: openProjects,
@@ -525,7 +556,7 @@ public struct RootView: View {
                   let session = project.sessions.first(where: { $0.id == opened.sessionId }) else { return }
             router.chat = chatRoot(ChatStart(project: project, session: session))
         }
-        .sheet(isPresented: $switchingProject) {
+        .sheet(isPresented: $switchingProject, onDismiss: executePendingProjectSwitch) {
             ProjectChooser(
                 store: stores.projects,
                 connection: stores.connection,
@@ -535,7 +566,7 @@ public struct RootView: View {
                 allDetail: HomeStartCopy.overallChatDetail,
                 allSelected: router.chat == .overall,
                 waits: { ChatStart.waitsForSend($0, stores.orchestrator.state) },
-                choose: switchProject
+                choose: queueProjectSwitch
             )
         }
         .modifier(ChatStatusMenu(
@@ -602,6 +633,7 @@ public struct RootView: View {
         }
         .onChange(of: router.linkNavigationEpoch) { _, _ in
             drawerPresented = false
+            pendingProjectSwitch = nil
             switchingProject = false
             showingStatusMenu = false
             #if canImport(UIKit)
@@ -818,7 +850,7 @@ public struct RootView: View {
                         ConversationTitle(
                             title: projectName.isEmpty ? sessionTitle(sessionId, fallback: initialTitle) : projectName,
                             subtitle: projectName.isEmpty ? nil : sessionTitle(sessionId, fallback: initialTitle),
-                            onSwitchProject: { switchingProject = true }
+                            onSwitchProject: openProjectSwitcher
                         )
                     }
                     ToolbarItem(placement: .primaryAction) {

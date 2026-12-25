@@ -38,7 +38,7 @@ public struct BriefingView: View {
     private let onOpenUsage: () -> Void
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
-    private let onSwitchProject: ((ProjectSummary?) -> Void)?
+    private let onOpenProjectSwitcher: (() -> Void)?
 
     private enum PendingDeviceUpdateAction {
         case openUpdates
@@ -47,18 +47,12 @@ public struct BriefingView: View {
         case openConnections
     }
 
-    private struct PendingProjectSwitch {
-        let project: ProjectSummary?
-    }
-
     @FocusState private var composerFocused: Bool
     @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
     @State private var deviceUpdateMenuPresented = false
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var choosingTarget = false
-    @State private var choosingFromTitle = false
-    @State private var pendingProjectSwitch: PendingProjectSwitch?
     @State private var browsingMaterials = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
@@ -79,7 +73,7 @@ public struct BriefingView: View {
         estopActive: Bool = false,
         newChatSelection: NewChatSelection = .empty,
         onTarget: @escaping (ProjectSummary?) -> Void = { _ in },
-        onSwitchProject: ((ProjectSummary?) -> Void)? = nil,
+        onOpenProjectSwitcher: (() -> Void)? = nil,
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
         onOpenProjects: @escaping () -> Void = {},
@@ -113,7 +107,7 @@ public struct BriefingView: View {
         self.estopActive = estopActive
         self.newChatSelection = newChatSelection
         self.onTarget = onTarget
-        self.onSwitchProject = onSwitchProject
+        self.onOpenProjectSwitcher = onOpenProjectSwitcher
         self.onOpenCard = onOpenCard
         self.onOpenConfirmations = onOpenConfirmations
         self.onOpenProjects = onOpenProjects
@@ -190,9 +184,11 @@ public struct BriefingView: View {
                 onTapPill: { handlePillAction(topPill.action) },
                 onChooseProject: isConnected && projects != nil ? {
                     composerFocused = false
-                    pendingProjectSwitch = nil
-                    choosingFromTitle = true
-                    choosingTarget = true
+                    if let onOpenProjectSwitcher {
+                        onOpenProjectSwitcher()
+                    } else {
+                        choosingTarget = true
+                    }
                 } : nil,
                 projectFocus: $targetButtonFocused,
                 targetDisabled: state.isSending
@@ -242,7 +238,9 @@ public struct BriefingView: View {
                 if isConnected, let projects {
                     Color.clear
                         .frame(width: .zero, height: .zero)
-                        .sheet(isPresented: $choosingTarget, onDismiss: executePendingProjectSwitch) {
+                        .sheet(isPresented: $choosingTarget, onDismiss: {
+                            targetButtonFocused = true
+                        }) {
                             ProjectChooser(
                                 store: projects,
                                 connection: connection,
@@ -400,8 +398,6 @@ public struct BriefingView: View {
             deviceUpdateMenuPresented = false
             pendingDeviceUpdateAction = nil
             choosingTarget = false
-            choosingFromTitle = false
-            pendingProjectSwitch = nil
             browsingMaterials = false
             focusComposerAfterDraftSheetDismiss = false
             searching = false
@@ -709,32 +705,12 @@ public struct BriefingView: View {
     }
 
     private func waitsForSend(_ project: ProjectSummary?) -> Bool {
-        if choosingFromTitle && onSwitchProject != nil { return ChatStart.waitsForSend(project, orchestrator.state) }
-        return orchestrator.state.isSending && project?.id != orchestrator.state.selectedProjectId
+        orchestrator.state.isSending && project?.id != orchestrator.state.selectedProjectId
     }
 
     private func chooseProject(_ project: ProjectSummary?) {
-        if choosingFromTitle, onSwitchProject != nil {
-            pendingProjectSwitch = PendingProjectSwitch(project: project)
-        } else {
-            target(project)
-        }
-    }
-
-    private func executePendingProjectSwitch() {
-        choosingFromTitle = false
-        guard let pending = pendingProjectSwitch else {
-            targetButtonFocused = true
-            return
-        }
-        pendingProjectSwitch = nil
-        guard connection.state.activeProfile != nil,
-              !ChatStart.waitsForSend(pending.project, orchestrator.state) else { return }
-        if let project = pending.project,
-           projects?.state.projects.contains(where: { $0.id == project.id }) != true {
-            return
-        }
-        onSwitchProject?(pending.project)
+        choosingTarget = false
+        target(project)
     }
 
     private func target(_ project: ProjectSummary?) {
