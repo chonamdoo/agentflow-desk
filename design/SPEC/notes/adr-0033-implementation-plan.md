@@ -22,7 +22,7 @@
 | 번호 | 사실 | 근거 |
 |---|---|---|
 | N1 | `for_bot_turn`의 운영 호출처는 여덟이다. 인자는 여전히 `profile`, `write_mode`, `context` 셋이고 cwd가 없다 | `DS/providers/mod.rs:852-856`. 호출: `DS/bot_chat_runner.rs:924,2301,2759,3801,5998`, `DS/room_runner.rs:1736,2382`, `DS/session_runner.rs:5518` |
-| N2 | AGY는 읽기 전용·무인 권한을 집행하지 못해 거절한다. 오류 코드는 `capability_unavailable`, 표지는 `providers.agy_read_only`(`disabled`)다 | `DS/providers/mod.rs:116-151`, `DS/capability/misc.rs:136-140`, 시험 `server-rs/crates/af-desk-server/tests/agy_ro_failclosed_e2e.rs:209-210` |
+| N2 | AGY는 읽기 전용·무인 권한을 집행하지 못해 거절한다. 오류 코드는 `capability_unavailable`, 표지는 `providers.agy_read_only`(`disabled`)다 | `DS/providers/mod.rs:116-151`, `DS/capability/misc.rs:136-140`, 시험 `server-rs/crates/af-desk-server/tests/s8_bundle_1/agy_ro_failclosed_e2e.rs:209-210` |
 | N3 | 그 거절은 두 길로 보인다. 요청을 받을 때의 사전 검사(HTTP 응답)와 턴 실행 직전의 검사(턴 오류)다. 문구는 영어 상수 하나다 | 사전: `DS/bot_chat_runner.rs:910-952`, `DS/routes_batch3/bots_platform.rs:1814-1819`, `DS/providers/mod.rs:297-309`. 실행: `DS/bot_chat_runner.rs:2306-2310,2760-2769`, `DS/room_runner.rs:1741-1750`. 문구 `DS/providers/mod.rs:118` |
 | N4 | failover 후보는 같은 검사로 걸러진다 | `DS/bot_chat_runner.rs:3793-3818` |
 | N5 | 조상 방향 git 표지 판정이 이미 있다. `.git`이 디렉터리면 `HEAD` 파일이나 `objects` 디렉터리가 있어야 하고, 파일이면 `gitdir:` 한 줄이어야 한다. 쓰기 잠금의 키가 이 판정으로 git 루트에 맞춰진다. `.agent-flow`는 보지 않는다 | `DS/workspace_isolation.rs:236-273,275-279`, 시험 `:830-879` |
