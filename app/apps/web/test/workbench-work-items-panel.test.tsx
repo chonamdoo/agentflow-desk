@@ -61,6 +61,8 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const INITIAL_CONNECTION = useConnectionStore.getInitialState();
+
 describe("WorkItemsPanel (#856 C52)", () => {
   beforeEach(() => {
     useLocaleStore.getState().setLanguage("ko");
@@ -68,13 +70,7 @@ describe("WorkItemsPanel (#856 C52)", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-    useConnectionStore.setState({
-      viewOnly: false,
-      viewOnlyPeriod: 0,
-      disconnected: false,
-      disconnectedAt: null,
-      missedHeartbeats: 0,
-    });
+    useConnectionStore.setState(INITIAL_CONNECTION, true);
     useTranscriptsStore.setState({
       byId: {},
       lruOrder: [],
@@ -1305,14 +1301,17 @@ describe("WorkItemsPanel (#856 C52)", () => {
   it.each([
     ["the sign-in is refused", () => useConnectionStore.getState().setAuth("unauthorized")],
     ["the account changes", () => useConnectionStore.getState().setAccountScope("account-b")],
-    [
-      "the computer changes",
-      () => {
-        useConnectionStore.setState({ hostInstanceId: "host-a" });
-        useConnectionStore.setState({ hostInstanceId: "host-b" });
-      },
-    ],
+    ["the computer changes", () => useConnectionStore.setState({ hostInstanceId: "host-b" })],
   ])("drops the draft when %s", async (_name, change) => {
+    act(() => {
+      useConnectionStore.setState({
+        auth: "ok",
+        accountScope: "account-a",
+        hostInstanceId: "host-a",
+        draftScope: null,
+        checkingDrafts: false,
+      });
+    });
     const client = await makeHttpTestClient([AGENT_SESSION]);
     renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
     const title = (await screen.findByTestId("work-item-title-input")) as HTMLInputElement;

@@ -238,8 +238,6 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
       void queryClient.invalidateQueries({
         queryKey: sessionWorkItemsHistoryKey(res.sessionId),
       });
-      if (activeSessionRef.current !== vars.targetSessionId) return;
-      setErrorBanner(null);
       const current = useWorkItemDraftStore.getState().drafts[vars.targetSessionId];
       if (
         current &&
@@ -248,6 +246,8 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
       ) {
         useWorkItemDraftStore.getState().clearDraft(vars.targetSessionId);
       }
+      if (activeSessionRef.current !== vars.targetSessionId) return;
+      setErrorBanner(null);
     },
     onError: (err, vars) => handleMutationError(err, vars.targetSessionId),
     onSettled: () => {
