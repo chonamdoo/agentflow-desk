@@ -375,6 +375,11 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.keyboard.press("Escape");
     await expect(side).toHaveCount(0);
     await expect(closedNote).toBeVisible();
+    await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+    await side.getByRole("button", { name: "본 대화에 넣기" }).click();
+    await expect(side).toHaveCount(0);
+    await expect(narrowAsk).toHaveValue("정원에서 신청한 사람 수를 빼요.");
+    await expect(narrowAsk).toBeFocused();
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));
