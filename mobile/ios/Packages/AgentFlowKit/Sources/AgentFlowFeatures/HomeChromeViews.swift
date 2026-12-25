@@ -76,7 +76,6 @@ struct ConversationTitle: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel([title, subtitle ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityHint("프로젝트를 바꿉니다.")
         .accessibilityAddTraits([.isButton, .isHeader])
