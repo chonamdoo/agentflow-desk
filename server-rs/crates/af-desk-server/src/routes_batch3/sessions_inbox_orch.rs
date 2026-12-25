@@ -626,6 +626,7 @@ async fn dispatch_session_turn_action_inner(
     let sid_role_check = sid.clone();
     run_db(ctx.db, move |db| {
         db.get_session(&sid_role_check)?.validate_wire_role()?;
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
         Ok(())
     })
     .await?;
@@ -896,6 +897,7 @@ async fn dispatch_session_turn_action_locked(
     let recall_scope_for_db = env.recall_scope.clone();
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
+    super::prior_work_attempt::reject_if_prior_attempt(env.db, &sid).await?;
 
     let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
@@ -917,6 +919,7 @@ async fn dispatch_session_turn_action_locked(
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let (val, spawn_info) = match run_db(env.db, move |db| {
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
         if is_control && interrupts_queued {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
         }
@@ -3581,6 +3584,7 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| {
                     let current = db.get_session(&sid_c)?;
                     current.validate_wire_role()?;
+                    super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
                     let settings = af_desk_db::read_settings_json(&data_dir_for_rec);
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
@@ -4976,9 +4980,13 @@ async fn handle_queue(
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     let b1 = ctx.as_batch1();
+    let is_write = matches!(*method, Method::POST | Method::PATCH | Method::DELETE);
     let sid_role_check = sid.clone();
     if let Err(err) = run_db(ctx.db, move |db| {
         db.get_session(&sid_role_check)?.validate_wire_role()?;
+        if is_write {
+            super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
+        }
         Ok(())
     })
     .await

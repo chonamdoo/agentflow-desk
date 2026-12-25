@@ -2987,3 +2987,216 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
 }
+
+mod prior_attempt_readonly {
+    use super::*;
+    use af_desk_db::{NewPmSwarmSlice, SliceMode, SliceProvenance, plan_slice_request_id};
+
+    #[tokio::test]
+    async fn prior_attempt_is_read_only_and_detail_adds_attempts_without_changing_list() {
+        let fx = Fx::start("prior-readonly").await;
+        fx.turn_on().await;
+        let desk = fx.project("alpha").await;
+        let other = fx.project("beta").await;
+        fx.rule(
+            "# one",
+            json!([work_tool(
+                "ask_owner",
+                json!({ "question": "먼저 물을게요" })
+            )]),
+        );
+        let plan = fx.plan(&desk, one_then_two()).await;
+        let plan_id = plan["data"]["plan_id"].as_str().expect("plan id");
+        let plan_sha = plan["data"]["plan_sha"].as_str().expect("plan sha");
+        let (status, approved) = fx.approve(&desk, &plan).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+
+        let before = fx
+            .until_status(
+                &desk,
+                &[
+                    ("one", "needs_review", Some("question")),
+                    ("two", "waiting", Some("dependency")),
+                ],
+            )
+            .await;
+        let first_one = task(&before, "one");
+        let first_id = first_one["id"].as_str().expect("first id").to_string();
+        let first_session = first_one["sessionId"]
+            .as_str()
+            .expect("first session")
+            .to_string();
+        let first_req_id = first_one["request"]["id"]
+            .as_str()
+            .expect("first request id")
+            .to_string();
+        assert!(
+            before["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .all(|row| row.get("attempts").is_none())
+        );
+        let first_detail = fx
+            .ok(
+                Method::GET,
+                &format!("{}/{first_id}", desk.tasks_path()),
+                None,
+            )
+            .await;
+        assert_eq!(first_detail["attempts"], json!([]));
+        assert_eq!(fx.tasks(&desk).await["revision"], before["revision"]);
+
+        let db = DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("server db");
+        let first_task = db
+            .get_pm_work_task(&first_id)
+            .expect("load first task")
+            .expect("first task exists");
+        let retry_id = format!("{first_id}-2");
+        let retry_slice = NewPmSwarmSlice {
+            slice_id: retry_id.clone(),
+            project_id: desk.project_id.clone(),
+            mode: SliceMode::Plan,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: first_task.slice.declared_owned_paths_json,
+            plan_id: Some(plan_id.to_string()),
+            plan_sha: Some(plan_sha.to_string()),
+            authorized_estop_epoch: first_task.slice.authorized_estop_epoch,
+            request_id: plan_slice_request_id(plan_id, "one", 1),
+            pinned_provider: first_task.slice.pinned_provider,
+            pinned_model: first_task.slice.pinned_model,
+            pinned_effort: first_task.slice.pinned_effort,
+        };
+        fx.rule(
+            "# one",
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "새 결과", "content": "다시 만든 결과" })
+            )]),
+        );
+        db.prepare_pm_batch_retry(
+            &desk.project_id,
+            plan_id,
+            plan_sha,
+            &[("one".to_string(), first_id.clone())],
+            vec![retry_slice],
+            |_, _| Ok(()),
+        )
+        .expect("prepare retry");
+
+        let after = fx
+            .until(&desk, "retried task opens result", |view| {
+                let row = task(view, "one");
+                row["attempt"] == 2
+                    && row["status"] == "needs_review"
+                    && row["reason"] == "result"
+                    && row["sessionId"]
+                        .as_str()
+                        .is_some_and(|s| s != first_session)
+            })
+            .await;
+        assert!(
+            after["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .all(|row| row.get("attempts").is_none())
+        );
+        let retry_one = task(&after, "one");
+        let second_session = retry_one["sessionId"]
+            .as_str()
+            .expect("second session")
+            .to_string();
+        assert_eq!(retry_one["id"], retry_id);
+
+        let detail_path = format!("{}/{retry_id}", desk.tasks_path());
+        let detail = fx.ok(Method::GET, &detail_path, None).await;
+        assert_eq!(detail["task"]["attempt"], 2);
+        let attempts = detail["attempts"].as_array().expect("attempts array");
+        assert_eq!(attempts.len(), 1, "{detail:#}");
+        assert_eq!(attempts[0]["attempt"], 1);
+        assert_eq!(attempts[0]["sessionId"], first_session);
+        assert!(attempts[0]["startedAt"].is_string(), "{detail:#}");
+        assert_eq!(fx.tasks(&desk).await["revision"], after["revision"]);
+
+        let count_turns = |sid: &str| -> i64 {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                    [sid],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count turns")
+        };
+        let turns_before = count_turns(&first_session);
+        let answer_body = json!({
+            "requestId": first_req_id,
+            "response": { "kind": "answer", "answers": { "answer": ["늦은 답"] } },
+        });
+        for (path, body) in [
+            (
+                format!("/api/sessions/{first_session}/messages"),
+                Some(json!({ "text": "새 말" })),
+            ),
+            (
+                format!("/api/sessions/{first_session}/steer"),
+                Some(json!({ "text": "끼어들기" })),
+            ),
+            (
+                format!("/api/sessions/{first_session}/queue"),
+                Some(json!({ "text": "대기 말" })),
+            ),
+            (
+                format!("/api/sessions/{first_session}/respond"),
+                Some(answer_body),
+            ),
+            (format!("/api/sessions/{first_session}/interrupt"), None),
+            (format!("/api/sessions/{first_session}/stop"), None),
+            (
+                format!("/api/sessions/{first_session}/resume-recovery"),
+                None,
+            ),
+        ] {
+            let refused = fx
+                .refused(
+                    Method::POST,
+                    &path,
+                    body,
+                    (StatusCode::CONFLICT, "session_read_only"),
+                )
+                .await;
+            let message = refused["error"]["message"].as_str().expect("error message");
+            assert!(message.contains("읽기만"), "{path}: {refused}");
+        }
+        assert_eq!(count_turns(&first_session), turns_before);
+
+        let phone_other = fx.phone("mobile:standard", &other.project_id).await;
+        fx.hides(&phone_other, Method::GET, &detail_path, &desk.pm, None)
+            .await;
+        let phone_alpha = fx.phone("mobile:standard", &desk.project_id).await;
+        let (status, allowed_detail) = fx
+            .call_as(&phone_alpha, Method::GET, &detail_path, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{allowed_detail}");
+        assert_eq!(allowed_detail["attempts"].as_array().map(Vec::len), Some(1));
+
+        let (status, answered) = fx
+            .answer(
+                &retry_one,
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answered}");
+        assert_ne!(first_session, second_session);
+
+        fx.ok(
+            Method::POST,
+            &format!("/api/sessions/{first_session}/archive"),
+            None,
+        )
+        .await;
+        let archived_detail = fx.ok(Method::GET, &detail_path, None).await;
+        assert!(archived_detail["attempts"][0]["sessionId"].is_null());
+    }
+}

@@ -165,6 +165,25 @@ impl WorkSnapshot {
         }
     }
 
+    pub(crate) fn for_past_attempt(
+        &self,
+        task: PmWorkTask,
+        runs: HashMap<String, RunFacts>,
+    ) -> Self {
+        let estop_epoch = task.slice.authorized_estop_epoch;
+        Self {
+            session_id: self.session_id.clone(),
+            project_id: self.project_id.clone(),
+            tasks: vec![task],
+            notes: HashMap::new(),
+            runs,
+            answers: PmAnswerSummary::default(),
+            estop: false,
+            estop_epoch,
+            host_hold: false,
+        }
+    }
+
     pub(crate) fn delete_hold(&self, own_task: Option<&str>) -> Option<DeleteHold> {
         let mut holding = self.tasks.iter().filter(|task| {
             own_task.is_none_or(|own| own == task.slice.slice_id) && self.is_unfinished(task)

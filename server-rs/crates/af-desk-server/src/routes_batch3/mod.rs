@@ -20,6 +20,7 @@ mod mobile_push_events;
 mod outbound_delivery;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
+pub(crate) mod prior_work_attempt;
 pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 mod queued_turns;

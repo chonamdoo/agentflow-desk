@@ -612,7 +612,8 @@ pub(crate) fn is_work_task_closed_on_conn(
     Ok(is_project_removed
         || task.pause().is_some()
         || task.is_accepted()
-        || task.slice.state == SliceState::Withdrawn)
+        || task.slice.state == SliceState::Withdrawn
+        || attempts::is_prior_work_attempt_on_conn(conn, session_id)?)
 }
 
 fn check_startable(
@@ -1368,6 +1369,12 @@ impl DeskDb {
     ) -> Result<WorkRequest, DbError> {
         self.with_write_tx(|conn| {
             let task = require_session_task(conn, session_id)?;
+            if attempts::is_prior_work_attempt_on_conn(conn, session_id)? {
+                return Err(conflict(
+                    "session_read_only",
+                    "지난 시도의 대화는 읽기만 할 수 있어요. 새 말, 답, 멈춤, 이어 가기는 최신 시도에서 해 주세요.",
+                ));
+            }
             ensure_unfinished(&task)?;
             if let Some(current) = &task.request {
                 let replaces = current.phase == WorkRequestPhase::Open
@@ -1543,6 +1550,9 @@ fn note_interruptions(conn: &Connection, reason: &str) -> Result<usize, DbError>
     }
     Ok(noted)
 }
+
+#[path = "attempts.rs"]
+pub(crate) mod attempts;
 
 #[cfg(test)]
 #[path = "work_tests.rs"]

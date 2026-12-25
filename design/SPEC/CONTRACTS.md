@@ -4580,6 +4580,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 응답과 이벤트의 견본은 `design/fixtures/pm-work-tasks/responses.json` 하나다. 서버 시험은 실제 응답이 이 파일과 같은지 본다. Mac, 웹, Android, iOS의 시험은 같은 파일을 읽는다.
 
 - 순서는 계획을 낸 순서, 그 안에서는 항목 순서다. 다시 시작한 작업은 마지막 시도만 보인다. 거절된 계획은 빼고, 승인을 기다리는 계획은 `not_started`로 넣는다.
+- **지난 시도.** 작업 하나를 읽는 응답은 `attempts`를 더한다: `[{"attempt":1,"sessionId":"<작업 세션 또는 null>","status","reason","startedAt","endedAt"}]`. 마지막 시도를 뺀 앞 시도를 오래된 것부터 싣고, 없으면 `[]`이다. 목록 응답과 `revision`은 바뀌지 않는다.
+- 앞 시도의 대화는 읽기만 한다. 새 말, 답, 멈춤, 이어 가기를 받지 않는다. 지우거나 보관한 대화의 `sessionId`는 `null`이다. 허용 프로젝트 검사는 작업과 같다.
+- 필드가 없는 예전 서버에서는 화면이 `지난 시도`를 보이지 않는다.
 - `activity`는 200자 이하의 비밀을 가린 한 줄이다. 없으면 `null`이다. `changedFiles`는 세지 못하면 `null`이고 `0`으로 보이지 않는다. `todo`는 에이전트가 할 일 목록을 낸 적이 없으면 `null`이다.
 - `elapsedMs`는 `startedAt`부터 `endedAt` 또는 응답 시각까지다. `revision`은 `elapsedMs`를 뺀 내용의 지문이다.
 - `pm.answerCount`는 부모 대화의 PM 답 수다. 화면은 마지막으로 본 수와의 차이를 `PM 대화` 줄에 보인다.
