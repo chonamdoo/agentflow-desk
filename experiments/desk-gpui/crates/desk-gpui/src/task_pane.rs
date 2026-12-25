@@ -608,6 +608,7 @@ pub struct TaskListPane {
     pub rooms_overflow_expanded: bool,
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
+    pub side_chat_sessions: BTreeSet<String>,
     pub selected_index: usize,
     pub active_session_id: Option<String>,
     pub active_draft_project_id: Option<String>,
@@ -655,6 +656,7 @@ impl TaskListPane {
             rooms_overflow_expanded: false,
             runs: Vec::new(),
             sessions: Vec::new(),
+            side_chat_sessions: BTreeSet::new(),
             selected_index: 0,
             active_session_id: None,
             active_draft_project_id: None,
@@ -826,6 +828,9 @@ impl TaskListPane {
             }
         }
         for session in &self.sessions {
+            if self.side_chat_sessions.contains(&session.id) {
+                continue;
+            }
             let status_label = session_status_spec(&session.status).label;
             if query.is_empty()
                 || session.id.to_ascii_lowercase().contains(&query)

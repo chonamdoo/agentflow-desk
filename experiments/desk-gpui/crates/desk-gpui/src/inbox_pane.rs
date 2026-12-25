@@ -6,7 +6,7 @@ use crate::ui_components::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::{AfAttachRetryRequest, BotApprovalCard};
+use desk_protocol::{AfAttachRetryRequest, BotApprovalCard, SessionToolApprovalRecord};
 use gpui::{
     Animation, AnimationExt, App, Context, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, ScrollHandle, Styled, Window, div, prelude::*,
@@ -30,6 +30,137 @@ use crate::ui_components::{
     explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
     render_approval_reason_callout,
 };
+
+pub type ToolApprovalDecideHandler = Arc<dyn Fn(String, String, String, String) + Send + Sync>;
+
+fn render_tool_approval_inbox_card(
+    ix: usize,
+    approval: SessionToolApprovalRecord,
+    pane: &InboxPane,
+    palette: &'static ThemePalette,
+    cx: &mut Context<InboxPane>,
+) -> gpui::Div {
+    let busy = pane.busy_tool_approval_id.as_deref() == Some(approval.approval_id.as_str())
+        || pane.gate_blocked;
+    let (approve_bg, approve_fg) = primary_action_style(palette, !busy);
+    let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+    let risk_label = match approval.risk_level {
+        desk_protocol::ToolApprovalRiskLevel::Low => "위험 낮음",
+        desk_protocol::ToolApprovalRiskLevel::Medium => "위험 보통",
+        desk_protocol::ToolApprovalRiskLevel::High => "위험 높음",
+        desk_protocol::ToolApprovalRiskLevel::Critical => "위험 매우 높음",
+    };
+    let input_preview = serde_json::to_string(&approval.tool_input).unwrap_or_default();
+    let sid_deny = approval.session_id.clone();
+    let aid_deny = approval.approval_id.clone();
+    let hash_deny = approval.action_hash.clone();
+    let sid_allow = approval.session_id.clone();
+    let aid_allow = approval.approval_id.clone();
+    let hash_allow = approval.action_hash.clone();
+    let aid_busy_deny = approval.approval_id.clone();
+    let aid_busy_allow = approval.approval_id.clone();
+    amber_rimmed_card(palette)
+        .w_full()
+        .min_w_0()
+        .p(px(space::S3_5U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .truncate()
+                        .child(format!("도구 승인 · {}", approval.tool_name)),
+                )
+                .child(status_pill(
+                    palette,
+                    "",
+                    risk_label.to_string(),
+                    StatusTone::Needs,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .child(input_preview),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .id(("inbox-tool-approval-deny", ix))
+                        .px(px(space::S3U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(reject_bg)
+                        .border_1()
+                        .border_color(reject_border)
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(reject_fg)
+                        .when(!busy, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.busy_tool_approval_id = Some(aid_busy_deny.clone());
+                                    (this.on_decide_tool_approval)(
+                                        sid_deny.clone(),
+                                        aid_deny.clone(),
+                                        "deny".to_string(),
+                                        hash_deny.clone(),
+                                    );
+                                    cx.notify();
+                                }))
+                        })
+                        .when(busy, |d| d.opacity(opacity::DISABLED))
+                        .child("거절"),
+                )
+                .child(
+                    div()
+                        .id(("inbox-tool-approval-approve", ix))
+                        .px(px(space::S3U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(approve_bg)
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(approve_fg)
+                        .when(!busy, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.busy_tool_approval_id = Some(aid_busy_allow.clone());
+                                    (this.on_decide_tool_approval)(
+                                        sid_allow.clone(),
+                                        aid_allow.clone(),
+                                        "approve".to_string(),
+                                        hash_allow.clone(),
+                                    );
+                                    cx.notify();
+                                }))
+                        })
+                        .when(busy, |d| d.opacity(opacity::DISABLED))
+                        .child("승인"),
+                ),
+        )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InboxFilter {
@@ -197,6 +328,8 @@ pub struct InboxPane {
     pub theme_mode: ThemeMode,
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
+    pub tool_approvals: Vec<SessionToolApprovalRecord>,
+    pub busy_tool_approval_id: Option<String>,
     pub selected_bot_question_options: HashMap<String, String>,
     pub question_metas: HashMap<String, SessionQuestionMeta>,
     pub malformed_question_ids: HashSet<String>,
@@ -219,6 +352,7 @@ pub struct InboxPane {
     on_answer_bot_question: BotQuestionAnswerHandler,
     on_respond_question: SessionQuestionRespondHandler,
     on_attach_retry: AttachRetryHandler,
+    on_decide_tool_approval: ToolApprovalDecideHandler,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -235,6 +369,8 @@ impl InboxPane {
             theme_mode: ThemeMode::Dark,
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
+            tool_approvals: Vec::new(),
+            busy_tool_approval_id: None,
             selected_bot_question_options: HashMap::new(),
             question_metas: HashMap::new(),
             malformed_question_ids: HashSet::new(),
@@ -257,12 +393,18 @@ impl InboxPane {
             on_answer_bot_question: Arc::new(|_, _| {}),
             on_respond_question: Arc::new(|_, _, _, _| Ok(())),
             on_attach_retry: Arc::new(|_, _| {}),
+            on_decide_tool_approval: Arc::new(|_, _, _, _| {}),
             layout_probe: None,
         }
     }
 
     pub fn with_attach_retry_handler(mut self, handler: AttachRetryHandler) -> Self {
         self.on_attach_retry = handler;
+        self
+    }
+
+    pub fn with_tool_approval_decide_handler(mut self, handler: ToolApprovalDecideHandler) -> Self {
+        self.on_decide_tool_approval = handler;
         self
     }
 
@@ -447,8 +589,32 @@ impl InboxPane {
         self.bot_approvals = cards;
     }
 
+    pub fn visible_tool_approvals(&self) -> &[SessionToolApprovalRecord] {
+        match self.active_filter {
+            InboxFilter::All | InboxFilter::Approval => &self.tool_approvals,
+            InboxFilter::Review | InboxFilter::Blocked => &[],
+        }
+    }
+
+    pub fn set_tool_approvals(&mut self, items: Vec<SessionToolApprovalRecord>) {
+        self.tool_approvals = items
+            .into_iter()
+            .filter(|a| a.status.eq_ignore_ascii_case("pending"))
+            .collect();
+        if let Some(busy_id) = &self.busy_tool_approval_id
+            && !self
+                .tool_approvals
+                .iter()
+                .any(|a| &a.approval_id == busy_id)
+        {
+            self.busy_tool_approval_id = None;
+        }
+    }
+
     pub fn actionable_count(&self) -> usize {
-        count_actionable_inbox_items(&self.open_items) + self.bot_approvals.len()
+        count_actionable_inbox_items(&self.open_items)
+            + self.bot_approvals.len()
+            + self.tool_approvals.len()
     }
 }
 
@@ -556,12 +722,16 @@ impl Render for InboxPane {
         };
         let total_count = self.open_items.len();
         let bot_total_count = self.bot_approvals.len();
-        let combined_total = total_count + bot_total_count;
+        let tool_total_count = self.tool_approvals.len();
+        let combined_total = total_count + bot_total_count + tool_total_count;
         let actionable = self.actionable_count();
         let filtered = self.filtered_items();
         let filtered_count = filtered.len();
         let visible_bot_cards: Vec<BotApprovalCard> = self.visible_bot_approvals().to_vec();
         let visible_bot_count = visible_bot_cards.len();
+        let visible_tool_cards: Vec<SessionToolApprovalRecord> =
+            self.visible_tool_approvals().to_vec();
+        let visible_tool_count = visible_tool_cards.len();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
@@ -581,7 +751,7 @@ impl Render for InboxPane {
         for (ix, filter) in InboxFilter::ALL.iter().copied().enumerate() {
             let is_active = self.active_filter == filter;
             let bot_matches = match filter {
-                InboxFilter::All | InboxFilter::Approval => bot_total_count,
+                InboxFilter::All | InboxFilter::Approval => bot_total_count + tool_total_count,
                 InboxFilter::Review | InboxFilter::Blocked => 0,
             };
             let count_for_filter = self
@@ -741,7 +911,7 @@ impl Render for InboxPane {
             .overflow_hidden()
             .child(header);
 
-        if filtered_count == 0 && visible_bot_count == 0 {
+        if filtered_count == 0 && visible_bot_count == 0 && visible_tool_count == 0 {
             list_col = list_col.child(
                 div()
                     .flex_1()
@@ -759,6 +929,11 @@ impl Render for InboxPane {
                 .flex()
                 .flex_col()
                 .pb(px(space::S7U));
+            for (ix, approval) in visible_tool_cards.into_iter().enumerate() {
+                queue_col = queue_col.child(div().w_full().min_w_0().pb(px(space::S2_5U)).child(
+                    render_tool_approval_inbox_card(ix, approval, self, palette, cx),
+                ));
+            }
             for (ix, card) in visible_bot_cards.into_iter().enumerate() {
                 queue_col = queue_col.child(
                     div()
@@ -1001,8 +1176,11 @@ fn render_inbox_detail(
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
@@ -1454,8 +1632,11 @@ fn render_inbox_row(
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let session_id = item.session_id.clone();
 

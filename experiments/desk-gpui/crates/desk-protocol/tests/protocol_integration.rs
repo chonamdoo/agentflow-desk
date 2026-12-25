@@ -1910,6 +1910,8 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
             text: Some("Build it".to_string()),
             attachments: Vec::new(),
             create_worktree: Some(true),
+            autonomy: None,
+            plan_mode: None,
         })
         .await
         .unwrap();
@@ -1930,6 +1932,8 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
             text: None,
             attachments: Vec::new(),
             create_worktree: Some(false),
+            autonomy: None,
+            plan_mode: None,
         })
         .await
         .unwrap();

@@ -117,6 +117,21 @@ impl DeskError {
         matches!(self, Self::HttpStatus { status: 403, .. })
     }
 
+    pub fn is_subagent_stale(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 409, .. })
+            && self.api_error_code().as_deref() == Some("subagent_stale")
+    }
+
+    pub fn is_subagent_not_controllable(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 409, .. })
+            && self.api_error_code().as_deref() == Some("subagent_not_controllable")
+    }
+
+    pub fn is_runner_unavailable(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 503, .. })
+            && self.api_error_code().as_deref() == Some("runner_unavailable")
+    }
+
     pub fn is_invalid_question_answer(&self) -> bool {
         matches!(self, Self::HttpStatus { status: 400, .. })
             && self.api_error_code().as_deref().is_some_and(|c| {

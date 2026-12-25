@@ -673,6 +673,8 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         text: Some("Run cargo test".to_string()),
         attachments: Vec::new(),
         create_worktree: Some(true),
+        autonomy: None,
+        plan_mode: None,
     };
     assert_eq!(
         serde_json::to_value(&req).unwrap(),

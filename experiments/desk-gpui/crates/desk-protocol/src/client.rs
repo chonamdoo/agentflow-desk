@@ -30,12 +30,22 @@ use crate::sessions::{
     ResumableSessionsResponse, ResumeRecoveryResponse, SendMessageModelSelection,
     StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
 };
-use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
+use crate::transcript::{
+    DeleteQueuedMessageResponse, EditQueuedMessageResponse, QueuedMessageRecord,
+    QueuedMessagesResponse, SendMessageResponse, SendNowQueuedMessageResponse, SessionSnapshot,
+    WhenBusy,
+};
 use crate::types::{
     DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Session,
     SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse, SlashCommand,
     Snapshot, StartSideChatRequest, StartSideChatResponse,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentStopOutcome {
+    Requested,
+    Unknown,
+}
 
 #[derive(Serialize)]
 struct SendMessageInput<'a> {
@@ -1186,7 +1196,93 @@ impl DeskClient {
         self.post_url_json(url, &body).await
     }
 
-    pub async fn stop_subagent(&self, plan: &crate::SubagentStopPlan) -> Result<(), DeskError> {
+    pub async fn steer_session(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        model_selection: Option<&SendMessageModelSelection>,
+        recall: Option<&crate::recall::RecallSelection>,
+    ) -> Result<SendMessageResponse, DeskError> {
+        let url = self.session_url(session_id, "steer")?;
+        let body = SendMessageBody {
+            input: SendMessageInput { text, attachments },
+            when_busy: WhenBusy::Steer,
+            model_selection,
+            recall,
+        };
+        self.post_url_json(url, &body).await
+    }
+
+    pub async fn list_session_queue(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let url = self.session_url(session_id, "queue")?;
+        let res: QueuedMessagesResponse = self.get_url_json(url).await?;
+        Ok(res.messages)
+    }
+
+    pub async fn edit_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&serde_json::json!({ "text": text }))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let res: EditQueuedMessageResponse =
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
+        Ok(res.messages)
+    }
+
+    pub async fn delete_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid);
+        let response = self
+            .authorized_request(Method::DELETE, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let res: DeleteQueuedMessageResponse =
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
+        Ok(res.messages)
+    }
+
+    pub async fn send_now_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<SendNowQueuedMessageResponse, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid)
+            .push("send-now");
+        self.post_url_json(url, &serde_json::json!({})).await
+    }
+
+    pub async fn stop_subagent(
+        &self,
+        plan: &crate::SubagentStopPlan,
+    ) -> Result<SubagentStopOutcome, DeskError> {
         let session = validate_safe_path_segment(&plan.session_id, "session")?;
         if session == "."
             || session != plan.session_id
@@ -1211,15 +1307,14 @@ impl DeskClient {
         let status = response.status();
         let body: serde_json::Value =
             self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
-        if status != reqwest::StatusCode::ACCEPTED
-            || !matches!(
-                body.get("status").and_then(serde_json::Value::as_str),
-                Some("requested" | "unknown")
-            )
-        {
+        if status != reqwest::StatusCode::ACCEPTED {
             return Err(DeskError::Protocol("invalid subagent stop response".into()));
         }
-        Ok(())
+        match body.get("status").and_then(serde_json::Value::as_str) {
+            Some("requested") => Ok(SubagentStopOutcome::Requested),
+            Some("unknown") => Ok(SubagentStopOutcome::Unknown),
+            _ => Err(DeskError::Protocol("invalid subagent stop response".into())),
+        }
     }
 
     /// Calls `POST /api/sessions/:id/interrupt` to interrupt an active turn.
@@ -1755,6 +1850,28 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let _: serde_json::Value = decode_json_response(response).await?;
         Ok(())
+    }
+
+    pub async fn send_pm_message(
+        &self,
+        project_id: &str,
+        text: &str,
+    ) -> Result<serde_json::Value, DeskError> {
+        let clean_id = validate_orchestration_project_id(project_id)?;
+        let clean_text = text.trim();
+        if clean_text.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "pm message text must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/orchestration/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_id)
+            .push("pm")
+            .push("messages");
+        self.post_url_json(url, &serde_json::json!({ "text": clean_text }))
+            .await
     }
 
     /// Calls `POST /api/orchestration/projects/:projectId/pm/start-fresh` to archive and reset the PM session.
@@ -2969,8 +3086,14 @@ mod tests {
             child_thread_id: "child".into(),
             parent_thread_id: "root".into(),
         };
-        client.stop_subagent(&plan).await.unwrap();
-        client.stop_subagent(&plan).await.unwrap();
+        assert_eq!(
+            client.stop_subagent(&plan).await.unwrap(),
+            SubagentStopOutcome::Requested
+        );
+        assert_eq!(
+            client.stop_subagent(&plan).await.unwrap(),
+            SubagentStopOutcome::Unknown
+        );
         assert!(matches!(
             client.stop_subagent(&plan).await,
             Err(DeskError::HttpStatus { status: 409, .. })
@@ -3308,6 +3431,8 @@ mod tests {
                 text: Some("hello".to_string()),
                 attachments: Vec::new(),
                 create_worktree: Some(false),
+                autonomy: None,
+                plan_mode: None,
             })
             .await
             .unwrap();

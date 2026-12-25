@@ -579,6 +579,8 @@ pub struct Session {
     pub account_id: Option<String>,
     #[serde(default)]
     pub autonomy: Option<String>,
+    #[serde(default)]
+    pub plan_mode: Option<bool>,
     pub status: SessionStatus,
     #[serde(default)]
     pub cwd: String,

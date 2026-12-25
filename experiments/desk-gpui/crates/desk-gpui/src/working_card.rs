@@ -1594,6 +1594,15 @@ pub fn build_subagent_row_model(
     ctx: &SubagentStopContext,
     is_stopping: bool,
 ) -> SubagentRowRenderModel {
+    build_subagent_row_model_with_unknown(child, ctx, is_stopping, false)
+}
+
+pub fn build_subagent_row_model_with_unknown(
+    child: &SubagentChildProjection,
+    ctx: &SubagentStopContext,
+    is_stopping: bool,
+    is_stop_unknown: bool,
+) -> SubagentRowRenderModel {
     let tool_count = child
         .stats
         .as_ref()
@@ -1610,16 +1619,19 @@ pub fn build_subagent_row_model(
     } else {
         latest.to_string()
     };
-    let shows_stop_button = !is_stopping && child.shows_stop_control(ctx);
+    let shows_stop_button = !is_stopping && !is_stop_unknown && child.shows_stop_control(ctx);
+    let status_label = if is_stop_unknown {
+        "중지 결과 불명"
+    } else if is_stopping {
+        "중지 요청됨"
+    } else {
+        subagent_status_label_ko(child.status)
+    };
     SubagentRowRenderModel {
         child_thread_id: child.child_thread_id.clone(),
         parent_thread_id: child.parent_thread_id.clone(),
         title: child.title.clone(),
-        status_label: if is_stopping {
-            "중지 요청됨"
-        } else {
-            subagent_status_label_ko(child.status)
-        },
+        status_label,
         tool_summary,
         tool_lines: child
             .tool_calls
@@ -1644,7 +1656,12 @@ pub fn build_subagent_panel_models(
         .children
         .iter()
         .map(|child| {
-            build_subagent_row_model(child, ctx, coordinator.is_stopping(&child.child_thread_id))
+            build_subagent_row_model_with_unknown(
+                child,
+                ctx,
+                coordinator.is_stopping(&child.child_thread_id),
+                coordinator.is_stop_unknown(&child.child_thread_id),
+            )
         })
         .collect()
 }

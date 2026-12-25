@@ -243,6 +243,17 @@ pub enum RealtimeNotice {
         session_id: String,
         project_id: Option<String>,
     },
+    SessionToolApprovalUpdated {
+        session_id: String,
+        approval_id: Option<String>,
+        event_type: String,
+    },
+    SessionQueueUpdated {
+        session_id: String,
+        message_id: Option<String>,
+        event_type: String,
+        reason: Option<String>,
+    },
     ProjectRemoved {
         project_id: String,
     },
@@ -1320,6 +1331,49 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
         "session.archived" => extract_archived_session_notice(raw).into_iter().collect(),
         "session.updated" if is_archived_session_payload(payload) => {
             extract_archived_session_notice(raw).into_iter().collect()
+        }
+        ty @ ("session.tool_approval.requested" | "session.tool_approval.resolved") => {
+            let session_id =
+                extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
+                    raw.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            session_id
+                .map(|session_id| RealtimeNotice::SessionToolApprovalUpdated {
+                    session_id,
+                    approval_id: extract_non_empty_str(payload, &["approvalId", "approval_id"]),
+                    event_type: ty.to_string(),
+                })
+                .into_iter()
+                .collect()
+        }
+        ty @ ("session.queue.added"
+        | "session.queue.updated"
+        | "session.queue.sent_now"
+        | "session.queue.deleted"
+        | "message.queued"
+        | "message.dequeued"
+        | "message.edited") => {
+            let session_id =
+                extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
+                    raw.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            session_id
+                .map(|session_id| RealtimeNotice::SessionQueueUpdated {
+                    session_id,
+                    message_id: extract_non_empty_str(payload, &["messageId", "message_id"]),
+                    event_type: ty.to_string(),
+                    reason: extract_non_empty_str(payload, &["reason"]),
+                })
+                .into_iter()
+                .collect()
         }
         "project.removed" | "project.archived" | "project.deleted" => {
             let project_id = extract_non_empty_str(payload, &["projectId", "id"]).or_else(|| {

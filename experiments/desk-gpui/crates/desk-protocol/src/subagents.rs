@@ -427,6 +427,7 @@ pub struct SubagentControlCoordinator {
     projection: SubagentParentProjection,
     active_child_thread_id: Option<String>,
     pending_stop_children: HashMap<String, Arc<SubagentStopPlan>>,
+    unknown_stop_children: HashSet<String>,
     side_effect_count: usize,
     connected: bool,
     expired_controls: HashSet<String>,
@@ -446,6 +447,7 @@ impl SubagentControlCoordinator {
             ),
             active_child_thread_id: None,
             pending_stop_children: HashMap::new(),
+            unknown_stop_children: HashSet::new(),
             side_effect_count: 0,
             connected: true,
             expired_controls: HashSet::new(),
@@ -457,6 +459,7 @@ impl SubagentControlCoordinator {
             projection: projection.validated_controls(),
             active_child_thread_id: None,
             pending_stop_children: HashMap::new(),
+            unknown_stop_children: HashSet::new(),
             side_effect_count: 0,
             connected: true,
             expired_controls: HashSet::new(),
@@ -491,6 +494,10 @@ impl SubagentControlCoordinator {
 
     pub fn is_stopping(&self, child_thread_id: &str) -> bool {
         self.pending_stop_children.contains_key(child_thread_id)
+    }
+
+    pub fn is_stop_unknown(&self, child_thread_id: &str) -> bool {
+        self.unknown_stop_children.contains(child_thread_id)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -576,6 +583,27 @@ impl SubagentControlCoordinator {
         true
     }
 
+    pub fn mark_stop_unknown(&mut self, plan: &Arc<SubagentStopPlan>) -> bool {
+        if self.projection.session_id != plan.session_id {
+            return false;
+        }
+        self.expired_controls
+            .insert(plan.control_id.trim().to_owned());
+        if !self.stop_failed(plan) {
+            return false;
+        }
+        self.unknown_stop_children
+            .insert(plan.child_thread_id.clone());
+        if let Some(child) = self.projection.children.iter_mut().find(|child| {
+            child.item_id == plan.item_id
+                && child.child_thread_id == plan.child_thread_id
+                && child.control.control_id().map(str::trim) == Some(plan.control_id.trim())
+        }) {
+            child.control = SubagentControlCapability::ObservationOnly;
+        }
+        true
+    }
+
     pub fn on_disconnected(&mut self) {
         self.set_connected(false);
     }
@@ -600,6 +628,7 @@ impl SubagentControlCoordinator {
             self.expired_controls.clear();
             self.active_child_thread_id = None;
             self.pending_stop_children.clear();
+            self.unknown_stop_children.clear();
         } else {
             if next.snapshot_seq < self.projection.snapshot_seq {
                 return;
@@ -627,6 +656,7 @@ impl SubagentControlCoordinator {
                 }) {
                     self.expired_controls.insert(control.to_owned());
                     self.pending_stop_children.remove(id);
+                    self.unknown_stop_children.remove(id);
                 }
             }
             for child in &mut next.children {
@@ -1476,5 +1506,70 @@ mod tests {
         assert_eq!(proj.children.len(), 2);
         assert_eq!(proj.child("thr-1").unwrap().parent_thread_id, "thr-root");
         assert_eq!(proj.child("thr-2").unwrap().parent_thread_id, "thr-root");
+    }
+
+    #[test]
+    fn stop_failed_keeps_control_for_retry_while_mark_stop_unknown_expires_it() {
+        let snap = SessionSnapshot {
+            seq: 1,
+            session: make_session("sess-u", "부모"),
+            project_archived: false,
+            threads: vec![
+                make_thread("sess-u", "thr-root", None, "부모"),
+                make_thread("sess-u", "thr-child", Some("thr-root"), "자식"),
+            ],
+            turns: Vec::new(),
+            items: vec![make_subagent_record(
+                "sess-u",
+                "thr-root",
+                "thr-child",
+                "in_progress",
+                "자식",
+                None,
+                Some("ctrl-1"),
+            )],
+            work_items: Vec::new(),
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+        let mut coord = SubagentControlCoordinator::from_snapshot(
+            &snap,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        let ctx = SubagentStopContext {
+            session_id: "sess-u".to_string(),
+            parent_thread_id: "thr-root".to_string(),
+            parent_autonomy: SubagentAutonomyLevel::Supervised,
+            is_read_only_client: false,
+            auth_revoked: false,
+            connected: true,
+        };
+
+        let plan1 = coord.request_stop_child("thr-child", &ctx).unwrap();
+        assert!(coord.is_stopping("thr-child"));
+        assert!(coord.stop_failed(&plan1));
+        assert!(!coord.is_stopping("thr-child"));
+        assert!(!coord.is_stop_unknown("thr-child"));
+        assert!(
+            coord
+                .projection()
+                .child("thr-child")
+                .unwrap()
+                .shows_stop_control(&ctx)
+        );
+
+        let plan2 = coord.request_stop_child("thr-child", &ctx).unwrap();
+        assert!(coord.mark_stop_unknown(&plan2));
+        assert!(!coord.is_stopping("thr-child"));
+        assert!(coord.is_stop_unknown("thr-child"));
+        assert!(
+            !coord
+                .projection()
+                .child("thr-child")
+                .unwrap()
+                .shows_stop_control(&ctx)
+        );
     }
 }

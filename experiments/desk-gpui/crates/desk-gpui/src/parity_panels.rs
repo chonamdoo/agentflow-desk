@@ -50,6 +50,10 @@ pub enum MemoryEditSync {
         note_id: String,
         expected_rev: i64,
     },
+    Creating {
+        serial: u64,
+        note_id: String,
+    },
     RefetchingConflict {
         serial: u64,
         note_id: String,
@@ -77,6 +81,9 @@ pub fn classify_memory_conflict_code(code: Option<&str>) -> &'static str {
         Some("invalid_note_status") => "현재 상태에서는 이 기억 작업을 수행할 수 없습니다.",
         Some("active_limit_exceeded") => "활성 기억 개수 한도를 초과했습니다.",
         Some("note_forgotten") => "이미 삭제된 기억입니다.",
+        Some("note_already_exists") => {
+            "이미 같은 식별자의 기억이 저장되어 있습니다. 최신 목록을 확인해 주세요."
+        }
         _ => "기억 변경 충돌이 발생했습니다. 최신 목록을 다시 확인하세요.",
     }
 }
@@ -155,6 +162,7 @@ pub struct BotDashboardPanelState {
     pub dashboard: Option<BotDashboardView>,
     pub revoked: bool,
     pub pending_confirm_action: Option<DashboardDestructiveAction>,
+    pub pending_confirm_request: Option<(String, String)>,
 }
 
 impl BotDashboardPanelState {
@@ -163,13 +171,29 @@ impl BotDashboardPanelState {
         self.dashboard = None;
         self.revoked = false;
         self.pending_confirm_action = None;
+        self.pending_confirm_request = None;
         self.state = ParityLoadState::Idle;
+    }
+
+    pub fn ensure_confirm_request_id(&mut self, preview_sha256: &str) -> String {
+        if let Some((sha, req_id)) = &self.pending_confirm_request
+            && sha == preview_sha256
+        {
+            return req_id.clone();
+        }
+        let req_id = crate::settings_personal_draft::new_request_id().unwrap_or_else(|| {
+            let short: String = preview_sha256.chars().take(12).collect();
+            format!("dash-{}-{short}", self.serial)
+        });
+        self.pending_confirm_request = Some((preview_sha256.to_string(), req_id.clone()));
+        req_id
     }
 
     pub fn begin_load(&mut self, bot_id: String) -> u64 {
         if self.bot_id.as_deref() != Some(bot_id.as_str()) {
             self.dashboard = None;
             self.revoked = false;
+            self.pending_confirm_request = None;
         }
         self.pending_confirm_action = None;
         self.serial = self.serial.wrapping_add(1);
@@ -190,6 +214,13 @@ impl BotDashboardPanelState {
         self.pending_confirm_action = None;
         match result {
             Ok(view) => {
+                if self
+                    .pending_confirm_request
+                    .as_ref()
+                    .is_some_and(|(sha, _)| view.preview_sha256.as_deref() != Some(sha.as_str()))
+                {
+                    self.pending_confirm_request = None;
+                }
                 self.state = match view.state {
                     DashboardStateKind::Empty => ParityLoadState::Empty,
                     DashboardStateKind::Preview
@@ -201,6 +232,7 @@ impl BotDashboardPanelState {
             }
             Err(err) if is_dashboard_revoked_error(&err) => {
                 self.dashboard = None;
+                self.pending_confirm_request = None;
                 self.revoked = true;
                 self.state = ParityLoadState::Forbidden(
                     "대시보드가 철회되어 내용을 제거했습니다.".to_string(),
@@ -208,6 +240,7 @@ impl BotDashboardPanelState {
             }
             Err(err) if err.is_forbidden() => {
                 self.dashboard = None;
+                self.pending_confirm_request = None;
                 self.state =
                     ParityLoadState::Forbidden("대시보드 접근 권한이 없습니다.".to_string());
             }
@@ -230,6 +263,7 @@ pub struct BotMemoryPanelState {
     pub editing_note_id: Option<String>,
     pub editing_expected_rev: Option<i64>,
     pub editing_note_meta: Option<MemoryNotePatchMeta>,
+    pub pending_create_note_id: Option<String>,
     pub conflict_notice: Option<String>,
     pub non_edit_notice_pending: bool,
     pub edit_sync: MemoryEditSync,
@@ -287,6 +321,13 @@ impl BotMemoryPanelState {
             }
             _ => None,
         };
+        let matching_create = matches!(
+            &self.edit_sync,
+            MemoryEditSync::Creating {
+                serial: create_serial,
+                ..
+            } if *create_serial == serial
+        );
         let matching_conflict_refetch = match &self.edit_sync {
             MemoryEditSync::RefetchingConflict {
                 serial: refetch_serial,
@@ -297,6 +338,17 @@ impl BotMemoryPanelState {
             _ => None,
         };
         let keep_non_edit_notice = std::mem::take(&mut self.non_edit_notice_pending);
+
+        if matching_create {
+            self.edit_sync = MemoryEditSync::Idle;
+            if result.is_ok() {
+                self.pending_create_note_id = None;
+                self.draft_title.clear();
+                self.draft_body.clear();
+                self.active_field = None;
+                self.conflict_notice = None;
+            }
+        }
 
         if let Some(ref saved_id) = matching_save {
             if let Some(receipt) = patch_receipt
@@ -469,6 +521,22 @@ impl BotMemoryPanelState {
             return None;
         }
 
+        if matches!(
+            &self.edit_sync,
+            MemoryEditSync::Creating {
+                serial: create_serial,
+                ..
+            } if *create_serial == serial
+        ) {
+            self.edit_sync = MemoryEditSync::Idle;
+        }
+        if matches!(
+            code.as_deref(),
+            Some("note_already_exists" | "note_forgotten")
+        ) {
+            self.pending_create_note_id = None;
+        }
+
         if let Some(ref c) = code {
             self.conflict_notice = Some(classify_memory_conflict_code(Some(c)).to_string());
             self.non_edit_notice_pending = true;
@@ -541,6 +609,7 @@ impl BotMemoryPanelState {
             scope_ref: note.scope_ref.clone(),
             source_ref: note.source_ref.clone(),
         });
+        self.pending_create_note_id = None;
         self.draft_title = note.title.clone();
         self.draft_body = note.body.clone();
         self.conflict_notice = None;
@@ -553,6 +622,7 @@ impl BotMemoryPanelState {
         self.editing_note_id = None;
         self.editing_expected_rev = None;
         self.editing_note_meta = None;
+        self.pending_create_note_id = None;
         self.draft_title.clear();
         self.draft_body.clear();
         self.active_field = None;
@@ -562,6 +632,9 @@ impl BotMemoryPanelState {
     }
 
     pub fn can_save_draft(&self) -> bool {
+        if matches!(self.state, ParityLoadState::Loading) {
+            return false;
+        }
         if self.draft_body.trim().is_empty() {
             return false;
         }
@@ -586,6 +659,9 @@ impl BotMemoryPanelState {
         &mut self,
         bot_id: &str,
     ) -> Result<(Option<String>, Value, u64), &'static str> {
+        if matches!(self.state, ParityLoadState::Loading) {
+            return Err("목록을 불러오거나 저장하는 중입니다. 잠시 뒤 다시 시도해 주세요.");
+        }
         if !matches!(self.edit_sync, MemoryEditSync::Idle) {
             return Err("현재 상태에서는 기억을 저장할 수 없습니다.");
         }
@@ -618,13 +694,20 @@ impl BotMemoryPanelState {
                 } else {
                     self.draft_title.clone()
                 };
+                let note_id = self.pending_create_note_id.clone().unwrap_or_else(|| {
+                    crate::settings_personal_draft::new_request_id()
+                        .unwrap_or_else(|| format!("note-{}", self.serial.wrapping_add(1)))
+                });
+                self.pending_create_note_id = Some(note_id.clone());
                 let payload = json!({
+                    "noteId": note_id,
                     "title": title,
                     "body": self.draft_body.clone(),
                     "pinned": false,
                     "priority": 0,
                 });
                 let serial = self.begin_load(bot_id.to_string());
+                self.edit_sync = MemoryEditSync::Creating { serial, note_id };
                 Ok((None, payload, serial))
             }
             _ => Err("편집 대상 정보가 불완전해 저장할 수 없습니다."),
@@ -986,6 +1069,111 @@ pub fn render_bot_dashboard_panel(
                     .child(metric.label.clone())
                     .child(value_label),
             );
+        }
+        if !dash.milestones.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("목표 단계"),
+            );
+            for ms in &dash.milestones {
+                let tone = match ms.status.as_str() {
+                    "completed" => StatusTone::Done,
+                    "in_progress" => StatusTone::Running,
+                    _ => StatusTone::Idle,
+                };
+                let label = match ms.status.as_str() {
+                    "completed" => "완료",
+                    "in_progress" => "진행 중",
+                    "planned" => "예정",
+                    other => other,
+                };
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(palette.fg2))
+                                .child(ms.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(format!("근거 {}", ms.verified_evidence_count)),
+                                )
+                                .child(status_pill(palette, "", label.to_string(), tone)),
+                        ),
+                );
+            }
+        }
+        if !dash.decision_items.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("결정 항목"),
+            );
+            for item in &dash.decision_items {
+                let tone = match item.status.as_str() {
+                    "resolved" => StatusTone::Done,
+                    "dismissed" => StatusTone::Idle,
+                    _ => StatusTone::Needs,
+                };
+                let status_label = match item.status.as_str() {
+                    "resolved" => "결정됨",
+                    "dismissed" => "제외됨",
+                    "open" => "열림",
+                    other => other,
+                };
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::legacy::PX2))
+                    .p(px(space::S2U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(type_scale::UI))
+                                    .text_color(rgb(palette.fg))
+                                    .child(item.title.clone()),
+                            )
+                            .child(status_pill(palette, "", status_label.to_string(), tone)),
+                    );
+                if !item.reason.trim().is_empty() {
+                    row = row.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(item.reason.clone()),
+                    );
+                }
+                card = card.child(row);
+            }
         }
         if !dash.starter_questions.is_empty() {
             for (_, label, prompt) in &dash.starter_questions {
@@ -1690,5 +1878,61 @@ mod tests {
         let done = resolve_inline_card_fallback_state(false, true, false, true, true, false);
         assert_eq!(done, InlineSelectionCardState::Submitted);
         assert!(!done.is_pending());
+    }
+
+    #[test]
+    fn memory_create_blocks_double_submit_and_reuses_note_id() {
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.draft_title = "제목".to_string();
+        panel.draft_body = "새 기억 본문".to_string();
+        assert!(panel.can_save_draft());
+
+        let (note_id_arg, payload, serial1) = panel.prepare_save_draft("bot-1").unwrap();
+        assert!(note_id_arg.is_none());
+        let first_note_id = payload["noteId"].as_str().unwrap().to_string();
+        assert!(!first_note_id.is_empty());
+        assert!(!panel.can_save_draft());
+        assert!(matches!(panel.edit_sync, MemoryEditSync::Creating { .. }));
+        assert!(panel.prepare_save_draft("bot-1").is_err());
+
+        let net_err = DeskError::Transport("offline".to_string());
+        assert!(
+            panel
+                .apply_mutation_error_scoped("bot-1", serial1, None, &net_err)
+                .is_none()
+        );
+        assert_eq!(panel.edit_sync, MemoryEditSync::Idle);
+        panel.state = ParityLoadState::Ready;
+        assert!(panel.can_save_draft());
+
+        let (_, retry_payload, serial2) = panel.prepare_save_draft("bot-1").unwrap();
+        assert_eq!(
+            retry_payload["noteId"].as_str(),
+            Some(first_note_id.as_str())
+        );
+
+        panel.apply_list_with_receipt(
+            "bot-1",
+            serial2,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![],
+            }),
+            None,
+        );
+        assert_eq!(panel.edit_sync, MemoryEditSync::Idle);
+        assert!(panel.pending_create_note_id.is_none());
+        assert!(panel.draft_body.is_empty());
+    }
+
+    #[test]
+    fn dashboard_confirm_reuses_request_id_per_preview_sha() {
+        let mut panel = BotDashboardPanelState::default();
+        let req1 = panel.ensure_confirm_request_id("sha-a");
+        let req2 = panel.ensure_confirm_request_id("sha-a");
+        assert_eq!(req1, req2);
+        let req3 = panel.ensure_confirm_request_id("sha-b");
+        assert_ne!(req1, req3);
     }
 }

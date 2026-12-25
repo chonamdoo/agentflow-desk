@@ -4482,7 +4482,7 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "시스템 알림 (창 비활성 시)",
-                None,
+                Some("웹과 모바일에 저장되며 이 Mac 앱에서는 OS 알림을 띄우지 않아요."),
                 Self::render_toggle_button(
                     "settings-notif-browser",
                     notif.browser,
@@ -4503,7 +4503,7 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "알림음",
-                None,
+                Some("웹과 모바일에 저장되며 이 Mac 앱에서는 알림음을 재생하지 않아요."),
                 Self::render_toggle_button(
                     "settings-notif-sound",
                     notif.sound,
@@ -4521,7 +4521,7 @@ impl SettingsPane {
             ));
         let mut cat_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         for (cat_id, cat_label, on) in [
-            ("needs_you", "승인 · 질문", notif.categories.needs_you),
+            ("needs_you", "확인 필요", notif.categories.needs_you),
             ("failure", "실패 · 오류", notif.categories.failure),
             ("factory", "팩토리 활동", notif.categories.factory),
             ("automation", "자동화 실행", notif.categories.automation),
@@ -4550,7 +4550,12 @@ impl SettingsPane {
                 cx,
             ));
         }
-        notif_card = notif_card.child(cat_row);
+        notif_card = notif_card.child(cat_row).child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child("승인과 질문은 카테고리 설정과 관계없이 항상 알립니다."),
+        );
         col = col.child(notif_card);
 
         let ig = self.settings.image_generation.clone();

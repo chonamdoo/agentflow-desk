@@ -7,8 +7,12 @@ use crate::types::Session;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ImageAttachmentSource {
-    Base64 { data: String },
-    Path { path: String },
+    Base64 {
+        data: String,
+    },
+    Path {
+        path: String,
+    },
     Artifact {
         #[serde(rename = "artifactId")]
         artifact_id: String,
@@ -19,7 +23,9 @@ pub enum ImageAttachmentSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FileAttachmentSource {
-    Base64 { data: String },
+    Base64 {
+        data: String,
+    },
     Artifact {
         #[serde(rename = "artifactId")]
         artifact_id: String,
@@ -72,6 +78,8 @@ pub struct StartSessionRequest {
     pub text: Option<String>,
     pub attachments: Vec<MessageAttachment>,
     pub create_worktree: Option<bool>,
+    pub autonomy: Option<String>,
+    pub plan_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +113,10 @@ pub struct UpdateSessionRequest {
         deserialize_with = "crate::bots::deserialize_double_option"
     )]
     pub auto_compact_threshold_percent: Option<Option<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_mode: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -138,10 +150,18 @@ struct StartSessionWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<StartSessionInput<'a>>,
     workspace: StartSessionWorkspace,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autonomy: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_mode: Option<bool>,
 }
 
 impl StartSessionRequest {
-    pub(crate) fn wire<'a>(&'a self, text: Option<&'a str>, attachments: &'a [MessageAttachment]) -> impl Serialize + 'a {
+    pub(crate) fn wire<'a>(
+        &'a self,
+        text: Option<&'a str>,
+        attachments: &'a [MessageAttachment],
+    ) -> impl Serialize + 'a {
         let project_id = self
             .project_id
             .as_deref()
@@ -186,13 +206,15 @@ impl StartSessionRequest {
         } else {
             None
         };
-        let mode = self.create_worktree.map(|wt| {
-            if wt {
-                "worktree"
-            } else {
-                "repo_root"
-            }
-        });
+        let mode = self
+            .create_worktree
+            .map(|wt| if wt { "worktree" } else { "repo_root" });
+
+        let autonomy = self
+            .autonomy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         StartSessionWire {
             project_id,
@@ -204,13 +226,16 @@ impl StartSessionRequest {
             title,
             input,
             workspace: StartSessionWorkspace { mode },
+            autonomy,
+            plan_mode: self.plan_mode,
         }
     }
 }
 
 impl Serialize for StartSessionRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.wire(self.text.as_deref(), &self.attachments).serialize(serializer)
+        self.wire(self.text.as_deref(), &self.attachments)
+            .serialize(serializer)
     }
 }
 
