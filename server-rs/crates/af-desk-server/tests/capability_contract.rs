@@ -95,6 +95,7 @@ const EXPECTED_IDS: &[&str] = &[
     "projects.materials",
     "sessions.material_ref_guard",
     "sessions.completion_checks",
+    "sessions.human_checks",
     "bots.result_checklists",
     "lsp.manager",
     "lsp.bridge",

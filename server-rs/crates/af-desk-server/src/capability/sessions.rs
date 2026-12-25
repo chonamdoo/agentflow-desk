@@ -74,6 +74,15 @@ pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
         .unwrap_or(State::Unavailable(Reason::Disabled))
 }
 
+pub(crate) fn human_checks_state(probe: &ProbeCtx<'_>) -> State {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return State::Unavailable(Reason::Disabled);
+    }
+    probe
+        .human_checks_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
 fn session_delete_state(_: &ProbeCtx<'_>) -> State {
     if std::env::var("AFDESK_SESSION_DELETE_OFF").is_ok_and(|raw| raw.trim() == "1") {
         State::Unavailable(Reason::Disabled)
@@ -193,6 +202,11 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::SessionsCompletionChecks,
         routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
         state: completion_checks_state,
+    },
+    Row {
+        capability: Capability::SessionsHumanChecks,
+        routes: &[route(Verb::Post, "/api/sessions/*/human-checks")],
+        state: human_checks_state,
     },
 ];
 

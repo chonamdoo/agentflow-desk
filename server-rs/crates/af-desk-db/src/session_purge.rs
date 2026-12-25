@@ -12,7 +12,7 @@ use crate::read::{get_session_on_conn, parse_forked_from};
 use crate::storage_maintenance::MAINTENANCE_BATCH_ROWS;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 12] = [
+const SESSION_OWNED_TABLES: [&str; 15] = [
     "session_limit_resumes",
     "events",
     "queued_messages",
@@ -25,6 +25,9 @@ const SESSION_OWNED_TABLES: [&str; 12] = [
     "session_work_item_history",
     "session_work_item_mutations",
     "personal_reply_drafts",
+    "session_human_check_results",
+    "session_human_checks",
+    "session_human_check_requests",
 ];
 
 const SESSION_BACKGROUND_TABLES: [&str; 5] = [

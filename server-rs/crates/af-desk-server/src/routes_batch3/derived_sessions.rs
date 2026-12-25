@@ -233,7 +233,7 @@ async fn git_current_branch_or_head(workdir: &Path) -> Option<String> {
     git_resolve_commit(workdir, "HEAD").await
 }
 
-async fn snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
+pub(crate) async fn snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
     let tmp = TempIndexDir::create(session_id)?;
     let idx = tmp.index_file();
     let idx_s = idx.to_string_lossy().into_owned();
@@ -590,7 +590,7 @@ fn clip_str(raw: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn session_workdir(session: &SessionRecord) -> PathBuf {
+pub(crate) fn session_workdir(session: &SessionRecord) -> PathBuf {
     session
         .worktree_path
         .as_deref()

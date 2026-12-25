@@ -43,6 +43,7 @@ pub mod hill_climb_runs;
 pub mod host_adopt;
 pub mod host_cli;
 pub mod http1;
+pub mod human_checks;
 pub(crate) mod incident_store;
 pub(crate) mod limit_resume;
 pub mod lock;

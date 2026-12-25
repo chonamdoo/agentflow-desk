@@ -114,6 +114,7 @@ define_capability_ids!(
     SkillsSync => "skills.sync",
     SessionsPmWorkTasks => "sessions.pm_work_tasks",
     SessionsCompletionChecks => "sessions.completion_checks",
+    SessionsHumanChecks => "sessions.human_checks",
 );
 
 impl CapabilityId {
