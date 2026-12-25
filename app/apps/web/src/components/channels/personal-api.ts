@@ -71,16 +71,14 @@ export const loadAccounts = (signal: AbortSignal) =>
   call(signal, `${root}management`, PersonalManagementSchema);
 export const loadBots = async (signal: AbortSignal) =>
   (await call(signal, "/bots", PersonalBotListSchema)).bots.filter((b) => b.state === "active");
+export const loadConversationId = async (signal: AbortSignal, botId: string) =>
+  (await call(signal, `${bot(botId)}/messages?limit=1`, PersonalConversationSchema)).conversationId;
 export async function loadScope(
   signal: AbortSignal,
   account: PersonalConnection,
   botId: string,
 ): Promise<Scope> {
-  const { conversationId } = await call(
-    signal,
-    `${bot(botId)}/messages?limit=1`,
-    PersonalConversationSchema,
-  );
+  const conversationId = await loadConversationId(signal, botId);
   const workflows =
     account.kind === "gmail"
       ? (await call(signal, `${bot(botId)}/workflows`, PersonalWorkflowsSchema)).workflows.filter(
@@ -134,7 +132,7 @@ export async function login(
   remember: boolean,
   open: (url: string) => void,
 ) {
-  const provider = `/connectors/personal-${service.kind}/oauth/`;
+  const provider = `/connectors/${encodeURIComponent(`personal-${service.kind}`)}/oauth/`;
   const start = await call(signal, `${provider}start`, PersonalLoginSchema, "POST", {
     kind: service.kind,
     personal: true,

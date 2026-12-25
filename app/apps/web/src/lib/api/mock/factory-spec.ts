@@ -9,7 +9,7 @@ import type { MockWorld } from "./world";
  */
 
 /** The spec inbox item of a factory item. */
-export const specInboxId = (itemId: string) => `inbox:factory-spec:${itemId}`;
+export const specInboxId = (itemId: string) => `factory:p-storefront:${itemId}`;
 
 /** The mock's feature whose spec waits for approval (`fixtures/ops.ts`). */
 const DEMO = { projectId: "p-storefront", itemId: "fw-14" };

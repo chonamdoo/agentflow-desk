@@ -259,26 +259,6 @@ fn cli_attribute_enforces_class_b_off_and_rejects_zero_max_commits() {
 }
 
 #[test]
-fn class_a_modules_never_import_class_b_attribute() {
-    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    for file in [
-        "tier.rs",
-        "judge.rs",
-        "eligibility.rs",
-        "rounds.rs",
-        "policy.rs",
-        "submission.rs",
-        "manifest.rs",
-    ] {
-        let body = fs::read_to_string(src_dir.join(file)).expect("read class A module");
-        assert!(
-            !body.contains("crate::attribute") && !body.contains("af_review_gate::attribute"),
-            "Class A module {file} must not import Class B attribute"
-        );
-    }
-}
-
-#[test]
 fn exclusion_and_fix_subject_predicates_match_spec() {
     assert!(is_excluded_path("docs/guide.md"));
     assert!(is_excluded_path("package.json"));

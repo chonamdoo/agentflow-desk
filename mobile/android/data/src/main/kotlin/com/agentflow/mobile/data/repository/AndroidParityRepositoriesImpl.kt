@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.network.dto.ChecklistPatchRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionInputDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardEvidenceInputDto
 import com.agentflow.mobile.core.network.dto.DashboardMilestoneInputDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
@@ -153,6 +154,14 @@ private class ParityRequestGuard(
     }
 }
 
+private const val HTTP_DATE_PRECISION_MS = 1_000L
+
+private fun serverLifetimeMs(expiresAt: Long?, response: Response<*>): Long? {
+    val endsAt = expiresAt ?: return null
+    val servedAt = response.headers().getDate("Date")?.time ?: return null
+    return endsAt - servedAt - HTTP_DATE_PRECISION_MS
+}
+
 private fun requireCleanId(raw: String, label: String): String {
     val clean = raw.trim()
     if (clean.isEmpty() || clean == "." || clean == ".." || clean.contains('/') || clean.contains('\\')) {
@@ -222,8 +231,10 @@ class BotParityRepositoryImpl @Inject constructor(
     ): Result<BotPageBundle> = guard.execute(host) { binding ->
         val cleanBot = requireCleanId(botId, "봇")
         val cleanPage = requireCleanId(pageId, "페이지")
-        val body = guard.unwrap(api.bundle(binding, cleanBot, cleanPage), "봇 자료를 불러오지 못했습니다")
-        AndroidParityMappers.mapPageBundle(body, cleanBot, cleanPage)
+        val response = api.bundle(binding, cleanBot, cleanPage)
+        val body = guard.unwrap(response, "봇 자료를 불러오지 못했습니다")
+        val bundle = AndroidParityMappers.mapPageBundle(body, cleanBot, cleanPage)
+        bundle.copy(serverLifetimeMs = serverLifetimeMs(bundle.page.expiresAt, response))
     }
 
     override suspend fun revokePage(
@@ -411,6 +422,9 @@ class BotParityRepositoryImpl @Inject constructor(
                             title = it.title.trim(),
                             reason = it.reason.trim().takeIf { r -> r.isNotEmpty() },
                             status = it.status.trim().takeIf { s -> s.isNotEmpty() },
+                            evidenceLinks = it.evidenceLinks
+                                .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                .takeIf { links -> links.isNotEmpty() },
                         )
                     },
                 ),

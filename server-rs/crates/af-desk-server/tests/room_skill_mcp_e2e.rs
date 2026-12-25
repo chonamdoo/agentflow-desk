@@ -87,6 +87,10 @@ import json
 import sys
 from pathlib import Path
 
+if sys.argv[-1] == "-":
+    sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
+    sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 args = sys.argv[1:]
 instructions = ""
 mcp_servers = {{}}
@@ -598,4 +602,35 @@ async fn room_bot_turn_omits_skill_mcp_when_afdesk_b_off_or_no_tools() {
         "NoTools permission must not attach af_skills MCP server: {}",
         no_tools_capture["mcpServers"]
     );
+}
+
+#[tokio::test]
+async fn room_bot_reply_language_follows_the_app_language() {
+    let tmp = TempDirGuard::new("af-room-language");
+    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    for (language, expected, other) in [
+        (
+            "ko",
+            "Answer in Korean unless the user asks otherwise.",
+            "Answer in English unless",
+        ),
+        (
+            "en",
+            "Answer in English unless the user asks otherwise.",
+            "Answer in Korean unless",
+        ),
+    ] {
+        let case_root = tmp.root.join(language);
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).expect("create case data dir");
+        fs::write(
+            data_dir.join("settings.json"),
+            json!({"locale": language, "appearance": {"language": language}}).to_string(),
+        )
+        .expect("write language setting");
+        let captured = run_room_turn_and_capture(&case_root, &fake_af, "no_tools", &[]).await;
+        let sent = captured["argv"].to_string();
+        assert!(sent.contains(expected), "{language}: {sent}");
+        assert!(!sent.contains(other), "{language}: {sent}");
+    }
 }

@@ -325,6 +325,153 @@ fn unarchive_keeps_updated_at_so_the_newer_role_session_stays_active() {
     assert_eq!(pms.get("proj-unarchive"), Some(&new.id));
 }
 
+fn pm_chat_db() -> DeskDb {
+    DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db")
+}
+
+fn tick() {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
+
+fn add_pm_chat(db: &DeskDb, project: &str) -> String {
+    tick();
+    db.create_session(
+        &json!({ "projectId": project, "role": "pm", "cwd": "/tmp/ws" }),
+        af_desk_db::UsageInitiatorKind::Unknown,
+    )
+    .expect("create pm chat")
+    .0
+    .id
+}
+
+fn talk_to(db: &DeskDb, session_id: &str) {
+    tick();
+    db.append_session_turn_message(
+        session_id,
+        "send",
+        &json!({ "text": "hello" }),
+        TurnOrigin::Host,
+    )
+    .expect("send");
+    db.append_session_turn_message(session_id, "interrupt", &json!({}), TurnOrigin::Host)
+        .expect("interrupt");
+}
+
+fn set_archived(db: &DeskDb, session_id: &str, archived: bool) {
+    tick();
+    db.set_session_archived(session_id, archived)
+        .expect("set archived");
+}
+
+fn assert_project_pm(db: &DeskDb, project: &str, expected: &str) {
+    assert_eq!(
+        db.active_role_session_id("pm", Some(project))
+            .expect("receiving pm chat"),
+        Some(expected.to_string()),
+        "chat that receives project words"
+    );
+    let (_, pms) = db.role_session_refs().expect("role session refs");
+    assert_eq!(
+        pms.get(project).map(String::as_str),
+        Some(expected),
+        "chat that screens show"
+    );
+}
+
+#[test]
+fn newest_created_pm_chat_receives_project_words() {
+    let db = pm_chat_db();
+    let project = "proj-newest";
+    let old = add_pm_chat(&db, project);
+    talk_to(&db, &old);
+    let new = add_pm_chat(&db, project);
+    talk_to(&db, &new);
+    assert_project_pm(&db, project, &new);
+
+    talk_to(&db, &old);
+    assert_project_pm(&db, project, &new);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET provider = 'unlisted-local-model' WHERE id = ?1",
+            [&new],
+        )?;
+        Ok(())
+    })
+    .expect("unlisted provider");
+    assert_project_pm(&db, project, &new);
+
+    set_archived(&db, &old, true);
+    set_archived(&db, &old, false);
+    assert_project_pm(&db, project, &new);
+
+    set_archived(&db, &new, true);
+    assert_project_pm(&db, project, &old);
+    set_archived(&db, &new, false);
+    assert_project_pm(&db, project, &new);
+
+    talk_to(&db, &old);
+    let (_, _, archived_primary) = db
+        .ensure_role_session_with_archived(
+            "pm",
+            Some(project),
+            true,
+            &json!({ "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("start fresh");
+    assert_eq!(archived_primary.into_iter().next(), Some(new));
+}
+
+#[test]
+fn pm_chats_created_at_the_same_time_are_picked_the_same_way_everywhere() {
+    let db = pm_chat_db();
+    let project = "proj-same-time";
+    let mut ids = [add_pm_chat(&db, project), add_pm_chat(&db, project)];
+    ids.sort();
+    let [low, high] = ids;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET created_at = '2026-12-23T00:00:00+00:00' WHERE id IN (?1, ?2)",
+            [&low, &high],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET updated_at = '2999-01-01T00:00:00+00:00' WHERE id = ?1",
+            [&low],
+        )?;
+        Ok(())
+    })
+    .expect("same creation time");
+    assert_project_pm(&db, project, &high);
+}
+
+#[test]
+fn empty_pm_chat_cleanup_keeps_the_newest_created_one() {
+    let db = pm_chat_db();
+    let project = "proj-empty";
+    let old = add_pm_chat(&db, project);
+    let new = add_pm_chat(&db, project);
+    set_archived(&db, &old, true);
+    set_archived(&db, &old, false);
+
+    let (kept, _) = db
+        .ensure_role_session(
+            "pm",
+            Some(project),
+            false,
+            &json!({ "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("ensure pm chat");
+    assert_eq!(kept.id, new);
+    assert!(
+        db.get_session(&old)
+            .expect("old chat")
+            .archived_at
+            .is_some()
+    );
+}
+
 #[test]
 fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
@@ -783,7 +930,7 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
             "messages",
             body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior, None),
+            (None, &prior, None, false),
             TurnOrigin::Owner,
         )
     };
@@ -847,7 +994,7 @@ fn prior_flag_narrowing_is_left_unchanged_by_invalid_when_busy_and_rolled_back_w
             "messages",
             &body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior, None),
+            (None, &prior, None, false),
             TurnOrigin::Owner,
         )
     };

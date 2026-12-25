@@ -15,6 +15,7 @@ import {
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData, useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { isCustom, withCustomModels } from "./custom";
@@ -156,6 +157,7 @@ export function ModelPicker({
   const showColumn = offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort);
   // "Refresh models" asks the shown provider again; on Favourites, every provider offered here.
   const models = useRefreshModels();
+  const { t } = useI18n();
   const refreshIds =
     tab?.kind === "provider"
       ? [tab.id]
@@ -165,8 +167,8 @@ export function ModelPicker({
       ? {
           label:
             tab?.kind === "provider"
-              ? `Refresh ${tab.provider.displayName}'s models`
-              : "Refresh every provider's models",
+              ? t("models.refreshNamed", { name: tab.provider.displayName })
+              : t("models.refreshAll"),
           busy: models.refreshing,
           onRefresh: () => void models.refresh(refreshIds),
         }

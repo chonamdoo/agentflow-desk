@@ -5,10 +5,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -22,8 +23,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -34,6 +38,8 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardMetric
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStateKind
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -41,6 +47,7 @@ import com.agentflow.mobile.core.model.BotMemoryNote
 import com.agentflow.mobile.core.model.BotPageBlock
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.viewmodel.BotParityUiState
+import java.math.BigDecimal
 
 private enum class BotParityTab(val label: String) {
     DASHBOARD("대시보드"),
@@ -58,15 +65,20 @@ fun BotParitySection(
     onClosePage: () -> Unit,
     onRevokePage: (String) -> Unit,
     onConfirmDashboard: (String) -> Unit,
+    onPageExpired: (String) -> Unit = {},
+    onRecheckPage: () -> Unit = {},
+    onPageVisible: (Boolean) -> Unit = {},
     onEditMemoryDraft: (BotMemoryDraft?) -> Unit,
     onSaveMemoryDraft: () -> Unit,
     onApproveMemory: (BotMemoryNote) -> Unit,
     onForgetMemory: (BotMemoryNote) -> Unit,
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
     onSelectChecklistBlock: (String) -> Unit = {},
+    onConfirmDecision: (BotDashboardDecisionItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
+    OpenBotPageVisibility(onPageVisible)
     val tokens = AgentFlowTokens.colors
     Column(
         modifier = modifier.fillMaxWidth().testTag("bot-parity-section"),
@@ -77,7 +89,7 @@ fun BotParitySection(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SectionLabel("봇 상세 · 패리티")
+            SectionLabel("봇 상세")
             TextButton(onClick = onRefresh, enabled = !state.loading) {
                 Text(if (state.loading) "불러오는 중" else "새로고침")
             }
@@ -98,7 +110,7 @@ fun BotParitySection(
             NoticeBox("알림", msg, emphasized = false)
         }
         when (selectedTab) {
-            BotParityTab.DASHBOARD -> BotDashboardCard(state, onConfirmDashboard)
+            BotParityTab.DASHBOARD -> BotDashboardCard(state, onConfirmDashboard, onConfirmDecision)
             BotParityTab.MEMORY -> BotMemoryCard(state, onEditMemoryDraft, onApproveMemory, onForgetMemory)
             BotParityTab.PAGES -> BotPagesCard(state, onOpenPage, onRevokePage)
             BotParityTab.TONE -> BotToneCard(state)
@@ -106,6 +118,7 @@ fun BotParitySection(
         }
         if (state.selectedPageBundle != null) {
             val bundle = state.selectedPageBundle
+            OpenBotPageGuard(bundle.page, onPageExpired, onRecheckPage, bundle.deadline)
             AlertDialog(
                 onDismissRequest = onClosePage,
                 title = { Text(bundle.page.title.ifBlank { bundle.page.pageId }) },
@@ -251,6 +264,7 @@ private fun BotPagesCard(
 private fun BotDashboardCard(
     state: BotParityUiState,
     onConfirmDashboard: (String) -> Unit,
+    onConfirmDecision: (BotDashboardDecisionItem) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     DsCard(Modifier.testTag("bot-dashboard-card")) {
@@ -272,16 +286,14 @@ private fun BotDashboardCard(
                 )
             }
             is BotDashboardSnapshot.Active -> {
-                StatusPill("상태: ${dash.state.wire}", if (dash.stale) StatusTone.NEEDS else StatusTone.IDLE)
+                StatusPill(dash.state.label, StatusTone.IDLE)
+                if (dash.stale) {
+                    Text("오래된 값이 있어요.", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+                }
                 if (dash.goal.isNotBlank()) KeyValueRow("목표", dash.goal)
-                KeyValueRow("대기 승인", "${dash.pendingApprovalsCount}건")
+                KeyValueRow("기다리는 승인", "${dash.pendingApprovalsCount}건")
                 dash.metrics.forEach { metric ->
-                    val displayValue = when {
-                        metric.valueState != "known" || metric.value == null -> "미확인"
-                        metric.isKnownZero -> "0 ${metric.unit}".trim()
-                        else -> "${metric.value} ${metric.unit}".trim()
-                    }
-                    KeyValueRow(metric.label, displayValue)
+                    KeyValueRow(metric.label, metric.displayValue)
                 }
                 val preview = dash.preview
                 if (dash.state == BotDashboardStateKind.PREVIEW && preview != null && state.writable) {
@@ -293,12 +305,66 @@ private fun BotDashboardCard(
                     )
                 }
                 if (dash.decisionItems.isNotEmpty()) {
-                    Text("결정 항목 ${dash.decisionItems.size}건", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+                    Text("정한 일", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                     dash.decisionItems.forEach { item ->
-                        Text("· ${item.title} (${item.status})", style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
+                        BotDecisionRow(
+                            item = item,
+                            canConfirm = state.writable,
+                            busy = state.mutatingDashboard,
+                            onConfirm = { onConfirmDecision(item) },
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+private val BotDashboardStateKind.label: String
+    get() = when (this) {
+        BotDashboardStateKind.EMPTY -> "아직 비어 있음"
+        BotDashboardStateKind.PREVIEW -> "미리보기"
+        BotDashboardStateKind.CONFIRMED -> "확정"
+        BotDashboardStateKind.DELETED -> "삭제됨"
+    }
+
+private val BotDashboardMetric.displayValue: String
+    get() {
+        val known = value?.takeIf { valueState == "known" && it.isFinite() } ?: return "미확인"
+        val number = if (known == 0.0) "0" else BigDecimal.valueOf(known).stripTrailingZeros().toPlainString()
+        return "$number $unit".trim()
+    }
+
+@Composable
+private fun BotDecisionRow(
+    item: BotDashboardDecisionItem,
+    canConfirm: Boolean,
+    busy: Boolean,
+    onConfirm: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("bot-decision-${item.itemId}"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(item.title, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+            if (item.reason.isNotBlank()) {
+                Text(item.reason, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+            }
+        }
+        when {
+            item.status == "resolved" -> StatusPill("확정", StatusTone.DONE)
+            item.status == "dismissed" -> StatusPill("닫음", StatusTone.IDLE)
+            item.status != "open" -> StatusPill("상태를 알 수 없음", StatusTone.IDLE)
+            canConfirm -> SecondaryActionButton(
+                label = "확정하기",
+                onClick = onConfirm,
+                enabled = !busy,
+                modifier = Modifier.testTag("bot-decision-confirm-${item.itemId}"),
+            )
+            else -> StatusPill("정하기 전", StatusTone.NEEDS)
         }
     }
 }
@@ -444,7 +510,7 @@ private fun BotMemoryEditorDialog(
 }
 
 @Composable
-private fun BotChecklistCard(
+internal fun BotChecklistCard(
     state: BotParityUiState,
     onSelectBlock: (String) -> Unit,
     onToggleItem: (String, Boolean, String?) -> Unit,
@@ -507,18 +573,18 @@ private fun BotChecklistCard(
         }
         checklist.items.forEach { item ->
             val busy = item.itemId in state.busyChecklistItemIds
+            val enabled = state.writable && !busy
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .toggleable(item.checked, enabled = enabled, role = Role.Checkbox) { checked ->
+                        onToggleItem(item.itemId, checked, checklist.conversationId)
+                    }
+                    .heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                Checkbox(
-                    checked = item.checked,
-                    onCheckedChange = { checked ->
-                        onToggleItem(item.itemId, checked, checklist.conversationId)
-                    },
-                    enabled = state.writable && !busy,
-                )
+                DsCheckbox(checked = item.checked, enabled = enabled)
                 Text(item.itemId, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
             }
         }

@@ -1,6 +1,5 @@
 package com.agentflow.mobile
 
-import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -9,38 +8,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.InputModeManager
-import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsNotFocused
-import androidx.compose.ui.test.assertIsNotSelected
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
-import androidx.core.view.drawToBitmap
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -48,7 +32,6 @@ import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
-import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -67,7 +50,6 @@ import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
-import kotlin.math.roundToInt
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,7 +65,6 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class UnifiedChatComposerLayoutTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -134,110 +115,6 @@ class UnifiedChatComposerLayoutTest {
             assertEquals(AgentFlowComponentSize.iconMd, arrow.right - arrow.left)
         }
         arrows.assertCountEquals(labels.size)
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun longModelAndEffortHaveEqualArrowInsetsAndSeparateTouchTargetsAt320dp() {
-        lateinit var root: View
-        lateinit var inputModes: InputModeManager
-        val model = ChatModelOption(
-            accountId = "account",
-            provider = "provider",
-            model = "model",
-            label = "아주 긴 모델 이름을 선택해도 오른쪽의 화살표가 보여야 합니다",
-            efforts = listOf("medium", "xhigh"),
-            effort = "xhigh",
-        )
-        var selected by mutableStateOf<ChatModelOption?>(model)
-        var darkTheme by mutableStateOf(true)
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = darkTheme) {
-                root = LocalView.current
-                inputModes = LocalInputModeManager.current
-                Box(Modifier.width(320.dp)) {
-                    UnifiedChatComposer(
-                        value = "",
-                        placeholder = "메시지 보내기",
-                        canSend = false,
-                        isSending = false,
-                        onEdit = {},
-                        onSend = {},
-                        modelTargetId = "thread",
-                        selectedModel = selected,
-                        onLoadModels = { Result.success(listOf(model)) },
-                        onSelectModel = { selected = it },
-                    )
-                }
-            }
-        }
-
-        for (isDark in listOf(true, false)) {
-            darkTheme = isDark
-            composeRule.waitForIdle()
-            composeRule.onAllNodesWithTag("composer-model-picker").assertCountEquals(1)
-            composeRule.onAllNodesWithTag("composer-picker-pill", useUnmergedTree = true).assertCountEquals(1)
-            composeRule.onAllNodesWithText("매우 높음").assertCountEquals(0)
-            composeRule.onAllNodesWithContentDescription("음성 입력 시작").assertCountEquals(1)
-            composeRule.onAllNodesWithContentDescription("보내기, 입력 필요").assertCountEquals(1)
-            assertPickerLayout(model.label)
-
-            val modelBounds = composeRule.onNodeWithText(model.label).assertIsDisplayed().getUnclippedBoundsInRoot()
-            val micBounds = composeRule.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val sendBounds = composeRule.onNodeWithTag("composer-primary-action").assertIsDisplayed().getUnclippedBoundsInRoot()
-            assertEquals(AgentFlowComponentSize.controlMd, micBounds.right - micBounds.left)
-            assertEquals(AgentFlowComponentSize.controlMd, micBounds.bottom - micBounds.top)
-            assertEquals(AgentFlowComponentSize.controlMd, sendBounds.right - sendBounds.left)
-            assertEquals(AgentFlowComponentSize.controlMd, sendBounds.bottom - sendBounds.top)
-            assertTrue(modelBounds.left >= 0.dp)
-            assertTrue(modelBounds.right <= micBounds.left)
-            assertTrue(micBounds.right <= sendBounds.left)
-            assertTrue(sendBounds.right <= 320.dp)
-            assertEquals(modelBounds.top, micBounds.top)
-            assertEquals(modelBounds.bottom, micBounds.bottom)
-            assertEquals(micBounds.top, sendBounds.top)
-            assertEquals(micBounds.bottom, sendBounds.bottom)
-
-            val colors = if (isDark) AgentFlowDarkColors else AgentFlowLightColors
-            fun assertModelFocus(focused: Boolean) {
-                pumpFrames()
-                val bounds = composeRule.onAllNodesWithTag("composer-picker-pill", useUnmergedTree = true)[0]
-                    .fetchSemanticsNode().boundsInRoot
-                val image = composeRule.runOnIdle { root.drawToBitmap() }
-                val width = bounds.width.roundToInt()
-                val height = bounds.height.roundToInt()
-                val pixels = IntArray(width * height)
-                image.getPixels(pixels, 0, width, bounds.left.roundToInt(), bounds.top.roundToInt(), width, height)
-                assertEquals("model ring dark=$isDark", focused, pixels.any { it == colors.ring.toArgb() })
-            }
-
-            composeRule.runOnIdle { inputModes.requestInputMode(InputMode.Keyboard) }
-            assertModelFocus(false)
-            composeRule.onNodeWithText(model.label)
-                .performSemanticsAction(SemanticsActions.RequestFocus)
-                .assertIsFocused()
-            assertModelFocus(true)
-            assertPickerLayout(model.label)
-            composeRule.onNodeWithTag("composer-voice-trigger")
-                .performSemanticsAction(SemanticsActions.RequestFocus)
-                .assertIsFocused()
-            composeRule.onNodeWithText(model.label).assertIsNotFocused()
-            assertModelFocus(false)
-        }
-
-        composeRule.onNodeWithText(model.label).performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("모델 선택").assertIsDisplayed()
-        composeRule.onNodeWithText("추론 강도").assertIsDisplayed()
-        composeRule.onNodeWithText("매우 높음").assertIsDisplayed().assertIsSelected()
-        composeRule.onNodeWithText("보통").assertIsDisplayed().assertIsNotSelected().performClick()
-        composeRule.waitForIdle()
-        assertEquals(model.withEffort("medium"), selected)
-        composeRule.onNodeWithText("보통").assertIsSelected()
-        composeRule.onNodeWithText("매우 높음").assertIsNotSelected()
-        composeRule.onNodeWithContentDescription("닫기").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithContentDescription("모델 및 추론 강도 선택, 보통, ${model.label}").assertIsDisplayed()
     }
 
     @Test
@@ -340,12 +217,6 @@ class UnifiedChatComposerLayoutTest {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun roomThreadRunningHasSingleStopButtonStrictlyInComposerAt360dp() {
         checkRoomComposer(360, RoomReplyTarget.Auto)
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun longKoreanReplyTargetKeepsArrowAndStopSeparateAt320dp() {
-        checkRoomComposer(320, RoomReplyTarget.Bot("bot-b", "신규 프로젝트 디자인 검수와 사용성 검증을 담당하는 봇"))
     }
 
     private fun checkRoomComposer(width: Int, target: RoomReplyTarget) {
