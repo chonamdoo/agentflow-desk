@@ -859,6 +859,13 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotMemoryChanged {
+        bot_id: String,
+    },
+    FactoryChanged {
+        project_id: Option<String>,
+        event_type: String,
+    },
     BotPagesLoaded {
         bot_id: String,
         serial: u64,
@@ -12890,6 +12897,16 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::BotApprovalsUpdated { bot_id, .. } => {
             Some(BackendMsg::BotApprovalsChanged { bot_id })
         }
+        RealtimeNotice::BotMemoryUpdated { bot_id, .. } => {
+            Some(BackendMsg::BotMemoryChanged { bot_id })
+        }
+        RealtimeNotice::FactoryUpdated {
+            project_id,
+            event_type,
+        } => Some(BackendMsg::FactoryChanged {
+            project_id,
+            event_type,
+        }),
         RealtimeNotice::AutomationsUpdated { .. } => Some(BackendMsg::AutomationsChanged),
         RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
         RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {

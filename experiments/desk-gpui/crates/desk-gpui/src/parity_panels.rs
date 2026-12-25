@@ -266,6 +266,7 @@ pub struct BotMemoryPanelState {
     pub pending_create_note_id: Option<String>,
     pub conflict_notice: Option<String>,
     pub non_edit_notice_pending: bool,
+    pub pending_realtime_refresh: bool,
     pub edit_sync: MemoryEditSync,
 }
 
@@ -275,6 +276,7 @@ impl BotMemoryPanelState {
         self.notes.clear();
         self.clear_draft();
         self.non_edit_notice_pending = false;
+        self.pending_realtime_refresh = false;
         self.state = ParityLoadState::Idle;
     }
 
@@ -283,11 +285,51 @@ impl BotMemoryPanelState {
             self.notes.clear();
             self.clear_draft();
             self.non_edit_notice_pending = false;
+            self.pending_realtime_refresh = false;
         }
         self.serial = self.serial.wrapping_add(1);
         self.bot_id = Some(bot_id);
         self.state = ParityLoadState::Loading;
         self.serial
+    }
+
+    pub fn begin_realtime_reload(&mut self, bot_id: &str) -> Option<u64> {
+        if self.bot_id.as_deref() != Some(bot_id) {
+            return None;
+        }
+        if matches!(
+            self.edit_sync,
+            MemoryEditSync::Saving { .. } | MemoryEditSync::RefetchingConflict { .. }
+        ) || matches!(self.state, ParityLoadState::Loading)
+        {
+            self.pending_realtime_refresh = true;
+            return None;
+        }
+        self.pending_realtime_refresh = false;
+        self.serial = self.serial.wrapping_add(1);
+        Some(self.serial)
+    }
+
+    pub fn take_pending_realtime_refresh(
+        &mut self,
+        bot_id: &str,
+        completed_serial: u64,
+    ) -> Option<u64> {
+        if self.bot_id.as_deref() != Some(bot_id) || self.serial != completed_serial {
+            return None;
+        }
+        if matches!(
+            self.edit_sync,
+            MemoryEditSync::Saving { .. } | MemoryEditSync::RefetchingConflict { .. }
+        ) || matches!(self.state, ParityLoadState::Loading)
+        {
+            return None;
+        }
+        if !std::mem::take(&mut self.pending_realtime_refresh) {
+            return None;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        Some(self.serial)
     }
 
     pub fn begin_conflict_refetch(&mut self, bot_id: String, note_id: String) -> u64 {
@@ -1934,5 +1976,70 @@ mod tests {
         assert_eq!(req1, req2);
         let req3 = panel.ensure_confirm_request_id("sha-b");
         assert_ne!(req1, req3);
+    }
+
+    #[test]
+    fn memory_realtime_reload_defers_while_saving_and_preserves_receipt_and_draft() {
+        let mut panel = BotMemoryPanelState::default();
+        let initial = panel.begin_load("bot-1".to_string());
+        panel.apply_list_with_receipt(
+            "bot-1",
+            initial,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![sample_note("n1", 4, "원본", "active", 7)],
+            }),
+            None,
+        );
+
+        assert_eq!(panel.begin_realtime_reload("bot-other"), None);
+        assert!(!panel.pending_realtime_refresh);
+
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "수정 초안".to_string();
+        let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
+
+        assert_eq!(panel.begin_realtime_reload("bot-1"), None);
+        assert!(panel.pending_realtime_refresh);
+        assert_eq!(panel.serial, save_serial);
+
+        assert_eq!(
+            panel.take_pending_realtime_refresh("bot-1", save_serial),
+            None
+        );
+        assert!(panel.pending_realtime_refresh);
+
+        panel.apply_list_with_receipt(
+            "bot-1",
+            save_serial,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![sample_note("n1", 5, "수정 초안", "active", 7)],
+            }),
+            Some(sample_note("n1", 5, "수정 초안", "active", 7)),
+        );
+        assert_eq!(panel.editing_expected_rev, Some(5));
+        assert_eq!(panel.edit_sync, MemoryEditSync::Idle);
+
+        assert_eq!(
+            panel.take_pending_realtime_refresh("bot-1", save_serial.saturating_sub(1)),
+            None
+        );
+        assert!(panel.pending_realtime_refresh);
+
+        let follow_up = panel
+            .take_pending_realtime_refresh("bot-1", save_serial)
+            .expect("follow-up serial");
+        assert!(follow_up > save_serial);
+        assert!(!panel.pending_realtime_refresh);
+        assert_eq!(panel.draft_body, "수정 초안");
+        assert_eq!(panel.notes.len(), 1);
+
+        let direct = panel
+            .begin_realtime_reload("bot-1")
+            .expect("direct realtime reload");
+        assert!(direct > follow_up);
+        assert_eq!(panel.state, ParityLoadState::Ready);
+        assert_eq!(panel.draft_body, "수정 초안");
     }
 }

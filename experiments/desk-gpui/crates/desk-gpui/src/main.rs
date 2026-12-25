@@ -9973,6 +9973,21 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::FactoryChanged {
+                project_id,
+                event_type,
+            } => {
+                if event_type == "factory.loop.updated" {
+                    self.factory_stop
+                        .update(cx, |control, cx| control.refresh(cx));
+                }
+                if self.center_mode == CenterMode::FactoryIncidents {
+                    self.factory_incidents_pane.update(cx, |pane, cx| {
+                        pane.refresh_for_realtime(project_id.as_deref(), cx);
+                    });
+                }
+                cx.notify();
+            }
             BackendMsg::WorkflowChanged { bot_id, run_id } => {
                 if self.center_mode == CenterMode::Bots {
                     let target_bot = bot_id.or_else(|| self.active_bot_id.clone());
@@ -13214,6 +13229,14 @@ impl DeskApp {
                 forbidden,
                 patch_receipt,
             } => {
+                let load_succeeded = result.is_ok();
+                let can_refresh_mem =
+                    SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                        self.center_mode,
+                        self.active_bot_id.as_deref(),
+                        &bot_id,
+                    );
+                let mut follow_up_serial = None;
                 self.bots_pane.update(cx, |pane, cx| {
                     let mapped = result.map_err(|msg| {
                         if forbidden {
@@ -13231,8 +13254,20 @@ impl DeskApp {
                         mapped,
                         patch_receipt,
                     );
+                    if load_succeeded && can_refresh_mem && pane.viewing_page_library_for(&bot_id) {
+                        follow_up_serial = pane
+                            .memory_panel
+                            .take_pending_realtime_refresh(&bot_id, serial);
+                    } else if pane.memory_panel.bot_id.as_deref() == Some(bot_id.as_str())
+                        && pane.memory_panel.serial == serial
+                    {
+                        pane.memory_panel.pending_realtime_refresh = false;
+                    }
                     cx.notify();
                 });
+                if let Some(next_serial) = follow_up_serial {
+                    self.backend.load_bot_memory(bot_id, true, next_serial);
+                }
             }
             BackendMsg::BotMemoryMutationFailed {
                 bot_id,
@@ -13263,6 +13298,12 @@ impl DeskApp {
                         edit_note_id.as_deref(),
                         &err,
                     );
+                    if refetch_serial.is_none()
+                        && pane.memory_panel.bot_id.as_deref() == Some(bot_id.as_str())
+                        && pane.memory_panel.serial == serial
+                    {
+                        pane.memory_panel.pending_realtime_refresh = false;
+                    }
                     cx.notify();
                 });
                 if let Some(next_serial) = refetch_serial {
@@ -14257,13 +14298,46 @@ impl DeskApp {
                     }
                 }
             }
-            BackendMsg::BotGenUiBlockChanged(bot_id) | BackendMsg::BotScopeChanged(bot_id) => {
+            BackendMsg::BotGenUiBlockChanged(bot_id) => {
                 if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
                     self.center_mode,
                     self.active_bot_id.as_deref(),
                     &bot_id,
                 ) {
                     self.backend.refresh_bot_scope(bot_id);
+                } else {
+                    self.hydration.bots_dirty = true;
+                }
+            }
+            BackendMsg::BotScopeChanged(bot_id) => {
+                if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                    self.center_mode,
+                    self.active_bot_id.as_deref(),
+                    &bot_id,
+                ) {
+                    let page_refresh = self
+                        .bots_pane
+                        .update(cx, |pane, _| pane.begin_pages_refresh_for_bot(&bot_id));
+                    self.backend.refresh_bot_scope(bot_id.clone());
+                    if let Some((page_id, serial)) = page_refresh {
+                        self.backend.load_bot_pages(bot_id, page_id, serial);
+                    }
+                } else {
+                    self.hydration.bots_dirty = true;
+                }
+            }
+            BackendMsg::BotMemoryChanged { bot_id } => {
+                if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                    self.center_mode,
+                    self.active_bot_id.as_deref(),
+                    &bot_id,
+                ) {
+                    let memory_refresh = self
+                        .bots_pane
+                        .update(cx, |pane, _| pane.begin_memory_refresh_for_bot(&bot_id));
+                    if let Some(serial) = memory_refresh {
+                        self.backend.load_bot_memory(bot_id, true, serial);
+                    }
                 } else {
                     self.hydration.bots_dirty = true;
                 }

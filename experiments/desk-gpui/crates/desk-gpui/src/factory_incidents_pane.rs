@@ -1366,6 +1366,30 @@ pub(crate) fn can_start_vision_save(
     !loading && !busy && !vision_saving && !is_composing
 }
 
+pub(crate) fn should_refresh_factory_for_project(
+    active_project_id: Option<&str>,
+    event_project_id: Option<&str>,
+    has_client: bool,
+) -> bool {
+    has_client && event_project_id.is_none_or(|pid| active_project_id == Some(pid))
+}
+
+pub(crate) fn should_apply_reloaded_vision(
+    vision_saving: bool,
+    preserve_draft: bool,
+    is_composing: bool,
+    editor_text: &str,
+    vision_raw: &str,
+) -> bool {
+    if vision_saving {
+        return false;
+    }
+    if preserve_draft && (is_composing || editor_text != vision_raw) {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn reconcile_vision_save_success(
     current_generation: u64,
     submitted_generation: u64,
@@ -2429,6 +2453,21 @@ impl FactoryIncidentsPane {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_with_mode(false, cx);
+    }
+
+    pub fn refresh_for_realtime(&mut self, project_id: Option<&str>, cx: &mut Context<Self>) {
+        if !should_refresh_factory_for_project(
+            self.active_project_id.as_deref(),
+            project_id,
+            self.client.is_some(),
+        ) {
+            return;
+        }
+        self.reload_with_mode(true, cx);
+    }
+
+    fn reload_with_mode(&mut self, preserve_draft_and_error: bool, cx: &mut Context<Self>) {
         self.read_generation = self.read_generation.wrapping_add(1);
         let generation = self.read_generation;
         let Some(client) = self.client.clone() else {
@@ -2436,8 +2475,10 @@ impl FactoryIncidentsPane {
             return;
         };
         let pid = self.active_project_id.clone();
-        self.loading = true;
-        self.error_message = None;
+        if !preserve_draft_and_error {
+            self.loading = true;
+            self.error_message = None;
+        }
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let incidents = client.get_incidents_store().await;
@@ -2497,17 +2538,28 @@ impl FactoryIncidentsPane {
                                     }
                                 }
                             }
-                            Ok(_) => pane.factory_state = None,
+                            Ok(_) => {
+                                if !preserve_draft_and_error {
+                                    pane.factory_state = None;
+                                }
+                            }
                             Err(err) => {
-                                pane.factory_state = None;
+                                if !preserve_draft_and_error {
+                                    pane.factory_state = None;
+                                }
                                 pane.record_error(&err.to_string(), cx);
                             }
                         }
                         if let Ok(sc) = sc_res {
                             pane.scorecard = Some(sc);
                         }
-                        if !pane.vision_saving
-                            && let Ok(vis) = vision_res
+                        if should_apply_reloaded_vision(
+                            pane.vision_saving,
+                            preserve_draft_and_error,
+                            pane.vision_editor.is_composing(),
+                            pane.vision_editor.text(),
+                            &pane.vision_raw,
+                        ) && let Ok(vis) = vision_res
                         {
                             let text = ProjectVisionResponse::vision_text(&vis);
                             pane.vision_raw = text.clone();
@@ -8298,5 +8350,53 @@ mod tests {
             super::validate_spot_check_problem_note("\u{FEFF} retry fails \u{FEFF}").unwrap(),
             "retry fails"
         );
+    }
+
+    #[test]
+    fn realtime_factory_refresh_scopes_project_and_preserves_vision_draft() {
+        assert!(super::should_refresh_factory_for_project(
+            Some("proj-a"),
+            Some("proj-a"),
+            true,
+        ));
+        assert!(super::should_refresh_factory_for_project(
+            Some("proj-a"),
+            None,
+            true,
+        ));
+        assert!(!super::should_refresh_factory_for_project(
+            Some("proj-a"),
+            Some("proj-b"),
+            true,
+        ));
+        assert!(!super::should_refresh_factory_for_project(
+            Some("proj-a"),
+            Some("proj-a"),
+            false,
+        ));
+
+        assert!(!super::should_apply_reloaded_vision(
+            true, true, false, "원본", "원본"
+        ));
+        assert!(!super::should_apply_reloaded_vision(
+            false, true, true, "원본", "원본"
+        ));
+        assert!(!super::should_apply_reloaded_vision(
+            false,
+            true,
+            false,
+            "편집 중",
+            "원본"
+        ));
+        assert!(super::should_apply_reloaded_vision(
+            false, true, false, "원본", "원본"
+        ));
+        assert!(super::should_apply_reloaded_vision(
+            false,
+            false,
+            false,
+            "편집 중",
+            "원본"
+        ));
     }
 }
