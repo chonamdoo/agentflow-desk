@@ -168,7 +168,7 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
     );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
     assert!(
-        review_ids.contains(&"solid-architecture-review"),
+        !review_ids.contains(&"solid-architecture-review"),
         "{review_ids:?}"
     );
 }
@@ -205,7 +205,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
         "{coding_ids:?}"
     );
     assert!(coding_ids.contains(&"codebase-design"), "{coding_ids:?}");
-    assert!(coding_ids.contains(&"tdd"), "{coding_ids:?}");
+    assert!(!coding_ids.contains(&"tdd"), "{coding_ids:?}");
 
     let review = resolve_auto_skills(
         &ws.root,
@@ -221,7 +221,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
     assert!(
-        review_ids.contains(&"solid-architecture-review"),
+        !review_ids.contains(&"solid-architecture-review"),
         "{review_ids:?}"
     );
     assert!(review_ids.contains(&"security-audit"), "{review_ids:?}");
@@ -1859,4 +1859,207 @@ fn class_b_off_skips_the_low_value_test_check() {
     let report = verify_pkg(&pkg);
     assert_eq!(low_value_check(&report).status, CheckStatus::Disabled);
     assert_eq!(report.verdict, VerifyVerdict::AdvisoryOnly);
+}
+
+#[test]
+fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
+    let rust_ws = TempWorkspace::new("unhook-tdd-solid-rust");
+    rust_ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    rust_ws.write(
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+
+    let android_ws = TempWorkspace::new("unhook-solid-android");
+    android_ws.write(
+        "build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    android_ws.write("app/src/main/AndroidManifest.xml", "<manifest />");
+    android_ws.write("app/src/main/kotlin/MainActivity.kt", "class MainActivity");
+
+    let react_ws = TempWorkspace::new("unhook-solid-react");
+    react_ws.write(
+        "package.json",
+        r#"{"dependencies":{"react":"19.0.0","next":"15.0.0"},"devDependencies":{"typescript":"5.8.0"}}"#,
+    );
+    react_ws.write("tsconfig.json", "{}");
+
+    let stacks = [
+        ("rust", &rust_ws.root),
+        ("android", &android_ws.root),
+        ("react", &react_ws.root),
+    ];
+
+    let tdd_positive = [
+        "tdd",
+        "red-green-refactor",
+        "test-first",
+        "test-driven",
+        "테스트 주도 개발로 해줘",
+    ];
+    let tdd_negative = [
+        "테스트 줄여줘",
+        "테스트 정리해줘",
+        "Rust 함수 구현해줘",
+        "reduce test suite",
+        "remove redundant unit tests",
+        "unit 테스트 줄여줘",
+        "fix regression in parser",
+        "do not use tdd",
+        "don't use tdd",
+        "without tdd",
+        "no tdd",
+        "skip tdd",
+        "avoid tdd",
+        "tdd 없이 구현해줘",
+        "tdd 쓰지 마",
+        "tdd 제외",
+        "tdd 말고",
+        "latest-first",
+        "my_tdd_helper",
+        "test suite",
+    ];
+    let solid_positive = [
+        "SOLID architecture review",
+        "SOLID 리뷰해줘",
+        "SOLID 원칙 점검",
+    ];
+    let solid_negative = [
+        "코드 리뷰해줘",
+        "review this PR",
+        "LSP 서버 오류 고쳐줘",
+        "fix the LSP client crash",
+        "ISP 장애 로그 봐줘",
+        "dip in latency graph",
+        "give me a solid review of this PR",
+        "we need a solid design for the button",
+        "solid border color",
+        "solid border color fix",
+        "do not use solid-architecture-review",
+        "without SOLID review",
+        "SOLID 없이 리뷰해줘",
+        "SOLID 제외",
+        "SOLID 말고",
+    ];
+
+    for (label, root) in stacks {
+        for query in tdd_positive {
+            let resolved = resolve_auto_skills(
+                root,
+                AutoSkillTaskKind::Coding,
+                Some(query),
+                DEFAULT_MAX_AUTO_SKILLS,
+            )
+            .expect("resolve explicit tdd");
+            let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+            assert!(
+                ids.contains(&"tdd"),
+                "stack={label} query={query:?} must select tdd: {ids:?}"
+            );
+        }
+
+        for query in tdd_negative {
+            let resolved = resolve_auto_skills(
+                root,
+                AutoSkillTaskKind::Coding,
+                Some(query),
+                DEFAULT_MAX_AUTO_SKILLS,
+            )
+            .expect("resolve negative tdd");
+            let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+            assert!(
+                !ids.contains(&"tdd"),
+                "stack={label} query={query:?} must not select tdd: {ids:?}"
+            );
+        }
+
+        let none_review = resolve_auto_skills(
+            root,
+            AutoSkillTaskKind::CodeReview,
+            None,
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve none review");
+        let none_ids: Vec<&str> = none_review.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !none_ids.contains(&"solid-architecture-review"),
+            "stack={label} query=None must not select solid-architecture-review: {none_ids:?}"
+        );
+
+        for query in solid_positive {
+            let resolved = resolve_auto_skills(
+                root,
+                AutoSkillTaskKind::CodeReview,
+                Some(query),
+                DEFAULT_MAX_AUTO_SKILLS,
+            )
+            .expect("resolve explicit solid review");
+            let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+            assert!(
+                ids.contains(&"solid-architecture-review"),
+                "stack={label} query={query:?} must select solid-architecture-review: {ids:?}"
+            );
+        }
+
+        for query in solid_negative {
+            for task_kind in [AutoSkillTaskKind::Coding, AutoSkillTaskKind::CodeReview] {
+                let resolved =
+                    resolve_auto_skills(root, task_kind, Some(query), DEFAULT_MAX_AUTO_SKILLS)
+                        .expect("resolve negative solid");
+                let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+                assert!(
+                    !ids.contains(&"solid-architecture-review"),
+                    "stack={label} task={task_kind:?} query={query:?} must not select solid-architecture-review: {ids:?}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(
+            "Implement a Rust parser with tdd unit tests"
+        ),
+        vec!["tdd"]
+    );
+    for query in [
+        "red-green-refactor",
+        "test-first",
+        "test-driven",
+        "테스트 주도 개발로 해줘",
+    ] {
+        assert_eq!(
+            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(query),
+            vec!["tdd"],
+            "query={query:?}"
+        );
+    }
+    for query in solid_positive {
+        assert_eq!(
+            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(query),
+            vec!["solid-principles"],
+            "query={query:?}"
+        );
+    }
+    for query in [
+        "Fix the control-desk selector",
+        "Fix deep-research page layout",
+        "Do not use write-for-work. Fix the parser",
+        "do not use tdd",
+        "tdd 없이 구현해줘",
+        "latest-first",
+        "my_tdd_helper",
+        "LSP 서버 오류 고쳐줘",
+        "give me a solid review of this PR",
+        "solid border color fix",
+        "do not use solid-architecture-review",
+    ] {
+        assert!(
+            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(query).is_empty(),
+            "query={query:?} must yield empty hints"
+        );
+    }
 }
