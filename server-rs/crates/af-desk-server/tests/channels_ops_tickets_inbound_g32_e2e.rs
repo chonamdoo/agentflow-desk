@@ -3,7 +3,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5655,11 +5655,31 @@ type PollHook = Box<dyn Fn() -> StatusCode + Send>;
 
 struct FakeMessenger {
     addr: SocketAddr,
+    clock_ahead_secs: Arc<AtomicI64>,
     on_poll: Arc<Mutex<Option<PollHook>>>,
     updates: Arc<Mutex<Vec<Value>>>,
     offsets: Arc<Mutex<Vec<i64>>>,
     sent: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+fn http_date(clock_ahead_secs: &AtomicI64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(clock_ahead_secs.load(Ordering::Relaxed)))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+fn telegram_text(update_id: i64, sender: i64, message_id: i64, text: &str, date: i64) -> Value {
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": message_id,
+            "from": { "id": sender, "is_bot": false, "username": format!("user{sender}") },
+            "chat": { "id": sender, "type": "private" },
+            "date": date,
+            "text": text,
+        }
+    })
 }
 
 impl FakeMessenger {
@@ -5672,11 +5692,13 @@ impl FakeMessenger {
         let offsets: Arc<Mutex<Vec<i64>>> = Arc::default();
         let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
         let on_poll: Arc<Mutex<Option<PollHook>>> = Arc::default();
+        let clock_ahead_secs: Arc<AtomicI64> = Arc::default();
         let seen = (
             Arc::clone(&updates),
             Arc::clone(&offsets),
             Arc::clone(&sent),
             Arc::clone(&on_poll),
+            Arc::clone(&clock_ahead_secs),
         );
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -5684,17 +5706,19 @@ impl FakeMessenger {
                 tokio::spawn(async move {
                     let svc =
                         hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                            let (updates, offsets, sent, on_poll) = seen.clone();
+                            let (updates, offsets, sent, on_poll, clock_ahead_secs) = seen.clone();
                             async move {
                                 let path = req.uri().path().to_string();
-                                let offset = req
-                                    .uri()
-                                    .query()
-                                    .unwrap_or("")
-                                    .split('&')
-                                    .find_map(|pair| pair.strip_prefix("offset="))
-                                    .and_then(|raw| raw.parse::<i64>().ok())
-                                    .unwrap_or(0);
+                                let query = req.uri().query().unwrap_or("").to_string();
+                                let number = |name: &str| {
+                                    query
+                                        .split('&')
+                                        .find_map(|pair| pair.strip_prefix(name))
+                                        .and_then(|raw| raw.parse::<i64>().ok())
+                                };
+                                let offset = number("offset=").unwrap_or(0);
+                                let limit = usize::try_from(number("limit=").unwrap_or(100))
+                                    .expect("limit");
                                 let body = req
                                     .into_body()
                                     .collect()
@@ -5707,13 +5731,20 @@ impl FakeMessenger {
                                     if let Some(hook) = on_poll.lock().expect("hook").as_ref() {
                                         status = hook();
                                     }
-                                    let pending: Vec<Value> = updates
-                                        .lock()
-                                        .expect("updates")
-                                        .iter()
-                                        .filter(|u| u["update_id"].as_i64().unwrap_or(0) >= offset)
-                                        .cloned()
-                                        .collect();
+                                    let mut queue = updates.lock().expect("updates");
+                                    if status.is_success() {
+                                        if offset < 0 {
+                                            let keep = usize::try_from(-offset).expect("offset");
+                                            let forget = queue.len().saturating_sub(keep);
+                                            queue.drain(..forget);
+                                        } else {
+                                            queue.retain(|u| {
+                                                u["update_id"].as_i64().unwrap_or(0) >= offset
+                                            });
+                                        }
+                                    }
+                                    let pending: Vec<Value> =
+                                        queue.iter().take(limit).cloned().collect();
                                     json!({ "ok": true, "result": pending })
                                 } else {
                                     if path.ends_with("/sendMessage") {
@@ -5727,6 +5758,7 @@ impl FakeMessenger {
                                     Response::builder()
                                         .status(status)
                                         .header("content-type", "application/json")
+                                        .header("date", http_date(&clock_ahead_secs))
                                         .body(Full::new(Bytes::from(reply.to_string())))
                                         .expect("fake messenger response"),
                                 )
@@ -5740,6 +5772,7 @@ impl FakeMessenger {
         });
         Self {
             addr,
+            clock_ahead_secs,
             on_poll,
             updates,
             offsets,
@@ -5749,15 +5782,12 @@ impl FakeMessenger {
     }
 
     fn push_text(&self, update_id: i64, sender: i64, message_id: i64, text: &str) {
-        self.updates.lock().expect("updates").push(json!({
-            "update_id": update_id,
-            "message": {
-                "message_id": message_id,
-                "from": { "id": sender, "is_bot": false, "username": format!("user{sender}") },
-                "chat": { "id": sender, "type": "private" },
-                "text": text,
-            }
-        }));
+        self.push_text_at(update_id, sender, message_id, text, now_millis() / 1_000);
+    }
+
+    fn push_text_at(&self, update_id: i64, sender: i64, message_id: i64, text: &str, date: i64) {
+        let update = telegram_text(update_id, sender, message_id, text, date);
+        self.updates.lock().expect("updates").push(update);
     }
 
     fn sent(&self) -> Vec<Value> {
@@ -5788,6 +5818,14 @@ async fn put_telegram_connector(h: &Harness, messenger: &FakeMessenger) {
 }
 
 async fn put_telegram_token(h: &Harness, messenger: &FakeMessenger, token: &str) {
+    let config = json!({
+        "apiBaseUrl": "http://connector.test.example",
+        "autoReceive": false,
+    });
+    put_telegram_config(h, messenger, token, config).await;
+}
+
+async fn put_telegram_config(h: &Harness, messenger: &FakeMessenger, token: &str, config: Value) {
     h.server
         .set_connector_egress_override("connector.test.example:80", messenger.addr);
     let (st, _, conn) = req_json(
@@ -5799,7 +5837,7 @@ async fn put_telegram_token(h: &Harness, messenger: &FakeMessenger, token: &str)
             "kind": "telegram",
             "label": "Telegram Fake",
             "transportMode": "polling",
-            "config": { "apiBaseUrl": "http://connector.test.example" },
+            "config": config,
             "secrets": { "botToken": token },
             "persistenceMode": "memory_only",
         })),
@@ -6952,6 +6990,494 @@ async fn board_command_needs_the_board_scope() {
     assert_eq!(denied["error"]["code"], "insufficient_channel_scope");
     assert!(fx.jobs().is_empty());
     fx.h.shutdown().await;
+}
+
+const FAST_RECEIVE: Option<std::time::Duration> = Some(std::time::Duration::from_millis(50));
+
+struct ReceiveFixture {
+    h: Harness,
+    messenger: FakeMessenger,
+    root: PathBuf,
+    woken: Arc<Mutex<Vec<WebhookWakeEntry>>>,
+}
+
+impl ReceiveFixture {
+    async fn start(label: &str) -> Self {
+        let root = temp_data_dir(label);
+        let messenger = FakeMessenger::start().await;
+        let h = Harness::start_with_dir(root.clone(), true).await;
+        let fx = Self {
+            h,
+            messenger,
+            root,
+            woken: Arc::new(Mutex::new(Vec::new())),
+        };
+        fx.connect().await;
+        pair_telegram_sender(
+            fx.h.port(),
+            CHANNEL_OWNER,
+            true,
+            json!(["board:read"]),
+            Value::Null,
+        )
+        .await;
+        create_channel_bot(fx.h.port(), "bot-channel", "claude").await;
+        fx
+    }
+
+    async fn connect(&self) {
+        self.h
+            .server
+            .set_test_webhook_wake_runner(Some(Arc::new(RecordingWebhookRunner {
+                woken: Arc::clone(&self.woken),
+            })));
+        let config = json!({ "apiBaseUrl": "http://connector.test.example" });
+        put_telegram_config(&self.h, &self.messenger, "111:synthetic", config).await;
+    }
+
+    async fn restart(self) -> Self {
+        let Self {
+            h,
+            messenger,
+            root,
+            woken,
+        } = self;
+        h.shutdown().await;
+        let h = Harness::start_with_dir(root.clone(), true).await;
+        let fx = Self {
+            h,
+            messenger,
+            root,
+            woken,
+        };
+        fx.connect().await;
+        fx
+    }
+
+    fn push_old(&self, update_id: i64) {
+        let date = now_millis() / 1_000 - 60;
+        self.messenger
+            .push_text_at(update_id, CHANNEL_OWNER, update_id, "old", date);
+    }
+
+    async fn stop_receiving(&self) {
+        self.h.server.set_test_telegram_receive_interval(None);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    fn receive(&self) {
+        self.h
+            .server
+            .set_test_telegram_receive_interval(FAST_RECEIVE);
+    }
+
+    async fn switch(&self, on: bool) -> Value {
+        let (st, _, saved) = self.save_auto_receive(json!(on)).await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+        saved["connector"].clone()
+    }
+
+    async fn save_auto_receive(&self, value: Value) -> (StatusCode, http::HeaderMap, Value) {
+        req_json(
+            self.h.port(),
+            "PUT",
+            "/api/channels/connectors/telegram",
+            Some(json!({ "config": { "autoReceive": value } })),
+        )
+        .await
+    }
+
+    fn connector(&self) -> af_desk_db::ConnectorRuntimeRecord {
+        self.h
+            .db()
+            .get_connector_runtime_record("telegram")
+            .expect("read connector")
+            .expect("connector")
+    }
+
+    fn polls(&self) -> usize {
+        self.messenger.offsets.lock().expect("offsets").len()
+    }
+
+    async fn wait_offset(&self, expected: i64) {
+        wait_until(&format!("offset {expected}"), || {
+            self.connector().cursor["offset"] == expected
+        })
+        .await;
+    }
+
+    async fn wait_more_polls(&self, more: usize) {
+        let before = self.polls();
+        wait_until("polls", || self.polls() >= before + more).await;
+    }
+
+    async fn wait_runs(&self, expected: usize) {
+        wait_until("runs", || {
+            self.woken.lock().expect("woken").len() >= expected
+        })
+        .await;
+        self.wait_more_polls(2).await;
+        assert_eq!(self.woken.lock().expect("woken").len(), expected);
+        assert_eq!(channel_jobs(&self.h.db()).len(), expected);
+    }
+
+    async fn finish(self) {
+        assert!(
+            self.messenger.sent().is_empty(),
+            "replies never leave without an approval"
+        );
+        self.h.shutdown().await;
+        let _ = fs::remove_dir_all(self.root);
+    }
+}
+
+#[tokio::test]
+async fn auto_receive_starts_with_the_first_bound_bot_and_skips_what_was_waiting() {
+    let fx = ReceiveFixture::start("rx-first").await;
+    for n in 0..45 {
+        fx.push_old(600 + n);
+    }
+    fx.receive();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(fx.polls(), 0, "no bot is bound yet");
+    let (_, _, list) = req_json(fx.h.port(), "GET", "/api/channels/connectors", None).await;
+    let telegram = &list["connectors"][0];
+    assert_eq!(telegram["autoReceive"], true, "{list}");
+    assert_eq!(telegram["pollingActive"], false, "{list}");
+
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.wait_offset(645).await;
+    let (_, _, list) = req_json(fx.h.port(), "GET", "/api/channels/connectors", None).await;
+    assert_eq!(list["connectors"][0]["pollingActive"], true, "{list}");
+    assert!(channel_jobs(&fx.h.db()).is_empty());
+
+    fx.messenger
+        .push_text(645, CHANNEL_OWNER, 345, "{not readable");
+    fx.wait_offset(646).await;
+    fx.wait_more_polls(3).await;
+    let told = fx.connector().last_error.expect("the owner is told");
+    assert!(told.contains("secret_inspection_indeterminate"), "{told}");
+    fx.messenger
+        .push_text(646, CHANNEL_OWNER, 346, "after the start");
+    fx.wait_runs(1).await;
+    assert_eq!(fx.connector().last_error, None);
+    let events = || {
+        fx.h.db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE type = 'connector.synced'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(af_desk_db::migrate::DbError::from)
+            })
+            .expect("synced events")
+    };
+    let before = events();
+    fx.wait_more_polls(4).await;
+    assert_eq!(events(), before, "an empty answer leaves no record");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_handles_every_text_that_came_while_the_server_was_off() {
+    let fx = ReceiveFixture::start("rx-restart").await;
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.push_old(700);
+    fx.receive();
+    fx.wait_offset(701).await;
+    fx.messenger.push_text(701, CHANNEL_OWNER, 401, "first");
+    fx.wait_runs(1).await;
+
+    let fx = fx.restart().await;
+    fx.messenger.push_text(702, CHANNEL_OWNER, 402, "while off");
+    fx.messenger
+        .push_text(703, CHANNEL_OWNER, 403, "while off too");
+    fx.receive();
+    fx.wait_runs(3).await;
+    assert_eq!(fx.connector().cursor["offset"], 704);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_keeps_both_rules_when_the_first_start_is_interrupted() {
+    let fx = ReceiveFixture::start("rx-interrupted").await;
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    let now = now_millis() / 1_000;
+    for n in 0..45 {
+        fx.messenger
+            .push_text_at(800 + n, CHANNEL_OWNER, 500 + n, "old", now - 3_600);
+    }
+    *fx.messenger.on_poll.lock().expect("hook") = Some(Box::new(|| StatusCode::BAD_GATEWAY));
+    fx.receive();
+    wait_until("failed first start", || {
+        fx.connector().state == "error" && fx.polls() > 0
+    })
+    .await;
+    assert_eq!(
+        fx.connector().config_nonsecret["receiveStart"]["done"],
+        false
+    );
+
+    let fx = fx.restart().await;
+    *fx.messenger.on_poll.lock().expect("hook") = None;
+    for n in 0..2 {
+        fx.messenger
+            .push_text(845 + n, CHANNEL_OWNER, 545 + n, "new");
+    }
+    fx.receive();
+    fx.wait_runs(2).await;
+    assert_eq!(fx.connector().cursor["offset"], 847);
+    assert_eq!(
+        fx.connector().config_nonsecret["receiveStart"]["done"],
+        true
+    );
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_turned_off_asks_nothing_and_skips_what_came_meanwhile() {
+    let fx = ReceiveFixture::start("rx-switch").await;
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.receive();
+    fx.wait_more_polls(2).await;
+    for wrong in [json!("false"), Value::Null, json!(0)] {
+        let (st, _, denied) = fx.save_auto_receive(wrong).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{denied}");
+        assert_eq!(denied["error"]["code"], "invalid_auto_receive", "{denied}");
+    }
+    let off = fx.switch(false).await;
+    assert_eq!(off["autoReceive"], false, "{off}");
+    assert_eq!(off["pollingActive"], false, "{off}");
+    assert_eq!(off["label"], "Telegram Fake", "{off}");
+    assert_eq!(off["hasCredentials"], true, "{off}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let polls = fx.polls();
+    fx.push_old(900);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(fx.polls(), polls);
+
+    fx.switch(true).await;
+    fx.wait_offset(901).await;
+    fx.messenger
+        .push_text(901, CHANNEL_OWNER, 601, "switched on");
+    fx.wait_runs(1).await;
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_stops_for_a_paused_connector_and_estop_but_loses_nothing() {
+    let fx = ReceiveFixture::start("rx-stops").await;
+    let p = fx.h.port();
+    bind_channel_bot(p, "bot-channel", true).await;
+    fx.receive();
+    fx.wait_more_polls(2).await;
+    let estop = async |active: bool| {
+        let (st, _, resp) = req_json(
+            p,
+            "POST",
+            "/api/bots/estop",
+            Some(json!({ "active": active })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+    };
+    set_telegram_state(&fx.h.db(), "paused");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let polls = fx.polls();
+    fx.messenger
+        .push_text(950, CHANNEL_OWNER, 650, "while paused");
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(fx.polls(), polls);
+    set_telegram_state(&fx.h.db(), "connected");
+    fx.wait_runs(1).await;
+
+    estop(true).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let polls = fx.polls();
+    fx.messenger
+        .push_text(951, CHANNEL_OWNER, 651, "while stopped");
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(fx.polls(), polls);
+    estop(false).await;
+    fx.h.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'active' WHERE bot_id = 'bot-channel'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("bot active after estop");
+    fx.wait_runs(2).await;
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_takes_a_smaller_update_number_after_a_quiet_day() {
+    let fx = ReceiveFixture::start("rx-quiet").await;
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.receive();
+    fx.wait_more_polls(2).await;
+    fx.messenger
+        .push_text(5_000, CHANNEL_OWNER, 700, "before the quiet");
+    fx.wait_runs(1).await;
+    fx.h.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE external_connectors \
+                 SET cursor_json = json_set(cursor_json, '$.lastUpdateAt', ?1) \
+                 WHERE id = 'telegram'",
+                [now_millis() - 25 * 60 * 60_000],
+            )?;
+            Ok(())
+        })
+        .expect("quiet day");
+    wait_until("offset forgotten", || {
+        fx.connector().cursor["offset"].is_null()
+    })
+    .await;
+    fx.messenger
+        .push_text(12, CHANNEL_OWNER, 701, "after the quiet");
+    fx.wait_runs(2).await;
+    assert_eq!(fx.connector().cursor["offset"], 13);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_starts_as_soon_as_a_bot_is_bound_or_the_switch_is_turned_on() {
+    let fx = ReceiveFixture::start("rx-at-once").await;
+    let a_minute = std::time::Duration::from_secs(60);
+    fx.h.server
+        .set_test_telegram_receive_interval(Some(a_minute));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    fx.push_old(300);
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.wait_offset(301).await;
+
+    fx.switch(false).await;
+    fx.push_old(301);
+    fx.switch(true).await;
+    fx.wait_offset(302).await;
+    assert!(channel_jobs(&fx.h.db()).is_empty());
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_turned_off_for_the_whole_server_leaves_the_manual_sync_as_it_was() {
+    let fx = ReceiveFixture::start("rx-server-off").await;
+    let p = fx.h.port();
+    bind_channel_bot(p, "bot-channel", true).await;
+    for n in 0..3 {
+        fx.messenger
+            .push_text(400 + n, CHANNEL_OWNER, 210 + n, "waiting");
+    }
+    let (_, _, list) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(list["connectors"][0]["autoReceive"], true, "{list}");
+    assert_eq!(list["connectors"][0]["pollingActive"], false, "{list}");
+    assert_eq!(fx.polls(), 0);
+    let (st, _, synced) = req_json(p, "POST", "/api/connectors/telegram/sync", None).await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+    assert_eq!(synced["delivery"]["queued"], 3, "{synced}");
+    assert_eq!(synced["cursor"]["offset"], 403, "{synced}");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_shows_why_a_text_is_waiting_until_it_is_taken() {
+    let fx = ReceiveFixture::start("rx-waiting").await;
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.receive();
+    wait_until("first start", || {
+        fx.connector().config_nonsecret["receiveStart"]["done"] == true
+    })
+    .await;
+    let set_bot_state = |state: &str| {
+        fx.h.db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bots SET state = ?1 WHERE bot_id = 'bot-channel'",
+                    [state],
+                )?;
+                Ok(())
+            })
+            .expect("bot state");
+    };
+    set_bot_state("paused");
+    fx.messenger.push_text(500, CHANNEL_OWNER, 220, "hello");
+    wait_until("the reason", || {
+        fx.connector()
+            .last_error
+            .is_some_and(|told| told.contains("scope_paused"))
+    })
+    .await;
+    assert_eq!(fx.connector().state, "connected");
+    let told_at = fx.connector().updated_at;
+    fx.wait_more_polls(3).await;
+    assert_eq!(fx.connector().updated_at, told_at, "told only once");
+
+    set_bot_state("active");
+    fx.wait_runs(1).await;
+    assert_eq!(fx.connector().last_error, None);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_runs_what_came_after_turning_on_even_before_the_first_answer() {
+    let fx = ReceiveFixture::start("rx-gap").await;
+    fx.push_old(100);
+    fx.push_old(101);
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    for n in 102..104 {
+        fx.messenger.push_text(n, CHANNEL_OWNER, n, "after binding");
+    }
+    let updates = Arc::clone(&fx.messenger.updates);
+    let pushed = AtomicBool::new(false);
+    *fx.messenger.on_poll.lock().expect("hook") = Some(Box::new(move || {
+        if !pushed.swap(true, Ordering::Relaxed) {
+            let date = now_millis() / 1_000;
+            let update = telegram_text(104, CHANNEL_OWNER, 104, "during the request", date);
+            updates.lock().expect("updates").push(update);
+        }
+        StatusCode::OK
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    assert_eq!(fx.polls(), 0);
+    fx.receive();
+    fx.wait_runs(3).await;
+    assert_eq!(fx.connector().cursor["offset"], 105);
+
+    fx.stop_receiving().await;
+    fx.switch(false).await;
+    fx.push_old(105);
+    fx.switch(true).await;
+    fx.messenger
+        .push_text(106, CHANNEL_OWNER, 106, "after switching on");
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    fx.receive();
+    fx.wait_runs(4).await;
+    assert_eq!(fx.connector().cursor["offset"], 107);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_tells_old_from_new_even_when_the_clocks_differ() {
+    for ahead in [3_600, -3_600] {
+        let fx = ReceiveFixture::start(&format!("rx-clock{ahead}")).await;
+        fx.messenger
+            .clock_ahead_secs
+            .store(ahead, Ordering::Relaxed);
+        let telegram_now = || now_millis() / 1_000 + ahead;
+        fx.messenger
+            .push_text_at(200, CHANNEL_OWNER, 200, "old", telegram_now() - 60);
+        bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+        fx.messenger
+            .push_text_at(201, CHANNEL_OWNER, 201, "new", telegram_now());
+        fx.receive();
+        fx.wait_runs(1).await;
+        assert_eq!(fx.connector().cursor["offset"], 202, "{ahead}");
+        fx.finish().await;
+    }
 }
 
 #[cfg(unix)]
