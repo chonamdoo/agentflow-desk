@@ -7,12 +7,17 @@ import AppKit
 
 @MainActor
 final class QuietHoursFootnoteTests: XCTestCase {
-    func testTheNoteSaysAlertsFromTheComputerCanStillSound() {
-        XCTAssertEqual(
-            QuietHoursFootnote.text,
-            "이 시간에는 이 iPhone이 스스로 만드는 알림을 울리지 않고 대기함에만 쌓습니다. "
-                + "컴퓨터가 보내는 알림은 앱을 보고 있어도 이 시간에 소리와 함께 올 수 있습니다."
-        )
+    func testTheNoteSaysAlertsFromTheComputerCanStillSound() throws {
+        let expected = "이 시간에는 이 기기가 스스로 만드는 알림을 울리지 않고 대기함에만 쌓습니다. "
+            + "컴퓨터가 보내는 알림은 앱을 보고 있어도 이 시간에 소리와 함께 올 수 있습니다."
+        XCTAssertEqual(QuietHoursFootnote.text, expected)
+        let bodyText = try XCTUnwrap(QuietHoursFootnote().body as? Text)
+        XCTAssertEqual(bodyText, Text(expected))
+    }
+
+    func testQuietHoursSheetIncludesQuietHoursFootnote() {
+        let sheet = SettingsThisDeviceSectionContent(slice: .init(biometricKeyRegistered: nil)).quietHoursSheet
+        XCTAssertTrue(String(reflecting: type(of: sheet)).contains("AgentFlowFeatures.QuietHoursFootnote"))
     }
 
     func testTheNoteWrapsToSeveralLinesOnANarrowPhone() {

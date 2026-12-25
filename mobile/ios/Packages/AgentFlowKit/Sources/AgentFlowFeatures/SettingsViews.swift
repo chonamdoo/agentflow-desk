@@ -475,7 +475,7 @@ private struct SettingsThisDeviceSectionView: View, Equatable {
     }
 }
 
-private struct SettingsThisDeviceSectionContent: View {
+struct SettingsThisDeviceSectionContent: View {
     @Environment(\.colorScheme) private var colorScheme
     #if DEBUG
     @Environment(\.settingsBodyObserver) private var bodyObserver
@@ -488,6 +488,10 @@ private struct SettingsThisDeviceSectionContent: View {
     @AppStorage(DevicePreferences.quietStartKey) private var quietStart = QuietHours.defaultStartMinute
     @AppStorage(DevicePreferences.quietEndKey) private var quietEnd = QuietHours.defaultEndMinute
     @State private var editingQuietHours = false
+
+    init(slice: SettingsThisDeviceSlice) {
+        self.slice = slice
+    }
 
     var body: some View {
         #if DEBUG
@@ -577,7 +581,7 @@ private struct SettingsThisDeviceSectionContent: View {
         )
     }
 
-    private var quietHoursSheet: some View {
+    var quietHoursSheet: some View {
         NavigationStack {
             Form {
                 Toggle("조용한 시간 사용", isOn: $quietEnabled)
