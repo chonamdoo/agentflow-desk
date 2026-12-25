@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::bot_write_scope::{ProviderRules, answer_block};
 use crate::direct_api::DirectApiRuntimeState;
 use crate::providers::SupportedProvider;
+use crate::workspace_isolation::BotCwdKind;
 
 const BOT_MODEL_UNREADABLE: &str = "bot_model_unreadable";
 
@@ -42,7 +43,11 @@ pub(crate) fn answer_of_bot(db: &DeskDb, bot: &Value) -> Result<BotAnswer, DbErr
     }
 }
 
-fn describe_selection(db: &DeskDb, selection: &BotAnswerSelection) -> Result<Value, DbError> {
+fn describe_selection(
+    db: &DeskDb,
+    rules: &ProviderRules<'_>,
+    selection: &BotAnswerSelection,
+) -> Result<Value, DbError> {
     let runtime = selection.runtime.clone();
     let (provider, model, account_id) =
         if let BotRuntimeSelection::DirectApi(direct) = &selection.runtime_selection {
@@ -52,7 +57,11 @@ fn describe_selection(db: &DeskDb, selection: &BotAnswerSelection) -> Result<Val
                 direct.account_id.clone(),
             )
         } else {
-            match crate::bot_chat_runner::resolve_bot_provider_target_with(db, runtime.clone()) {
+            match crate::bot_chat_runner::resolve_bot_provider_target_with_settings(
+                db,
+                runtime.clone(),
+                || rules.settings_or_empty(),
+            ) {
                 Ok(target) => target,
                 Err(DbError::InvalidInput {
                     code: "unknown_provider",
@@ -81,11 +90,12 @@ pub(crate) fn describe_answer(
     rules: &ProviderRules<'_>,
     bot: &Value,
     answer: &BotAnswer,
+    cwd_kind: BotCwdKind,
 ) -> Result<Value, DbError> {
     match answer {
         BotAnswer::Selected(selection) => {
-            let mut described = describe_selection(db, selection)?;
-            if let Some(block) = answer_block(db, rules, bot, selection)? {
+            let mut described = describe_selection(db, rules, selection)?;
+            if let Some(block) = answer_block(db, rules, bot, selection, Some(cwd_kind))? {
                 described["error"] = block;
             }
             Ok(described)
@@ -129,9 +139,9 @@ pub(crate) fn describe_changes(
                 .as_ref()
                 .is_some_and(BotAnswerSelection::conflicts_with_its_binding);
         let before = before
-            .map(|selection| describe_selection(db, &selection))
+            .map(|selection| describe_selection(db, &rules, &selection))
             .transpose()?;
-        let after_json = describe_selection(db, &after)?;
+        let after_json = describe_selection(db, &rules, &after)?;
         if !starts_to_conflict
             && before
                 .as_ref()
@@ -145,7 +155,7 @@ pub(crate) fn describe_changes(
             "displayName": bot["displayName"],
             "before": before,
             "after": after_json,
-            "blocked": answer_block(db, &rules, &bot, &after)?,
+            "blocked": answer_block(db, &rules, &bot, &after, None)?,
         }));
     }
     Ok(described)

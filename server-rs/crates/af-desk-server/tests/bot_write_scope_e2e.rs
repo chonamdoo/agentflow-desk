@@ -1415,3 +1415,245 @@ async fn c47_concurrent_bots_with_colliding_ids_keep_same_path_writes_and_approv
 
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn bot_list_keeps_effective_write_scope_and_answered_by_isolated_and_reflects_settings_changes()
+ {
+    let fx = Fx::start().await;
+    let repo = fx.make_dir("list-repo", Some(&["objects"]));
+    fx.create_project("proj-list-repo", &repo).await;
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "default": "claude",
+                    "disabled": ["agy"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    for body in [
+        json!({
+            "botId": "bot-list-repo-ww",
+            "slug": "bot-list-repo-ww",
+            "displayName": "bot-list-repo-ww",
+            "role": "engineer",
+            "agentHarness": "codex",
+            "model": "offline-model",
+            "writeMode": "workspace_write",
+            "projectId": "proj-list-repo"
+        }),
+        json!({
+            "botId": "bot-list-plain-ww",
+            "slug": "bot-list-plain-ww",
+            "displayName": "bot-list-plain-ww",
+            "role": "engineer",
+            "agentHarness": "claude",
+            "model": "offline-model",
+            "writeMode": "workspace_write"
+        }),
+        json!({
+            "botId": "bot-list-ro",
+            "slug": "bot-list-ro",
+            "displayName": "bot-list-ro",
+            "role": "engineer",
+            "agentHarness": "claude",
+            "model": "offline-model",
+            "writeMode": "read_only"
+        }),
+        json!({
+            "botId": "bot-list-default",
+            "slug": "bot-list-default",
+            "displayName": "bot-list-default",
+            "role": "engineer",
+            "writeMode": "workspace_write"
+        }),
+        json!({
+            "botId": "bot-list-disabled",
+            "slug": "bot-list-disabled",
+            "displayName": "bot-list-disabled",
+            "role": "engineer",
+            "agentHarness": "agy",
+            "model": "offline-model",
+            "writeMode": "workspace_write"
+        }),
+    ] {
+        let (st, created) = fx.req(Method::POST, "/api/bots", Some(body)).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let before_expected = [
+        (
+            "bot-list-repo-ww",
+            json!({ "direct": { "mode": "read_only", "reason": "repo_tree" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "codex",
+                "providerLabel": "Codex",
+                "model": "offline-model",
+                "accountId": null
+            }),
+        ),
+        (
+            "bot-list-plain-ww",
+            json!({ "direct": { "mode": "workspace_write" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "claude",
+                "providerLabel": "Claude",
+                "model": "offline-model",
+                "accountId": null
+            }),
+        ),
+        (
+            "bot-list-ro",
+            json!({ "direct": { "mode": "read_only", "reason": "as_configured" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "claude",
+                "providerLabel": "Claude",
+                "model": "offline-model",
+                "accountId": null
+            }),
+        ),
+        (
+            "bot-list-default",
+            json!({ "direct": { "mode": "workspace_write" } }),
+            json!({
+                "source": "default",
+                "provider": "codex",
+                "providerLabel": "Codex",
+                "model": null,
+                "accountId": null
+            }),
+        ),
+        (
+            "bot-list-disabled",
+            json!({ "direct": { "mode": "workspace_write" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "agy",
+                "providerLabel": "Antigravity",
+                "model": "offline-model",
+                "accountId": null,
+                "error": {
+                    "code": "provider_disabled",
+                    "message": "Provider is disabled."
+                }
+            }),
+        ),
+    ];
+
+    let (st, list) = fx.req(Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let bots = list["bots"].as_array().expect("bots array");
+    assert_eq!(bots.len(), before_expected.len(), "{list}");
+    for (id, expected_scope, expected_answered_by) in &before_expected {
+        let bot = bots
+            .iter()
+            .find(|b| b["botId"] == *id)
+            .unwrap_or_else(|| panic!("{id} missing from before list"));
+        assert_eq!(bot["effectiveWriteScope"], *expected_scope, "before {id}");
+        assert_eq!(bot["answeredBy"], *expected_answered_by, "before {id}");
+    }
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "default": "agy",
+                    "disabled": ["codex"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let after_expected = [
+        (
+            "bot-list-repo-ww",
+            json!({ "direct": { "mode": "read_only", "reason": "repo_tree" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "codex",
+                "providerLabel": "Codex",
+                "model": "offline-model",
+                "accountId": null,
+                "error": {
+                    "code": "provider_disabled",
+                    "message": "Provider is disabled."
+                }
+            }),
+        ),
+        (
+            "bot-list-plain-ww",
+            json!({ "direct": { "mode": "workspace_write" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "claude",
+                "providerLabel": "Claude",
+                "model": "offline-model",
+                "accountId": null
+            }),
+        ),
+        (
+            "bot-list-ro",
+            json!({ "direct": { "mode": "read_only", "reason": "as_configured" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "claude",
+                "providerLabel": "Claude",
+                "model": "offline-model",
+                "accountId": null
+            }),
+        ),
+        (
+            "bot-list-default",
+            json!({ "direct": { "mode": "workspace_write" } }),
+            json!({
+                "source": "default",
+                "provider": "codex",
+                "providerLabel": "Codex",
+                "model": null,
+                "accountId": null,
+                "error": {
+                    "code": "provider_disabled",
+                    "message": "Provider is disabled."
+                }
+            }),
+        ),
+        (
+            "bot-list-disabled",
+            json!({ "direct": { "mode": "workspace_write" } }),
+            json!({
+                "source": "bot_model",
+                "provider": "agy",
+                "providerLabel": "Antigravity",
+                "model": "offline-model",
+                "accountId": null
+            }),
+        ),
+    ];
+
+    let (st, list) = fx.req(Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let bots = list["bots"].as_array().expect("bots array");
+    assert_eq!(bots.len(), after_expected.len(), "{list}");
+    for (id, expected_scope, expected_answered_by) in &after_expected {
+        let bot = bots
+            .iter()
+            .find(|b| b["botId"] == *id)
+            .unwrap_or_else(|| panic!("{id} missing from after list"));
+        assert_eq!(bot["effectiveWriteScope"], *expected_scope, "after {id}");
+        assert_eq!(bot["answeredBy"], *expected_answered_by, "after {id}");
+    }
+
+    fx.finish().await;
+}
