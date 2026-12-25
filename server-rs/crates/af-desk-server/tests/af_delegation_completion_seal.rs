@@ -150,6 +150,10 @@ impl FakeAf {
         let script = format!(
             r#"#!/bin/sh
 set -u
+if [ "${{1:-}}" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
 proj=""
 prev=""
 mode=board
@@ -180,7 +184,8 @@ printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{AF_RUN
 "#,
             abort_log = abort_log.display(),
             watch_marker = root.join("watch-seen").display(),
-            desired = self.board_desired
+            desired = self.board_desired,
+            state_root = root.join("state-root").display()
         );
         fs::write(&path, script).expect("write fake af");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");

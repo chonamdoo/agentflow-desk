@@ -1276,9 +1276,10 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
 
     let fake_af = root.join("fake-af.sh");
     let script = format!(
-        "#!/bin/sh\nset -eu\necho \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
-        calls_log.display(),
-        retro_json_path.display()
+        "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\necho \"$*\" >> \"{log}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+        state_root = root.join("state-root").display(),
+        log = calls_log.display(),
+        retro = retro_json_path.display()
     );
     fs::write(&fake_af, script).expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
@@ -1925,8 +1926,9 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();
@@ -2927,8 +2929,9 @@ async fn r3_legacy_unknown_author_conflicting_pr_and_approval_refresh_e2e() {
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();
@@ -3309,8 +3312,9 @@ async fn rd837_legacy_author_promotion_rollback_lower_bound_and_projection_parit
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();
@@ -3646,8 +3650,9 @@ async fn r2_patch_invalidates_approval_non_approval_clears_approver_and_replay_c
     fs::write(
         &fake_af,
         format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
-            retro_path.display()
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{retro}\"\n  exit 0\nfi\nexit 2\n",
+            state_root = root.join("state-root").display(),
+            retro = retro_path.display()
         ),
     )
     .unwrap();

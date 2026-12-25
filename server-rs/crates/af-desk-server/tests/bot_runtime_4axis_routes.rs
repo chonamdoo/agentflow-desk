@@ -647,6 +647,202 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
 }
 
 #[tokio::test]
+async fn af_state_root_probe_retries_once_on_failure_and_fails_closed() {
+    let temp = unique_temp_dir("state-root-fail-closed");
+    let empty_home = temp.join("home-empty");
+    let cwd = temp.join("cwd");
+    let count_file = temp.join("probe-count");
+    let ran_marker = temp.join("command-ran");
+    fs::create_dir_all(&empty_home).expect("empty_home");
+    fs::create_dir_all(&cwd).expect("cwd");
+
+    let failing_af = temp.join("bin/af-failing-probe");
+    write_executable_script(
+        &failing_af,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"state-root\" ]; then\n\
+               n=0\n\
+               if [ -f \"{count}\" ]; then n=$(cat \"{count}\"); fi\n\
+               n=$((n + 1))\n\
+               printf '%s' \"$n\" > \"{count}\"\n\
+               exit 1\n\
+             fi\n\
+             printf 'ran\\n' > \"{ran}\"\n\
+             exit 0\n",
+            count = count_file.display(),
+            ran = ran_marker.display(),
+        ),
+    );
+
+    let board_args = ["status".to_string(), "--board".to_string()];
+    let err = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &empty_home,
+            cwd: &cwd,
+            argv: &board_args,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        Some(failing_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect_err("state-root probe failure after retry must fail closed");
+
+    assert_eq!(err.code, "state_root_resolution_failed");
+    assert!(
+        err.message.contains("잠시 뒤 다시 시도"),
+        "unexpected message: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("종료 코드 1"),
+        "unexpected message: {}",
+        err.message
+    );
+    assert_eq!(fs::read_to_string(&count_file).expect("count"), "2");
+    assert!(
+        !ran_marker.exists(),
+        "af must not execute after probe error"
+    );
+
+    let root_with_lock = temp.join("root-with-lock");
+    let retry_count_file = temp.join("retry-ok-probe-count");
+    fs::create_dir_all(&root_with_lock).expect("root_with_lock");
+    let flaky_af = temp.join("bin/af-flaky-probe");
+    write_executable_script(
+        &flaky_af,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"state-root\" ]; then\n\
+               n=0\n\
+               if [ -f \"{count}\" ]; then n=$(cat \"{count}\"); fi\n\
+               n=$((n + 1))\n\
+               printf '%s' \"$n\" > \"{count}\"\n\
+               if [ \"$n\" -eq 1 ]; then\n\
+                 exit 1\n\
+               fi\n\
+               echo '{{\"resolved\":\"{root}\",\"source\":\"env\"}}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"STATE_ROOT=$AGENT_FLOW_STATE_ROOT\"\n",
+            count = retry_count_file.display(),
+            root = root_with_lock.display(),
+        ),
+    );
+    fs::write(
+        root_with_lock.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": flaky_af.display().to_string() } }).to_string(),
+    )
+    .expect("write state root tools.lock.json");
+
+    let res = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &empty_home,
+            cwd: &cwd,
+            argv: &board_args,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        Some(flaky_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect("probe retry with matching tools.lock.json succeeds");
+
+    assert_eq!(res.code, Some(0));
+    assert!(
+        res.stdout
+            .contains(&format!("STATE_ROOT={}", root_with_lock.display()))
+    );
+    assert_eq!(fs::read_to_string(&retry_count_file).expect("count"), "2");
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn af_state_root_probe_timeout_retries_and_checks_tools_lock() {
+    let temp = unique_temp_dir("state-root-timeout-retry");
+    let empty_home = temp.join("home-empty");
+    let cwd = temp.join("cwd");
+    let root_with_lock = temp.join("root-with-lock");
+    let count_file = temp.join("probe-count");
+    let ran_marker = temp.join("command-ran");
+    fs::create_dir_all(&empty_home).expect("empty_home");
+    fs::create_dir_all(&cwd).expect("cwd");
+    fs::create_dir_all(&root_with_lock).expect("root_with_lock");
+
+    let expected_af = temp.join("bin/af-expected");
+    write_executable_script(&expected_af, "#!/bin/sh\nexit 0\n");
+    fs::write(
+        root_with_lock.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": expected_af.display().to_string() } }).to_string(),
+    )
+    .expect("write state root tools.lock.json");
+
+    let slow_first_af = temp.join("bin/af-slow-first");
+    write_executable_script(
+        &slow_first_af,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"state-root\" ]; then\n\
+               n=0\n\
+               if [ -f \"{count}\" ]; then n=$(cat \"{count}\"); fi\n\
+               n=$((n + 1))\n\
+               printf '%s' \"$n\" > \"{count}\"\n\
+               if [ \"$n\" -eq 1 ]; then\n\
+                 exec sleep 30\n\
+               fi\n\
+               echo '{{\"resolved\":\"{root}\",\"source\":\"env\"}}'\n\
+               exit 0\n\
+             fi\n\
+             printf 'ran\\n' > \"{ran}\"\n\
+             exit 0\n",
+            count = count_file.display(),
+            root = root_with_lock.display(),
+            ran = ran_marker.display(),
+        ),
+    );
+
+    let board_args = ["status".to_string(), "--board".to_string()];
+    let err = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &empty_home,
+            cwd: &cwd,
+            argv: &board_args,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        Some(slow_first_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect_err("slow first probe must retry and enforce tools.lock.json");
+
+    assert_eq!(err.code, "tools_lock_invalid");
+    assert_eq!(fs::read_to_string(&count_file).expect("count"), "2");
+    assert!(
+        !ran_marker.exists(),
+        "mismatched af must not execute after timeout retry"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
 async fn phase2_turns_skills_and_materialize_http_end_to_end() {
     let temp = unique_temp_dir("phase2-e2e");
     let lock_home = temp.join("lock");
