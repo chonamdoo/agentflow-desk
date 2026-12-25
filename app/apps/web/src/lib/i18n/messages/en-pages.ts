@@ -37,6 +37,8 @@ export const enPages = {
   "bots.skillScript.approve": "Approve and use",
   "bots.skillScript.deny": "Don't use",
   "bots.skillScript.filesHeading": "Included scripts",
+  "bots.card.verificationDetails": "Verification details",
+  "bots.card.expiresAt": "Expires {time}",
   "bots.group.settings": "Group settings",
   "bots.group.about": "Choose who is in {name} and how they talk.",
   "bots.group.members": "Members {count}",
@@ -1501,6 +1503,8 @@ export const enPages = {
   "bots.routing.err.mcpUnsupported":
     "Selected harness does not support the mcp capability required by this step.",
   "bots.routing.err.bindingNotFound": "Referenced provider binding was not found.",
+  "bots.routing.err.sharedOutOfScope":
+    "Bots in other projects also use this connection, so this device can't change it. Change it on the computer that runs the server.",
   "bots.routing.err.changedElsewhere":
     "It was changed somewhere else first. Check the refreshed values and try again.",
   "bots.routing.err.ownerOnlyChat":
@@ -2173,6 +2177,37 @@ export const enPages = {
   "now.idle.waiting": "Waiting for your answer in the inbox",
   "now.idle.starting": "Starting…",
   "now.idle.running": "Working…",
+  "factory.lane.other": "Other work",
+  "factory.lane.otherHelp":
+    "Chores, refactoring, security work, and started items whose type is missing or unknown. Each chip names its type.",
+  "factory.type.chore": "Chore",
+  "factory.type.refactor": "Refactoring",
+  "factory.type.security": "Security",
+  "factory.type.none": "No type",
+  "factory.step.work": "Work",
+  "factory.step.checks": "Checks",
+  "factory.stepHelp.intake":
+    "A label on the issue, or else words in its title, sorts each new issue into the Bug, Feature, Documentation or Other work lane. It then waits for a free agent.",
+  "factory.stepHelp.work":
+    "An agent does the work in its own worktree. When the run is done, the item moves on to the checks.",
+  "factory.stepHelp.checks":
+    "First the pull request is published, then the merge checks run on it, then CI. It moves on to Merge when the checks and CI pass and, in a project with local verification turned on, that approval is in too. If a check or CI fails, the item stops and waits for you.",
+  "factory.reason.stoppedByPerson": "Stopped by a person",
+  "factory.reason.runStopped": "The run stopped",
+  "factory.reason.runFailed": "The run failed",
+  "factory.reason.startRefused": "Could not start · {code}",
+  "factory.reason.prClosed": "PR closed",
+  "factory.reason.issueClosed": "Issue closed",
+  "factory.reason.dismissed": "Dismissed by a person",
+  "factory.held.protectedPath": "Protected path changed",
+  "factory.held.tooLarge": "Change too large",
+  "factory.held.diffIncomplete": "Diff could not be verified",
+  "factory.held.commentPolicy": "Comment rule broken",
+  "factory.held.ciRed": "CI failed",
+  "factory.held.itemBudget": "Item budget reached",
+  "factory.held.needsHuman": "Waiting for a person",
+  "factory.held.publishFailed": "Could not create the PR",
+  "factory.held.issueClosed": "Issue closed",
   "diff.noChangedLines": "No changed lines to show",
   "usage.cost.noUsageYet": "No usage yet",
   "usage.cost.apiEquivalent": "API-equivalent cost",

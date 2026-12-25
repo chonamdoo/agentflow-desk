@@ -1318,6 +1318,221 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
   });
 
+  it("keeps global estop off when one bot computer stream reports estop while keeping user_takeover redaction", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let globalEstop = false;
+    let statusFails = true;
+    let chiefName = "Chief Bot";
+    let heldStatus: Promise<void> | null = null;
+    let heldReads = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => "blob:live/single-estop");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    let wsListener: ((msg: UiServerMessage) => void) | null = null;
+    const baseClient = createMockClient();
+    const liveClient = {
+      ...baseClient,
+      subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
+        wsListener = onMessage;
+        return () => {
+          if (wsListener === onMessage) wsListener = null;
+        };
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(liveClient, queryClient);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        if (statusFails) return jsonResponse({ error: { code: "internal_error" } }, 500);
+        const current = {
+          estop: globalEstop,
+          estopEpoch: globalEstop ? 2 : 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+          arbiterOwner: "bot",
+          takeoverState: "AUTONOMOUS",
+        };
+        if (heldStatus) heldReads += 1;
+        await heldStatus;
+        return jsonResponse(current);
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-chief",
+              slug: "chief",
+              displayName: chiefName,
+              kind: "primary",
+              role: "Coordinator",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+            {
+              botId: "bot-other",
+              slug: "other",
+              displayName: "Other Bot",
+              kind: "specialist",
+              role: "Assistant",
+              soulSha256: HEX_B,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (path === "/api/bots/bot-chief") {
+        return jsonResponse({
+          bot: {
+            botId: "bot-chief",
+            slug: "chief",
+            displayName: "Chief Bot",
+            kind: "primary",
+            role: "Coordinator",
+            soulSha256: HEX_A,
+            autonomyLevel: 1,
+            execTier: 1,
+            policyEpoch: 1,
+            state: "active",
+          },
+          currentRunId: "run-1",
+          computerState: "bot_control",
+          ephemeralSessions: [],
+          memoryNotes: [],
+          guards: [],
+          capabilities: [],
+          routines: [],
+        });
+      }
+      if (path === "/api/bots/approvals") return jsonResponse({ estop: false, cards: [] });
+      if (path === "/api/bots/packs") return jsonResponse({ packs: [] });
+      if (path === "/api/bots/rooms") return jsonResponse({ rooms: [] });
+      if (path === "/api/studios") return jsonResponse({ studios: [] });
+      if (path === "/api/af/state") return jsonResponse({ projects: [] });
+      if (path === "/api/bots/library") return jsonResponse({ entries: [], total: 0 });
+      return jsonResponse({});
+    });
+
+    try {
+      renderWithClient(<BotsPage />);
+      const statusBar = await screen.findByTestId("bots-status-bar");
+      await waitFor(() => expect(wsListener).not.toBeNull());
+      fireEvent.click(await screen.findByTestId("live-computer-toggle-btn"));
+      await waitFor(() => {
+        expect(FakeEventSource.instances).toHaveLength(1);
+      });
+      const stream = FakeEventSource.instances[0] as FakeEventSource;
+      await act(async () => {
+        stream.emit("status", {
+          type: "status",
+          botId: "bot-chief",
+          computerState: "estopped",
+          takeoverState: "idle",
+          arbiterOwner: null,
+          estop: true,
+        });
+      });
+      expect(statusBar.textContent).not.toContain("정상 동작 중");
+      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+
+      statusFails = false;
+      fireEvent.focus(window);
+      await waitFor(() => expect(statusBar.textContent).toContain("정상 동작 중"));
+
+      stream.emit("open");
+      stream.emit("frame", {
+        type: "frame",
+        botId: "bot-chief",
+        seq: 1,
+        capturedAt: 1000,
+        mimeType: "image/png",
+        dataBase64: "iVBORw0KGgo=",
+        width: 640,
+        height: 480,
+        url: "https://example.com",
+        redacted: false,
+        computerState: "bot_control",
+      });
+      await waitFor(() => {
+        expect(
+          within(screen.getByTestId("live-computer-frame-panel")).getByRole("img", {
+            name: /Live computer frame for/,
+          }),
+        ).toBeTruthy();
+      });
+
+      stream.emit("status", {
+        type: "status",
+        botId: "bot-chief",
+        computerState: "estopped",
+        takeoverState: "idle",
+        arbiterOwner: null,
+        estop: true,
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(statusBar.textContent).toContain("정상 동작 중");
+      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+      expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByTestId("open-create-room-btn") as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+      expect(screen.queryByTestId("stop-reason-estop")).toBeNull();
+
+      stream.emit("status", {
+        type: "status",
+        botId: "bot-chief",
+        computerState: "user_takeover",
+        takeoverState: "user_takeover",
+        arbiterOwner: "user",
+        estop: true,
+      });
+      await waitFor(() => {
+        const framePanel = screen.getByTestId("live-computer-frame-panel");
+        expect(within(framePanel).queryByRole("img")).toBeNull();
+        expect(framePanel.textContent).toContain("직접 제어 중 · 화면 관측이 가려졌습니다");
+      });
+      expect(statusBar.textContent).toContain("정상 동작 중");
+      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+
+      chiefName = "Chief Bot 2";
+      let releaseStatus = () => {};
+      heldStatus = new Promise((resolve) => {
+        releaseStatus = resolve;
+      });
+      fireEvent.focus(window);
+      await waitFor(() => expect(heldReads).toBe(1));
+      globalEstop = true;
+      act(() => {
+        wsListener?.({
+          type: "bot_event",
+          event: {
+            type: "bot.estop_changed",
+            payload: { active: true, estopEpoch: 2, channel: "desktop", reason: "owner_estop" },
+            ts: "2026-12-25T10:00:00.000Z",
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      });
+      await act(async () => releaseStatus());
+      await waitFor(() => expect(document.body.textContent).toContain("Chief Bot 2"));
+      expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      stopRealtime();
+    }
+  });
+
   it("refreshes the room list when room.updated arrives for a non-selected room", async () => {
     const rooms = [
       {

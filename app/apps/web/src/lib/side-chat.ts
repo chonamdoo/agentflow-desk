@@ -21,8 +21,12 @@ let sheetOpener: HTMLElement | null = null;
 export function returnToParentComposer(parentId: string, from: HTMLElement) {
   const inSheet = from.closest('[data-slot="sheet-content"]') !== null;
   parentAfterSheet = inSheet ? parentId : null;
-  useLayoutStore.setState({ rightSheetOpen: false });
-  if (!inSheet) useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+  if (inSheet) {
+    useLayoutStore.getState().toggleRight(false, parentId);
+  } else {
+    useLayoutStore.setState({ rightSheetOpen: false });
+    useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+  }
 }
 
 export function rememberSheetOpener(event?: Event) {
