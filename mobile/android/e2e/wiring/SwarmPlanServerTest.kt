@@ -6,7 +6,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -14,6 +16,7 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.printToString
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.MainActivity
@@ -155,7 +158,7 @@ class SwarmPlanServerTest : WiringServerCase() {
         val projectId = register("Alpha", alpha)
         val otherProjectId = register("Beta", repo("beta"))
         File(root, "board.json").writeText(
-            """{"schema":"af-board/1","projects":[{"id":"$projectId","path":"${alpha.path}","cards":[],"runs":[],"requests":[]}],"global":{}}""",
+            """{"schema":"af-board/1","projects":[{"id":"$projectId","path":"${alpha.path}","board":{"runs":[],"cards":[],"requests":[]}}],"global":{}}""",
         )
         call("POST", "/api/orchestration/projects/$projectId/pm", """{"provider":"claude"}""")
         val session = call(
@@ -303,8 +306,14 @@ class SwarmPlanServerTest : WiringServerCase() {
                     compose.onAllNodesWithText(workflow.text("sha256").take(12), substring = true)
                         .fetchSemanticsNodes().isNotEmpty()
                 }
+                await { compose.onAllNodes(hasTestTag("swarm-plan-approve") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithTag("swarm-plan-approve").performScrollTo().performClick()
-                await { batches(seed.projectId).single().text("state") == "active" }
+                await { shown("swarm-plan-notice") }
+                assertEquals(
+                    compose.onNodeWithTag("swarm-plan-notice", useUnmergedTree = true).printToString(),
+                    "active",
+                    batches(seed.projectId).single().text("state"),
+                )
                 await { !shown("swarm-plan-approve") && shown("swarm-slice-a") }
             }
         } finally {
