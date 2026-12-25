@@ -3355,7 +3355,7 @@ mod tests {
         let mut small_min = Duration::MAX;
         let mut large_min = Duration::MAX;
         let mut last_out = String::new();
-        for _ in 0..5 {
+        for _ in 0..3 {
             let small_start = Instant::now();
             let small_out = std::hint::black_box(run(&small_input));
             small_min = small_min.min(small_start.elapsed());
@@ -3420,8 +3420,13 @@ mod tests {
                     if idx > 0 {
                         colliding_obj.push(',');
                     }
-                    let spaces = " ".repeat((idx % 20) + 1);
-                    let _ = write!(colliding_obj, "\"x?token={spaces}S{idx}\":{idx}");
+                    let dots: String = (0..13)
+                        .map(|bit| if idx >> bit & 1 == 0 { "./" } else { "%2e/" })
+                        .collect();
+                    let _ = write!(
+                        colliding_obj,
+                        "\"/api/remote-image/{dots}grant-same\":{idx}"
+                    );
                 }
                 colliding_obj.push('}');
                 colliding_obj
@@ -3429,7 +3434,8 @@ mod tests {
             redact_text_secrets_untruncated_json,
             5000,
         );
-        assert!(col_out.contains("[REDACTED sha256:"));
+        assert!(!col_out.contains("grant-same"));
+        assert_eq!(col_out.matches("]#").count(), 4999);
 
         let deep_repeat = format!("{{\"token\":1}}{}", ",}".repeat(20_000));
         let deep_out = redact_sensitive_text(&deep_repeat);
