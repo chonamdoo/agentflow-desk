@@ -230,7 +230,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 서버가 `personal_assist.device_query` 표지를 알려 줄 때만 보인다. 표지가 꺼져 있으면 질문마다 `켜기`만 보이고 조회 경로를 부르지 않는다. 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
+| Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 서버가 `personal_assist.device_query` 표지를 알려 줄 때만 보인다. 표지가 꺼져 있으면 질문마다 `켜기`만 보이고 조회 경로를 부르지 않는다. 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 답 아래의 `이 대화에 넣기`(#2851)를 누를 때만 `POST /api/personal-connections/device/insert`가 고른 봇과의 대화에 답을 한 번 넣는다. 단추 위에 AI 회사로 전달되고 기록에 남는다는 글이 먼저 보인다. 허용이 바뀌었거나 꺼졌으면 넣지 않고 답을 지운다. 봇의 AI가 글을 따로 기억하지 않게 막을 수 있는지 모르면 넣지 않고 그 까닭을 보여 준다. 봇은 고르는 목록에서 숨기지 않는다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
 
 ### 6.6 사용 한도에 걸린 대화 이어 가기 (#2765)
 
