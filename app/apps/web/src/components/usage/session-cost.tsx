@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Coins } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { usageKeys, useSessionUsage } from "./api";
@@ -27,11 +28,6 @@ export function useLiveSessionUsage(
   return useSessionUsage(sessionId, conversationId);
 }
 
-const NOT_PRICED = "Not priced";
-const NOT_PRICED_TITLE =
-  "This model has no price in the price table and the provider reported no cost";
-
-/** No turn has a reported cost or a price to estimate one from, so there is no figure. */
 function notPriced(u: SessionUsage): boolean {
   return (
     u.totals.costStatus === "unknown" ||
@@ -40,17 +36,22 @@ function notPriced(u: SessionUsage): boolean {
 }
 
 function costLabel(u: SessionUsage): string {
-  if (notPriced(u)) return NOT_PRICED;
+  if (notPriced(u)) return translateCurrent("ambient.todayCostUnknown");
   return money(u.totals.costUsd, u.totals.estimatedCostUsd > 0);
 }
 
 /** "API-equivalent cost (estimated from list prices)": what kind of figure the cost is (§12.6). */
 function costHeading(u: SessionUsage): string {
-  if (notPriced(u)) return NOT_PRICED_TITLE;
-  const kind = u.billing === "subscription" ? "API-equivalent cost" : "Session cost";
-  const label = u.totals.estimatedCostUsd > 0 ? `${kind} (estimated from list prices)` : kind;
+  if (notPriced(u)) return translateCurrent("usage.cost.notPricedTitle");
+  const kind = translateCurrent(
+    u.billing === "subscription" ? "usage.cost.apiEquivalent" : "usage.cost.sessionCost",
+  );
+  const label =
+    u.totals.estimatedCostUsd > 0
+      ? translateCurrent("usage.cost.estimatedNote", { label: kind })
+      : kind;
   return u.totals.unpricedTurns > 0
-    ? `${label} · ${u.totals.unpricedTurns} turns not priced`
+    ? `${label} · ${translateCurrent("usage.cost.unpricedTurns", { count: u.totals.unpricedTurns })}`
     : label;
 }
 
@@ -65,16 +66,19 @@ export function SessionCostText({
   sessionId: string;
   conversationId?: string | null;
 }) {
+  const { t } = useI18n();
   const { data } = useLiveSessionUsage(sessionId, undefined, conversationId);
   if (!data) return null;
   if (data.totals.turns === 0 || data.totals.usageStatus === "no_data") {
-    return <span>No usage yet</span>;
+    return <span>{t("usage.cost.noUsageYet")}</span>;
   }
   const kind = notPriced(data)
     ? ""
-    : data.billing === "subscription"
-      ? " API-equivalent"
-      : " this session";
+    : t(
+        data.billing === "subscription"
+          ? "usage.cost.apiEquivalentShort"
+          : "usage.cost.thisSession",
+      );
   return (
     <span data-testid="details-cost" title={costHeading(data)}>
       {costLabel(data)}
@@ -90,6 +94,7 @@ export function SessionTotalTokensText({
   sessionId: string;
   conversationId?: string | null;
 }) {
+  const { t: tr } = useI18n();
   const { data } = useLiveSessionUsage(sessionId, undefined, conversationId);
   if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") {
     return null;
@@ -100,9 +105,15 @@ export function SessionTotalTokensText({
     <span
       data-testid="details-total-tokens"
       className="tabular-nums"
-      title={`${tokens(t.inputTokens)} input · ${tokens(t.outputTokens)} output · ${tokens(t.cacheReadTokens)} cache reads · ${tokens(t.cacheWriteTokens)} cache writes`}
+      title={[
+        tr("usage.cost.inputTokens", { count: tokens(t.inputTokens) }),
+        tr("usage.cost.outputTokens", { count: tokens(t.outputTokens) }),
+        tr("usage.cost.cacheReads", { count: tokens(t.cacheReadTokens) }),
+        tr("usage.cost.cacheWrites", { count: tokens(t.cacheWriteTokens) }),
+      ].join(" · ")}
     >
-      {tokens(cumulative)} tok · {t.turns} {t.turns === 1 ? "turn" : "turns"}
+      {tokens(cumulative)} tok · {t.turns}{" "}
+      {tr(t.turns === 1 ? "usage.cost.turn" : "usage.cost.turns")}
     </span>
   );
 }
@@ -115,6 +126,7 @@ export function SessionCostChip({
   sessionId: string;
   className?: string;
 }) {
+  const { t: tr } = useI18n();
   const { data } = useLiveSessionUsage(sessionId);
   if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") return null;
   const t = data.totals;
@@ -138,13 +150,15 @@ export function SessionCostChip({
       <TooltipContent className="space-y-1 text-2xs">
         <div className="font-medium">{costHeading(data)}</div>
         <div className="tabular-nums">
-          {tokens(t.inputTokens)} input · {tokens(t.outputTokens)} output
+          {tr("usage.cost.inputTokens", { count: tokens(t.inputTokens) })} ·{" "}
+          {tr("usage.cost.outputTokens", { count: tokens(t.outputTokens) })}
         </div>
         <div className="tabular-nums">
-          {tokens(t.cacheReadTokens)} cache reads · {tokens(t.cacheWriteTokens)} cache writes
+          {tr("usage.cost.cacheReads", { count: tokens(t.cacheReadTokens) })} ·{" "}
+          {tr("usage.cost.cacheWrites", { count: tokens(t.cacheWriteTokens) })}
         </div>
         <div className="tabular-nums">
-          {t.turns} turns · cache hit rate {percent(t.cacheHitRate)}
+          {tr("usage.cost.cacheHitRate", { turns: t.turns, rate: percent(t.cacheHitRate) })}
         </div>
       </TooltipContent>
     </Tooltip>
@@ -156,13 +170,14 @@ export function SessionCostChip({
  * turn has no price); null until the turn has usage.
  */
 export function useTurnCostText(sessionId: string, turnId: string): string | null {
+  const { t } = useI18n();
   const { data } = useSessionUsage(sessionId);
   const turn = data?.turns.find((t) => t.turnId === turnId);
   if (!turn) return null;
   const total = turn.inputTokens + turn.outputTokens + turn.cacheReadTokens + turn.cacheWriteTokens;
   const cost =
     turn.costSource === "unpriced" && total > 0
-      ? NOT_PRICED
+      ? t("ambient.todayCostUnknown")
       : money(turn.costUsd, turn.costSource === "estimated");
-  return `${cost} · ${tokens(total)} tokens`;
+  return t("usage.cost.turnFooter", { cost, tokens: tokens(total) });
 }

@@ -55,8 +55,7 @@ export function BotModelPicker({
   disabled: boolean;
   onChange: (next: BotModelSelection | null) => void;
 }) {
-  const { lang, t } = useI18n();
-  const ko = lang === "ko";
+  const { t } = useI18n();
   const contextClient = useContext(QueryClientContext);
   const [initialClient] = useState(
     () => contextClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -77,7 +76,7 @@ export function BotModelPicker({
     setOpenSeq((seq) => seq + 1);
   }
 
-  const fallback = ko ? "모델 목록을 불러오지 못했습니다." : "Failed to load models.";
+  const fallback = t("botModel.loadFailed");
   const queryKey = ["bot-chat-models", botId, authEpoch, openSeq] as const;
 
   const modelsQuery = useQuery(
@@ -150,10 +149,10 @@ export function BotModelPicker({
         : null
     : null;
   const trimmedDefault = defaultLabel.trim();
-  const baseDefault = ko ? "봇 기본값" : "Bot default";
+  const baseDefault = t("botModel.default");
   const defaultItemText =
     trimmedDefault && trimmedDefault.toLowerCase() !== "default"
-      ? `${baseDefault} (${trimmedDefault})`
+      ? t("botModel.defaultNamed", { base: baseDefault, name: trimmedDefault })
       : baseDefault;
 
   const labelCounts = new Map<string, number>();
@@ -220,16 +219,10 @@ export function BotModelPicker({
             role={errorMessage !== null && !isLoading ? "alert" : "status"}
             className={`px-2 py-2 text-xs ${errorMessage !== null && !isLoading ? "text-destructive" : "text-muted-foreground"}`}
           >
-            {errorMessage !== null && !isLoading
-              ? errorMessage
-              : ko
-                ? "모델 목록 불러오는 중..."
-                : "Loading models..."}
+            {errorMessage !== null && !isLoading ? errorMessage : t("botModel.loading")}
           </div>
         ) : models.length === 0 ? (
-          <div className="px-2 py-2 text-xs text-muted-foreground">
-            {ko ? "사용할 수 있는 모델이 없습니다." : "No models available."}
-          </div>
+          <div className="px-2 py-2 text-xs text-muted-foreground">{t("botModel.empty")}</div>
         ) : (
           models.map((option) => {
             const key = tupleKey(option);

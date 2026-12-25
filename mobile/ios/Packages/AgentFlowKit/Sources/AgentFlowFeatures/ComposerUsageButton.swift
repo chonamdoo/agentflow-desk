@@ -360,13 +360,12 @@ public struct ContextUsageDetailPanel: View {
                 thresholdDraft = String(nextPct)
             }
         }
-        .confirmationDialog(
+        .alert(
             "이 대화의 문맥을 압축할까요?",
             isPresented: Binding(
                 get: { pendingCompactScope != nil },
                 set: { if !$0 { pendingCompactScope = nil } }
             ),
-            titleVisibility: .visible,
             presenting: pendingCompactScope
         ) { capturedScope in
             Button("지금 압축") {

@@ -353,7 +353,7 @@ struct ComposerModelPicker: View {
                     models = []
                 } catch {
                     if !Task.isCancelled {
-                        self.error = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
+                        self.error = UserFacingCopy.errorMessageKo(error)
                     }
                 }
             }

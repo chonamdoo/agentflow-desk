@@ -396,7 +396,7 @@ public struct SessionWorkItemsSectionView: View {
                 InlineNotice(
                     tone: .idle,
                     icon: "checkmark.shield",
-                    title: "run.done과 분리된 세션 체크리스트",
+                    title: "완료 판정과 분리된 세션 체크리스트",
                     detail: SessionWorkItemsPolicy.runDoneBoundaryNoticeKo
                 )
 
@@ -605,7 +605,7 @@ public struct SessionWorkItemsSectionView: View {
                                             .font(AgentFlowFont.monoXxs)
                                             .foregroundStyle(palette.fg3)
                                         Spacer(minLength: 0)
-                                        Text(entry.actor)
+                                        Text(UserFacingCopy.actorLabelKo(entry.actor))
                                             .font(AgentFlowFont.monoXxs)
                                             .foregroundStyle(palette.fg4)
                                     }

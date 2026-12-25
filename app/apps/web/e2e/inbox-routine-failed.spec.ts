@@ -98,7 +98,7 @@ test("a routine's failure notice runs that routine and opens its bot", async ({
     await page.goto(`${server.url}/inbox`);
     const notice = page.locator(`[id="inbox-item-${NOTICE}"]`);
     await expect(notice).toContainText(REASON);
-    await expect(notice.getByRole("button", { name: /Retry/ })).toHaveCount(0);
+    await expect(notice.getByRole("button", { name: /Retry|다시 시도/ })).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("routine-notice.png") });
 
     await notice.getByRole("button", { name: /^(지금 실행|Run now)$/ }).click();

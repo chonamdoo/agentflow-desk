@@ -2,11 +2,17 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+extension ApprovalRequest {
+    var requesterName: String {
+        source == .sessionTool ? ComposerModelFormatters.providerDisplayName(botName) : botName
+    }
+}
+
 public struct ApprovalDetailView: View {
     @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
-    private let approvalId: String
+    private let linkedApprovalId: String
     private let inbox: InboxStore
     private let sessionScope: MobileScope?
     private let estopActive: Bool
@@ -28,12 +34,14 @@ public struct ApprovalDetailView: View {
         estopActive: Bool = false,
         hostMode: HostMode? = nil
     ) {
-        self.approvalId = approvalId
+        self.linkedApprovalId = approvalId
         self.inbox = inbox
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
     }
+
+    private var approvalId: String { inbox.state.canonicalApprovalId(linkedApprovalId) }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -45,7 +53,13 @@ public struct ApprovalDetailView: View {
                 if let approval = current {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.settledMessage(for: approvalId) {
-                    InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
+                    let denied = state.settledDecision(for: approvalId) == .deny
+                    InlineNotice(
+                        tone: denied ? .idle : .done,
+                        icon: denied ? "xmark.circle" : "checkmark",
+                        title: denied ? "거절됨" : "접수됨",
+                        detail: message
+                    )
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
                 } else if expiredLink == nil {
@@ -106,7 +120,7 @@ public struct ApprovalDetailView: View {
             HStack(spacing: AgentFlowSpace.u3) {
                 BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text(approval.botName)
+                    Text(approval.requesterName)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Text("\(approval.sessionTool == nil ? approval.actionClass.localizedLabelKo : approval.authorityTool) · \(Self.waitLabel(since: approval.createdAt))")
@@ -185,7 +199,7 @@ public struct ApprovalDetailView: View {
                     InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
             } else {
-                BotProseCard(agentName: approval.botName, text: approval.botExplanation)
+                BotProseCard(agentName: approval.requesterName, text: approval.botExplanation)
             }
 
             if approval.requiresBiometric {
@@ -209,8 +223,14 @@ public struct ApprovalDetailView: View {
 
             let phase = Self.phase(for: approval, state: state)
             if case .accepted = phase {
-                InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: state.acceptedMessages[approval.id] ?? "접수했습니다. 다음 상태에서 반영됩니다.")
-                ResultButton(title: "승인", phase: .awaitingSnapshot) {}
+                let denied = state.settledDecision(for: approval.id) == .deny
+                InlineNotice(
+                    tone: denied ? .idle : .done,
+                    icon: denied ? "xmark.circle" : "checkmark",
+                    title: denied ? "거절됨" : "접수됨",
+                    detail: state.acceptedMessages[approval.id] ?? (denied ? "요청을 거절했습니다. 다음 상태에서 반영됩니다." : "접수했습니다. 다음 상태에서 반영됩니다.")
+                )
+                ResultButton(title: denied ? "거절" : "승인", phase: .awaitingSnapshot) {}
             } else {
                 if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
                     RefusalNoticeBanner(
@@ -376,8 +396,7 @@ public struct ApprovalDetailView: View {
         if let tool = approval.sessionTool {
             return [
                 AuthorityFact(label: "도구", value: approval.authorityTool),
-                AuthorityFact(label: "위험도", value: tool.risk),
-                AuthorityFact(label: "세션", value: approval.runId)
+                AuthorityFact(label: "위험도", value: UserFacingCopy.toolRiskLevelLabelKo(tool.risk))
             ]
         }
         var facts: [AuthorityFact] = []
@@ -390,7 +409,7 @@ public struct ApprovalDetailView: View {
         facts.append(AuthorityFact(label: "영향", value: approval.reversible ? "되돌릴 수 있음" : "되돌릴 수 없음"))
         if let summary {
             facts.append(AuthorityFact(label: "요청 봇", value: summary.botName))
-            facts.append(AuthorityFact(label: "요청 시각", value: summary.createdAt.formatted(date: .abbreviated, time: .shortened)))
+            facts.append(AuthorityFact(label: "요청 시각", value: UserFacingCopy.formatDateTimeKo(summary.createdAt, dateStyle: .abbreviated)))
         }
         return facts
     }

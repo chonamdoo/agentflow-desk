@@ -369,10 +369,38 @@ public struct RootView: View {
             .environment(\.hidesRefusalNotices, false)
         }
         .task {
-            stores.onQaPushNavigation = { payload in
-                router.handleQaPushPayload(payload)
-            }
+            stores.notificationTaps.attach { router.handleNotificationTap($0) }
             stores.refreshAll()
+        }
+        .onChange(of: router.appLinkRequests, initial: true) { _, _ in
+            if router.pendingAppLink?.deviceId != nil, stores.connection.state.devicesError != nil {
+                stores.connection.send(.loadDevices)
+            }
+            openPendingAppLink()
+        }
+        .onChange(of: router.linkNavigationEpoch) { _, _ in
+            projectDrawerPresented = false
+            #if canImport(UIKit)
+            for scene in UIApplication.shared.connectedScenes {
+                guard let windowScene = scene as? UIWindowScene else { continue }
+                for window in windowScene.windows where window.isKeyWindow {
+                    if let presented = window.rootViewController?.presentedViewController,
+                       !(presented is UIAlertController) {
+                        window.rootViewController?.dismiss(animated: false)
+                    }
+                }
+            }
+            #endif
+        }
+        .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in openPendingAppLink() }
+        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in openPendingAppLink() }
+        .alert(
+            "링크를 열 수 없습니다",
+            isPresented: Binding(get: { router.linkNotice != nil }, set: { if !$0 { router.linkNotice = nil } })
+        ) {
+            Button("확인", role: .cancel) {}
+        } message: {
+            Text(router.linkNotice ?? "")
         }
         .onChange(of: stores.connection.state.activeProfile?.scope) { _, _ in
             stores.syncSessionScope()
@@ -395,14 +423,17 @@ public struct RootView: View {
                 stores.bots.send(.load)
             }
         }
-        .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
+        .onChange(of: stores.connection.state.activeProfile?.id) { previousProfileId, nextProfileId in
+            if previousProfileId != nil { router.leavePreviousComputer() }
             stores.projects.send(.loaded([]))
             if nextProfileId != nil { stores.projects.send(.load) }
             stores.syncConnectionBoundary()
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
+                stores.bots.send(.loadResumableSessions)
             }
+            openPendingAppLink()
         }
         .onChange(of: stores.connection.state.activeProfile?.environmentId) { _, _ in
             stores.syncConnectionBoundary()
@@ -454,6 +485,25 @@ public struct RootView: View {
             }
             stores.bots.send(.clearDeletedBotNotice)
         }
+    }
+
+    private func materialAccess(
+        onAttach: @escaping (AttachedMaterialDraft) -> Void
+    ) -> ComposerMaterialAccess {
+        ComposerMaterialAccess(
+            projects: stores.projects,
+            connection: stores.connection.state,
+            estopActive: stores.halt.state.estop.active,
+            onAttach: onAttach
+        )
+    }
+
+    private func openPendingAppLink() {
+        router.openPendingAppLink(
+            connection: stores.connection.state,
+            bots: stores.bots.state.bots,
+            projects: stores.projects.state.projects
+        )
     }
 
     @ViewBuilder
@@ -524,7 +574,9 @@ public struct RootView: View {
             )
         case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
             let cached = stores.projects.state.projects
-                .first { $0.id == projectId }?.sessions.first { $0.id == sessionId }
+                .filter { projectId.isEmpty || $0.id == projectId }
+                .flatMap(\.sessions)
+                .first { $0.id == sessionId }
             ProjectSessionView(
                 sessionId: sessionId,
                 projectName: projectName,
@@ -537,7 +589,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 hostId: stores.connection.state.activeProfile?.id,
-                projectId: projectId,
+                projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
@@ -590,7 +642,7 @@ public struct RootView: View {
             let canToggleMcp = sessionScope == .standard
             BotLiveRunView(
                 botId: botId,
-                botName: botName,
+                botName: bot?.displayName ?? botName,
                 runId: currentRunId,
                 modelRepository: stores.composerModelRepository,
                 currentModel: stores.bots.state.botModels[botId],
@@ -631,6 +683,9 @@ public struct RootView: View {
                 materialSendRefusal: stores.bots.state.materialRefusalByBotId[botId],
                 onClearAttachedMaterial: {
                     stores.bots.send(.clearAttachedMaterial(botId: botId))
+                },
+                materialAccess: materialAccess {
+                    stores.bots.send(.attachMaterial(botId: botId, material: $0))
                 },
                 onLoadResultChecklist: { blockId in
                     guard stores.projects.state.serverCapabilities.supportsBotsResultChecklists else { return }
@@ -787,7 +842,8 @@ public struct RootView: View {
                 },
                 onOpenConnection: {
                     router.push(.settings)
-                }
+                },
+                materialAccess: materialAccess { stores.roomDetail.send(.attachMaterial($0)) }
             )
         case .botCatalog:
             BotCatalogView(
@@ -854,9 +910,12 @@ public struct RootView: View {
                 onOpenGlobalHalt: { router.push(.halt) }
             )
         case .notifications:
-            NotificationsView(store: stores.notifications) { _ in
-                router.selectedTab = .confirmations
-                router.confirmationsPath = []
+            NotificationsView(store: stores.notifications) { item in
+                router.openNotification(
+                    item,
+                    bots: stores.bots.state.bots,
+                    projects: stores.projects.state.projects
+                )
             }
             .onAppear { stores.notifications.send(.load) }
         case .settings, .workflowSettings, .connectionSettings, .deviceSettings:
@@ -905,8 +964,14 @@ public struct RootView: View {
         case .incidents:
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:
-            GlobalHaltView(state: stores.halt.state) { stores.halt.send($0) }
-                .onAppear { stores.halt.send(.refresh) }
+            GlobalHaltView(
+                state: stores.halt.state,
+                hasNoComputer: stores.connection.state.hasLoadedProfiles && stores.connection.state.activeProfile == nil
+            ) { stores.halt.send($0) }
+                .onAppear {
+                    stores.halt.send(.cancelRelease)
+                    stores.halt.send(.refresh)
+                }
         case .capabilities:
             CapabilitiesView()
         case .resultCodes:

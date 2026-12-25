@@ -2,11 +2,11 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotDashboardPanel } from "@/components/bots/bot-dashboard-panel";
 import { BotMemoryPanel, syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
-import {
-  deleteBotDashboardResource,
-  proposeBotMemoryNote,
-} from "@/components/bots/dashboard-memory-api";
+import type { BotDashboardDecision } from "@/components/bots/dashboard-memory-schemas";
 import { createMockClient } from "@/lib/api/mock";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -72,6 +72,8 @@ function makeNote(overrides: Partial<Record<string, unknown>> = {}) {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  useLocaleStore.setState({ language: "en" });
+  useConnectionStore.getState().resetHostConnection();
 });
 
 describe("BotDashboardPanel and dashboard API", () => {
@@ -124,6 +126,290 @@ describe("BotDashboardPanel and dashboard API", () => {
     );
     expect(sent).toHaveLength(1);
     expect((title as HTMLInputElement).value).toBe("One too many");
+  });
+
+  it("confirms an open decision using the latest list, preserves concurrent items and evidenceLinks, sends decisionsVersion, renders Korean labels, and ignores double clicks", async () => {
+    useLocaleStore.setState({ language: "ko" });
+    const deadlineEvidence: BotDashboardDecision["evidenceLinks"] = [
+      { kind: "work_item", targetId: "wi-1", label: "Schedule", verified: true },
+    ];
+    const initialItems: BotDashboardDecision[] = [
+      {
+        itemId: "dec-done",
+        title: "Close applications",
+        reason: "Review takes ten days",
+        status: "resolved",
+        evidenceLinks: deadlineEvidence,
+        updatedAt: 1700000000000,
+      },
+      {
+        itemId: "dec-open",
+        title: "Answer by phone",
+        reason: "Urgent questions",
+        status: "open",
+        evidenceLinks: [],
+        updatedAt: 1700000000000,
+      },
+      {
+        itemId: "dec-skip",
+        title: "Drop fax",
+        reason: "",
+        status: "dismissed",
+        evidenceLinks: [],
+        updatedAt: 1700000000000,
+      },
+    ];
+    let serverItems: BotDashboardDecision[] = [...initialItems];
+    let serverVersion = "ver-1";
+    const gate: { release: () => void } = { release: () => undefined };
+    let getCount = 0;
+    const sent: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        const body = JSON.parse(String(init.body)) as {
+          expectedDecisionsVersion?: string;
+          decisionItems: Array<
+            Pick<BotDashboardDecision, "itemId" | "title" | "status"> &
+              Partial<Pick<BotDashboardDecision, "reason" | "evidenceLinks">>
+          >;
+        };
+        sent.push(body);
+        serverItems = body.decisionItems.map((item) => ({
+          itemId: item.itemId,
+          title: item.title,
+          status: item.status,
+          reason: item.reason ?? "",
+          evidenceLinks: item.evidenceLinks ?? [],
+          updatedAt: 1700000002000,
+        }));
+        serverVersion = "ver-2";
+        return jsonResp({
+          botId: "bot-1",
+          decisionItems: serverItems,
+          decisionsVersion: serverVersion,
+        });
+      }
+      getCount += 1;
+      if (getCount === 2) {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+      }
+      return jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionItems: serverItems,
+        decisionsVersion: serverVersion,
+      });
+    });
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-decision-dec-open");
+
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-done").textContent).toBe("확정");
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-skip").textContent).toBe("닫음");
+    const confirmBtn = screen.getByTestId("bot-dashboard-decision-confirm-dec-open");
+    expect(confirmBtn.textContent).toBe("확정하기");
+
+    serverItems = [
+      ...initialItems,
+      {
+        itemId: "dec-added",
+        title: "Reply in Korean",
+        reason: "Local applicants",
+        status: "open",
+        evidenceLinks: [{ kind: "bot_page", targetId: "pg-1", label: "Guide", verified: false }],
+        updatedAt: 1700000001000,
+      },
+    ];
+    serverVersion = "ver-added";
+
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(getCount).toBe(2));
+    await act(async () => {
+      gate.release();
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-decision-status-dec-open").textContent).toBe("확정"),
+    );
+    expect(screen.queryByTestId("bot-dashboard-decision-confirm-dec-open")).toBeNull();
+    expect(screen.getByTestId("bot-dashboard-decision-dec-added")).toBeTruthy();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toEqual({
+      expectedDecisionsVersion: "ver-added",
+      decisionItems: [
+        {
+          itemId: "dec-done",
+          title: "Close applications",
+          reason: "Review takes ten days",
+          status: "resolved",
+          evidenceLinks: deadlineEvidence,
+        },
+        {
+          itemId: "dec-open",
+          title: "Answer by phone",
+          reason: "Urgent questions",
+          status: "resolved",
+          evidenceLinks: [],
+        },
+        {
+          itemId: "dec-skip",
+          title: "Drop fax",
+          reason: "",
+          status: "dismissed",
+          evidenceLinks: [],
+        },
+        {
+          itemId: "dec-added",
+          title: "Reply in Korean",
+          reason: "Local applicants",
+          status: "open",
+          evidenceLinks: [{ kind: "bot_page", targetId: "pg-1", label: "Guide", verified: false }],
+        },
+      ],
+    });
+  });
+
+  it("blocks writes when the latest list fails, disappears, changes, or conflicts, while preserving draft input", async () => {
+    useLocaleStore.setState({ language: "ko" });
+    const baseItem = {
+      itemId: "dec-1",
+      title: "Answer by phone",
+      reason: "Urgent",
+      status: "open" as const,
+      evidenceLinks: [],
+      updatedAt: 1700000000000,
+    };
+    let serverItems: Array<Record<string, unknown>> = [baseItem];
+    let serverVersion = "v1";
+    let failGet = false;
+    let conflictNextPost = false;
+    let postCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        postCount += 1;
+        if (conflictNextPost) {
+          conflictNextPost = false;
+          serverItems = [{ ...baseItem, title: "Updated elsewhere" }];
+          serverVersion = "v2";
+          return jsonResp(
+            { error: { code: "dashboard_decisions_conflict", message: "Changed" } },
+            409,
+          );
+        }
+        return jsonResp({
+          botId: "bot-1",
+          decisionItems: serverItems,
+          decisionsVersion: serverVersion,
+        });
+      }
+      if (failGet) {
+        throw new TypeError("Failed to fetch");
+      }
+      return jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionItems: serverItems,
+        decisionsVersion: serverVersion,
+      });
+    });
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-decision-confirm-dec-1");
+
+    const draftInput = screen.getByTestId("bot-dashboard-decision-title-input") as HTMLInputElement;
+    fireEvent.change(draftInput, { target: { value: "Keep this draft" } });
+
+    failGet = true;
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-confirm-dec-1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain("Failed to fetch"),
+    );
+    expect(postCount).toBe(0);
+    expect(draftInput.value).toBe("Keep this draft");
+
+    failGet = false;
+    conflictNextPost = true;
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-confirm-dec-1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain(
+        "다른 곳에서 결정 항목이 바뀌었어요",
+      ),
+    );
+    expect(postCount).toBe(1);
+    expect(draftInput.value).toBe("Keep this draft");
+    await screen.findByText("Updated elsewhere");
+
+    serverItems = [];
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-confirm-dec-1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain(
+        "그 사이 없어진 항목이에요",
+      ),
+    );
+    expect(postCount).toBe(1);
+    expect(screen.queryByTestId("bot-dashboard-decision-dec-1")).toBeNull();
+    expect(draftInput.value).toBe("Keep this draft");
+  });
+
+  it("hides confirm buttons when readOnly or after a readonly mobile 403 refusal", async () => {
+    useLocaleStore.setState({ language: "ko" });
+    const openItem = {
+      itemId: "dec-ro",
+      title: "Approve schedule",
+      reason: "",
+      status: "open" as const,
+      evidenceLinks: [],
+      updatedAt: 1700000000000,
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        const resp = jsonResp(
+          {
+            error: {
+              code: "forbidden",
+              message: "This endpoint is not permitted for this mobile session.",
+            },
+          },
+          403,
+        );
+        Object.defineProperty(resp, "url", { value: url.toString() });
+        return resp;
+      }
+      return jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionItems: [openItem],
+        decisionsVersion: "v1",
+      });
+    });
+
+    const firstRender = renderWithClient(
+      <BotDashboardPanel botId="bot-1" readOnly />,
+      createMockClient(),
+    );
+    await screen.findByTestId("bot-dashboard-decision-dec-ro");
+    expect(screen.queryByTestId("bot-dashboard-decision-confirm-dec-ro")).toBeNull();
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-ro").textContent).toBe(
+      "정하기 전",
+    );
+    firstRender.unmount();
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    const confirmBtn = await screen.findByTestId("bot-dashboard-decision-confirm-dec-ro");
+    fireEvent.click(confirmBtn);
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toBe(VIEW_ONLY_CHANGE_REASON),
+    );
+    expect(useConnectionStore.getState().viewOnly).toBe(true);
+    expect(screen.queryByTestId("bot-dashboard-decision-confirm-dec-ro")).toBeNull();
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-ro").textContent).toBe(
+      "정하기 전",
+    );
   });
 
   it("wires preview, confirm with requestId, metrics (null vs 0, invalid number rejected), decisions, starter-draft, diagnostics, delete, restore, and confirmed revoke", async () => {
@@ -290,10 +576,7 @@ describe("BotDashboardPanel and dashboard API", () => {
           secretsRedacted: true,
         });
       }
-      if (
-        (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/delete") ||
-        (method === "DELETE" && url.pathname === "/api/bots/bot-1/dashboard")
-      ) {
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/delete") {
         state = {
           botId: "bot-1",
           starterQuestions: [],
@@ -408,15 +691,11 @@ describe("BotDashboardPanel and dashboard API", () => {
     fireEvent.click(screen.getByTestId("bot-dashboard-revoke-confirm-btn"));
     await screen.findByTestId("bot-dashboard-revoked");
     expect(revokeRequests).toBe(1);
-
-    const delDirect = await deleteBotDashboardResource("bot-1");
-    expect(delDirect.state).toBe("deleted");
-    expect(calls).toContain("DELETE /api/bots/bot-1/dashboard");
   });
 });
 
 describe("BotMemoryPanel and memory API", () => {
-  it("handles 409 conflict->confirm->retry save, quarantined approval without editedTitle/editedBody, forget confirm, expire, pack, and propose", async () => {
+  it("handles 409 conflict->confirm->retry save, quarantined approval without editedTitle/editedBody, forget confirm, expire, and pack", async () => {
     let notes = [
       makeNote({ noteId: "note-1", title: "Active note", status: "active", rev: 1 }),
       makeNote({
@@ -511,9 +790,6 @@ describe("BotMemoryPanel and memory API", () => {
           skippedNoteIds: [],
         });
       }
-      if (method === "POST" && url.pathname === "/api/bots/bot-1/memory/propose") {
-        return jsonResp({ note: makeNote({ noteId: "prop-1", status: "pending" }) }, 201);
-      }
       return jsonResp({ error: { code: "not_found" } }, 404);
     });
 
@@ -567,13 +843,6 @@ describe("BotMemoryPanel and memory API", () => {
 
     fireEvent.click(screen.getByTestId("bot-memory-pack-btn"));
     await screen.findByTestId("bot-memory-pack-preview");
-
-    const proposed = await proposeBotMemoryNote("bot-1", {
-      sourceRunId: "run-1",
-      title: "Proposal",
-      body: "Body",
-    });
-    expect(proposed.note.noteId).toBe("prop-1");
   });
 
   it("drops a remotely revoked note even when the refetch fails and keeps the other bots' notes", async () => {
@@ -656,5 +925,96 @@ describe("BotMemoryPanel and memory API", () => {
 
     expect(await screen.findByText("Kept note")).toBeTruthy();
     expect(screen.queryByText("Revoked note")).toBeNull();
+  });
+
+  it("sends expectedDecisionsVersion when adding a decision, retries once on 409 conflict, and preserves the draft when conflicts persist", async () => {
+    let version = "v1";
+    let items: Array<Record<string, unknown>> = [
+      {
+        itemId: "dec-a",
+        title: "Keep existing",
+        reason: "",
+        status: "open",
+        evidenceLinks: [],
+        updatedAt: 1700000000000,
+      },
+    ];
+    const sent: Array<{
+      expectedDecisionsVersion?: string;
+      decisionItems: Array<{ itemId?: string; title: string }>;
+    }> = [];
+    let forceConflict = 1;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        const body = JSON.parse(String(init.body));
+        sent.push(body);
+        if (forceConflict > 0) {
+          forceConflict -= 1;
+          version = "v2";
+          items = [
+            ...items,
+            {
+              itemId: "dec-b",
+              title: "Added from other device",
+              reason: "",
+              status: "open",
+              evidenceLinks: [],
+              updatedAt: 1700000001000,
+            },
+          ];
+          return jsonResp(
+            {
+              error: {
+                code: "dashboard_decisions_conflict",
+                message: "Dashboard decisions changed since they were read",
+              },
+            },
+            409,
+          );
+        }
+        version = "v3";
+        items = body.decisionItems.map((item: object) => ({
+          reason: "",
+          evidenceLinks: [],
+          ...item,
+          updatedAt: 1700000002000,
+        }));
+        return jsonResp({ botId: "bot-1", decisionItems: items, decisionsVersion: version });
+      }
+      return jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionItems: items,
+        decisionsVersion: version,
+      });
+    });
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-decision-dec-a");
+
+    const title = screen.getByTestId("bot-dashboard-decision-title-input") as HTMLInputElement;
+    fireEvent.change(title, { target: { value: "My new decision" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+
+    await screen.findByText("My new decision");
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.expectedDecisionsVersion).toBe("v1");
+    expect(sent[1]?.expectedDecisionsVersion).toBe("v2");
+    expect(sent[1]?.decisionItems.map((item) => item.title)).toEqual([
+      "Keep existing",
+      "Added from other device",
+      "My new decision",
+    ]);
+
+    forceConflict = 10;
+    fireEvent.change(title, { target: { value: "Draft stays on repeated conflict" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain(
+        "Decisions were updated elsewhere",
+      ),
+    );
+    expect(title.value).toBe("Draft stays on repeated conflict");
   });
 });
