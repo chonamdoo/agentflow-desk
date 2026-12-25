@@ -111,6 +111,7 @@ pub struct Batch3State {
     pub automation_admission: Mutex<()>,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub cli_clear_drain_waiters: Mutex<std::collections::HashSet<String>>,
     pub queued_turn_wakes:
         Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
