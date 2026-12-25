@@ -842,6 +842,38 @@ export const enPages = {
   "addProject.adding": "Adding…",
   "addProject.addedToast": "Added {name}",
   "addProject.addError": "Couldn't add the project",
+  "addProject.emptyNameLabel": "Name",
+  "addProject.emptyNamePlaceholder": "e.g. Our neighborhood map",
+  "addProject.emptySubmit": "Create empty project",
+  "addProject.emptyCreating": "Creating…",
+  "addProject.emptyCreatedToast": "Created {name}",
+  "addProject.emptyCreatedPath": "Created at {path}",
+  "addProject.existingSourcesHeading": "Start from something you have",
+  "addProject.viewOnly": "This connection is view only. Add projects in the app on the computer.",
+  "addProject.openExisting": "Open project",
+  "addProject.existingInList": "This project is already in your list: {path}",
+  "addProject.error.details": "Details",
+  "addProject.error.invalidNameTitle": "Choose a different project name",
+  "addProject.error.invalidNameDesc":
+    "Names can't be empty, start with '.', contain '/', '\\', '..', or control characters, or exceed 255 bytes.",
+  "addProject.error.folderUnavailableTitle": "Can't create a folder there",
+  "addProject.error.folderUnavailableDesc":
+    "Check your home folder and AgentFlow directory permissions, or choose another location.",
+  "addProject.error.folderExistsTitle": "A folder with that name already exists",
+  "addProject.error.folderExistsDesc": "Try a different name.",
+  "addProject.error.gitNotFoundTitle": "Git isn't installed on this computer",
+  "addProject.error.gitNotFoundDesc": "Install Git and try again.",
+  "addProject.error.gitInitFailedTitle": "Couldn't prepare the new project with Git",
+  "addProject.error.gitInitFailedDesc": "Try again in a moment.",
+  "addProject.error.restrictedTitle": "This connection can't add new projects",
+  "addProject.error.restrictedDesc":
+    "Access is limited to assigned projects. Add it in the app on the computer.",
+  "addProject.error.forbiddenTitle": "You don't have permission to create projects",
+  "addProject.error.forbiddenDesc":
+    "View-only connections can't create projects. Try again from the owner's device.",
+  "addProject.error.unknownTitle": "Couldn't create the empty project",
+  "addProject.error.unknownDesc":
+    "Check the server status and try again. Your project name is still here.",
   "remoteDisconnect.actionsDisabled":
     "State-changing actions are disabled until the remote SSH connection is restored.",
   "thread.notFound": "Session not found",

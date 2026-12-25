@@ -563,4 +563,178 @@ describe("ProjectSourcePicker", () => {
     const lockCode = alert.querySelector("code.break-all");
     expect(lockCode).not.toBeNull();
   });
+
+  it("creates an empty project, blocks double submit, rejects non-zero code, and shows the created path", async () => {
+    const mockClient = createMockClient();
+    const baseSnapshot = await mockClient.getSnapshot();
+    const createdProj: Project = {
+      ...(fixtureProjects[0] as Project),
+      id: "p-empty",
+      name: "our-map",
+      path: "/home/alice/AgentFlow/our-map",
+    };
+    const projectedSnapshot: Snapshot = {
+      ...baseSnapshot,
+      projects: [createdProj],
+      af: {
+        projects: [{ id: createdProj.id, path: createdProj.path, cards: [], runs: [] }],
+        cards: [],
+        runs: [],
+      },
+    };
+    let resolveFirst: (value: Awaited<ReturnType<CodeDenClient["createEmptyProject"]>>) => void =
+      () => {};
+    let resolveSnapshot: (value: Snapshot) => void = () => {};
+    const createEmptyProject = vi
+      .fn<CodeDenClient["createEmptyProject"]>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        code: 0,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        registration: {
+          project: { id: createdProj.id, path: createdProj.path },
+          added: true,
+          kit: { action: "installed", version: "0.2.0", capabilities: [] },
+        },
+      });
+    const client: CodeDenClient = {
+      ...mockClient,
+      kind: "http",
+      createEmptyProject,
+      getSnapshot: vi.fn(
+        () =>
+          new Promise<Snapshot>((resolve) => {
+            resolveSnapshot = resolve;
+          }),
+      ),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onCreated = vi.fn();
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <ProjectSourcePicker onCreated={onCreated} />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const nameInput = screen.getByTestId<HTMLInputElement>("empty-project-name-input");
+    const submitBtn = screen.getByTestId<HTMLButtonElement>("create-empty-project-submit");
+    fireEvent.change(nameInput, { target: { value: "  our-map  " } });
+    fireEvent.click(submitBtn);
+    fireEvent.click(submitBtn);
+    expect(createEmptyProject).toHaveBeenCalledTimes(1);
+    expect(createEmptyProject).toHaveBeenCalledWith({ name: "our-map" });
+
+    await act(async () => {
+      resolveFirst({
+        code: 2,
+        stdout: "",
+        stderr: "project_moved",
+        timedOut: false,
+      });
+    });
+
+    const errAlert = await screen.findByTestId("empty-project-error");
+    expect(errAlert.getAttribute("data-error-code")).toBe("af_failed");
+    expect(nameInput.value.trim()).toBe("our-map");
+    expect(onCreated).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(submitBtn);
+    });
+    expect(toast.success).toHaveBeenCalledWith("Created our-map", {
+      description: createdProj.path,
+    });
+    expect(screen.getByTestId("empty-project-created-path").textContent).toContain(
+      createdProj.path,
+    );
+    await act(async () => {
+      resolveSnapshot(projectedSnapshot);
+    });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id));
+  });
+
+  it("maps empty project errors to Korean guidance, keeps the typed name, and reveals an existing project on conflict", async () => {
+    const mockClient = createMockClient();
+    const baseSnapshot = await mockClient.getSnapshot();
+    const existingProj: Project = {
+      ...(fixtureProjects[0] as Project),
+      id: "p-existing",
+      name: "우리-지도",
+      path: "/home/alice/AgentFlow/우리-지도",
+    };
+    const cases: ReadonlyArray<[string, string]> = [
+      ["invalid_project_name", "bad name"],
+      ["project_folder_unavailable", "no folder"],
+      [
+        "project_folder_exists",
+        `같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: ${existingProj.path}`,
+      ],
+      ["git_not_found", "no git"],
+      ["project_add_restricted", "restricted"],
+      ["forbidden", "forbidden"],
+      ["mystery_error", "unexpected"],
+    ];
+    let idx = 0;
+    const createEmptyProject = vi.fn<CodeDenClient["createEmptyProject"]>(async () => {
+      const entry = cases[idx];
+      idx += 1;
+      if (!entry) throw new Error("unexpected extra call");
+      throw new ApiRequestError(400, entry[0], entry[1]);
+    });
+    const getSnapshot = vi.fn(async () => ({
+      ...baseSnapshot,
+      projects: [existingProj],
+    }));
+    const client: CodeDenClient = {
+      ...mockClient,
+      kind: "http",
+      createEmptyProject,
+      getSnapshot,
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onCreated = vi.fn();
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <ProjectSourcePicker onCreated={onCreated} />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const nameInput = screen.getByTestId<HTMLInputElement>("empty-project-name-input");
+    const submitBtn = screen.getByTestId<HTMLButtonElement>("create-empty-project-submit");
+    fireEvent.change(nameInput, { target: { value: "우리-지도" } });
+
+    const seenTitles = new Set<string>();
+    for (const [code] of cases) {
+      await act(async () => {
+        fireEvent.click(submitBtn);
+      });
+      const alert = await screen.findByTestId("empty-project-error");
+      expect(alert.getAttribute("data-error-code")).toBe(code);
+      expect(nameInput.value).toBe("우리-지도");
+      const title = alert.querySelector(".font-semibold")?.textContent ?? "";
+      expect(title.length).toBeGreaterThan(0);
+      expect(seenTitles.has(title)).toBe(false);
+      seenTitles.add(title);
+      if (code === "project_folder_exists") {
+        const openBtn = await screen.findByTestId("empty-project-open-existing");
+        expect(getSnapshot).toHaveBeenCalled();
+        fireEvent.click(openBtn);
+        expect(onCreated).toHaveBeenCalledWith(existingProj.id);
+      }
+    }
+  });
 });

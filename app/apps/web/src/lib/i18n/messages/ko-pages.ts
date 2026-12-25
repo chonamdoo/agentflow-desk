@@ -834,6 +834,38 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.adding": "추가 중…",
   "addProject.addedToast": "{name} 추가됨",
   "addProject.addError": "프로젝트를 추가하지 못했습니다",
+  "addProject.emptyNameLabel": "이름",
+  "addProject.emptyNamePlaceholder": "예: 우리 동네 지도",
+  "addProject.emptySubmit": "빈 프로젝트 만들기",
+  "addProject.emptyCreating": "만드는 중…",
+  "addProject.emptyCreatedToast": "{name} 프로젝트를 만들었어요",
+  "addProject.emptyCreatedPath": "만든 위치: {path}",
+  "addProject.existingSourcesHeading": "가진 것에서 시작",
+  "addProject.viewOnly": "보기 전용 연결이에요. 컴퓨터의 앱에서 프로젝트를 추가해 주세요.",
+  "addProject.openExisting": "프로젝트 열기",
+  "addProject.existingInList": "같은 자리의 프로젝트가 이미 목록에 있어요: {path}",
+  "addProject.error.details": "상세 오류 보기",
+  "addProject.error.invalidNameTitle": "프로젝트 이름을 다시 정해 주세요",
+  "addProject.error.invalidNameDesc":
+    "비워 두거나, 점(.)으로 시작하거나, /, \\, .., 줄바꿈을 넣을 수 없고 255바이트까지 쓸 수 있어요.",
+  "addProject.error.folderUnavailableTitle": "이 자리에 폴더를 만들 수 없어요",
+  "addProject.error.folderUnavailableDesc":
+    "홈 폴더와 AgentFlow 폴더의 상태를 확인하거나 다른 자리를 정해 주세요.",
+  "addProject.error.folderExistsTitle": "같은 이름의 폴더가 이미 있어요",
+  "addProject.error.folderExistsDesc": "다른 이름을 써 주세요.",
+  "addProject.error.gitNotFoundTitle": "이 컴퓨터에 Git이 없어요",
+  "addProject.error.gitNotFoundDesc": "Git을 설치한 뒤 다시 시도해 주세요.",
+  "addProject.error.gitInitFailedTitle": "Git으로 새 프로젝트를 준비하지 못했어요",
+  "addProject.error.gitInitFailedDesc": "잠시 뒤 다시 시도해 주세요.",
+  "addProject.error.restrictedTitle": "이 연결에서는 새 프로젝트를 추가할 수 없어요",
+  "addProject.error.restrictedDesc":
+    "정해진 프로젝트만 쓸 수 있는 연결이에요. 컴퓨터의 앱에서 추가해 주세요.",
+  "addProject.error.forbiddenTitle": "프로젝트를 만들 권한이 없어요",
+  "addProject.error.forbiddenDesc":
+    "보기 전용 연결에서는 새 프로젝트를 만들 수 없어요. 소유자 기기에서 다시 시도해 주세요.",
+  "addProject.error.unknownTitle": "빈 프로젝트를 만들지 못했어요",
+  "addProject.error.unknownDesc":
+    "서버 상태를 확인하고 다시 시도해 주세요. 적은 이름은 그대로 남아 있어요.",
   "remoteDisconnect.actionsDisabled":
     "원격 SSH 연결이 복구될 때까지 상태를 바꾸는 작업이 비활성화됩니다.",
   "thread.notFound": "세션을 찾을 수 없습니다.",

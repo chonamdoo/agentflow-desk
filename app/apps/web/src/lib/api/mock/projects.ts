@@ -8,6 +8,7 @@ import type { MockWorld } from "./world";
 type MockProjectApi = Pick<
   CodeDenClient,
   | "createProject"
+  | "createEmptyProject"
   | "cloneProject"
   | "updateProject"
   | "executionBackends"
@@ -96,6 +97,64 @@ export function mockProjectApi(world: MockWorld): MockProjectApi {
   return {
     async cloneProject(input) {
       return later({ path: input.path ?? mockClonePath(input.url) }, 180);
+    },
+    async createEmptyProject(input) {
+      const name = input.name.trim();
+      const parent = (input.parentDir?.trim() || "~/AgentFlow").replace(/[\\/]+$/, "");
+      const path = `${parent}/${name}`;
+      if (!name) {
+        throw new ApiRequestError(400, "invalid_project_name", "Invalid project name");
+      }
+      if (world.snapshot.projects.some((p) => !p.archivedAt && p.path === path)) {
+        throw new ApiRequestError(
+          409,
+          "project_folder_exists",
+          `같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: ${path}`,
+        );
+      }
+      const project = mockProjectAtPath(world, path, name);
+      world.addedProjects.set(path, project);
+      const kit = { action: "current" as const, version: "0.2.0", capabilities: [] };
+      const projection = world.snapshot.af ?? {
+        projects: world.snapshot.projects.map((entry) => ({
+          id: entry.id,
+          path: entry.path,
+          kit: null,
+          cards: [],
+          runs: [],
+        })),
+        cards: [],
+        runs: [],
+      };
+      world.snapshot = {
+        ...world.snapshot,
+        generatedAt: new Date().toISOString(),
+        projects: [...world.snapshot.projects, project],
+        af: {
+          ...projection,
+          projects: [
+            ...projection.projects,
+            {
+              id: project.id,
+              path,
+              kit: { ...kit, differs_from_machine: false },
+              cards: [],
+              runs: [],
+            },
+          ],
+        },
+      };
+      world.emitDomain({ type: "project.created", sessionId: null, payload: { project } });
+      return later(
+        {
+          code: 0,
+          stdout: "",
+          stderr: "",
+          timedOut: false,
+          registration: { project: { id: project.id, path }, added: true, kit },
+        },
+        180,
+      );
     },
     async createProject(input) {
       const { source } = input;
