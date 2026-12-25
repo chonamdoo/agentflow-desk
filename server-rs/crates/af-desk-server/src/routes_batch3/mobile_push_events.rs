@@ -1,0 +1,437 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use af_desk_db::mobile_push::MobilePushTokenRecord;
+use af_desk_db::{DbError, DeskDb, SessionRecord, read_settings_json};
+use serde_json::Value;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Semaphore, watch};
+
+use super::mobile_parity::{MobileParityState, PushMessage, clean_push_name};
+use crate::approved_recall::RecallProjectScope;
+use crate::event_hub::{Batch4State, RealtimeEvent};
+use crate::features::read_api::registry::Registry;
+use crate::routes_batch1::run_db;
+use crate::routes_batch2::{Batch2State, is_valid_mobile_scope};
+
+const MAX_PARALLEL_NOTICES: usize = 4;
+const DELIVERY_ID_MAX_CHARS: usize = 200;
+
+struct Notice {
+    category: Option<String>,
+    text: &'static str,
+    project_id: Option<String>,
+    session_id: Option<String>,
+    subject_id: String,
+}
+
+pub(super) fn spawn(
+    db: Arc<DeskDb>,
+    b2: Arc<Batch2State>,
+    realtime: &Batch4State,
+    parity: Arc<MobileParityState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut events = realtime.subscribe();
+    let seen_before_start = db.head_seq().unwrap_or_default();
+    let slots = Arc::new(Semaphore::new(MAX_PARALLEL_NOTICES));
+    tokio::spawn(async move {
+        loop {
+            let received = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                received = events.recv() => received,
+            };
+            let event = match received {
+                Ok(event) => event,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
+            if event.seq <= seen_before_start
+                || !may_notify(&event.event_type)
+                || !parity.push_config().is_any_configured()
+            {
+                continue;
+            }
+            let (db, b2, parity, slots) = (
+                Arc::clone(&db),
+                Arc::clone(&b2),
+                Arc::clone(&parity),
+                Arc::clone(&slots),
+            );
+            tokio::spawn(async move {
+                if let Ok(_slot) = slots.acquire_owned().await {
+                    notify(&db, &b2, &parity, event).await;
+                }
+            });
+        }
+    });
+}
+
+fn may_notify(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "agent.turn.completed"
+            | "agent.turn.failed"
+            | "session.tool_approval.requested"
+            | "inbox.created"
+    )
+}
+
+async fn notify(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    parity: &MobileParityState,
+    event: RealtimeEvent,
+) {
+    let phones: HashMap<String, RecallProjectScope> = b2
+        .live_mobile_device_ids()
+        .into_iter()
+        .filter_map(|id| b2.verified_mobile_session_by_id(&id))
+        .filter(|phone| is_valid_mobile_scope(&phone.scope))
+        .map(|phone| {
+            let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
+            (phone.session_id, scope)
+        })
+        .collect();
+    if phones.is_empty() {
+        return;
+    }
+    match run_db(db, move |conn_db| plan(conn_db, &event, &phones)).await {
+        Ok(Some((targets, message))) => {
+            parity
+                .dispatcher
+                .deliver(db, &parity.push_config(), targets, &message)
+                .await;
+        }
+        Ok(None) => {}
+        Err(err) => eprintln!("Phone notice skipped: {err}"),
+    }
+}
+
+fn plan(
+    db: &DeskDb,
+    event: &RealtimeEvent,
+    phones: &HashMap<String, RecallProjectScope>,
+) -> Result<Option<(Vec<MobilePushTokenRecord>, PushMessage)>, DbError> {
+    let Some(notice) = notice_for(db, event)? else {
+        return Ok(None);
+    };
+    if let Some(category) = notice.category.as_deref()
+        && !category_is_on(db, category)
+    {
+        return Ok(None);
+    }
+    let aliases = Registry::aliases(db).unwrap_or_default();
+    let mut tokens = HashSet::new();
+    let targets: Vec<_> = db
+        .list_mobile_push_tokens()?
+        .into_iter()
+        .filter(|entry| phones.contains_key(&entry.device_id))
+        .filter(|entry| tokens.insert((entry.platform.clone(), entry.token.clone())))
+        .filter(|entry| {
+            phones
+                .get(&entry.device_id)
+                .is_some_and(|scope| scope.allows(notice.project_id.as_deref(), &aliases))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((targets, message(db, event.seq, notice))))
+}
+
+fn notice_for(db: &DeskDb, event: &RealtimeEvent) -> Result<Option<Notice>, DbError> {
+    if event.event_type == "inbox.created" {
+        return Ok(inbox_notice(&event.payload["item"]));
+    }
+    let Some(session_id) = event.session_id.as_deref() else {
+        return Ok(None);
+    };
+    let session = db.get_session(session_id)?;
+    if event.event_type == "session.tool_approval.requested" {
+        return Ok(
+            text_field(&event.payload, "approvalId").map(|approval_id| Notice {
+                category: None,
+                text: "승인을 기다려요",
+                project_id: session.project_id,
+                session_id: Some(session.id),
+                subject_id: approval_id,
+            }),
+        );
+    }
+    turn_notice(db, event, session)
+}
+
+fn turn_notice(
+    db: &DeskDb,
+    event: &RealtimeEvent,
+    session: SessionRecord,
+) -> Result<Option<Notice>, DbError> {
+    let server_error = event.payload["reason"] == "internal_error";
+    let failed = server_error || event.event_type == "agent.turn.failed";
+    let stopped = !server_error && event.payload["interrupted"] == true;
+    let started_by = session.started_by["kind"].as_str().unwrap_or_default();
+    let has_more_work = matches!(session.status.as_str(), "running" | "starting" | "queued");
+    if stopped
+        || session.archived_at.is_some()
+        || session.is_af_bound()
+        || matches!(started_by, "pm" | "orchestrator")
+        || (!failed && has_more_work)
+    {
+        return Ok(None);
+    }
+    let (category, text) = if failed {
+        ("failure", "대화가 실패했어요")
+    } else if started_by == "automation" || db.is_automation_run_session(&session.id)? {
+        ("automation", "대화가 끝났어요")
+    } else {
+        ("needs_you", "대화가 끝났어요")
+    };
+    Ok(text_field(&event.payload, "turnId").map(|turn_id| Notice {
+        category: Some(category.to_string()),
+        text,
+        project_id: session.project_id,
+        session_id: Some(session.id),
+        subject_id: turn_id,
+    }))
+}
+
+fn inbox_notice(item: &Value) -> Option<Notice> {
+    let category = text_field(item, "notify")?;
+    let over_budget = item["resolution"]["factoryInboxKind"]["reason"] == "item_budget";
+    let (always, text) = match item["kind"].as_str()? {
+        "question" => (true, "답을 기다리는 질문이 있어요"),
+        "approval" => (true, "승인을 기다려요"),
+        _ if over_budget => (false, "예산을 넘어 멈춘 일이 있어요"),
+        _ => (
+            false,
+            match category.as_str() {
+                "failure" => "실패한 일이 있어요",
+                "factory" => "공장 소식이 있어요",
+                "automation" => "자동화 소식이 있어요",
+                _ => "확인할 일이 있어요",
+            },
+        ),
+    };
+    Some(Notice {
+        category: (!always).then_some(category),
+        text,
+        project_id: text_field(item, "projectId"),
+        session_id: text_field(item, "sessionId"),
+        subject_id: text_field(item, "id")?,
+    })
+}
+
+fn text_field(value: &Value, key: &str) -> Option<String> {
+    value[key]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
+}
+
+fn category_is_on(db: &DeskDb, category: &str) -> bool {
+    db.data_dir()
+        .map(read_settings_json)
+        .and_then(|settings| settings["notifications"]["categories"][category].as_bool())
+        .unwrap_or(category != "factory")
+}
+
+fn message(db: &DeskDb, seq: i64, notice: Notice) -> PushMessage {
+    let project_name = notice
+        .project_id
+        .and_then(|id| db.get_project(&id).ok())
+        .map(|project| clean_push_name(&project.name))
+        .filter(|name| !name.is_empty());
+    let delivery_id: String = format!("{seq}:{}", notice.subject_id)
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(DELIVERY_ID_MAX_CHARS)
+        .collect();
+    let target = match notice.session_id {
+        Some(session_id) => ("sessionId", session_id),
+        None => ("targetKind", "notifications".to_string()),
+    };
+    PushMessage {
+        body: match project_name {
+            Some(name) => format!("{name}: {}", notice.text),
+            None => notice.text.to_string(),
+        },
+        data: vec![("deliveryId", delivery_id), target],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use af_desk_db::write::new_uuid;
+    use serde_json::json;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+    use super::*;
+    use crate::event_hub::sync_db_events_and_notify;
+    use crate::routes_batch2::PairExchangeInput;
+    use crate::routes_batch3::mobile_parity::{
+        ApnsConfig, PushConfig, PushDispatcher, PushHttpClient, PushHttpFuture,
+    };
+
+    struct NeverAnswers(UnboundedSender<Value>);
+
+    impl PushHttpClient for NeverAnswers {
+        fn post<'a>(
+            &'a self,
+            _url: &'a str,
+            _headers: &'a [(&'a str, String)],
+            body: &'a [u8],
+            _use_http2: bool,
+        ) -> PushHttpFuture<'a> {
+            let _ = self
+                .0
+                .send(serde_json::from_slice(body).unwrap_or_default());
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct Rig {
+        db: Arc<DeskDb>,
+        b2: Arc<Batch2State>,
+        realtime: Arc<Batch4State>,
+        parity: Arc<MobileParityState>,
+        pushes: UnboundedReceiver<Value>,
+        key: PathBuf,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.key);
+        }
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
+            let b2 = Batch2State::default();
+            let pair = b2.issue_pair_code(
+                "127.0.0.1".to_string(),
+                "env-push".to_string(),
+                "mobile:standard".to_string(),
+            );
+            let phone = b2
+                .exchange_pair_code(PairExchangeInput {
+                    code: pair.code,
+                    device_name: "phone".to_string(),
+                    platform: Some("ios".to_string()),
+                    requested_scope: None,
+                    env: Some(pair.environment_id),
+                    host: Some(pair.bound_host),
+                    biometric_public_key: None,
+                    node_id: None,
+                    requested_project_ids: None,
+                    requested_platforms: None,
+                })
+                .expect("pair")
+                .session_id;
+            db.upsert_mobile_push_token(&phone, "apns", "phone-token")
+                .expect("push token");
+            let key = std::env::temp_dir().join(format!("af-push-events-{}.pem", new_uuid()));
+            let made = std::process::Command::new("openssl")
+                .args([
+                    "ecparam",
+                    "-name",
+                    "prime256v1",
+                    "-genkey",
+                    "-noout",
+                    "-out",
+                ])
+                .arg(&key)
+                .output()
+                .expect("openssl");
+            assert!(made.status.success());
+            let (sender, pushes) = unbounded_channel();
+            let mut parity = MobileParityState::default();
+            parity.dispatcher = Arc::new(PushDispatcher::new(Arc::new(NeverAnswers(sender))));
+            parity.set_push_config_override(Some(PushConfig {
+                apns: Some(ApnsConfig {
+                    key_path: key.display().to_string(),
+                    key_id: "KEY".to_string(),
+                    team_id: "TEAM".to_string(),
+                    topic: "ai.agentflow.ios".to_string(),
+                    sandbox: false,
+                    base_url_override: None,
+                }),
+                fcm: None,
+            }));
+            Self {
+                db: Arc::new(db),
+                b2: Arc::new(b2),
+                realtime: Arc::default(),
+                parity: Arc::new(parity),
+                pushes,
+                key,
+            }
+        }
+
+        fn start(&self) -> watch::Sender<bool> {
+            let (stop, stopped) = watch::channel(false);
+            spawn(
+                Arc::clone(&self.db),
+                Arc::clone(&self.b2),
+                &self.realtime,
+                Arc::clone(&self.parity),
+                stopped,
+            );
+            stop
+        }
+
+        fn add_inbox_item(&self, id: &str) {
+            let payload = json!({ "item": { "id": id, "kind": "message", "notify": "needs_you" } });
+            self.db
+                .append_event(None, "inbox.created", &payload)
+                .expect("append event");
+        }
+
+        async fn next_push(&mut self) -> String {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+            let push = tokio::time::timeout(Duration::from_secs(30), self.pushes.recv())
+                .await
+                .expect("a push goes out")
+                .expect("push");
+            let delivery = push["deliveryId"].as_str().expect("deliveryId");
+            delivery.split_once(':').expect("seq:id").1.to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn things_from_before_the_start_are_not_sent_again() {
+        let mut rig = Rig::new();
+        for n in 0..MAX_PARALLEL_NOTICES {
+            rig.add_inbox_item(&format!("old-{n}"));
+        }
+        let _running = rig.start();
+        rig.add_inbox_item("new");
+        assert_eq!(rig.next_push().await, "new");
+    }
+
+    #[tokio::test]
+    async fn a_push_that_is_never_answered_does_not_hold_the_next_one() {
+        let mut rig = Rig::new();
+        let _running = rig.start();
+        for id in ["first", "second"] {
+            rig.add_inbox_item(id);
+            assert_eq!(rig.next_push().await, id);
+        }
+    }
+}

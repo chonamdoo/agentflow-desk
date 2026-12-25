@@ -6,8 +6,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
-use af_desk_db::{AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb};
+use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex};
+use af_desk_db::{
+    AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb,
+    validate_usage_budget, validate_usage_percent, validate_usage_price,
+};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{Method, StatusCode};
@@ -18,13 +21,14 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use url::{Host, Url};
 
-use crate::approved_recall::RecallProjectScope;
+use crate::approved_recall::{RecallProjectScope, recall_scope_unverified};
 use crate::artifact_security::{
     content_disposition_header, validate_artifact_upload, with_sandboxed_artifact_headers,
 };
 use crate::auth::{IngressMode, tokens_equal};
 use crate::disk_guard::DiskGuard;
 use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::{default_project_in_scope, keep_automation_in_scope};
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
@@ -505,6 +509,7 @@ fn write_qa_artifact_atomic_durable(
 
 pub(crate) struct QaContext<'a> {
     pub manager: &'a Arc<QaBrowserManager>,
+    pub db: Option<&'a Arc<DeskDb>>,
     pub raw_query: Option<&'a str>,
     pub body: &'a [u8],
     pub csp_host: Option<&'a str>,
@@ -516,7 +521,23 @@ pub(crate) async fn handle_local_qa(
     path: &str,
     ctx: QaContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let reply = qa_routes::handle(method, path, ctx.raw_query, ctx.manager, ctx.body).await?;
+    let scope = crate::mobile_project_guard::read_scope(&recall_scope_unverified());
+    let allowed = match ctx.db {
+        _ if !scope.is_restricted() => None,
+        Some(db) => run_db(db, move |db| scope.allowed_in(db))
+            .await
+            .unwrap_or_else(|_| Some(Vec::new())),
+        None => Some(Vec::new()),
+    };
+    let reply = qa_routes::handle(
+        method,
+        path,
+        ctx.raw_query,
+        ctx.manager,
+        allowed.as_deref(),
+        ctx.body,
+    )
+    .await?;
     Some(match reply {
         Ok(qa_routes::Reply::Json(status, payload)) => {
             json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
@@ -629,7 +650,8 @@ pub async fn handle(
         return Some(crate::routes_batch1::usage::handle_usage_breakdown(&b1, params).await);
     }
     if path == "/usage/settings" && *method == Method::PUT {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let b1 = ctx.as_batch1();
+        let mut body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -642,7 +664,39 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+        let write_dir = ctx.data_dir.to_path_buf();
+        let write_scope = scope.clone();
+        let state = std::sync::Arc::clone(ctx.state);
+        let written = run_db(ctx.db, move |db| {
+            let aliases = if write_scope.is_restricted() {
+                Registry::aliases(db)?
+            } else {
+                Registry::default()
+            };
+            let _held = crate::budget_store::one_save_at_a_time();
+            if write_scope.is_restricted() {
+                let mut stored = af_desk_db::settings::read_usage_settings_json(&write_dir);
+                if body["budgets"].is_null() {
+                    body["budgets"] = stored["budgets"].take();
+                } else {
+                    crate::mobile_project_scope::keep_hidden_budgets(
+                        &aliases,
+                        &write_scope,
+                        &stored,
+                        &mut body,
+                    );
+                }
+            }
+            let written = crate::budget_store::save_usage_settings(db, &state, &write_dir, &body);
+            Ok((aliases, written))
+        })
+        .await;
+        let (aliases, written) = match written {
+            Ok(done) => done,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        if let Err(err) = written {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "settings_write_failed",
@@ -651,12 +705,17 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let b1 = ctx.as_batch1();
+        crate::budget_alerts::check(ctx.db).await;
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| Ok(db.usage_settings(Some(&data_dir)))).await;
         return Some(match res {
-            Ok(settings) => {
-                json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
+            Ok(mut saved) => {
+                crate::mobile_project_scope::filter_settings_value(
+                    &aliases,
+                    &scope,
+                    &mut saved.settings,
+                );
+                json_response_opts(StatusCode::OK, &saved, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -672,25 +731,6 @@ pub async fn handle(
     None
 }
 
-fn require_non_empty_str<'a>(
-    obj: &'a serde_json::Map<String, Value>,
-    key: &str,
-    ctx: &str,
-) -> Result<&'a str, String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("{ctx}.{key} must be a non-empty string"))
-}
-
-fn validate_percent_range(val: &Value, label: &str) -> Result<(), String> {
-    match val.as_i64() {
-        Some(pct) if (1..=100).contains(&pct) => Ok(()),
-        _ => Err(format!("{label} must be an integer between 1 and 100")),
-    }
-}
-
 fn validate_usage_settings_payload(body: &Value) -> Result<(), String> {
     let obj = body
         .as_object()
@@ -702,73 +742,23 @@ fn validate_usage_settings_payload(body: &Value) -> Result<(), String> {
         }
     }
     if let Some(rw) = obj.get("rateLimitWarnPercent").filter(|v| !v.is_null()) {
-        validate_percent_range(rw, "rateLimitWarnPercent")?;
+        validate_usage_percent(rw, "rateLimitWarnPercent")?;
     }
     if let Some(budgets_val) = obj.get("budgets").filter(|v| !v.is_null()) {
         let budgets = budgets_val.as_array().ok_or("budgets must be an array")?;
         let mut seen = std::collections::HashSet::new();
         for (ix, entry) in budgets.iter().enumerate() {
-            let ctx = format!("budgets[{ix}]");
-            let b = entry
-                .as_object()
-                .ok_or_else(|| format!("{ctx} must be an object"))?;
-            let id = require_non_empty_str(b, "id", &ctx)?;
-            if !seen.insert(id.to_string()) {
+            validate_usage_budget(entry, &format!("budgets[{ix}]"))?;
+            let id = entry["id"].as_str().map(str::trim).unwrap_or_default();
+            if !seen.insert(id) {
                 return Err(format!("duplicate budget id '{id}'"));
-            }
-            if let Some(pid) = b.get("projectId").filter(|v| !v.is_null())
-                && pid
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-            {
-                return Err(format!(
-                    "{ctx}.projectId must be a non-empty string or null"
-                ));
-            }
-            if !matches!(
-                b.get("period").and_then(Value::as_str),
-                Some("daily" | "monthly")
-            ) {
-                return Err(format!("{ctx}.period must be daily or monthly"));
-            }
-            let limit = b.get("limitUsd").and_then(Value::as_f64).unwrap_or(-1.0);
-            if !limit.is_finite() || limit <= 0.0 {
-                return Err(format!("{ctx}.limitUsd must be greater than 0"));
-            }
-            if let Some(warn) = b.get("warnAtPercent").filter(|v| !v.is_null()) {
-                validate_percent_range(warn, &format!("{ctx}.warnAtPercent"))?;
-            }
-            if let Some(en) = b.get("enabled").filter(|v| !v.is_null())
-                && !en.is_boolean()
-            {
-                return Err(format!("{ctx}.enabled must be a boolean"));
             }
         }
     }
     if let Some(prices_val) = obj.get("prices").filter(|v| !v.is_null()) {
         let prices = prices_val.as_array().ok_or("prices must be an array")?;
         for (ix, entry) in prices.iter().enumerate() {
-            let ctx = format!("prices[{ix}]");
-            let p = entry
-                .as_object()
-                .ok_or_else(|| format!("{ctx} must be an object"))?;
-            require_non_empty_str(p, "provider", &ctx)?;
-            require_non_empty_str(p, "model", &ctx)?;
-            for field in [
-                "inputPerMTok",
-                "outputPerMTok",
-                "cacheReadPerMTok",
-                "cacheWritePerMTok",
-            ] {
-                if let Some(val) = p.get(field).filter(|v| !v.is_null()) {
-                    let rate = val.as_f64().unwrap_or(-1.0);
-                    if !rate.is_finite() || rate < 0.0 {
-                        return Err(format!("{ctx}.{field} must be non-negative"));
-                    }
-                }
-            }
+            validate_usage_price(entry, &format!("prices[{ix}]"))?;
         }
     }
     Ok(())
@@ -808,6 +798,10 @@ async fn handle_triage_route(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    let checks_enabled = ctx
+        .server_state
+        .as_ref()
+        .is_some_and(|srv| crate::completion_checks::is_feature_enabled(&srv.batch3_state));
     if path == "/automations/triage/report" && *method == Method::POST {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
@@ -891,20 +885,26 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
                 resolved
             } else {
                 body
             };
-            let result = db.report_triage_ready(
+            let mut result = db.report_triage_ready(
                 &project_id,
                 issue_number,
                 &title,
                 &resolved_body,
                 report_initiator,
             )?;
+            crate::completion_checks::show_approved_commands_on_triage_start(
+                db,
+                checks_enabled,
+                &data_dir,
+                &mut result.0,
+            );
             Ok(public_triage_result(&aliases, result))
         })
         .await;
@@ -969,13 +969,17 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
-                Ok(public_triage_result(
-                    &aliases,
-                    db.accept_triage_inbox_item(&id, &resolved, accept_initiator)?,
-                ))
+                let mut result = db.accept_triage_inbox_item(&id, &resolved, accept_initiator)?;
+                crate::completion_checks::show_approved_commands_on_triage_start(
+                    db,
+                    checks_enabled,
+                    &data_dir,
+                    &mut result.0,
+                );
+                Ok(public_triage_result(&aliases, result))
             })
             .await;
             return Some(match res {
@@ -1078,6 +1082,20 @@ fn automation_matches_bot(auto: &af_desk_db::AutomationRecord, bot_id: &str) -> 
         .is_some_and(|c| c == bot_id || c == bot_prefix)
 }
 
+fn automation_for_phone(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    id: &str,
+) -> Result<af_desk_db::AutomationRecord, DbError> {
+    let mut found = vec![db.get_automation(id)?];
+    crate::mobile_project_scope::retain_automations(db, aliases, scope, &mut found)?;
+    found.pop().ok_or_else(|| DbError::NotFound {
+        code: "automation_not_found",
+        message: format!("No automation {id}"),
+    })
+}
+
 fn storage_filter(aliases: &Registry, mut id: Option<String>) -> Option<String> {
     if let Some(id) = &mut id {
         aliases.storage_id(id);
@@ -1132,6 +1150,7 @@ fn automation_response(
     data_dir: Option<&Path>,
     mut auto: AutomationRecord,
     project: Option<&str>,
+    scope: &RecallProjectScope,
 ) -> Result<Value, DbError> {
     if let Some(dir) = data_dir {
         let mut items = crate::automation_engine::build_automation_list_items(
@@ -1139,6 +1158,7 @@ fn automation_response(
             Some(dir),
             std::slice::from_ref(&auto),
             project,
+            scope,
         )?;
         let mut item = items.pop().unwrap_or_else(|| json!({}));
         public_automation_item(aliases, &mut item);
@@ -1163,6 +1183,7 @@ async fn handle_automations(
     if path == "/automations" {
         return match *method {
             Method::GET => {
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let q = parse_query_map(ctx.raw_query);
                 let bot_filter = q
                     .get("botId")
@@ -1178,12 +1199,16 @@ async fn handle_automations(
                     let aliases = Registry::aliases(db)?;
                     let project_filter = storage_filter(&aliases, project_filter);
                     let mut list = db.list_automations()?;
+                    crate::mobile_project_scope::retain_automations(
+                        db, &aliases, &scope, &mut list,
+                    )?;
                     if let Some(ref bid) = bot_filter {
                         list.retain(|a| automation_matches_bot(a, bid));
                     }
                     if let Some(ref pid) = project_filter {
                         list.retain(|a| {
-                            crate::automation_engine::automation_matches_project(a, pid)
+                            scope.allows(Some(pid), &aliases)
+                                && crate::automation_engine::automation_matches_project(a, pid)
                         });
                     }
                     if want_list_envelope {
@@ -1192,6 +1217,7 @@ async fn handle_automations(
                             Some(&data_dir),
                             &list,
                             project_filter.as_deref(),
+                            &scope,
                         )?;
                         for item in &mut items {
                             public_automation_item(&aliases, item);
@@ -1235,11 +1261,20 @@ async fn handle_automations(
                     };
                 let create_actor = ctx.actor.to_string();
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     storage_automation_target(&aliases, &mut resolved);
+                    keep_automation_in_scope(db, &aliases, &scope, &mut resolved)?;
                     let auto = db.create_automation_with_actor(&resolved, &create_actor)?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 Some(match res {
@@ -1297,9 +1332,15 @@ async fn handle_automations(
                 None => None,
             };
             let import_actor = ctx.actor.to_string();
+            let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
-                let pid = storage_filter(&aliases, pid);
+                let pid = match storage_filter(&aliases, pid) {
+                    None if scope.is_restricted() => {
+                        Some(default_project_in_scope(db, &aliases, &scope)?)
+                    }
+                    pid => pid,
+                };
                 let (mut created, failed) = crate::automation_engine::import_sharing_source(
                     db,
                     &source,
@@ -1352,11 +1393,13 @@ async fn handle_automations(
             }
         };
         let import_actor = ctx.actor.to_string();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             let mut items = items;
             for item in &mut items {
                 storage_automation_target(&aliases, item);
+                keep_automation_in_scope(db, &aliases, &scope, item)?;
             }
             let mut imported = db.import_automations_with_actor(&items, &import_actor)?;
             for auto in &mut imported {
@@ -1515,10 +1558,17 @@ async fn handle_automations(
     }
     if path == "/automations/reload" && *method == Method::POST {
         let data_dir = ctx.data_dir.to_path_buf();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
-            let (count, mut items) =
-                crate::automation_engine::build_automation_list_response(db, Some(&data_dir))?;
+            let mut list = db.list_automations()?;
+            crate::mobile_project_scope::retain_automations(db, &aliases, &scope, &mut list)?;
+            let (count, mut items) = crate::automation_engine::build_automation_list_response(
+                db,
+                Some(&data_dir),
+                &list,
+                &scope,
+            )?;
             for item in &mut items {
                 public_automation_item(&aliases, item);
             }
@@ -1578,11 +1628,13 @@ async fn handle_automations(
                 realtime: Arc::clone(&server_state.batch4_state),
                 data_dir: ctx.data_dir.to_path_buf(),
             };
-            let mut runs = crate::automation_engine::dispatch_automation_event(
+            let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+            let (mut runs, _) = crate::automation_engine::dispatch_automation_event_with_outcome(
                 &runtime,
                 event_type,
                 pid.as_deref(),
                 &payload,
+                &scope,
             )
             .await;
             for run in &mut runs {
@@ -1605,18 +1657,24 @@ async fn handle_automations(
     }
 
     if path == "/automations/export" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let project_filter = parse_query_map(ctx.raw_query).remove("projectId");
         let token = ctx.install_token.to_owned();
         let res = run_db(ctx.db, move |db| {
+            let aliases = Registry::aliases(db)?;
             let mut list = db.list_automations()?;
-            if let Some(pid) = storage_filter(&Registry::aliases(db)?, project_filter) {
+            crate::mobile_project_scope::retain_automations(db, &aliases, &scope, &mut list)?;
+            if let Some(pid) = storage_filter(&aliases, project_filter) {
                 if pid.trim().is_empty() {
                     return Err(crate::automation_engine::bad_db(
                         "invalid_request",
                         "Invalid projectId",
                     ));
                 }
-                list.retain(|a| crate::automation_engine::automation_matches_project(a, &pid));
+                list.retain(|a| {
+                    scope.allows(Some(&pid), &aliases)
+                        && crate::automation_engine::automation_matches_project(a, &pid)
+                });
             }
             crate::automation_engine::sharing::export_all(&list, &token)
         })
@@ -1636,6 +1694,7 @@ async fn handle_automations(
         ));
     }
     if path == "/automations/upcoming" && matches!(*method, Method::GET | Method::HEAD) {
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let project_id = q
             .get("projectId")
@@ -1653,6 +1712,8 @@ async fn handle_automations(
                 db,
                 &data_dir,
                 project_id.as_deref(),
+                &aliases,
+                &scope,
                 limit,
             )?;
             if let Value::Array(items) = &mut upcoming {
@@ -1686,6 +1747,7 @@ async fn handle_automations(
         ));
     }
     if path == "/automations/runs" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let limit = q
             .get("limit")
@@ -1710,6 +1772,7 @@ async fn handle_automations(
                 project_filter.as_deref(),
                 automation_filter.as_deref(),
                 status_filter.as_deref(),
+                scope.allowed_ids(None, &aliases).as_deref(),
                 limit,
             )?;
             Ok(runs
@@ -1783,10 +1846,19 @@ async fn handle_automations(
             });
         }
         if !rest.contains('/') && *method == Method::GET {
+            let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
             let run_id = rest.to_string();
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
                 let mut run = db.get_automation_run(&run_id)?;
+                if !crate::mobile_project_scope::automation_run_in_scope(
+                    db, &aliases, &scope, &run_id,
+                )? {
+                    return Err(DbError::NotFound {
+                        code: "automation_run_not_found",
+                        message: format!("No automation run {run_id}"),
+                    });
+                }
                 public_run(&aliases, &mut run);
                 Ok(run)
             })
@@ -1885,11 +1957,19 @@ async fn handle_automations(
         let sub = parts.next();
         match (method, sub) {
             (&Method::GET, None) => {
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
-                    let auto = db.get_automation(&id)?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    let auto = automation_for_phone(db, &aliases, &scope, &id)?;
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -1929,13 +2009,24 @@ async fn handle_automations(
                 let patch_actor = ctx.actor.to_string();
                 let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let mut body = body;
                     storage_automation_target(&aliases, &mut body);
+                    if body.get("target").is_some() {
+                        keep_automation_in_scope(db, &aliases, &scope, &mut body)?;
+                    }
                     let auto =
                         db.update_automation_with_actor(&id, &body, &patch_actor, is_owner)?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -1986,6 +2077,7 @@ async fn handle_automations(
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let project_id = storage_filter(&aliases, project_id);
@@ -2006,6 +2098,7 @@ async fn handle_automations(
                         format_list.then_some(&data_dir),
                         auto,
                         project_id.as_deref(),
+                        &scope,
                     )
                 })
                 .await;
@@ -2039,6 +2132,16 @@ async fn handle_automations(
                         .map(str::trim)
                         .map(ToString::to_string),
                 );
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+                let run_id = id.clone();
+                let pid = match run_db(ctx.db, move |db| {
+                    crate::automation_engine::automation_run_project(db, &scope, &run_id, pid)
+                })
+                .await
+                {
+                    Ok(pid) => pid,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
                 let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
                 let conflict = body.get("conflict").filter(|v| !v.is_null()).cloned();
                 let context = body.get("context").filter(|v| !v.is_null()).cloned();
@@ -2194,6 +2297,7 @@ async fn handle_automations(
                     .map(str::to_owned);
                 let data_dir = ctx.data_dir.to_path_buf();
                 let action_kind = sub.unwrap_or_default().to_string();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let pid = storage_filter(&aliases, pid);
@@ -2208,7 +2312,7 @@ async fn handle_automations(
                     )?;
                     if action_kind == "skip-next" || action_kind == "unskip-next" {
                         let upcoming = crate::automations_catalog::list_upcoming_runs(
-                            db, &data_dir, scope_pid, 100,
+                            db, &data_dir, scope_pid, &aliases, &scope, 100,
                         )?;
                         let want_skipped = action_kind == "skip-next";
                         let mut matched = upcoming
@@ -2234,8 +2338,14 @@ async fn handle_automations(
                             Ok(json!({ "ok": true, "next": matched }))
                         }
                     } else {
-                        let mut out =
-                            automation_response(db, &aliases, Some(&data_dir), auto, scope_pid)?;
+                        let mut out = automation_response(
+                            db,
+                            &aliases,
+                            Some(&data_dir),
+                            auto,
+                            scope_pid,
+                            &scope,
+                        )?;
                         if let Some(obj) = out.as_object_mut() {
                             obj.insert("ok".to_string(), json!(true));
                         }
@@ -2258,9 +2368,12 @@ async fn handle_automations(
                 });
             }
             (&Method::GET, Some("export")) => {
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let token = ctx.install_token.to_owned();
                 let res = run_db(ctx.db, move |db| {
-                    crate::automation_engine::sharing::export_one(&db.get_automation(&id)?, &token)
+                    let aliases = Registry::aliases(db)?;
+                    let auto = automation_for_phone(db, &aliases, &scope, &id)?;
+                    crate::automation_engine::sharing::export_one(&auto, &token)
                 })
                 .await;
                 return Some(match res {
@@ -2271,22 +2384,29 @@ async fn handle_automations(
             (&Method::POST, Some("duplicate")) => {
                 let dup_actor = ctx.actor.to_string();
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let orig = db.get_automation(&id)?;
-                    let auto = db.create_automation_with_actor(
-                        &json!({
-                            "name": format!("{} (copy)", orig.name),
-                            "description": orig.description,
-                            "enabled": false,
-                            "trigger": orig.trigger,
-                            "action": orig.action,
-                            "target": orig.target,
-                            "guards": orig.guards,
-                        }),
-                        &dup_actor,
-                    )?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    let mut copy = json!({
+                        "name": format!("{} (copy)", orig.name),
+                        "description": orig.description,
+                        "enabled": false,
+                        "trigger": orig.trigger,
+                        "action": orig.action,
+                        "target": orig.target,
+                        "guards": orig.guards,
+                    });
+                    keep_automation_in_scope(db, &aliases, &scope, &mut copy)?;
+                    let auto = db.create_automation_with_actor(&copy, &dup_actor)?;
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -2443,6 +2563,7 @@ fn public_github_record(aliases: &Registry, record: &mut Value) {
 async fn find_pr_and_project(
     ctx: &Batch2Context<'_>,
     aliases: &Registry,
+    scope: &RecallProjectScope,
     mut pr_ref: String,
     project_id: Option<String>,
 ) -> Result<(Value, Option<af_desk_db::ProjectRecord>), Box<Response<Full<Bytes>>>> {
@@ -2454,12 +2575,32 @@ async fn find_pr_and_project(
             pr_ref.replace_range(..prefix.len(), &pid);
         }
     }
+    let scope_db = scope.clone();
     let (mut pr, project) = run_db(ctx.db, move |db| {
-        let pr = db.find_github_pr(&pr_ref, project_id.as_deref())?;
+        if !scope_db.is_restricted() {
+            let pr = db.find_github_pr(&pr_ref, project_id.as_deref())?;
+            let project = pr
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(|pid| db.get_project(pid))
+                .transpose()?;
+            return Ok((pr, project));
+        }
+        let db_aliases = Registry::aliases(db)?;
+        let pr = db.find_github_pr_scoped(&pr_ref, project_id.as_deref(), |row_pid, eff_pid| {
+            let visible = scope_db.allows(Some(row_pid), &db_aliases);
+            let matches_filter = eff_pid
+                .is_none_or(|pid| RecallProjectScope::same_project_id(pid, row_pid, &db_aliases));
+            visible && matches_filter
+        })?;
         let project = pr
             .get("projectId")
             .and_then(Value::as_str)
-            .map(|pid| db.get_project(pid))
+            .map(|pid| {
+                let mut stored = pid.to_string();
+                db_aliases.storage_id(&mut stored);
+                db.get_project(&stored)
+            })
             .transpose()?;
         Ok((pr, project))
     })
@@ -2582,6 +2723,7 @@ async fn handle_github(
     }
 
     if let Some(pr_rest) = path.strip_prefix("/prs/") {
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let aliases = match run_db(ctx.db, Registry::aliases).await {
             Ok(aliases) => aliases,
             Err(err) => return Some(db_error_response(err, &b1)),
@@ -2619,9 +2761,21 @@ async fn handle_github(
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
+            if let Some(requested) = project_id_opt.as_deref()
+                && let Some(refusal) =
+                    crate::features::af_cli::access::refuse_phone_outside_project(requested, ctx)
+                        .await
+            {
+                return Some(refusal);
+            }
             let (pr, project_opt) =
-                match find_pr_and_project(ctx, &aliases, pr_ref, project_id_opt).await {
+                match find_pr_and_project(ctx, &aliases, &scope, pr_ref, project_id_opt).await {
                     Ok(pair) => pair,
+                    Err(resp)
+                        if scope.is_restricted() && resp.status() == StatusCode::NOT_FOUND =>
+                    {
+                        return Some(*crate::features::af_cli::access::project_forbidden(ctx));
+                    }
                     Err(resp) => return Some(*resp),
                 };
             let Some(project) = project_opt else {
@@ -2632,6 +2786,12 @@ async fn handle_github(
                     ctx,
                 ));
             };
+            if let Some(refusal) =
+                crate::features::af_cli::access::refuse_phone_outside_project(&project.id, ctx)
+                    .await
+            {
+                return Some(refusal);
+            }
             let repo = match repo_or_err(&project, ctx) {
                 Ok(r) => r,
                 Err(resp) => return Some(*resp),
@@ -2702,6 +2862,65 @@ async fn handle_github(
                 },
             );
         }
+        if let Some(pr_id) = pr_rest.strip_suffix("/diff")
+            && is_get
+        {
+            let scope = match &b1.recall_scope {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            let pr_ref = match decode_path_id(pr_id, "Pull request identifier", true, ctx) {
+                Ok(v) => v,
+                Err(resp) => return Some(*resp),
+            };
+            let project_id = parse_query_map(ctx.raw_query)
+                .get("projectId")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (pr, project_opt) =
+                match find_pr_and_project(ctx, &aliases, scope, pr_ref, project_id).await {
+                    Ok(pair) => pair,
+                    Err(resp) => return Some(*resp),
+                };
+            let Some(project) = project_opt else {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Project not found",
+                    ctx,
+                ));
+            };
+            if !scope.allows(Some(&project.id), &aliases) {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "pr_not_found",
+                    "Pull request not found",
+                    ctx,
+                ));
+            }
+            let repo = match repo_or_err(&project, ctx) {
+                Ok(r) => r,
+                Err(resp) => return Some(*resp),
+            };
+            let Some(number) = pr.get("number").and_then(Value::as_u64).filter(|&n| n > 0) else {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Pull request number not found",
+                    ctx,
+                ));
+            };
+            return Some(match gh.view_pr_diff(&repo, number).await {
+                Ok(diff) => gh_json(StatusCode::OK, &diff, ctx),
+                Err(PortError::GhUnauthenticated(_, message)) => gh_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gh_unauthenticated",
+                    &message,
+                    ctx,
+                ),
+                Err(err) => github_port_error_response(err, ctx),
+            });
+        }
         if is_get {
             let pr_ref = match decode_path_id(pr_rest, "Pull request identifier", true, ctx) {
                 Ok(v) => v,
@@ -2712,7 +2931,7 @@ async fn handle_github(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let (mut pr, project_opt) =
-                match find_pr_and_project(ctx, &aliases, pr_ref, project_id).await {
+                match find_pr_and_project(ctx, &aliases, &scope, pr_ref, project_id).await {
                     Ok(pair) => pair,
                     Err(resp) => return Some(*resp),
                 };
@@ -3031,7 +3250,33 @@ async fn handle_qa(
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
     if path == "/qa/nodes" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| db.list_qa_nodes()).await;
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+        let res = run_db(ctx.db, move |db| {
+            let mut val = db.list_qa_nodes()?;
+            if scope.is_restricted() {
+                let aliases = Registry::aliases(db)?;
+                let mut any_online = false;
+                if let Some(nodes) = val.get_mut("nodes").and_then(Value::as_array_mut) {
+                    nodes.retain_mut(|node| {
+                        let Some(ids) = node.get_mut("projectIds").and_then(Value::as_array_mut)
+                        else {
+                            return scope.allows_projectless();
+                        };
+                        if ids.is_empty() {
+                            return scope.allows_projectless();
+                        }
+                        ids.retain(|id| scope.allows(id.as_str(), &aliases));
+                        !ids.is_empty()
+                    });
+                    any_online = nodes
+                        .iter()
+                        .any(|node| node.get("online").and_then(Value::as_bool) == Some(true));
+                }
+                val["anyOnline"] = json!(any_online);
+            }
+            Ok(val)
+        })
+        .await;
         return Some(match res {
             Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -3048,19 +3293,18 @@ async fn handle_qa(
                 let project_id = query.get("projectId").filter(|s| !s.is_empty()).cloned();
                 let af_run = query.get("afRun").filter(|s| !s.is_empty()).cloned();
                 let res = run_db(ctx.db, move |db| {
-                    let project_visible = scope.project_filter(db)?;
+                    let aliases = Registry::aliases(db)?;
                     let mut list = db.list_qa_requests()?;
-                    list.retain(|item| item["projectId"].as_str().is_some_and(&project_visible));
+                    list.retain(|item| {
+                        let row_pid = item.get("projectId").and_then(Value::as_str);
+                        row_pid.is_some()
+                            && scope.allows_requested(project_id.as_deref(), row_pid, &aliases)
+                    });
                     Ok(list)
                 })
                 .await;
                 Some(match res {
                     Ok(mut list) => {
-                        if let Some(pid) = project_id.as_deref() {
-                            list.retain(|item| {
-                                item.get("projectId").and_then(Value::as_str) == Some(pid)
-                            });
-                        }
                         if let Some(run) = af_run.as_deref() {
                             list.retain(|item| {
                                 item.get("afRun").and_then(Value::as_str) == Some(run)

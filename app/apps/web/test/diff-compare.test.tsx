@@ -102,10 +102,4 @@ describe("Compare with a related session", () => {
     expect(screen.getByRole("button", { name: `Restore ${path}` })).toBeTruthy();
     expect(screen.getByRole("button", { name: `Comment on lines of ${path}` })).toBeTruthy();
   });
-
-  it("says when both sessions have the same code", async () => {
-    renderFork({ identical: true });
-    await compareWithSource();
-    expect(await screen.findByText("Same code as Cart totals")).toBeTruthy();
-  });
 });

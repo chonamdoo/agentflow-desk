@@ -1,6 +1,7 @@
 import { useRouterState } from "@tanstack/react-router";
 import { Bot, Loader2, Square } from "lucide-react";
 import { useSubagentStop } from "@/components/thread/cards/use-subagent-stop";
+import { Markdown } from "@/components/thread/markdown";
 import { Transcript } from "@/components/thread/transcript";
 import { useI18n } from "@/lib/i18n";
 import { useFocusedTranscript, useProjectArchived, useSession } from "@/lib/queries";
@@ -36,6 +37,29 @@ export function ChildThreadPanel({
   const { canStop, stopPhase, requestStop } = useSubagentStop(sessionId, subagentItem);
   if (!transcript || !thread) return null;
   const stopTargetLabel = subagentItem?.description ?? thread.title ?? "하위 작업";
+  const taskItem = thread.parentItemId ? transcript.items[thread.parentItemId]?.item : undefined;
+  const hasText = thread.itemIds.some(
+    (id) => transcript.items[id]?.item.kind === "assistant_message",
+  );
+  const brief =
+    !hasText && taskItem?.kind === "subagent" ? (
+      <div data-testid="child-thread-brief" className="space-y-3 pb-4">
+        {taskItem.status === "in_progress" ? (
+          <p className="text-2xs text-muted-foreground">{t("status.run.running")}</p>
+        ) : (
+          <>
+            <p className="text-2xs text-muted-foreground">
+              {t(`status.subagent.${taskItem.status}`)}
+            </p>
+            {taskItem.summary ? (
+              <Markdown>{taskItem.summary}</Markdown>
+            ) : (
+              <p className="text-2xs text-muted-foreground">{t("childThread.noText")}</p>
+            )}
+          </>
+        )}
+      </div>
+    ) : undefined;
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center gap-2 border-b border-border px-4 py-2.5">
@@ -92,6 +116,7 @@ export function ChildThreadPanel({
         sessionId={sessionId}
         focusItemId={focusItemId}
         contentClassName="max-w-none px-4 pt-4"
+        footer={brief}
       />
       {!history && session && !session.archivedAt && !projectArchived && (
         <p className="shrink-0 border-t border-border px-4 py-2.5 text-2xs text-muted-foreground">

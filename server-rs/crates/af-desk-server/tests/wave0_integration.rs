@@ -795,6 +795,7 @@ fn boot_hold_matches_all_14_ts_route_patterns() {
         "/api/orchestration/projects/proj-1/pm",
         "/api/orchestration/projects/proj-1/pm/messages",
         "/api/orchestration/projects/proj-1/pm/start-fresh",
+        "/api/personal-connections/device/insert",
     ];
     for path in blocked {
         assert!(
@@ -8171,4 +8172,124 @@ async fn per_launch_secret_localhost_isolates_cookie_and_sets_referrer_policy() 
     srv_a.shutdown().await;
     srv_b.shutdown().await;
     let _ = std::fs::remove_dir_all(&web_dir);
+}
+
+#[cfg(unix)]
+struct RunningDesk {
+    child: std::process::Child,
+    _stdout: BufReader<std::process::ChildStdout>,
+    home: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RunningDesk {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+#[cfg(unix)]
+impl RunningDesk {
+    fn start(tag: &str, extra_args: &[&str]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_path(tag, "dir");
+        let data_dir = home.join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let af = home.join("af");
+        std::fs::write(
+            &af,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = reconcile ] || exit 1\necho \"$*\" >> '{}'\nexit 3\n",
+                home.join("reconcile-calls").display()
+            ),
+        )
+        .expect("write fake af");
+        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("chmod af");
+        std::fs::write(
+            data_dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af } }).to_string(),
+        )
+        .expect("write tools.lock.json");
+        let token_path = home.join("token.txt");
+        write_token_file(&token_path, &format!("{TEST_TOKEN}\n"));
+        std::fs::write(home.join("mode.txt"), "normal\n").expect("write mode file");
+
+        let mut child = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ))
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env_remove("AF_BIN")
+        .env_remove("AGENT_FLOW_STATE_ROOT")
+        .env_remove("AFDESK_HEADLESS_HOST")
+        .args(["--port", "0", "--host", "127.0.0.1", "--token-file"])
+        .arg(&token_path)
+        .arg("--lock-home")
+        .arg(&home)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn af-desk-server");
+        let mut stdout = BufReader::new(child.stdout.take().expect("capture stdout"));
+        let mut ready = String::new();
+        let read = stdout.read_line(&mut ready);
+        let desk = Self {
+            child,
+            _stdout: stdout,
+            home,
+        };
+        read.expect("read ready line");
+        let ready: Value = serde_json::from_str(ready.trim()).expect("parse ready line");
+        assert!(ready["port"].as_u64().is_some_and(|port| port > 0));
+        desk
+    }
+
+    fn reconcile_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home.join("reconcile-calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_server_keeps_reconciling_by_itself_and_leaves_headless_hosts_to_their_timer() {
+    let headless = RunningDesk::start(
+        "reconcile-headless",
+        &[
+            "--headless-host",
+            "--host-mode-file",
+            "mode.txt",
+            "--attach-port",
+            "0",
+        ],
+    );
+    let mut desktop = RunningDesk::start("reconcile-desktop", &[]);
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while desktop.reconcile_calls().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let calls = desktop.reconcile_calls();
+    assert!(calls.len() >= 2, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|call| call == "reconcile --all --timeout 5"),
+        "{calls:?}"
+    );
+    assert!(desktop.child.try_wait().expect("poll desktop").is_none());
+    assert_eq!(headless.reconcile_calls(), Vec::<String>::new());
 }

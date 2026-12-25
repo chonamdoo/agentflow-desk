@@ -202,6 +202,9 @@ export const sampleProject: Project = {
   factoryLimits: {
     maxConcurrentSessions: 2,
     maxMergesPerDay: 5,
+    maxOpenPrs: 3,
+    maxReviewableLines: 500,
+    maxReviewableFiles: 20,
     dailyBudget: { usd: 20 },
     itemBudget: {},
     budgetScope: "factory",
