@@ -1214,10 +1214,9 @@ mod tests {
         )
         .await;
         assert_eq!(delivered_off, 1);
-        let off_deliveries = port_off.deliveries.lock().unwrap();
+        let off_deliveries = port_off.deliveries.lock().unwrap().clone();
         assert_eq!(off_deliveries.len(), 1);
         assert_eq!(off_deliveries[0].0, pm_new);
-        drop(off_deliveries);
 
         set_pm_work_tasks_flag(&db, true);
         let port_on = RecordingPort::new(pm_new.clone());
@@ -1231,7 +1230,7 @@ mod tests {
         )
         .await;
         assert_eq!(delivered_on, 2);
-        let on_deliveries = port_on.deliveries.lock().unwrap();
+        let on_deliveries = port_on.deliveries.lock().unwrap().clone();
         assert_eq!(on_deliveries.len(), 2);
         assert_eq!(on_deliveries[0].0, pm_old);
         assert_eq!(on_deliveries[0].1, WakeProvenance::TransitionNotice);
@@ -1239,7 +1238,6 @@ mod tests {
         assert!(on_deliveries[0].3.contains("r-owned"));
         assert_eq!(on_deliveries[1].0, pm_old);
         assert!(on_deliveries[1].3.contains("slice-refused"));
-        drop(on_deliveries);
 
         drop(db);
         if let Some(dir) = dir {
@@ -1286,13 +1284,12 @@ mod tests {
         .await;
         assert_eq!(delivered_archived, 1);
 
-        let deliveries = port.deliveries.lock().unwrap();
+        let deliveries = port.deliveries.lock().unwrap().clone();
         assert_eq!(deliveries.len(), 2);
         assert_eq!(deliveries[0].0, pm_new);
         assert!(deliveries[0].3.contains("r-untracked"));
         assert_eq!(deliveries[1].0, pm_new);
         assert!(deliveries[1].3.contains("r-owned"));
-        drop(deliveries);
 
         let err = wake_role(
             &port,
