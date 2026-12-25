@@ -32,6 +32,11 @@ export const enPages = {
   "bots.stoppedRun":
     "This run stopped during a computer move or a backup restore. To continue, ask the bot again.",
   "bots.cancelStoppedRun": "Cancel run",
+  "bots.skillScript.title": "Use a skill with scripts?",
+  "bots.skillScript.keptUntil": "You'll be asked again if the contents change.",
+  "bots.skillScript.approve": "Approve and use",
+  "bots.skillScript.deny": "Don't use",
+  "bots.skillScript.filesHeading": "Included scripts",
   "bots.group.settings": "Group settings",
   "bots.group.about": "Choose who is in {name} and how they talk.",
   "bots.group.members": "Members {count}",
