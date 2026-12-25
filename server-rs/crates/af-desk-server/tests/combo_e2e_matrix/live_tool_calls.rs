@@ -296,6 +296,19 @@ async fn every_provider_saves_one_row_per_call_and_tells_the_app_the_same_thing(
     }
 }
 
+#[tokio::test]
+async fn a_provider_without_tool_calls_finishes_without_rows() {
+    for provider in SupportedProvider::ALL {
+        let harness = SandboxHarness::start(&format!("tool-none-{}", provider.id())).await;
+        install_fake_cli_scripts(&harness, provider, &scripts_for(&[], 1, ""));
+        let snapshot = run_session_turn(&harness, provider, "just talk").await;
+        assert_eq!(answers(&snapshot), ["turn ok"], "{snapshot}");
+        assert_eq!(snapshot["turns"][0]["status"], "completed", "{snapshot}");
+        assert!(tool_rows(&snapshot).is_empty(), "{snapshot}");
+        harness.shutdown().await;
+    }
+}
+
 fn one_ended_and_one_open() -> [Call; 2] {
     [
         ended("call-1", "echo first", "first\n", 0),

@@ -1109,6 +1109,30 @@ async fn owner_creates_direct_api_account_with_key_file_entry_and_generation_one
 }
 
 #[tokio::test]
+async fn owner_creates_direct_api_account_with_server_generated_id() {
+    let srv = TestServer::start("direct-create-uuid", |_| {}).await;
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&direct_body("anthropic-messages", None, DIRECT_KEY_A)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let id = resp["account"]["id"].as_str().expect("id");
+    assert!(id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+    assert_eq!(
+        key_file_of(&srv)
+            .registrations()
+            .expect("registrations")
+            .into_keys()
+            .collect::<Vec<_>>(),
+        vec![format!("provider.{id}.apiKey")]
+    );
+    srv.shutdown();
+}
+
+#[tokio::test]
 async fn direct_api_account_create_rejects_bad_input_without_writes() {
     let srv = TestServer::start("direct-create-invalid", |_| {}).await;
     let before = account_rows(&srv).await;

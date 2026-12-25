@@ -3443,3 +3443,127 @@ async fn remote_pairing_code_on_port_a_fails_after_switching_to_port_b_or_when_p
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn network_status_tracks_tailscale_probe_and_serve_listening_mode_with_fake_cli() {
+    let root = temp_dir("net-ts-listening");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let args_log = root.join("args.log");
+    let state_file = root.join("serve-state.txt");
+    let magic_dns = "desk-mac.tailnet.ts.net";
+    let status_json = format!(
+        r#"{{"BackendState":"Running","Self":{{"DNSName":"{magic_dns}.","TailscaleIPs":["100.64.9.10"],"CapMap":{{"https":[]}}}}}}"#
+    );
+    let stub = write_stateful_stub_tailscale(
+        &root,
+        "tailscale-net-stub",
+        magic_dns,
+        &status_json,
+        &state_file,
+        &args_log,
+        false,
+    );
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub));
+
+    let (st, probe) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale/probe",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(probe["running"], true);
+    assert_eq!(probe["httpsServeEnabled"], true);
+    assert_eq!(probe["dnsName"], magic_dns);
+
+    let (st, net_before) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(net_before["listening"], "loopback");
+    assert_eq!(net_before["remote"], false);
+    assert_eq!(net_before["addresses"].as_array().map(Vec::len), Some(1));
+
+    let (st, ts_on) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ts_on["enabled"], true);
+
+    let (st, net_after) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(net_after["listening"], "network");
+    assert_eq!(net_after["remote"], false);
+    let addrs = net_after["addresses"].as_array().expect("addresses");
+    assert_eq!(addrs.len(), 2);
+    assert_eq!(addrs[0]["kind"], "local");
+    assert_eq!(addrs[1]["kind"], "vpn");
+    assert_eq!(addrs[1]["url"], format!("https://{magic_dns}"));
+    assert_eq!(net_after["candidates"], net_after["addresses"]);
+
+    let (st, ts_off) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ts_off["enabled"], false);
+
+    let (st, net_off) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(net_off["listening"], "loopback");
+    assert_eq!(net_off["addresses"].as_array().map(Vec::len), Some(1));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -247,3 +247,17 @@ async fn every_provider_shows_the_same_live_to_do_list() {
     }))
     .await;
 }
+
+#[tokio::test]
+async fn a_provider_without_to_do_signals_finishes_without_a_list() {
+    assert_every_provider_shows(
+        "todo-none",
+        &Signals {
+            acp: Vec::new(),
+            codex: Vec::new(),
+            claude: Vec::new(),
+        },
+        None,
+    )
+    .await;
+}
