@@ -601,10 +601,6 @@ fn file_db_search_runs_while_main_conn_is_held_and_reads_mixed_metadata() {
         ]
     );
 
-    db.close().expect("close db");
-    drop(db);
-    drop(dir);
-
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let paused_db = db.clone();
@@ -624,6 +620,8 @@ fn file_db_search_runs_while_main_conn_is_held_and_reads_mixed_metadata() {
     entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("search reaches the visibility check");
+    db.with_conn(|conn| Ok(conn.busy_timeout(Duration::ZERO)?))
+        .expect("checkpoint does not wait for readers");
     let (closed_tx, closed_rx) = mpsc::channel();
     let closing_db = db.clone();
     let closing = thread::spawn(move || {
@@ -646,6 +644,8 @@ fn file_db_search_runs_while_main_conn_is_held_and_reads_mixed_metadata() {
         .join()
         .expect("join paused search")
         .expect("paused search succeeds");
+    drop(db);
+    drop(dir);
 }
 
 #[test]
