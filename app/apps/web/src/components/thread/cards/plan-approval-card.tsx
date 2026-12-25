@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -29,6 +30,7 @@ export function PlanApprovalCard({
   compact?: boolean;
   plan?: string;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   /** Feedback being written for "Keep planning"; null while the box is closed. */
@@ -157,7 +159,7 @@ export function PlanApprovalCard({
                 className="text-muted-foreground"
                 onClick={() => setFeedback(null)}
               >
-                Cancel
+                {t("ambient.cancel")}
               </Button>
             </>
           )}

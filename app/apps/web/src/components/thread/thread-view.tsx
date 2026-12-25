@@ -1,10 +1,11 @@
 import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { SessionComposer } from "@/components/composer/composer";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
@@ -32,6 +33,7 @@ import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { useUiStore } from "@/stores/ui";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
@@ -42,14 +44,17 @@ import { Transcript } from "./transcript";
 /** Follow-up chips above the composer after a turn completes (§7.5). */
 function FollowupChips({
   sessionId,
+  accountId,
   suggestions,
   onSent,
 }: {
   sessionId: string;
+  accountId: string | null | undefined;
   suggestions: FollowupSuggestion[];
   onSent?: () => void;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
   const setText = useComposerStore((s) => s.setText);
@@ -64,7 +69,11 @@ function FollowupChips({
       }
       return client.sendMessage(sessionId, { text: prompt }, "send");
     },
-    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
+    onError: (e) => {
+      if (reportAccountUnavailable(queryClient, sessionId, accountId, e)) return;
+      toast.error(t("role.sendError"), { description: e.message });
+    },
     onSettled: () => {
       sendInFlightRef.current = false;
     },
@@ -322,6 +331,7 @@ export function ThreadView({
             {followups && !running && !archived && (
               <FollowupChips
                 sessionId={sessionId}
+                accountId={session.accountId}
                 suggestions={followups}
                 onSent={() => setScrollSignal((n) => n + 1)}
               />

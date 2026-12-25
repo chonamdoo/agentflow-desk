@@ -48,38 +48,59 @@ export function entryIcon(e: WorkEntry): LucideIcon {
 /** Short verb phrase, a monospace target and a one-line note for a work entry's row. */
 export function entryLabel(e: WorkEntry): { verb: string; target?: string; meta?: string } {
   if (e.kind === "reasoning")
-    return { verb: e.status === "in_progress" ? "Thinking" : "Thought", target: e.summary };
+    return {
+      verb: t(e.status === "in_progress" ? "thread.work.thinking" : "thread.work.thought"),
+      target: e.summary,
+    };
   const running = e.status === "in_progress";
   switch (e.toolKind) {
     case "command":
-      return { verb: running ? "Running" : "Ran", target: e.command };
+      return {
+        verb: t(running ? "thread.work.running" : "thread.work.ran"),
+        target: e.command,
+      };
     case "file_edit": {
       const add = e.changes.reduce((n, c) => n + (c.additions ?? 0), 0);
       const del = e.changes.reduce((n, c) => n + (c.deletions ?? 0), 0);
-      const target = e.changes.length === 1 ? e.changes[0]?.path : `${e.changes.length} files`;
-      return { verb: running ? "Editing" : "Edited", target, meta: `+${add} −${del}` };
+      const target =
+        e.changes.length === 1
+          ? e.changes[0]?.path
+          : t("thread.work.filesCount", { count: e.changes.length });
+      return {
+        verb: t(running ? "thread.work.editing" : "thread.work.edited"),
+        target,
+        meta: `+${add} −${del}`,
+      };
     }
     case "file_read": {
       const range = e.startLine ? `:${e.startLine}${e.endLine ? `-${e.endLine}` : ""}` : "";
-      return { verb: "Read", target: `${e.path}${range}` };
+      return { verb: t("thread.work.read"), target: `${e.path}${range}` };
     }
     case "search":
       return {
-        verb: "Searched",
+        verb: t("thread.work.searched"),
         target: e.query,
         meta:
           e.matchCount !== undefined
-            ? `${e.matchCount} matches${e.path ? ` in ${e.path}` : ""}`
+            ? e.path
+              ? t("thread.work.matchesIn", { count: e.matchCount, path: e.path })
+              : t("thread.work.matches", { count: e.matchCount })
             : e.path,
       };
     case "web":
-      return { verb: "Fetched", target: e.title ?? e.url ?? e.query };
+      return { verb: t("thread.work.fetched"), target: e.title ?? e.url ?? e.query };
     case "mcp":
       if (isImageTool(e))
-        return { verb: running ? "Generating image" : "Generated image", target: e.title };
+        return {
+          verb: t(running ? "thread.work.generatingImage" : "thread.work.generatedImage"),
+          target: e.title,
+        };
       return { verb: e.title ?? `${e.server} · ${e.tool}`, meta: mcpOutputMeta(e) };
     case "browser":
-      return { verb: e.title ?? `Browser ${e.action}`, target: e.url };
+      return {
+        verb: e.title ?? t("thread.work.browserAction", { action: e.action }),
+        target: e.url,
+      };
     default:
       return { verb: e.title ?? e.toolName };
   }
@@ -118,9 +139,9 @@ export function toolErrorSummary(e: WorkEntry): string | null {
   const fromOutput = errorSummaryFromOutput(e.output?.text, TOOL_ERROR_SUMMARY_MAX);
   if (fromOutput) return fromOutput;
 
-  if (nonZeroExit) return `Exited with code ${e.exitCode}`;
-  if (e.status === "declined") return "Tool call was declined";
-  return "Tool call failed";
+  if (nonZeroExit) return t("thread.work.exitedWithCode", { code: e.exitCode ?? 0 });
+  if (e.status === "declined") return t("thread.work.declined");
+  return t("thread.work.failed");
 }
 
 export function isImageTool(e: WorkEntry): boolean {

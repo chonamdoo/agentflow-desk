@@ -1,11 +1,5 @@
 import { type DiffScope, Id, Timestamp } from "@codeden/contracts";
-import {
-  keepPreviousData,
-  QueryClient,
-  QueryClientContext,
-  useMutation,
-  useQuery,
-} from "@tanstack/react-query";
+import { QueryClient, QueryClientContext, useMutation } from "@tanstack/react-query";
 import { useContext, useRef } from "react";
 import { z } from "zod";
 import type { RoomOwnerCard } from "@/components/bots/bot-workspace";
@@ -19,11 +13,6 @@ export const decisionKeys = {
     ["decisions", "room-cards", roomId, cardId] as const,
   diff: (sessionId: string, scope: DiffScope) => ["diff", sessionId, scope] as const,
   sessionDiffs: (sessionId: string) => ["diff", sessionId] as const,
-} as const;
-
-export const DECISION_ROOM_CARDS_CACHE = {
-  staleTime: Number.POSITIVE_INFINITY,
-  gcTime: 30 * 60_000,
 } as const;
 
 export const SESSION_DIFF_CACHE = {
@@ -370,52 +359,6 @@ const fallbackDecisionQueryClient = new QueryClient({
 
 function useDecisionQueryClient(): QueryClient {
   return useContext(QueryClientContext) ?? fallbackDecisionQueryClient;
-}
-
-export function useRoomDecisionCards(
-  roomId: string,
-  fetcher: () => Promise<readonly RoomOwnerCard[]>,
-  enabled = true,
-) {
-  const queryClient = useDecisionQueryClient();
-  return useQuery(
-    {
-      queryKey: decisionKeys.roomCards(roomId),
-      queryFn: async (): Promise<RoomCardsCacheEntry> => {
-        const raw = await fetcher();
-        const checked = parseRoomOwnerCardsBoundary(raw);
-        if (checked.error && !checked.cards) {
-          throw new Error(checked.error);
-        }
-        return {
-          cards: checked.cards ?? [],
-          lastSeqByCardId: {},
-          parseError: checked.error,
-        };
-      },
-      enabled: enabled && roomId.length > 0,
-      staleTime: DECISION_ROOM_CARDS_CACHE.staleTime,
-      gcTime: DECISION_ROOM_CARDS_CACHE.gcTime,
-      placeholderData: keepPreviousData,
-    },
-    queryClient,
-  );
-}
-
-export function useRoomDecisionCard(roomId: string, cardId: string): RoomOwnerCard | null {
-  const queryClient = useDecisionQueryClient();
-  const { data } = useQuery<RoomCardsCacheEntry, Error, RoomOwnerCard | null>(
-    {
-      queryKey: decisionKeys.roomCards(roomId),
-      enabled: false,
-      staleTime: DECISION_ROOM_CARDS_CACHE.staleTime,
-      gcTime: DECISION_ROOM_CARDS_CACHE.gcTime,
-      select: (entry) =>
-        roomId && cardId ? (entry.cards.find((c) => c.cardId === cardId) ?? null) : null,
-    },
-    queryClient,
-  );
-  return data ?? null;
 }
 
 class RoomCardCommitError extends Error {

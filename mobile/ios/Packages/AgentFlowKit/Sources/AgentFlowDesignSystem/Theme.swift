@@ -369,6 +369,19 @@ public enum AgentFlowFont {
         return (.system(size: size, weight: .bold), lineHeight, max(0, lineHeight - nativeHeight))
     }
 
+    #if os(iOS)
+    public static let hero = Font.system(.largeTitle, weight: .bold)
+    public static let display = Font.system(.title, weight: .bold)
+    public static let h2 = Font.system(.title3, weight: .bold)
+    public static let title = Font.system(.callout, weight: .semibold)
+    public static let body = Font.system(.callout, weight: .regular)
+    public static let ui = Font.system(.subheadline, weight: .medium)
+    public static let xxs = Font.system(.footnote, weight: .medium)
+    public static let xxxs = Font.system(.caption, weight: .semibold)
+    public static let mono = Font.system(.footnote, design: .monospaced, weight: .regular)
+    public static let monoSmall = Font.system(.caption, design: .monospaced, weight: .medium)
+    public static let monoXxs = Font.system(.caption2, design: .monospaced, weight: .semibold)
+    #else
     public static let hero = Font.system(size: GeneratedAgentFlowTypeSize.hero, weight: .bold)
     public static let display = Font.system(size: GeneratedAgentFlowTypeSize.display, weight: .bold)
     public static let h2 = Font.system(size: GeneratedAgentFlowTypeSize.h2, weight: .bold)
@@ -380,6 +393,7 @@ public enum AgentFlowFont {
     public static let mono = Font.system(size: GeneratedAgentFlowTypeSize.xxs, weight: .regular, design: .monospaced)
     public static let monoSmall = Font.system(size: GeneratedAgentFlowTypeSize.xxxs, weight: .medium, design: .monospaced)
     public static let monoXxs = Font.system(size: 11, weight: .semibold, design: .monospaced)
+    #endif
 }
 
 public enum AgentFlowDuration {

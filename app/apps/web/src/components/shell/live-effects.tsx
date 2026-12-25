@@ -18,6 +18,7 @@ import {
   notifiesFor,
   UPDATE_TOAST_MS,
 } from "@/lib/attention/updates";
+import { type MessageKey, t } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
@@ -32,9 +33,9 @@ const ROOM_TURN_EVENTS = new Set<string>([
   "room.completed",
   "room.chain_completed",
 ]);
-const blockingVerb: Partial<Record<InboxItem["kind"], string>> = {
-  approval: "Approval needed",
-  question: "Question from an agent",
+const blockingVerbKey: Partial<Record<InboxItem["kind"], MessageKey>> = {
+  approval: "approval.needed",
+  question: "attention.question",
 };
 
 /**
@@ -110,7 +111,8 @@ export function LiveEffects() {
       if (isBlockingKind(item)) {
         // The sticky toast comes from useAttention; this is its desktop notification.
         if (background) {
-          platform.notify(blockingVerb[item.kind] ?? "AgentFlow", {
+          const verbKey = blockingVerbKey[item.kind];
+          platform.notify(verbKey ? t(verbKey) : "AgentFlow", {
             body: item.title,
             tag: item.id,
             onClick: () => void navigate(attentionTarget(item)),
