@@ -523,10 +523,11 @@ describe("composer skill & command menu", () => {
     fireEvent.click(within(card).getByRole("button", { name: "편집" }));
     const skillsSection = await screen.findByTestId("workflow-skills-section");
     expect(within(skillsSection).getByTestId("workflow-unpinned-skills-note")).toBeTruthy();
+    const pinnedBtn = await within(skillsSection).findByRole("button", { name: "Release Gate" });
     const staleBtn = within(skillsSection).getByTestId("workflow-unpinned-skill-Release Gate");
     fireEvent.click(staleBtn);
     expect(within(skillsSection).queryByTestId("workflow-unpinned-skill-Release Gate")).toBeNull();
-    fireEvent.click(within(skillsSection).getByRole("button", { name: "Release Gate" }));
+    fireEvent.click(pinnedBtn);
     fireEvent.click(screen.getByTestId("workflow-save-btn"));
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(patches[0]?.skillIds).toEqual(["release-gate"]);
