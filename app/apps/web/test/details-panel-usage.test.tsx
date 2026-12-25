@@ -360,7 +360,7 @@ describe("manual compaction", () => {
     expect(((await screen.findByTestId("compact-now")) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("closes the confirmation on session switch and blocks a running turn", async () => {
+  it("closes the confirmation on session switch and warns that a running turn will stop", async () => {
     const client = createMockClient();
     const compact = vi.spyOn(client, "compactSession");
     const a = session({ provider: "claude", resumeToken: "ready" });
@@ -376,11 +376,10 @@ describe("manual compaction", () => {
     expect(await screen.findByRole("dialog")).toBeTruthy();
     fireEvent.click(screen.getByTestId("switch-to-b"));
     expect(screen.queryByRole("dialog")).toBeNull();
-    const button = (await screen.findByTestId("compact-now")) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
-    const reason = document.getElementById(button.getAttribute("aria-describedby") ?? "");
-    expect(reason?.textContent).toBeTruthy();
-    expect(reason?.textContent).toBe(button.title);
+    fireEvent.click(await screen.findByTestId("compact-now"));
+    expect((await screen.findByRole("dialog")).textContent).toMatch(
+      /Stop the running turn|실행 중인 답변을 멈추고/,
+    );
     expect(compact).not.toHaveBeenCalled();
   });
 });

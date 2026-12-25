@@ -115,7 +115,9 @@ test("real server bot routine appears on /schedules and persists across reload",
     await page.goto(`${server.url}/schedules`);
     await expect(page.getByTestId(`schedules-bot-routine-${routineId}`)).toBeVisible();
     await expect(page.getByTestId("schedules-bot-routines")).toContainText("실제 봇 점검 루틴");
-    await expect(page.getByTestId("schedule-calendar")).toContainText("실제 봇 점검 루틴");
+    await expect(page.getByTestId(`schedule-bot-item-${routineId}`).first()).toContainText(
+      "실제 봇 점검 루틴",
+    );
 
     await page.reload();
     await expect(page.getByTestId(`schedules-bot-routine-${routineId}`)).toBeVisible();
