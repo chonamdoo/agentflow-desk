@@ -464,7 +464,7 @@ fn copy_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn_results::snapshot::ChangeKind;
+    use crate::turn_results::workdir_scan::ChangeKind;
 
     fn temp_root(label: &str) -> PathBuf {
         let (pid, id) = (std::process::id(), uuid::Uuid::new_v4().simple());
