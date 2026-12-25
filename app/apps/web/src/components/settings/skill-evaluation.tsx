@@ -7,7 +7,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import {
   AlertDialog,
@@ -203,7 +203,7 @@ function EvaluationForm({
   const { config, revision, history, plan } = state;
   const [draft, setDraft] = useState(config);
   const enabled = draft.enabled;
-  const dirty = JSON.stringify(draft) !== JSON.stringify(config);
+  const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(config), [draft, config]);
   const locked = busy || dirty || !config.enabled;
   const atLimit = state.used >= config.monthlyLimit;
   const valid = SkillEvaluationConfig.safeParse(draft).success;
@@ -415,6 +415,7 @@ function ProjectEvaluation({ project }: { project: ActiveProject }) {
     retry: false,
   });
   const state = status.data;
+  const formKey = useMemo(() => JSON.stringify(state?.config), [state?.config]);
   if (status.isError)
     return (
       <div className="p-[var(--s4u)] t-2xs" role="alert">
@@ -429,7 +430,7 @@ function ProjectEvaluation({ project }: { project: ActiveProject }) {
   return (
     <>
       <EvaluationForm
-        key={JSON.stringify(state.config)}
+        key={formKey}
         project={project}
         state={state}
         submit={write.mutate}
