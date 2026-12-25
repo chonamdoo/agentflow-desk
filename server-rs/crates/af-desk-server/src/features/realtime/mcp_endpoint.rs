@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use af_desk_db::DbError;
 use af_desk_db::bot_policy::{
@@ -569,6 +570,9 @@ pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
     if let Some(scope) = caller.session_tool_scope() {
         let names = scope.tools();
         if let Some(tools) = payload["tools"].as_array_mut() {
+            if scope == crate::work_items::SessionMcpScope::WorkTask {
+                tools.extend(crate::orchestration::pm_work_tools::work_task_tool_descriptors());
+            }
             tools.retain(|entry| {
                 entry["name"]
                     .as_str()
@@ -1591,16 +1595,28 @@ async fn handle_tool_call(
 
     let mut mutated = false;
     let result: Result<McpToolOutput, DbError> = match tool {
-        crate::self_improvement::REPORT_HARNESS_ISSUE if !crate::mcp_schema_compat::is_class_b_off() => {
+        crate::self_improvement::REPORT_HARNESS_ISSUE
+            if !crate::mcp_schema_compat::is_class_b_off() =>
+        {
             mutated = true;
             let caller_token = bearer_token(ctx.headers).unwrap_or_default();
             let bound_session = match caller {
-                McpCaller::ScopedToken { session_id, .. } if caller.session_tool_scope().is_some() => Some(session_id.clone()),
+                McpCaller::ScopedToken { session_id, .. }
+                    if caller.session_tool_scope().is_some() =>
+                {
+                    Some(session_id.clone())
+                }
                 _ => None,
             };
-            crate::self_improvement::record_harness_issue(ctx.db, bound_session, &args, ctx.install_token, &caller_token)
-                .await
-                .map(McpToolOutput::structured)
+            crate::self_improvement::record_harness_issue(
+                ctx.db,
+                bound_session,
+                &args,
+                ctx.install_token,
+                &caller_token,
+            )
+            .await
+            .map(McpToolOutput::structured)
         }
         "desk.snapshot" => run_db(ctx.db, |db| {
             let seq = db.head_seq()?;
@@ -1620,11 +1636,19 @@ async fn handle_tool_call(
         })
         .await
         .map(McpToolOutput::structured),
-        "desk.bots.list" => run_db(ctx.db, |db| {
-            Ok(json!({ "bots": crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)? }))
-        })
+        "desk.bots.list" => {
+            let direct_api = Arc::clone(&ctx.batch3.direct_api);
+            run_db(ctx.db, move |db| {
+                let bots = crate::bot_write_scope::with_effective_write_scopes(
+                    db,
+                    &direct_api,
+                    db.list_bots()?,
+                )?;
+                Ok(json!({ "bots": bots }))
+            })
             .await
-            .map(McpToolOutput::structured),
+            .map(McpToolOutput::structured)
+        }
         "desk.bots.estop" => match parse_optional_estop_flag(&args) {
             Ok(Some(false)) if !matches!(caller, McpCaller::HostInstallToken) => {
                 Err(DbError::Forbidden {
@@ -1693,7 +1717,18 @@ async fn handle_tool_call(
         "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
         "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
         _ => {
-            if let Some(work_item_res) =
+            if let McpCaller::ScopedToken { session_id, .. } = caller
+                && caller.session_tool_scope()
+                    == Some(crate::work_items::SessionMcpScope::WorkTask)
+                && crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.contains(&tool)
+            {
+                mutated = true;
+                crate::orchestration::pm_work_tools::execute_work_task_tool(
+                    tool, &args, session_id, ctx.db,
+                )
+                .await
+                .map(McpToolOutput::structured)
+            } else if let Some(work_item_res) =
                 crate::work_items::execute_mcp_work_items_tool(tool, &args, caller, ctx.db).await
             {
                 match work_item_res {

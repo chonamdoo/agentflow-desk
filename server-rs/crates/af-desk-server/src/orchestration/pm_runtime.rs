@@ -1,12 +1,12 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
-    DbError, DeskDb, NewPmSwarmSlice, PmSwarmSlice, SliceMode, SliceProvenance, SliceState,
-    plan_slice_request_id, slice_attempt_for_plan, slice_ref_for_plan,
+    DbError, DeskDb, NewPmSwarmSlice, NewPmWorkTask, PmSwarmSlice, PmWorkPlanInput, SliceMode,
+    SliceProvenance, SliceState, plan_slice_request_id, slice_attempt_for_plan, slice_ref_for_plan,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -26,7 +26,9 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
     WORKER_DIGEST_LABEL, start_pm_mcp_server,
 };
-use super::pm_workflow;
+use super::pm_work_plan::{PmWorkFields, check_dependencies, new_work_task, stored_slice_json};
+use super::pm_work_view::{RunFacts, RunStatus};
+use super::pm_workflow::{self, PlanComposition};
 use super::role_wake::{RoleTarget, TurnWake};
 use super::run_start::run_start_commits;
 use super::scope_runtime::{
@@ -47,6 +49,7 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
+use crate::features::af_cli::worker_autonomy::capped_worker_preset;
 use crate::providers::drivers::ProviderCli;
 use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
 use crate::readonly_brief_mcp::{
@@ -207,7 +210,9 @@ async fn tracked_slice_runs(
     project_id: &str,
 ) -> BTreeMap<String, BTreeMap<String, String>> {
     let tracked: Vec<String> = rt.fleet.with_projector(|projector| {
-        projector.register_project(project_id.to_string(), Instant::now());
+        if project_id != WORK_SESSION_POOL {
+            projector.register_project(project_id.to_string(), Instant::now());
+        }
         projector.projects().keys().cloned().collect()
     });
     let mut submitted = BTreeMap::new();
@@ -220,28 +225,57 @@ async fn tracked_slice_runs(
     submitted
 }
 
+async fn reserve_host_slot(
+    rt: &OrchestrationRuntime,
+    db: &Arc<DeskDb>,
+    project_id: &str,
+    start: &QueuedAdmission,
+) -> Result<(AdmissionVerdict, Option<StartPermit>), DbError> {
+    let submitted = tracked_slice_runs(rt, db, project_id).await;
+    let _gate = rt.work_slot_gate.lock().await;
+    let sessions = run_db(db, DeskDb::active_pm_work_sessions).await?;
+    Ok(reserve_pm_start(rt, project_id, start, || {
+        let mut snapshots = capacity_snapshots_from_fleet(rt, &submitted);
+        snapshots.push(work_session_snapshot(sessions));
+        snapshots
+    }))
+}
+
 async fn admit_slice_start(
     rt: &OrchestrationRuntime,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     project_id: &str,
     start: &QueuedAdmission,
-) -> (AdmissionVerdict, Option<StartPermit>) {
-    let reserve = |submitted: &BTreeMap<String, BTreeMap<String, String>>| {
-        reserve_pm_start(rt, project_id, start, || {
-            capacity_snapshots_from_fleet(rt, submitted)
-        })
-    };
-    let first = reserve(&tracked_slice_runs(rt, db, project_id).await);
+) -> Result<(AdmissionVerdict, Option<StartPermit>), DbError> {
+    let first = reserve_host_slot(rt, db, project_id, start).await?;
     if !is_host_wide_full(&first.0) {
-        return first;
+        return Ok(first);
     }
     let timeout = rt.fleet.with_projector(|p| p.config().project_timeout);
     let fetcher = AfBoardFetcher::new(Arc::clone(db), data_dir.to_path_buf(), timeout);
     if !release_ended_starts(rt, &fetcher, timeout).await {
-        return first;
+        return Ok(first);
     }
-    reserve(&tracked_slice_runs(rt, db, project_id).await)
+    reserve_host_slot(rt, db, project_id, start).await
+}
+
+fn work_count_unknown(err: &DbError) -> PmAdmissionVerdict {
+    PmAdmissionVerdict::Deferred {
+        reason: format!("work session count is unknown: {err}"),
+    }
+}
+
+pub(crate) struct WorkSessionSlot {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    permit: Option<StartPermit>,
+}
+
+impl WorkSessionSlot {
+    pub(crate) async fn release(self) {
+        let _gate = self.gate.lock().await;
+        drop(self.permit);
+    }
 }
 
 /// Slot of a PM slice whose queued `af start` is being called again.
@@ -253,6 +287,13 @@ pub struct QueuedSliceSlot {
 }
 
 impl QueuedSliceSlot {
+    pub fn link(&self, af_request_id: &str) {
+        self.rt.fair.with_scheduler(|scheduler| {
+            scheduler.close_start_call(&self.project_id, &self.request_id);
+            scheduler.open_start_call(&self.project_id, &self.request_id, af_request_id);
+        });
+    }
+
     /// Records that the call of `af start` returned, whatever its answer was.
     pub fn close_call(&self) {
         self.rt.fair.with_scheduler(|scheduler| {
@@ -279,7 +320,9 @@ pub async fn admit_queued_slice(
         request_id: slice.request_id.clone(),
         provider: slice.pinned_provider.clone(),
     };
-    let (verdict, permit) = admit_slice_start(rt, db, data_dir, &slice.project_id, &start).await;
+    let (verdict, permit) = admit_slice_start(rt, db, data_dir, &slice.project_id, &start)
+        .await
+        .ok()?;
     if !verdict.is_allowed() {
         return None;
     }
@@ -296,6 +339,74 @@ pub async fn admit_queued_slice(
         request_id: start.request_id,
         _permit: permit,
     })
+}
+
+async fn stored_planned_slice(
+    db: &Arc<DeskDb>,
+    slice: &PmSwarmSlice,
+) -> Result<PmPlanSlice, PmToolError> {
+    let invalid = || PmToolError::new("invalid_plan", "Stored plan does not match the slice");
+    let plan_id = slice.plan_id.clone().ok_or_else(invalid)?;
+    let lookup = plan_id.clone();
+    let plan = run_db(db, move |db| db.get_pm_plan(&lookup))
+        .await
+        .map_err(db_error)?
+        .filter(|plan| {
+            plan.project_id == slice.project_id
+                && Some(plan.plan_sha.as_str()) == slice.plan_sha.as_deref()
+        })
+        .ok_or_else(invalid)?;
+    let body: StoredPlanBody = serde_json::from_str(&plan.body_json).map_err(|_| invalid())?;
+    body.slices
+        .into_iter()
+        .find(|planned| {
+            slice_ref_for_plan(&plan_id, &slice.request_id) == Some(planned.slice_ref.as_str())
+        })
+        .ok_or_else(invalid)
+}
+
+async fn planned_composition(
+    db: &Arc<DeskDb>,
+    slice: &PmSwarmSlice,
+) -> Result<Option<PlanComposition>, PmToolError> {
+    if slice.plan_id.is_none() {
+        return Ok(None);
+    }
+    stored_planned_slice(db, slice)
+        .await
+        .map(|planned| planned.composition)
+}
+
+async fn confirm_composition(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+    composition: Option<&PlanComposition>,
+    worker_provider: &str,
+) -> Result<(), PmToolError> {
+    let Some(composition) = composition else {
+        return Ok(());
+    };
+    let project = find_project(db, data_dir, project_id)
+        .await
+        .map_err(db_error)?;
+    pm_workflow::confirm_unchanged(data_dir, &project, composition, worker_provider).await
+}
+
+pub async fn confirm_queued_slice_workflow(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    slice: &PmSwarmSlice,
+) -> Result<(), PmToolError> {
+    let planned = planned_composition(db, slice).await?;
+    confirm_composition(
+        db,
+        data_dir,
+        &slice.project_id,
+        planned.as_ref(),
+        &slice.pinned_provider,
+    )
+    .await
 }
 
 fn deny_reason_text(reason: &GateDenyReason) -> String {
@@ -315,6 +426,24 @@ fn deny_reason_text(reason: &GateDenyReason) -> String {
         } => format!("{provider} capacity is full ({used}/{cap})"),
         GateDenyReason::ProjectCapacityFull => "project live run capacity is full".to_string(),
     }
+}
+
+const WORK_SESSION_POOL: &str = "desk_work_sessions";
+
+fn work_session_snapshot(sessions: Vec<(String, String)>) -> ProjectCapacitySnapshot {
+    let mut snapshot = ProjectCapacitySnapshot::healthy(WORK_SESSION_POOL);
+    snapshot.project_cap_override = Some(0);
+    snapshot.live_runs = sessions
+        .into_iter()
+        .map(|(session_id, provider)| LiveRunSlot {
+            run_id: session_id,
+            request_id: None,
+            provider,
+            attached: true,
+            waiting: WaitingKind::None,
+        })
+        .collect();
+    snapshot
 }
 
 /// Maps a fleet admission verdict onto the `afdesk_pm` admission contract.
@@ -338,6 +467,14 @@ pub fn admission_to_pm(verdict: AdmissionVerdict) -> PmAdmissionVerdict {
 struct StoredPlanBody {
     base_oid: String,
     slices: Vec<PmPlanSlice>,
+}
+
+impl StoredPlanBody {
+    fn has_work_fields(&self) -> bool {
+        self.slices
+            .iter()
+            .any(|slice| slice.work != PmWorkFields::default())
+    }
 }
 
 enum SliceBoardMatch<'a> {
@@ -456,6 +593,21 @@ fn find_board_evidence_for_slice<'a>(
         }
     }
     SliceBoardMatch::ConfirmedAbsent
+}
+
+fn start_was_refused(board: &BoardSnapshot, project_id: &str, slice: &PmSwarmSlice) -> bool {
+    let request_id = af_request_id_for_slice(slice);
+    let origin = format!("card:{}", slice.slice_id);
+    board
+        .projects
+        .iter()
+        .filter(|project| project.id == project_id)
+        .flat_map(|project| &project.requests)
+        .filter(|request| match request.request_id.as_deref() {
+            Some(id) => id == request_id,
+            None => request.origin.as_deref() == Some(&origin),
+        })
+        .any(|request| request.refused.is_some())
 }
 
 fn board_card_is_aborted(card: &BoardCard) -> bool {
@@ -683,6 +835,13 @@ pub struct DeskPmBackend {
     session_id: Option<String>,
 }
 
+fn work_tasks_disabled() -> PmToolError {
+    PmToolError::new(
+        af_protocol::capabilities::CAPABILITY_UNAVAILABLE_CODE,
+        "PM work tasks are turned off",
+    )
+}
+
 fn validated_dispatch_task<'a>(
     slice: &PmSwarmSlice,
     project_id: &str,
@@ -735,6 +894,111 @@ fn prepare_batch_dispatch<'a>(
         .collect()
 }
 
+async fn read_project_board(
+    data_dir: &Path,
+    project_root: &Path,
+) -> Result<BoardSnapshot, PmToolError> {
+    let argv = vec![
+        "status".to_string(),
+        "--all".to_string(),
+        "--board".to_string(),
+    ];
+    let out = invoke_af_with_options(AfInvokeOptions {
+        home_dir: data_dir,
+        cwd: project_root,
+        argv: &argv,
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await
+    .map_err(|err| PmToolError::new("af_board_unavailable", err.message))?;
+    if out.timed_out || out.code != Some(0) {
+        return Err(PmToolError::new(
+            "af_board_unavailable",
+            "`af status --board` did not complete",
+        ));
+    }
+    parse_all_board_snapshot(&out.stdout)
+        .map_err(|_| PmToolError::new("af_board_unparseable", "af board output was not valid"))
+}
+
+pub(crate) async fn read_run_facts(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+) -> Result<HashMap<String, RunFacts>, PmToolError> {
+    let id = project_id.to_string();
+    let (root, slices) = run_db(db, move |db| {
+        Ok((
+            PathBuf::from(db.get_project(&id)?.path),
+            db.list_pm_swarm_slices(&id)?,
+        ))
+    })
+    .await
+    .map_err(db_error)?;
+    let board = read_project_board(data_dir, &root).await?;
+    let scope = compute_project_scope_status_for_board(
+        db,
+        data_dir,
+        project_id,
+        &root,
+        Some(&board),
+        &BTreeSet::new(),
+    )
+    .await
+    .map_err(db_error)?;
+    Ok(slices
+        .iter()
+        .filter(|slice| matches!(slice.state, SliceState::Submitted | SliceState::Unknown))
+        .map(|slice| {
+            let evidence = find_board_evidence_for_slice(&board, project_id, slice);
+            let status = slice_board_status(slice, Some(&evidence));
+            let (run_id, run) = match &evidence {
+                SliceBoardMatch::ConfirmedRun { run_id, run, .. } => (Some(run_id.clone()), *run),
+                _ => (slice.af_run_id.clone(), None),
+            };
+            let is_blocked = match &evidence {
+                SliceBoardMatch::ConfirmedRun { run, card, .. } => run
+                    .and_then(|run| run.card_state.as_deref())
+                    .or_else(|| card.map(|card| card.card_state.as_str()))
+                    .is_some_and(|state| state.eq_ignore_ascii_case("blocked")),
+                _ => false,
+            };
+            let waits_for_person = run.is_some_and(|run| {
+                run.waiting_kind
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("human"))
+            });
+            let facts = RunFacts {
+                status: match status {
+                    "done" | "merged" => RunStatus::Done,
+                    "failed" => RunStatus::Failed,
+                    "cancelled" if start_was_refused(&board, project_id, slice) => {
+                        RunStatus::Refused
+                    }
+                    "cancelled" => RunStatus::Cancelled,
+                    "unknown" => RunStatus::Unknown,
+                    _ if is_blocked => RunStatus::Blocked,
+                    _ if waits_for_person => RunStatus::NeedsYou,
+                    _ => RunStatus::Running,
+                },
+                changed_files: run_id
+                    .as_ref()
+                    .and_then(|run_id| scope.dirty_by_run.get(run_id))
+                    .map(Vec::len),
+                activity: run.and_then(|run| run.attempt_task.clone()),
+                ended_at: run.and_then(|run| run.completed_at.clone()),
+                run_id,
+            };
+            (slice.slice_id.clone(), facts)
+        })
+        .collect())
+}
+
 impl DeskPmBackend {
     pub fn new(
         db: Arc<DeskDb>,
@@ -762,33 +1026,39 @@ impl DeskPmBackend {
         Ok(PathBuf::from(project.path))
     }
 
-    async fn read_board(&self, project_root: &Path) -> Result<BoardSnapshot, PmToolError> {
-        let argv = vec![
-            "status".to_string(),
-            "--all".to_string(),
-            "--board".to_string(),
-        ];
-        let out = invoke_af_with_options(AfInvokeOptions {
-            home_dir: &self.data_dir,
-            cwd: project_root,
-            argv: &argv,
-            kind: AfCallKind::Read,
-            human: false,
-            timeout_override: None,
-            kill_grace_override: None,
-            state_root_override: None,
-            publish_credential: None,
-        })
+    async fn check_workflow(
+        &self,
+        selector: &str,
+        worker_provider: &str,
+    ) -> Result<PlanComposition, PmToolError> {
+        let project = find_project(&self.db, &self.data_dir, &self.project_id)
+            .await
+            .map_err(db_error)?;
+        pm_workflow::check(&self.data_dir, &project, selector, worker_provider).await
+    }
+
+    async fn confirm_workflow(&self, planned: &PmPlanSlice) -> Result<(), PmToolError> {
+        confirm_composition(
+            &self.db,
+            &self.data_dir,
+            &self.project_id,
+            planned.composition.as_ref(),
+            &planned.provider,
+        )
         .await
-        .map_err(|err| PmToolError::new("af_board_unavailable", err.message))?;
-        if out.timed_out || out.code != Some(0) {
-            return Err(PmToolError::new(
-                "af_board_unavailable",
-                "`af status --board` did not complete",
-            ));
-        }
-        parse_all_board_snapshot(&out.stdout)
-            .map_err(|_| PmToolError::new("af_board_unparseable", "af board output was not valid"))
+    }
+
+    async fn read_board(&self, project_root: &Path) -> Result<BoardSnapshot, PmToolError> {
+        read_project_board(&self.data_dir, project_root).await
+    }
+
+    pub(crate) async fn planned_task_text(
+        &self,
+        slice: &PmSwarmSlice,
+    ) -> Result<String, PmToolError> {
+        stored_planned_slice(&self.db, slice)
+            .await
+            .map(|planned| planned.task)
     }
 
     fn fleet_rows(&self) -> Vec<PmStatusRow> {
@@ -1001,6 +1271,7 @@ impl DeskPmBackend {
         plan_id: String,
         sha: String,
         approve: bool,
+        compositions_shown: bool,
     ) -> Result<serde_json::Value, PmToolError> {
         let lookup = plan_id.clone();
         let plan = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
@@ -1044,6 +1315,10 @@ impl DeskPmBackend {
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        pm_workflow::require_shown(&body.slices, compositions_shown)?;
+        for planned in &body.slices {
+            self.confirm_workflow(planned).await?;
+        }
         let state = Arc::clone(&self.state);
         let root = self.project_root().await?;
         let board = self.read_board(&root).await.ok();
@@ -1057,6 +1332,11 @@ impl DeskPmBackend {
         )
         .await
         .map_err(db_error)?;
+        let work_parent = self.work_plan_parent(&plan_id).await?;
+        if work_parent.is_some() && !self.work_tasks_enabled() {
+            return Err(work_tasks_disabled());
+        }
+        let needs_scope = body.slices.iter().any(|slice| slice.work.uses_checks());
         let tasks: BTreeMap<_, _> = body
             .slices
             .iter()
@@ -1065,7 +1345,11 @@ impl DeskPmBackend {
         let dispatch_plan_id = plan_id.clone();
         let dispatch_sha = sha.clone();
         let slices = run_db(&self.db, move |db| {
-            let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &body.base_oid);
+            let tracked = if needs_scope {
+                crate::swarm_scope_core::list_tracked_files_at_oid(&root, &body.base_oid)
+            } else {
+                Ok(Vec::new())
+            };
             db.decide_pm_batch(&project_id, &plan_id, &sha, true, |project, estop| {
                 crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                     host_mode: state.current_host_mode(),
@@ -1084,7 +1368,7 @@ impl DeskPmBackend {
                         message: "Global hold is active".into(),
                     });
                 }
-                if let Some(reason) = scope_measure.status.degraded.as_deref() {
+                if needs_scope && let Some(reason) = scope_measure.status.degraded.as_deref() {
                     return Err(DbError::Conflict {
                         code: "scope_measurement_degraded",
                         message: format!(
@@ -1132,6 +1416,7 @@ impl DeskPmBackend {
                 let candidates = body
                     .slices
                     .iter()
+                    .filter(|s| s.work.uses_checks())
                     .map(|s| CandidateSliceScope {
                         slice_id: s.slice_ref.clone(),
                         owned_paths: s.owned_paths.clone(),
@@ -1161,6 +1446,11 @@ impl DeskPmBackend {
         })
         .await
         .map_err(db_error)?;
+        if work_parent.is_some() {
+            self.publish_swarm_batch_frame("approved", &dispatch_plan_id, &dispatch_sha, "active")
+                .await;
+            return Ok(json!({ "slices": slices }));
+        }
         let dispatch_plan = match prepare_batch_dispatch(
             &slices,
             &self.project_id,
@@ -1201,6 +1491,20 @@ impl DeskPmBackend {
         self.publish_swarm_batch_frame("approved", &dispatch_plan_id, &dispatch_sha, "active")
             .await;
         Ok(json!({"slices":submitted}))
+    }
+
+    async fn work_plan_parent(&self, plan_id: &str) -> Result<Option<String>, PmToolError> {
+        let id = plan_id.to_string();
+        run_db(&self.db, move |db| db.pm_work_plan_parent(&id))
+            .await
+            .map_err(db_error)
+    }
+
+    async fn accepted_slices(&self, plan_id: &str) -> Result<HashSet<String>, PmToolError> {
+        let id = plan_id.to_string();
+        run_db(&self.db, move |db| db.accepted_pm_work_slices(&id))
+            .await
+            .map_err(db_error)
     }
 
     async fn withdraw_and_report_partial_failure(
@@ -1270,6 +1574,7 @@ impl DeskPmBackend {
             "state": state,
             "at": chrono::Utc::now().to_rfc3339(),
         }));
+        self.state.work_tasks().nudge();
     }
 
     pub async fn revise_batch(
@@ -1278,12 +1583,27 @@ impl DeskPmBackend {
         expected_plan_sha: String,
         base_oid_override: Option<String>,
         mut slices: Vec<PmPlanSlice>,
+        chosen_workflows: BTreeMap<String, Option<String>>,
+        effort_not_sent: BTreeSet<String>,
     ) -> Result<serde_json::Value, PmToolError> {
         if slices.len() < 2 || slices.len() > 16 {
             return Err(PmToolError::new(
                 "invalid_request",
                 "A revised batch requires 2..=16 slices",
             ));
+        }
+        let lookup = plan_id.clone();
+        let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
+            .await
+            .map_err(db_error)?
+            .filter(|plan| plan.project_id == self.project_id)
+            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
+        let work_parent = self.work_plan_parent(&plan_id).await?;
+        if work_parent.is_some() {
+            if !self.work_tasks_enabled() {
+                return Err(work_tasks_disabled());
+            }
+            Self::keep_work_fields(&existing.body_json, &mut slices)?;
         }
         let mut seen_refs = BTreeSet::new();
         for slice in &mut slices {
@@ -1317,7 +1637,20 @@ impl DeskPmBackend {
             for path in &mut slice.owned_paths {
                 *path = path.trim().to_string();
             }
-            if slice.owned_paths.is_empty()
+            if !slice.work.uses_checks() {
+                if matches!(chosen_workflows.get(&slice.slice_ref), Some(Some(_))) {
+                    return Err(PmToolError::new(
+                        "invalid_params",
+                        pm_workflow::without_checks(&slice.slice_ref),
+                    ));
+                }
+                if !slice.owned_paths.is_empty() || !slice.acceptance_command.trim().is_empty() {
+                    return Err(PmToolError::new(
+                        "invalid_request",
+                        "A slice without checks takes no ownedPaths or acceptanceCommand",
+                    ));
+                }
+            } else if slice.owned_paths.is_empty()
                 || slice.owned_paths.len() > 64
                 || slice
                     .owned_paths
@@ -1330,9 +1663,10 @@ impl DeskPmBackend {
                 ));
             }
             slice.acceptance_command = slice.acceptance_command.trim().to_string();
-            if slice.acceptance_command.is_empty()
-                || slice.acceptance_command.len() > 512
-                || slice.acceptance_command.contains('\0')
+            if slice.work.uses_checks()
+                && (slice.acceptance_command.is_empty()
+                    || slice.acceptance_command.len() > 512
+                    || slice.acceptance_command.contains('\0'))
             {
                 return Err(PmToolError::new(
                     "invalid_request",
@@ -1370,12 +1704,8 @@ impl DeskPmBackend {
                 None => None,
             };
         }
-        let lookup = plan_id.clone();
-        let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
-            .await
-            .map_err(db_error)?
-            .filter(|plan| plan.project_id == self.project_id)
-            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
+        check_dependencies(&slices)?;
+        let needs_scope = slices.iter().any(|slice| slice.work.uses_checks());
         if existing.consumed_at.is_some() {
             return Err(PmToolError::new(
                 "plan_already_consumed",
@@ -1387,6 +1717,28 @@ impl DeskPmBackend {
         }
         let existing_body: StoredPlanBody = serde_json::from_str(&existing.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        for slice in &mut slices {
+            slice.composition = match chosen_workflows.get(&slice.slice_ref) {
+                Some(Some(selector)) => Some(self.check_workflow(selector, &slice.provider).await?),
+                Some(None) => None,
+                None => existing_body
+                    .slices
+                    .iter()
+                    .find(|stored| stored.slice_ref == slice.slice_ref)
+                    .and_then(|stored| stored.composition.clone()),
+            };
+            if effort_not_sent.contains(&slice.slice_ref) {
+                slice.effort = existing_body
+                    .slices
+                    .iter()
+                    .find(|stored| {
+                        stored.slice_ref == slice.slice_ref
+                            && stored.provider == slice.provider
+                            && stored.model == slice.model
+                    })
+                    .and_then(|stored| stored.effort.clone());
+            }
+        }
         let base_oid = match base_oid_override {
             Some(raw) => {
                 let trimmed = raw.trim().to_string();
@@ -1436,7 +1788,7 @@ impl DeskPmBackend {
         )
         .await
         .map_err(db_error)?;
-        if let Some(reason) = scope_measure.status.degraded.as_deref() {
+        if needs_scope && let Some(reason) = scope_measure.status.degraded.as_deref() {
             return Err(PmToolError::new(
                 "scope_measurement_degraded",
                 format!("Cannot revise batch while scope measurement is degraded: {reason}"),
@@ -1450,6 +1802,7 @@ impl DeskPmBackend {
         .map_err(db_error)?;
         let candidates: Vec<CandidateSliceScope> = slices
             .iter()
+            .filter(|s| s.work.uses_checks())
             .map(|s| CandidateSliceScope {
                 slice_id: s.slice_ref.clone(),
                 owned_paths: s.owned_paths.clone(),
@@ -1458,7 +1811,11 @@ impl DeskPmBackend {
         let tracked_root = root.clone();
         let tracked_oid = base_oid.clone();
         let tracked = tokio::task::spawn_blocking(move || {
-            crate::swarm_scope_core::list_tracked_files_at_oid(&tracked_root, &tracked_oid)
+            if needs_scope {
+                crate::swarm_scope_core::list_tracked_files_at_oid(&tracked_root, &tracked_oid)
+            } else {
+                Ok(Vec::new())
+            }
         })
         .await
         .map_err(|_| PmToolError::new("invalid_base_oid", "Cannot resolve the plan base"))?
@@ -1491,31 +1848,24 @@ impl DeskPmBackend {
                     .get(&slice.slice_ref)
                     .cloned()
                     .unwrap_or_else(|| slice.owned_paths.clone());
-                json!({
-                    "ref": slice.slice_ref,
-                    "task": slice.task,
-                    "ownedPaths": owned,
-                    "acceptanceCommand": slice.acceptance_command,
-                    "provider": slice.provider,
-                    "model": slice.model,
-                    "effort": slice.effort,
-                })
+                stored_slice_json(slice, &owned, work_parent.is_some())
             })
             .collect();
+        let stored_slices_json = pm_workflow::add_to_plan(stored_slices_json, &slices);
         let body_json = json!({
             "baseOid": base_oid,
             "slices": stored_slices_json,
         })
         .to_string();
         let new_plan_sha = af_redact::sha256_hex(body_json.as_bytes());
-        let new_slices: Vec<NewPmSwarmSlice> = slices
+        let new_tasks: Vec<NewPmWorkTask> = slices
             .iter()
             .map(|slice| {
                 let owned = normalized_by_ref
                     .get(&slice.slice_ref)
                     .cloned()
                     .unwrap_or_else(|| slice.owned_paths.clone());
-                NewPmSwarmSlice {
+                let input = NewPmSwarmSlice {
                     slice_id: Uuid::new_v4().to_string(),
                     project_id: self.project_id.clone(),
                     mode: SliceMode::Plan,
@@ -1528,7 +1878,8 @@ impl DeskPmBackend {
                     pinned_provider: slice.provider.clone(),
                     pinned_model: slice.model.clone(),
                     pinned_effort: slice.effort.clone(),
-                }
+                };
+                new_work_task(slice, input)
             })
             .collect();
         let db_project = self.project_id.clone();
@@ -1536,15 +1887,26 @@ impl DeskPmBackend {
         let db_expected_sha = expected_plan_sha.clone();
         let db_new_sha = new_plan_sha.clone();
         let db_body = body_json.clone();
-        run_db(&self.db, move |db| {
-            db.revise_pm_plan_with_scoped_slices(
+        run_db(&self.db, move |db| match work_parent {
+            Some(parent) => db.revise_pm_work_plan(
+                &PmWorkPlanInput {
+                    parent_session_id: &parent,
+                    project_id: &db_project,
+                    plan_id: &db_plan_id,
+                    plan_sha: &db_new_sha,
+                    body_json: &db_body,
+                    tasks: &new_tasks,
+                },
+                Some(&db_expected_sha),
+            ),
+            None => db.revise_pm_plan_with_scoped_slices(
                 &db_project,
                 &db_plan_id,
                 Some(&db_expected_sha),
                 &db_new_sha,
                 &db_body,
-                new_slices,
-            )
+                new_tasks.into_iter().map(|task| task.slice).collect(),
+            ),
         })
         .await
         .map_err(db_error)?;
@@ -1558,6 +1920,20 @@ impl DeskPmBackend {
             "baseOid": base_oid,
             "slices": stored_slices_json,
         }))
+    }
+
+    fn keep_work_fields(body_json: &str, slices: &mut [PmPlanSlice]) -> Result<(), PmToolError> {
+        let stored: StoredPlanBody = serde_json::from_str(body_json)
+            .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        for slice in slices {
+            slice.work = stored
+                .slices
+                .iter()
+                .find(|earlier| earlier.slice_ref == slice.slice_ref.trim())
+                .map(|earlier| earlier.work.clone())
+                .unwrap_or_default();
+        }
+        Ok(())
     }
 
     pub async fn list_batches(
@@ -1613,6 +1989,7 @@ impl DeskPmBackend {
         .map_err(db_error)?;
         let mut batches = Vec::with_capacity(effective_limit.min(prepared.len()));
         for (plan, body, slices) in prepared {
+            let accepted = self.accepted_slices(&plan.plan_id).await?;
             let detail = build_batch_detail_view(
                 &self.project_id,
                 &plan,
@@ -1620,6 +1997,7 @@ impl DeskPmBackend {
                 &slices,
                 board.as_ref(),
                 &scope_measure,
+                &accepted,
             );
             if let Some(want) = state_filter
                 && detail["state"].as_str() != Some(want)
@@ -1735,6 +2113,7 @@ impl DeskPmBackend {
         )
         .await
         .map_err(db_error)?;
+        let accepted = self.accepted_slices(&plan.plan_id).await?;
         Ok(build_batch_detail_view(
             &self.project_id,
             &plan,
@@ -1742,6 +2121,7 @@ impl DeskPmBackend {
             &slices,
             board.as_ref(),
             &scope_measure,
+            &accepted,
         ))
     }
 
@@ -1771,6 +2151,10 @@ impl DeskPmBackend {
                 "batch_rejected",
                 "Rejected batch cannot be retried",
             ));
+        }
+        let work_parent = self.work_plan_parent(&plan_id).await?;
+        if work_parent.is_some() && !self.work_tasks_enabled() {
+            return Err(work_tasks_disabled());
         }
         let host_mode = self.state.current_host_mode();
         run_db(&self.db, move |db| {
@@ -1816,7 +2200,11 @@ impl DeskPmBackend {
                 ));
             };
             let evidence = find_board_evidence_for_slice(&board, &self.project_id, slice);
-            let class = classify_slice_for_retry(slice, &evidence);
+            let class = if planned.work.uses_checks() || slice.state == SliceState::Withdrawn {
+                classify_slice_for_retry(slice, &evidence)
+            } else {
+                RetrySliceClass::Preserved
+            };
             match class {
                 RetrySliceClass::Preserved => preserved.push(slice.clone()),
                 RetrySliceClass::UnknownInFlight => unknown.push(slice.clone()),
@@ -1903,6 +2291,9 @@ impl DeskPmBackend {
             .map_err(db_error)?;
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
+            self.confirm_workflow(planned)
+                .await
+                .map_err(pm_workflow::after_approval)?;
             retried_source_slice_ids.insert(source.slice_id.clone());
             if let Some(run_id) = source.af_run_id.as_deref() {
                 extra_excluded_runs.insert(run_id.to_string());
@@ -1910,10 +2301,12 @@ impl DeskPmBackend {
             let req_id = next_retry_request_id(&plan_id, slice_ref, &reconciled);
             expected_latest.push((slice_ref.clone(), source.slice_id.clone()));
             tasks.insert(req_id.clone(), planned.task.clone());
-            candidates.push(CandidateSliceScope {
-                slice_id: slice_ref.clone(),
-                owned_paths: planned.owned_paths.clone(),
-            });
+            if planned.work.uses_checks() {
+                candidates.push(CandidateSliceScope {
+                    slice_id: slice_ref.clone(),
+                    owned_paths: planned.owned_paths.clone(),
+                });
+            }
             new_slices.push(NewPmSwarmSlice {
                 slice_id: Uuid::new_v4().to_string(),
                 project_id: self.project_id.clone(),
@@ -1944,8 +2337,13 @@ impl DeskPmBackend {
         let base_oid = body.base_oid.clone();
         let retry_plan_id = plan_id.clone();
         let retry_sha = sha.clone();
+        let needs_scope = !candidates.is_empty();
         let (created, scope_measure) = run_db(&self.db, move |db| {
-            let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &base_oid);
+            let tracked = if needs_scope {
+                crate::swarm_scope_core::list_tracked_files_at_oid(&root, &base_oid)
+            } else {
+                Ok(Vec::new())
+            };
             let created = db.prepare_pm_batch_retry(
                 &project_id,
                 &retry_plan_id,
@@ -1970,7 +2368,7 @@ impl DeskPmBackend {
                             message: "Global hold is active".into(),
                         });
                     }
-                    if let Some(reason) = scope_measure.status.degraded.as_deref() {
+                    if needs_scope && let Some(reason) = scope_measure.status.degraded.as_deref() {
                         return Err(DbError::Conflict {
                             code: "scope_measurement_degraded",
                             message: format!(
@@ -2013,6 +2411,17 @@ impl DeskPmBackend {
         })
         .await
         .map_err(db_error)?;
+        if work_parent.is_some() {
+            self.publish_swarm_batch_frame("retried", &plan_id, &retry_sha, "active")
+                .await;
+            return Ok(json!({
+                "slices": created,
+                "retried": created,
+                "preserved": preserved,
+                "unknown": unknown,
+                "excludedCancelled": excluded_cancelled,
+            }));
+        }
         let mut retried = Vec::new();
         for (index, slice) in created.iter().enumerate() {
             let result = match tasks.get(&slice.request_id) {
@@ -2066,6 +2475,7 @@ impl DeskPmBackend {
                             &all_slices,
                             Some(&board),
                             &scope_measure,
+                            &HashSet::new(),
                         )["state"]
                             .as_str()
                             .map(ToString::to_string)
@@ -2104,6 +2514,7 @@ impl DeskPmBackend {
                 &all_slices,
                 Some(&board),
                 &scope_measure,
+                &HashSet::new(),
             )["state"]
                 .as_str()
                 .map(ToString::to_string)
@@ -2125,6 +2536,44 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         task: &str,
     ) -> Result<PmSwarmSlice, PmToolError> {
+        self.dispatch_slice(slice, task, None).await
+    }
+
+    pub(crate) async fn dispatch_work_run(
+        &self,
+        slice: &PmSwarmSlice,
+        task: &str,
+        done_checks: Vec<String>,
+    ) -> Result<PmSwarmSlice, PmToolError> {
+        self.dispatch_slice(slice, task, Some(done_checks)).await
+    }
+
+    pub(crate) async fn admit_work_session(&self, slice: &PmSwarmSlice) -> Option<WorkSessionSlot> {
+        let rt = self.state.orchestration();
+        let slice_id = slice.slice_id.clone();
+        let current = run_db(&self.db, move |db| db.pm_work_session_provider(&slice_id))
+            .await
+            .ok()?;
+        let start = QueuedAdmission {
+            request_id: slice.slice_id.clone(),
+            provider: current.unwrap_or_else(|| slice.pinned_provider.clone()),
+        };
+        let (verdict, permit) =
+            admit_slice_start(rt, &self.db, &self.data_dir, WORK_SESSION_POOL, &start)
+                .await
+                .ok()?;
+        verdict.is_allowed().then(|| WorkSessionSlot {
+            gate: Arc::clone(&rt.work_slot_gate),
+            permit,
+        })
+    }
+
+    async fn dispatch_slice(
+        &self,
+        slice: &PmSwarmSlice,
+        task: &str,
+        done_checks: Option<Vec<String>>,
+    ) -> Result<PmSwarmSlice, PmToolError> {
         let (verdict, _permit) = self
             .admit_start(PmAdmission {
                 project_id: slice.project_id.clone(),
@@ -2142,12 +2591,26 @@ impl DeskPmBackend {
                 return Err(PmToolError::new(code, message));
             }
         }
+        let planned = planned_composition(&self.db, slice).await?;
+        confirm_composition(
+            &self.db,
+            &self.data_dir,
+            &slice.project_id,
+            planned.as_ref(),
+            &slice.pinned_provider,
+        )
+        .await
+        .map_err(pm_workflow::after_approval)?;
+        let composition = planned.as_ref().map(|chosen| chosen.selector.as_str());
         let id = slice.slice_id.clone();
-        run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id))
-            .await
-            .map_err(db_error)?;
+        run_db(&self.db, move |db| match done_checks {
+            Some(done_checks) => db.claim_pm_work_run(&id, &done_checks),
+            None => db.claim_pm_swarm_slice_slot(&id),
+        })
+        .await
+        .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task, None).await {
+        match self.start_pinned_slice(slice, task, composition).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -2209,7 +2672,12 @@ impl DeskPmBackend {
         let argv = with_host_arg(argv, &host_id);
         let autonomy =
             resolve_project_autonomy_for_af_start(&self.db, &slice.project_id, &cwd).await;
-        let preset = WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref());
+        let preset = capped_worker_preset(
+            &self.data_dir,
+            WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref()),
+            false,
+        )
+        .await;
         let provider = start_provider_from_argv(&argv);
         let argv = with_exec_args(argv, preset.exec_args(provider));
         let pin = worker_pin_from_start_body(&body, &argv);
@@ -2418,6 +2886,8 @@ impl DeskPmBackend {
                     provider: String::new(),
                     model: String::new(),
                     effort: None,
+                    composition: None,
+                    work: PmWorkFields::default(),
                 }],
             })
             .await?;
@@ -2506,24 +2976,23 @@ impl PmMcpBackend for DeskPmBackend {
         })
     }
 
-    fn start_workflow_check(
+    fn workflow_check(
         &self,
         composition: String,
         worker_provider: String,
-    ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
-        Box::pin(async move {
-            let project = find_project(&self.db, &self.data_dir, &self.project_id)
-                .await
-                .map_err(db_error)?;
-            pm_workflow::check(&self.data_dir, &project, &composition, &worker_provider).await
-        })
+    ) -> BoxBackendFuture<'_, Result<PlanComposition, PmToolError>> {
+        Box::pin(async move { self.check_workflow(&composition, &worker_provider).await })
     }
 
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
         Box::pin(async move {
             let rt = self.state.orchestration();
             let submitted = tracked_slice_runs(rt, &self.db, &request.project_id).await;
-            let snapshots = capacity_snapshots_from_fleet(rt, &submitted);
+            let mut snapshots = capacity_snapshots_from_fleet(rt, &submitted);
+            match run_db(&self.db, DeskDb::active_pm_work_sessions).await {
+                Ok(sessions) => snapshots.push(work_session_snapshot(sessions)),
+                Err(err) => return work_count_unknown(&err),
+            }
             admission_to_pm(admit_pm_slice(
                 rt,
                 &snapshots,
@@ -2542,15 +3011,18 @@ impl PmMcpBackend for DeskPmBackend {
                 request_id: request.request_id,
                 provider: request.provider,
             };
-            let (verdict, permit) = admit_slice_start(
+            match admit_slice_start(
                 self.state.orchestration(),
                 &self.db,
                 &self.data_dir,
                 &request.project_id,
                 &start,
             )
-            .await;
-            (admission_to_pm(verdict), permit)
+            .await
+            {
+                Ok((verdict, permit)) => (admission_to_pm(verdict), permit),
+                Err(err) => (work_count_unknown(&err), None),
+            }
         })
     }
 
@@ -2585,6 +3057,10 @@ impl PmMcpBackend for DeskPmBackend {
     ) -> BoxBackendFuture<'a, ()> {
         Box::pin(self.publish_swarm_batch_frame(action, plan_id, plan_sha, state))
     }
+
+    fn work_tasks_enabled(&self) -> bool {
+        crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&self.data_dir))
+    }
 }
 
 fn build_batch_detail_view(
@@ -2594,6 +3070,7 @@ fn build_batch_detail_view(
     slices: &[PmSwarmSlice],
     board: Option<&BoardSnapshot>,
     scope_measure: &super::scope_runtime::ProjectBoardScopeMeasurement,
+    accepted: &HashSet<String>,
 ) -> serde_json::Value {
     let latest = latest_slices_by_ref(&plan.plan_id, slices);
     let mut slice_views = Vec::with_capacity(body.slices.len());
@@ -2608,7 +3085,11 @@ fn build_batch_detail_view(
             continue;
         };
         let evidence = board.map(|b| find_board_evidence_for_slice(b, project_id, slice));
-        let status = slice_board_status(slice, evidence.as_ref());
+        let status = if accepted.contains(&slice.slice_id) {
+            "done"
+        } else {
+            slice_board_status(slice, evidence.as_ref())
+        };
         let (board_run, board_card) = match &evidence {
             Some(SliceBoardMatch::ConfirmedRun { run, card, .. }) => (*run, *card),
             _ => (None, None),
@@ -2637,6 +3118,7 @@ fn build_batch_detail_view(
             .collect();
         let scope_matches_approved = !scope_degraded && slice_drifts.is_empty();
         let included_in_integration = matches!(status, "done" | "merged")
+            && planned.work.uses_checks()
             && !scope_measure.status.completion_withheld
             && !scope_degraded
             && slice_drifts.is_empty();
@@ -2658,7 +3140,7 @@ fn build_batch_detail_view(
                 "unknown" => matches!(evidence, Some(SliceBoardMatch::ConfirmedAbsent)),
                 _ => false,
             };
-        slice_views.push(json!({
+        let mut slice_view = json!({
             "ref": planned.slice_ref,
             "sliceId": slice.slice_id,
             "attemptCount": attempts,
@@ -2672,6 +3154,7 @@ fn build_batch_detail_view(
             "observedModel": board_run.and_then(|r| r.model_observed.as_deref()),
             "modelObservationStatus": slice.model_observation_status,
             "effort": slice.pinned_effort,
+            "composition": planned.composition,
             "afRunId": slice.af_run_id,
             "boardProvider": board_run
                 .and_then(|r| r.provider.as_deref())
@@ -2687,7 +3170,14 @@ fn build_batch_detail_view(
             "scopeDrift": slice_drifts,
             "includedInIntegration": included_in_integration,
             "retryable": retryable,
-        }));
+        });
+        if body.has_work_fields() {
+            slice_view["kind"] = json!(planned.work.kind);
+            slice_view["title"] = json!(planned.work.title);
+            slice_view["completion"] = json!(planned.work.completion);
+            slice_view["dependsOn"] = json!(planned.work.depends_on);
+        }
+        slice_views.push(slice_view);
     }
     let integration_ready = plan.approved_at.is_some()
         && !scope_measure.status.completion_withheld
@@ -2708,7 +3198,8 @@ fn build_batch_detail_view(
         "conflict"
     } else if !failed_slice_ids.is_empty() || !unknown_slice_ids.is_empty() {
         "partial_failure"
-    } else if integration_ready {
+    } else if integration_ready || (!body.slices.is_empty() && accepted.len() == body.slices.len())
+    {
         "completed"
     } else {
         "active"
@@ -2971,7 +3462,14 @@ mod tests {
     };
     use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
+    use crate::automation_engine::AutomationRuntime;
     use crate::features::af_cli::attach_plan::BoardProject;
+    use crate::limit_resume::LimitResumeQueue;
+    use af_desk_db::limit_resume::{
+        LimitFailure, LimitResumeRequest, LimitResumeTarget, USAGE_LIMIT_CODE,
+    };
+    use af_desk_db::write_sessions::{FailSessionTurnParams, TurnOrigin};
+    use af_desk_db::{UsageInitiatorKind, WorkCompletion};
 
     fn project(id: &str, card_key: &str, run: &str) -> BoardProject {
         BoardProject {
@@ -3046,6 +3544,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let transport = TurnTransport::OneShotCli {
@@ -3947,5 +4446,678 @@ mod tests {
                 .code,
             "invalid_plan"
         );
+    }
+
+    const PLAN_AT: &str = "2026-12-24T00:00:00Z";
+
+    fn work_task(n: usize, provider: &str) -> NewPmWorkTask {
+        NewPmWorkTask {
+            slice: NewPmSwarmSlice {
+                slice_id: format!("work-{n}"),
+                project_id: "p1".to_string(),
+                mode: SliceMode::Plan,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some("plan-work".to_string()),
+                plan_sha: Some("sha-work".to_string()),
+                authorized_estop_epoch: 0,
+                request_id: plan_slice_request_id("plan-work", &format!("w{n}"), 0),
+                pinned_provider: provider.to_string(),
+                pinned_model: "model-x".to_string(),
+                pinned_effort: None,
+            },
+            completion: WorkCompletion::HumanApproval,
+            kind: None,
+            title: None,
+            depends_on: Vec::new(),
+        }
+    }
+
+    fn running_turn(db: &DeskDb, session_id: &str) {
+        db.append_session_turn_message(
+            session_id,
+            "messages",
+            &json!({ "input": { "text": "go" } }),
+            TurnOrigin::Host,
+        )
+        .expect("turn");
+    }
+
+    fn work_desk(providers: &[&str]) -> (Arc<DeskDb>, Vec<String>) {
+        let db = DeskDb::open_in_memory(None).expect("db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at) \
+                 VALUES ('p1', 'local', 'p1', 'p1', '/nonexistent/p1', ?1, ?1)",
+                [PLAN_AT],
+            )?;
+            Ok(())
+        })
+        .expect("project");
+        let pm = db
+            .create_session(
+                &json!({ "projectId": "p1", "role": "pm", "provider": "claude" }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("pm session")
+            .0
+            .id;
+        let tasks: Vec<NewPmWorkTask> = (0..providers.len().max(2))
+            .map(|n| work_task(n, "claude"))
+            .collect();
+        db.create_pm_work_plan(&PmWorkPlanInput {
+            parent_session_id: &pm,
+            project_id: "p1",
+            plan_id: "plan-work",
+            plan_sha: "sha-work",
+            body_json: "{}",
+            tasks: &tasks,
+        })
+        .expect("plan");
+        db.decide_pm_batch("p1", "plan-work", "sha-work", true, |_, _| Ok(()))
+            .expect("approve");
+        let sessions = tasks
+            .iter()
+            .zip(providers)
+            .map(|(task, provider)| {
+                let started = db
+                    .start_pm_work_session(&task.slice.slice_id, &[], "start")
+                    .expect("work session");
+                let session_id = started.session_id.expect("session");
+                db.update_session(&session_id, &json!({ "provider": provider }))
+                    .expect("switch provider");
+                running_turn(&db, &session_id);
+                session_id
+            })
+            .collect();
+        (Arc::new(db), sessions)
+    }
+
+    fn end_turns(db: &DeskDb) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed', completed_at = ?1 \
+                 WHERE status IN ('queued', 'starting', 'running')",
+                [PLAN_AT],
+            )?;
+            Ok(())
+        })
+        .expect("end turns");
+    }
+
+    fn starting_slice(name: &str, provider: &str) -> PmSwarmSlice {
+        let mut slice = approved_plan_slice(name);
+        slice.project_id = "p1".to_string();
+        slice.pinned_provider = provider.to_string();
+        slice
+    }
+
+    fn backend_over(
+        db: &Arc<DeskDb>,
+        rt: OrchestrationRuntime,
+        data_dir: &Path,
+    ) -> (Arc<Batch3State>, DeskPmBackend) {
+        let mut state = Batch3State::default();
+        state.orchestration = rt;
+        let state = Arc::new(state);
+        let backend = DeskPmBackend::new(
+            Arc::clone(db),
+            Arc::clone(&state),
+            Arc::new(Batch4State::default()),
+            data_dir.to_path_buf(),
+            "p1".to_string(),
+            None,
+        );
+        (state, backend)
+    }
+
+    #[tokio::test]
+    async fn starts_made_together_count_running_work_sessions() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            for (on_board, being_started) in [(4, 0), (0, 2)] {
+                let rt = capped_runtime(8, 6, 0);
+                let runs = [
+                    ("r-1", "q-1"),
+                    ("r-2", "q-2"),
+                    ("r-3", "q-3"),
+                    ("r-4", "q-4"),
+                ];
+                poll(&rt, "p2", &runs[..on_board]);
+                let held: Vec<_> = (0..being_started)
+                    .map(|n| start(&rt, "p2", &format!("held-{n}"), provider))
+                    .collect();
+                assert!(held.iter().all(|(verdict, _)| verdict.is_allowed()));
+                let (db, _) = work_desk(&[provider; 3]);
+                let slices = ["a", "b", "c"].map(|name| starting_slice(name, provider));
+                let nowhere = Path::new("/nonexistent");
+
+                let (a, b, c) = tokio::join!(
+                    admit_queued_slice(&rt, &db, nowhere, &slices[0]),
+                    admit_queued_slice(&rt, &db, nowhere, &slices[1]),
+                    admit_queued_slice(&rt, &db, nowhere, &slices[2]),
+                );
+
+                let admitted = [a.is_some(), b.is_some(), c.is_some()];
+                assert_eq!(
+                    admitted.into_iter().filter(|started| *started).count(),
+                    1,
+                    "{provider}: {on_board} on the board, {being_started} being started"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_work_session_holds_a_slot_only_while_its_turn_runs() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let rt = capped_runtime(1, 0, 0);
+            let (db, _) = work_desk(&[provider]);
+            let slice = starting_slice("next", provider);
+            let admit = || admit_queued_slice(&rt, &db, Path::new("/nonexistent"), &slice);
+
+            assert!(admit().await.is_none(), "{provider}: the turn is running");
+            end_turns(&db);
+            assert!(admit().await.is_some(), "{provider}: a person is awaited");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_work_session_count_defers_every_start_without_af_start() {
+        let data_dir = std::env::temp_dir().join(format!("af-count-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        crate::orchestration::run_start::fake_retro::install(&data_dir);
+        std::fs::write(
+            data_dir.join("fake-af"),
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}/af-calls'\n\
+                 [ \"$1\" != host ] || echo 0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n",
+                data_dir.display()
+            ),
+        )
+        .expect("fake af");
+        let (db, _) = work_desk(&["claude"]);
+        let path = data_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&path])?;
+            Ok(())
+        })
+        .expect("project path");
+        let slice = db
+            .create_pm_swarm_slice(NewPmSwarmSlice {
+                slice_id: "run-task".to_string(),
+                project_id: "p1".to_string(),
+                mode: SliceMode::Single,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
+                plan_id: None,
+                plan_sha: None,
+                authorized_estop_epoch: 0,
+                request_id: "run-task".to_string(),
+                pinned_provider: "claude".to_string(),
+                pinned_model: "model-x".to_string(),
+                pinned_effort: None,
+            })
+            .expect("slice");
+        for (from, to) in [
+            (SliceState::Draft, SliceState::Scoped),
+            (SliceState::Scoped, SliceState::Approved),
+        ] {
+            db.transition_pm_swarm_slice(&slice.slice_id, from, to)
+                .expect("approve slice");
+        }
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE pm_swarm_slices RENAME COLUMN accepted_at TO accepted_at_gone",
+            )?;
+            Ok(())
+        })
+        .expect("break the count");
+        assert!(db.active_pm_work_sessions().is_err());
+        let (state, backend) = backend_over(&db, capped_runtime(8, 6, 0), &data_dir);
+        let slice = db
+            .get_pm_swarm_slice("run-task")
+            .expect("read")
+            .expect("slice");
+
+        for refused in [
+            backend.dispatch_batch_slice(&slice, "task").await,
+            backend.dispatch_work_run(&slice, "task", Vec::new()).await,
+        ] {
+            assert_eq!(refused.expect_err("deferred").code, "admission_deferred");
+        }
+        assert!(backend.admit_work_session(&slice).await.is_none());
+        assert!(
+            admit_queued_slice(state.orchestration(), &db, &data_dir, &slice)
+                .await
+                .is_none()
+        );
+        let calls = std::fs::read_to_string(data_dir.join("af-calls")).unwrap_or_default();
+        assert!(
+            !calls.lines().any(|call| call.starts_with("start ")),
+            "{calls}"
+        );
+        let after = db
+            .get_pm_swarm_slice("run-task")
+            .expect("read")
+            .expect("slice");
+        assert_eq!(after.state, SliceState::Approved);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn work_sessions_do_not_pass_a_cap_held_by_starts_that_nothing_shows_yet() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            for (global, per_provider) in [(1, 0), (0, 1)] {
+                let (db, sessions) = work_desk(&[provider]);
+                end_turns(&db);
+                let rt = capped_runtime(global, per_provider, 0);
+                let (_state, backend) = backend_over(&db, rt.clone(), Path::new("/nonexistent"));
+                let first = starting_slice("first", provider);
+                let second = starting_slice("second", provider);
+                let case = format!("{provider} ({global}, {per_provider})");
+
+                let (_, unseen) = start(&rt, "p2", "af-start", provider);
+                assert!(backend.admit_work_session(&first).await.is_none(), "{case}");
+                drop(unseen);
+
+                let (one, two) = tokio::join!(
+                    backend.admit_work_session(&first),
+                    backend.admit_work_session(&second),
+                );
+                assert_eq!(
+                    usize::from(one.is_some()) + usize::from(two.is_some()),
+                    1,
+                    "{case}: two work sessions at once"
+                );
+                let held = one.or(two).expect("held");
+                assert!(!start(&rt, "p2", "af-start", provider).0.is_allowed());
+
+                running_turn(&db, &sessions[0]);
+                held.release().await;
+                assert!(
+                    backend.admit_work_session(&second).await.is_none(),
+                    "{case}"
+                );
+                end_turns(&db);
+                assert!(
+                    backend.admit_work_session(&second).await.is_some(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switched_work_session_takes_the_slot_of_its_current_provider() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let (db, sessions) = work_desk(&[provider; 2]);
+            end_turns(&db);
+            running_turn(&db, &sessions[0]);
+            let rt = capped_runtime(0, 1, 0);
+            let (_state, backend) = backend_over(&db, rt, Path::new("/nonexistent"));
+            let idle = db
+                .get_pm_swarm_slice("work-1")
+                .expect("read")
+                .expect("slice");
+
+            assert!(
+                backend.admit_work_session(&idle).await.is_none(),
+                "{provider}: its one slot is taken"
+            );
+            end_turns(&db);
+            assert!(
+                backend.admit_work_session(&idle).await.is_some(),
+                "{provider}: the slot is free"
+            );
+        }
+    }
+
+    struct LimitDesk {
+        root: std::path::PathBuf,
+        queue: LimitResumeQueue,
+        runtime: AutomationRuntime,
+        work: Vec<String>,
+    }
+
+    impl LimitDesk {
+        fn new(provider: &str, work_sessions: usize, retry: std::time::Duration) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = std::env::temp_dir().join(format!("af-limit-slot-{}", Uuid::new_v4()));
+            let data_dir = root.join("data");
+            let work_dir = root.join("work");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+            std::fs::create_dir_all(&work_dir).expect("work dir");
+            std::fs::write(
+                data_dir.join("settings.json"),
+                json!({
+                    "providers": { "agyReadOnlySandbox": true },
+                    "sessions": { "pmWorkTasks": true },
+                })
+                .to_string(),
+            )
+            .expect("settings");
+            let hold = work_dir.join("hold");
+            std::fs::write(&hold, "").expect("hold");
+            let cli = work_dir.join("held-cli");
+            std::fs::write(
+                &cli,
+                format!(
+                    "#!/bin/sh\ncase \"${{1:-}}\" in\n  --version|-v) echo '9.9.9'; exit 0 ;;\n  \
+                     auth|login) printf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; \
+                     exit 0 ;;\nesac\nwhile [ -f '{}' ]; do sleep 0.02; done\n\
+                     echo 'held until released' >&2\nexit 1\n",
+                    hold.display()
+                ),
+            )
+            .expect("fake cli");
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake cli");
+
+            let (db, work) = work_desk(&vec![provider; work_sessions]);
+            let cwd = work_dir.display().to_string();
+            db.with_conn(|conn| {
+                conn.execute("UPDATE projects SET path = ?1", [&cwd])?;
+                conn.execute("UPDATE sessions SET cwd = ?1, model = NULL", [&cwd])?;
+                Ok(())
+            })
+            .expect("real directory");
+            let mut state = Batch3State::default();
+            state.orchestration = capped_runtime(1, 0, 0);
+            *state.test_provider_bin.lock().expect("bin") = Some(cli);
+            *state.session_auto_retry_delays.lock().expect("delays") = Some(vec![retry]);
+            Self {
+                queue: LimitResumeQueue::default(),
+                runtime: AutomationRuntime {
+                    db,
+                    state: Arc::new(state),
+                    realtime: Arc::new(Batch4State::default()),
+                    data_dir,
+                },
+                root,
+                work,
+            }
+        }
+
+        fn chat(&self, provider: &str) -> String {
+            let chat = self
+                .runtime
+                .db
+                .create_session(
+                    &json!({ "provider": provider, "cwd": self.root.join("work").display().to_string() }),
+                    UsageInitiatorKind::Owner,
+                )
+                .expect("chat")
+                .0
+                .id;
+            running_turn(&self.runtime.db, &chat);
+            chat
+        }
+
+        fn hit_limit(&self, session_id: &str, minutes_ago: i64) {
+            let db = &self.runtime.db;
+            let turn = db
+                .list_turns(session_id)
+                .expect("turns")
+                .into_iter()
+                .find(|turn| turn.status == "running")
+                .expect("running turn");
+            let session = db.get_session(session_id).expect("session");
+            let accounts = db.list_provider_accounts().expect("accounts");
+            let login_in_use = db
+                .session_login_in_use(session_id, &session.provider)
+                .expect("login in use");
+            let account =
+                crate::session_runner::next_turn_account(&session, &accounts, login_in_use)
+                    .expect("next account");
+            let resume_at = chrono::Utc::now() - chrono::TimeDelta::minutes(minutes_ago);
+            db.fail_session_turn_with_params(FailSessionTurnParams {
+                session_id,
+                thread_id: &turn.thread_id,
+                turn_id: &turn.id,
+                error_code: USAGE_LIMIT_CODE,
+                error_message: "usage limit reached",
+                file_evidence: None,
+                limit: LimitFailure {
+                    resets_at: None,
+                    resume: Some(LimitResumeRequest {
+                        resume_at: Ok(resume_at),
+                        target: LimitResumeTarget::new(&session, account),
+                        provenance: crate::policy_shadow::TurnProvenance::for_actor(
+                            "bot:pm_runtime",
+                        )
+                        .encode(),
+                        turn_wake: None,
+                    }),
+                },
+            })
+            .expect("limit");
+        }
+
+        async fn resume_once(&mut self) {
+            self.queue.run_next(&self.runtime).await;
+        }
+
+        fn turns(&self, session_id: &str) -> usize {
+            self.runtime.db.list_turns(session_id).expect("turns").len()
+        }
+
+        fn view(&self, session_id: &str) -> serde_json::Value {
+            self.runtime
+                .db
+                .limit_resume_view(session_id, true, crate::session_runner::next_turn_account)
+                .expect("view")
+        }
+    }
+
+    impl Drop for LimitDesk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const RETRY_SOON: std::time::Duration = std::time::Duration::from_millis(1);
+    const RETRY_LATE: std::time::Duration = std::time::Duration::from_secs(3600);
+    const AFTER_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+
+    #[tokio::test]
+    async fn pausing_a_work_task_ends_its_limit_resume() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 1, RETRY_SOON);
+            let session = desk.work[0].clone();
+            desk.hit_limit(&session, 1);
+            assert_eq!(desk.view(&session)["state"], "scheduled", "{provider}");
+
+            desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
+
+            assert_eq!(desk.view(&session)["reason"], "stopped", "{provider}");
+            let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
+            assert_eq!(next, None, "{provider}");
+            desk.resume_once().await;
+            assert_eq!(desk.turns(&session), 1, "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_work_task_that_is_over_starts_no_turn_after_a_limit() {
+        type Change = fn(&LimitDesk);
+        fn set_task(desk: &LimitDesk, sql: &str) {
+            desk.runtime
+                .db
+                .with_conn(|conn| {
+                    assert_eq!(conn.execute(sql, [])?, 1);
+                    Ok(())
+                })
+                .expect("change task");
+        }
+        let cases: [(&str, Change); 4] = [
+            ("setting off", |desk| {
+                std::fs::write(
+                    desk.runtime.data_dir.join("settings.json"),
+                    json!({ "sessions": { "pmWorkTasks": false } }).to_string(),
+                )
+                .expect("settings");
+            }),
+            ("project removed", |desk| {
+                desk.runtime.db.archive_project("p1").expect("remove");
+            }),
+            ("accepted", |desk| {
+                set_task(
+                    desk,
+                    "UPDATE pm_swarm_slices SET accepted_at = updated_at WHERE slice_id = 'work-0'",
+                );
+            }),
+            ("withdrawn", |desk| {
+                set_task(
+                    desk,
+                    "UPDATE pm_swarm_slices SET state = 'withdrawn' WHERE slice_id = 'work-0'",
+                );
+            }),
+        ];
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            for (label, change) in cases {
+                let mut desk = LimitDesk::new(provider, 1, RETRY_SOON);
+                let session = desk.work[0].clone();
+                desk.hit_limit(&session, 1);
+                let state = desk.view(&session)["state"].clone();
+                assert_eq!(state, "scheduled", "{provider} {label}");
+
+                change(&desk);
+                desk.resume_once().await;
+
+                assert_eq!(desk.turns(&session), 1, "{provider} {label}");
+                let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
+                assert_eq!(next, None, "{provider} {label}");
+                let reason = desk.view(&session)["reason"].clone();
+                assert_eq!(reason, "stopped", "{provider} {label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_recorded_after_a_pause_starts_no_turn() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 1, RETRY_SOON);
+            let session = desk.work[0].clone();
+            desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
+            desk.hit_limit(&session, 1);
+            let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
+            assert!(next.is_some(), "{provider}: the pause came first");
+
+            desk.resume_once().await;
+
+            assert_eq!(desk.turns(&session), 1, "{provider}");
+            assert_eq!(desk.view(&session)["reason"], "stopped", "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_resume_waits_for_a_free_slot_and_only_one_starts() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 3, RETRY_SOON);
+            let (first, second) = (desk.work[1].clone(), desk.work[2].clone());
+            desk.hit_limit(&first, 2);
+            desk.hit_limit(&second, 1);
+
+            for _ in 0..4 {
+                desk.resume_once().await;
+                tokio::time::sleep(AFTER_RETRY).await;
+            }
+            let turns = desk.turns(&first) + desk.turns(&second);
+            assert_eq!(turns, 2, "{provider}: the only slot is taken");
+            for session in [&first, &second] {
+                assert_eq!(desk.view(session)["state"], "scheduled", "{provider}");
+            }
+
+            end_turns(&desk.runtime.db);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while desk.turns(&first) + desk.turns(&second) == 2 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{provider}: nothing started"
+                );
+                desk.resume_once().await;
+                tokio::time::sleep(AFTER_RETRY).await;
+            }
+            for _ in 0..4 {
+                desk.resume_once().await;
+                tokio::time::sleep(AFTER_RETRY).await;
+            }
+            for session in [&first, &second] {
+                let resumed = desk.runtime.db.list_turns(session).expect("turns");
+                for turn in resumed.iter().skip(1) {
+                    assert_eq!(turn.status, "running", "{provider}: {:?}", turn.error);
+                }
+            }
+            let turns = desk.turns(&first) + desk.turns(&second);
+            assert_eq!(turns, 3, "{provider}: one slot, one start");
+
+            std::fs::remove_file(desk.root.join("work/hold")).expect("release");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let ended = loop {
+                let turn = [&first, &second]
+                    .into_iter()
+                    .find_map(|session| {
+                        let turns = desk.runtime.db.list_turns(session).expect("turns");
+                        turns.into_iter().nth(1)
+                    })
+                    .expect("resumed turn");
+                if turn.status != "running" {
+                    break turn;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{provider}: the resumed turn never ended"
+                );
+                tokio::time::sleep(AFTER_RETRY).await;
+            };
+            let error = format!("{:?}", ended.error);
+            assert!(error.contains("held until released"), "{provider}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_waiting_for_a_slot_does_not_hold_back_a_chat() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 2, RETRY_LATE);
+            let waiting = desk.work[1].clone();
+            let chat = desk.chat(provider);
+            desk.hit_limit(&waiting, 2);
+            desk.hit_limit(&chat, 1);
+
+            desk.resume_once().await;
+            desk.resume_once().await;
+
+            assert_eq!(desk.turns(&chat), 2, "{provider}: the chat starts on time");
+            assert_eq!(desk.turns(&waiting), 1, "{provider}");
+            assert_eq!(desk.view(&waiting)["state"], "scheduled", "{provider}");
+        }
     }
 }
