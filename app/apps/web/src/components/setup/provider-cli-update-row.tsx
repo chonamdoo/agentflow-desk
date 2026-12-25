@@ -55,6 +55,7 @@ export function useProviderCliUpdate(providerId: string, enabled: boolean) {
     queryKey: providerCliUpdateKey(providerId),
     queryFn: () => client.getProviderCliUpdate(providerId),
     enabled,
+    staleTime: (query) => (query.state.data?.state === "updating" ? 0 : 60_000),
     refetchInterval: (query) => (query.state.data?.state === "updating" ? 700 : false),
     refetchOnWindowFocus: false,
   });

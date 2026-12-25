@@ -68,4 +68,23 @@ describe("diagnostics panels", () => {
     });
     expect(probeTicketedWs).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps showing provider contracts and the failure reason when active env fails", async () => {
+    const base = createMockClient();
+    const client = {
+      ...base,
+      diagnostics: {
+        ...base.diagnostics,
+        getActiveEnvSummary: vi.fn(async () => {
+          throw new Error("env_unavailable");
+        }),
+      },
+    };
+
+    renderWithClient(<ProviderDiagnosticsSection />, client);
+
+    const envError = await screen.findByTestId("diagnostics-active-env-error");
+    expect(envError.textContent).toContain("env_unavailable");
+    expect(await screen.findByTestId("diagnostics-default-skill-transport")).toBeTruthy();
+  });
 });
