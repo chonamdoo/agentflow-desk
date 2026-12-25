@@ -1,5 +1,6 @@
 import type { ArchivedSessionsPage, EventEnvelope, Session, Snapshot } from "@codeden/contracts";
 import { type InfiniteData, type QueryClient, useInfiniteQuery } from "@tanstack/react-query";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
 import { sessionRecordKey, snapshotKey } from "./queries";
 
@@ -101,7 +102,11 @@ export function syncSessionQueries(
     (!previous ||
       previous.status !== session.status ||
       previous.archivedAt !== session.archivedAt ||
-      previous.rootThreadId !== session.rootThreadId)
+      previous.rootThreadId !== session.rootThreadId ||
+      previous.accountId !== session.accountId ||
+      previous.model !== session.model ||
+      previous.provider !== session.provider ||
+      useTranscriptsStore.getState().byId[session.id]?.limitResume?.state === "scheduled")
   ) {
     void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
   }

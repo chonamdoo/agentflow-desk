@@ -139,6 +139,34 @@ export const isEverydaySessionMode = (mode?: SessionMode | null): boolean =>
 export const isEverydaySession = (session: { sessionMode?: SessionMode | null }): boolean =>
   isEverydaySessionMode(session.sessionMode);
 
+export const LIMIT_RESUME_REASONS = [
+  "setting_off",
+  "reset_unknown",
+  "attempts_exhausted",
+  "stopped",
+  "expired",
+  "account_changed",
+  "policy_denied",
+] as const;
+export const LimitResumeReason = z.enum(LIMIT_RESUME_REASONS);
+export type LimitResumeReason = z.infer<typeof LimitResumeReason>;
+
+export const LimitResume = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("scheduled"),
+    failedTurnId: Id,
+    resumeAt: Timestamp,
+    reason: z.null().optional(),
+  }),
+  z.object({
+    state: z.literal("not_scheduled"),
+    failedTurnId: Id,
+    resumeAt: z.null().optional(),
+    reason: z.string().min(1),
+  }),
+]);
+export type LimitResume = z.infer<typeof LimitResume>;
+
 /** An agent session of any role (§8.1). */
 export const Session = z.object({
   id: Id,
@@ -210,6 +238,7 @@ export const Session = z.object({
   mcpServers: z.array(McpServerState).nullable().optional(),
   af_run: z.string().nullable().optional(),
   afScope: AfScope.nullable().optional(),
+  limitResume: LimitResume.nullable().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
   endedAt: Timestamp.nullable(),

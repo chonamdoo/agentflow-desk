@@ -1,6 +1,7 @@
 import {
   defaultSettings,
   type EventEnvelope,
+  type LimitResume,
   Project,
   type ProviderAccountImpactResponse,
   type ProviderAccountWithStatus,
@@ -34,9 +35,11 @@ import {
   effectiveAccountDisplayName,
   validateAccountAlias,
 } from "@/lib/api/provider-accounts-api";
+import { emptyTranscript } from "@/lib/transcript/reducer";
 import { SettingsPage } from "@/routes/settings";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { snapshot } from "./attention-fixtures";
 
 const mocks = vi.hoisted(() => ({
@@ -79,7 +82,8 @@ vi.mock("@tanstack/react-router", () => ({
   useRouterState: () => "/settings/providers",
 }));
 
-vi.mock("@/lib/realtime", () => ({
+vi.mock("@/lib/realtime", async (original) => ({
+  ...(await original<typeof import("@/lib/realtime")>()),
   onBotEvent: () => () => {},
   onLiveEvent: (listener: (env: EventEnvelope) => void) => {
     mocks.liveListeners.add(listener);
@@ -98,6 +102,7 @@ afterEach(() => {
   mocks.navigate.mockReset();
   vi.restoreAllMocks();
   useConnectionStore.getState().setAuth("ok");
+  useTranscriptsStore.setState({ byId: {} });
 });
 
 function makeProviderInfo(
@@ -454,6 +459,27 @@ describe("Multi-account & session settings UI (#1989)", () => {
       settings: defaultSettings(),
     };
     const queryClient = setupQueryClient(snap);
+    const limitKey = ["session", "s-limit", 20, null] as const;
+    const plainKey = ["session", "s-plain", 20, null] as const;
+    const scheduled: LimitResume = {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: "2026-12-25T12:00:00.000Z",
+      reason: null,
+    };
+    const limitTranscript = emptyTranscript("s-limit");
+    limitTranscript.limitResume = scheduled;
+    const plainTranscript = emptyTranscript("s-plain");
+    plainTranscript.limitResume = null;
+    useTranscriptsStore.setState({
+      byId: { "s-limit": limitTranscript, "s-plain": plainTranscript },
+    });
+    queryClient.setQueryData(limitKey, {
+      session: { id: "s-limit", limitResume: scheduled },
+    });
+    queryClient.setQueryData(plainKey, {
+      session: { id: "s-plain", limitResume: null },
+    });
 
     render(
       <QueryClientProvider client={queryClient}>
@@ -492,6 +518,8 @@ describe("Multi-account & session settings UI (#1989)", () => {
     await waitFor(() =>
       expect(updateSpy).toHaveBeenCalledWith("cx1", { label: "노을", displayAlias: "노을" }),
     );
+    await waitFor(() => expect(queryClient.getQueryState(limitKey)?.isInvalidated).toBe(true));
+    expect(queryClient.getQueryState(plainKey)?.isInvalidated).toBe(false);
   });
 
   it("displays all 7 impact preview items before logout and blocks when work is running", async () => {

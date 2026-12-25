@@ -1276,6 +1276,21 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.outlook.unknown": "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
   "limit.outlook.other":
     "봇이 쓰는 계정의 한도일 수 있어서 언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
+  "limit.resume.scheduled": "AgentFlow를 켜 두면 {when}에 저절로 이어서 해요.",
+  "limit.resume.usableAt": "{when}에 다시 쓸 수 있어요.",
+  "limit.resume.reason.setting_off": "자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.reset_unknown":
+    "언제 풀리는지 몰라서 이어 하지 않아요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.attempts_exhausted":
+    "연속으로 한도에 닿아 이어 하지 않아요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.stopped":
+    "대화가 멈추거나 보관돼서 이어 하지 않아요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.expired": "보낼 시각이 너무 지나 이어 하지 않아요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.account_changed":
+    "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.policy_denied":
+    "현재 권한이나 설정으로 이어 할 수 없어요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.unknown": "저절로 이어 하지 않아요. 직접 다시 보내 주세요.",
   "limit.otherAccount":
     "기다리지 않으려면 다른 계정으로 새 대화를 시작하세요. 이전 대화 내용은 넘어가지 않고 여기에 그대로 남아요.",
   "limit.pick": "새 대화에 쓸 계정",

@@ -95,10 +95,33 @@ for (const multiAccountLogin of [true, false]) {
       };
 
       await say("안내문을 써 주세요");
-      await expect(outlook).toContainText(
-        "AgentFlow를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요",
+      await expect(outlook).toContainText("저절로 이어서 해요.");
+      const scheduledDetail = await api("GET", `/sessions/${session.id}`);
+      expect(scheduledDetail.session.limitResume).toMatchObject({
+        state: "scheduled",
+        reason: null,
+      });
+      const resumeAt = scheduledDetail.session.limitResume.resumeAt as string;
+      const resetAt = scheduledDetail.turns.at(-1).error.resetsAt as string;
+      const clockOf = (iso: string) =>
+        page.evaluate(
+          (value) =>
+            new Date(value).toLocaleTimeString("ko-KR", {
+              hour: "2-digit",
+              minute: "2-digit",
+              hourCycle: "h23",
+            }),
+          iso,
+        );
+      const expectedClock = await clockOf(resumeAt);
+      const expectedResetClock = await clockOf(resetAt);
+      const expectedResume = new RegExp(
+        `AgentFlow를 켜 두면 (오늘|내일) ${expectedClock}에 저절로 이어서 해요\\.`,
       );
-      await expect(outlook).toContainText(/(오늘|내일) \d\d:\d\d에 다시 쓸 수 있어요/);
+      const expectedManual = new RegExp(
+        `(오늘|내일) ${expectedResetClock}에 다시 쓸 수 있어요\\. 자동 이어 하기가 꺼져 있어요\\. 직접 다시 보내 주세요\\.`,
+      );
+      await expect(outlook).toContainText(expectedResume);
       await expect(
         card
           .getByRole("group", {
@@ -114,12 +137,16 @@ for (const multiAccountLogin of [true, false]) {
 
       await page.reload();
       await expect(card).toBeVisible();
-      await expect(outlook).not.toContainText("켜 두면");
+      await expect(outlook).toContainText(expectedResume);
 
       await api("PATCH", "/settings", { sessions: { autoRetry: false } });
+      await expect(outlook).toContainText(expectedManual);
+      if (!multiAccountLogin) {
+        await api("PATCH", "/settings", { sessions: { autoRetry: true } });
+      }
       await say("다시 해 주세요");
       await expect(page.getByTestId("usage-limit-card")).toHaveCount(2);
-      await expect(outlook).toContainText("이미 멈춘 대화는 이어지지 않아요");
+      await expect(outlook).toContainText(multiAccountLogin ? expectedManual : expectedResume);
       await expect(page.getByTestId("usage-limit-outlook")).toHaveCount(1);
       await page.setViewportSize({ width: 390, height: 844 });
       await page.screenshot({ path: info.outputPath("limit-narrow.png") });
@@ -140,6 +167,13 @@ for (const multiAccountLogin of [true, false]) {
       expect((await request).postDataJSON()).toEqual({ accountId: other });
       if (!multiAccountLogin) {
         await expect(outlook).toContainText("계정을 바꿨어요: Claude · 밤 계정");
+        await expect(outlook).not.toContainText("이어서 해요");
+        await page.reload();
+        await expect(outlook).toHaveText(
+          "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
+        );
+        await expect(outlook).not.toContainText(expectedResetClock);
+        await expect(card.getByRole("button", { name: "다시 시도하기" })).toBeVisible();
         await expect(page).toHaveURL(new RegExp(session.id));
         await page.screenshot({ path: info.outputPath("limit-switched.png") });
         const same = await api("GET", `/sessions/${session.id}`);
