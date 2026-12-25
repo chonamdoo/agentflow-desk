@@ -3202,16 +3202,27 @@ fn normalize_hook_handler(raw: &Value) -> Value {
     }
 }
 
+struct HooksFile<'a> {
+    provider: &'a str,
+    path: &'a Path,
+    guard_dir: &'a Path,
+    scope: &'a str,
+    project_id: Option<&'a str>,
+}
+
 fn push_hooks_source_and_entries(
-    provider: &str,
-    path: &Path,
-    guard_dir: &Path,
-    scope: &str,
-    project_id: Option<&str>,
+    file: HooksFile<'_>,
     sources: &mut Vec<Value>,
     hooks: &mut Vec<Value>,
     disabled_by: &mut Option<String>,
 ) {
+    let HooksFile {
+        provider,
+        path,
+        guard_dir,
+        scope,
+        project_id,
+    } = file;
     let file_str = path.display().to_string();
     let raw = match read_regular_utf8_guarded_outcome(path, Some(guard_dir)) {
         GuardedReadOutcome::Present(text) => text,
@@ -3369,11 +3380,13 @@ pub fn discover_hooks_with_sources(
 
     let user_claude = home.join(".claude");
     push_hooks_source_and_entries(
-        hooks_provider,
-        &user_claude.join("settings.json"),
-        &user_claude,
-        "user",
-        None,
+        HooksFile {
+            provider: hooks_provider,
+            path: &user_claude.join("settings.json"),
+            guard_dir: &user_claude,
+            scope: "user",
+            project_id: None,
+        },
         &mut sources,
         &mut hooks,
         &mut disabled_by,
@@ -3381,11 +3394,13 @@ pub fn discover_hooks_with_sources(
     if let Some(proj_dir) = project_dir {
         let proj_claude = proj_dir.join(".claude");
         push_hooks_source_and_entries(
-            hooks_provider,
-            &proj_claude.join("settings.json"),
-            &proj_claude,
-            "project",
-            clean_pid,
+            HooksFile {
+                provider: hooks_provider,
+                path: &proj_claude.join("settings.json"),
+                guard_dir: &proj_claude,
+                scope: "project",
+                project_id: clean_pid,
+            },
             &mut sources,
             &mut hooks,
             &mut disabled_by,
@@ -3394,11 +3409,13 @@ pub fn discover_hooks_with_sources(
     if let Some(local_dir) = local_project_dir.or(project_dir) {
         let local_claude = local_dir.join(".claude");
         push_hooks_source_and_entries(
-            hooks_provider,
-            &local_claude.join("settings.local.json"),
-            &local_claude,
-            "local",
-            clean_pid,
+            HooksFile {
+                provider: hooks_provider,
+                path: &local_claude.join("settings.local.json"),
+                guard_dir: &local_claude,
+                scope: "local",
+                project_id: clean_pid,
+            },
             &mut sources,
             &mut hooks,
             &mut disabled_by,
