@@ -127,6 +127,10 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub pm_work_busy_interval: Mutex<Option<Duration>>,
     #[cfg(any(test, feature = "test-support"))]
+    pub pm_work_board_max_age: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub pm_work_settle_delay: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
     pub outbound_prepare_limit: Mutex<Option<Duration>>,
     #[cfg(any(test, feature = "test-support"))]
     pub outbound_container_check_pause: Mutex<Option<Duration>>,
@@ -535,6 +539,22 @@ impl Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pm_work_busy_interval(&self) -> Option<Duration> {
         self.pm_work_busy_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pm_work_board_max_age(&self) -> Option<Duration> {
+        self.pm_work_board_max_age
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pm_work_settle_delay(&self) -> Option<Duration> {
+        self.pm_work_settle_delay
             .lock()
             .ok()
             .and_then(|guard| *guard)

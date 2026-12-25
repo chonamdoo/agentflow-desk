@@ -353,6 +353,8 @@ impl Fx {
         server.replace_test_vault(vault);
         server.set_connector_egress_override("connector.test.example:80", self.slack);
         server.set_test_pm_work_busy_interval(Some(Duration::from_millis(50)));
+        server.set_test_pm_work_board_max_age(Some(Duration::from_millis(50)));
+        server.set_test_pm_work_settle_delay(Some(Duration::from_millis(20)));
         self.server = Some(server);
     }
 
@@ -1412,7 +1414,7 @@ async fn a_full_pool_waits_and_a_freed_slot_starts_the_next_task() {
             count(view, "running", None) == 6 && count(view, "waiting", Some("slot")) == 1
         })
         .await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let still = fx.tasks(&desk).await;
     assert_eq!(count(&still, "running", None), 6, "{still:#}");
     let running = full["tasks"]
@@ -1634,7 +1636,7 @@ async fn stop_archive_other_projects_and_agents_are_all_refused() {
     fx.release("two-again");
     fx.release("one");
     fx.release("two");
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let stopped = fx.tasks(&desk).await;
     assert_eq!(task(&stopped, "three")["reason"], "estop", "{stopped:#}");
     let one_turn = fx.turn_matching("# one", false).await;
@@ -1784,7 +1786,7 @@ async fn a_phone_reads_and_decides_plans_only_in_its_projects() {
         ],
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let starts = fx
         .turns()
         .iter()
@@ -2333,7 +2335,7 @@ async fn a_message_for_a_removed_project_waits_until_it_returns() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{answered}");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     assert_eq!(fx.turns().len(), turns);
     let still = fx.tasks(&desk).await;
@@ -2396,7 +2398,7 @@ async fn a_removed_project_starts_nothing_new_and_goes_on_after_it_returns() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{answered}");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let still = fx.tasks(&desk).await;
     assert_eq!(task(&still, "one")["status"], "done", "{still:#}");
     assert_eq!(task(&still, "two")["status"], "waiting", "{still:#}");
@@ -2473,7 +2475,7 @@ async fn a_run_that_just_finished_is_not_paused_from_an_old_board() {
         task(view, "app")["runId"] == "run-1"
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     fx.tasks(&desk).await;
     fx.board(
         &desk,

@@ -1896,6 +1896,20 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_pm_work_board_max_age(&self, max_age: Option<Duration>) {
+        if let Ok(mut guard) = self.state.batch3_state.pm_work_board_max_age.lock() {
+            *guard = max_age;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_pm_work_settle_delay(&self, delay: Option<Duration>) {
+        if let Ok(mut guard) = self.state.batch3_state.pm_work_settle_delay.lock() {
+            *guard = delay;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_outbound_delivery_timings(
         &self,
         prepare_limit: Option<Duration>,

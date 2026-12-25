@@ -72,10 +72,22 @@ impl OrchestrationRuntime {
 
     /// Builds the runtime reading `AFDESK_B_OFF` from the process environment.
     pub fn from_env() -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        let fleet = match test_fleet_poll_tick_from_env() {
+            Some(tick) => FleetProjectorConfig {
+                active_interval: tick,
+                idle_initial_backoff: tick,
+                degraded_retry_interval: tick,
+                ..FleetProjectorConfig::default()
+            },
+            None => FleetProjectorConfig::default(),
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fleet = FleetProjectorConfig::default();
         Self::new(
             FairLimitsConfig::from_env(),
             WakeCoalesceConfig::from_env(),
-            FleetProjectorConfig::default(),
+            fleet,
         )
     }
 }
