@@ -429,7 +429,7 @@ class RoomRepositoryImpl @Inject constructor(
 
     override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {
         requireMutableScope()
-        val deliveryState = checkHeldExecution(context, pending.clientMessageId, resumeToken = null)
+        val deliveryState = checkHeldExecution(context, pending.id, resumeToken = null)
             .getOrElse { error ->
                 if (error is UnauthorizedSessionException) throw error
                 HeldExecutionState.Unknown
@@ -446,7 +446,7 @@ class RoomRepositoryImpl @Inject constructor(
                 )
             }
             is HeldExecutionState.Resumable -> {
-                val resumed = checkHeldExecution(context, pending.clientMessageId, resumeToken = deliveryState.token)
+                val resumed = checkHeldExecution(context, pending.id, resumeToken = deliveryState.token)
                     .getOrElse { error ->
                         if (error is UnauthorizedSessionException) throw error
                         HeldExecutionState.Unknown
@@ -464,7 +464,7 @@ class RoomRepositoryImpl @Inject constructor(
                     }
                 }
             }
-            HeldExecutionState.Unknown -> Unit
+            is HeldExecutionState.Checking, HeldExecutionState.Unknown -> Unit
         }
         outbox.deliver(key(context), null, pending) { post(context, it) }
     }
