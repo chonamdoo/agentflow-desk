@@ -524,6 +524,7 @@ function ScopedBotsPage({
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
   const settlingSendsRef = useRef(new Set<string>());
+  const [settlingApprovalIds, setSettlingApprovalIds] = useState<string[]>([]);
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
   const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
   const displayedDispatchError = dispatchError ?? activeBotSendError;
@@ -1015,6 +1016,12 @@ function ScopedBotsPage({
           );
           break;
         case "bot.approval_resolved":
+          settlingSendsRef.current.delete(event.payload.approvalId);
+          setSettlingApprovalIds((prev) =>
+            prev.includes(event.payload.approvalId)
+              ? prev.filter((id) => id !== event.payload.approvalId)
+              : prev,
+          );
           setNeedsYouCards((prev) =>
             prev.filter((card) => card.approvalId !== event.payload.approvalId),
           );
@@ -1296,11 +1303,24 @@ function ScopedBotsPage({
     (ticket: CardTicketDispatch) => {
       const sourceCard = needsYouCardsRef.current.find((c) => c.cardId === ticket.cardId);
       const preview = sourceCard?.sendPreview;
-      if (preview && settlingSendsRef.current.has(ticket.approvalId)) return;
-      if (preview) settlingSendsRef.current.add(ticket.approvalId);
+      const tracksFlight = Boolean(preview || sourceCard?.skillScript);
+      if (tracksFlight && settlingSendsRef.current.has(ticket.approvalId)) return;
+      if (tracksFlight) {
+        settlingSendsRef.current.add(ticket.approvalId);
+        setSettlingApprovalIds((prev) =>
+          prev.includes(ticket.approvalId) ? prev : [...prev, ticket.approvalId],
+        );
+      }
       setDispatchError(null);
       void dispatchCardTicket(ticket, sourceCard).then((result) => {
         if (result.ok) {
+          if (sourceCard?.skillScript) {
+            settlingSendsRef.current.delete(ticket.approvalId);
+            setSettlingApprovalIds((prev) => prev.filter((id) => id !== ticket.approvalId));
+            setNeedsYouCards((prev) =>
+              prev.filter((card) => card.approvalId !== ticket.approvalId),
+            );
+          }
           if (preview && ticket.action === "approve") {
             toast.success(
               t("bots.send.sent", {
@@ -1316,6 +1336,7 @@ function ScopedBotsPage({
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
+        setSettlingApprovalIds((prev) => prev.filter((id) => id !== ticket.approvalId));
         setDispatchError(sendFailureText(t, preview, result));
         void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
@@ -2254,6 +2275,7 @@ function ScopedBotsPage({
               setCreateModalOpen(true);
             }}
             onDispatchTicket={handleDispatchTicket}
+            settlingApprovalIds={settlingApprovalIds}
             onTakeControl={handleTakeControl}
             onHandBackControl={handleHandBackControl}
             onAutonomyChange={handleAutonomyChange}

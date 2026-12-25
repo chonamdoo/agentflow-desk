@@ -31,6 +31,11 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.stoppedRun":
     "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.",
   "bots.cancelStoppedRun": "실행 취소",
+  "bots.skillScript.title": "스크립트가 든 스킬을 쓸까요?",
+  "bots.skillScript.keptUntil": "내용이 바뀌면 다시 물어봐요",
+  "bots.skillScript.approve": "승인하고 쓰기",
+  "bots.skillScript.deny": "쓰지 않기",
+  "bots.skillScript.filesHeading": "들어 있는 스크립트",
   "bots.group.settings": "그룹 설정",
   "bots.group.about": "{name} 그룹의 멤버와 대화 방식을 정해요.",
   "bots.group.members": "멤버 {count}",
