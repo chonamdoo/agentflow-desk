@@ -1054,18 +1054,29 @@ pub(crate) fn emit_room_message_event_tx(
     turn_seq: i64,
     msg: &Value,
 ) -> Result<(), DbError> {
-    append_event_on_conn(
-        tx,
-        None,
-        "room.message",
-        &json!({
+    let payload = if let Some(msg_id) = msg
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        json!({
+            "roomId": room_id,
+            "chainId": chain_id,
+            "state": state,
+            "turnSeq": turn_seq,
+            "messageId": msg_id,
+            "bodyOmitted": true,
+        })
+    } else {
+        json!({
             "roomId": room_id,
             "chainId": chain_id,
             "state": state,
             "turnSeq": turn_seq,
             "message": msg,
-        }),
-    )?;
+        })
+    };
+    append_event_on_conn(tx, None, "room.message", &payload)?;
     Ok(())
 }
 

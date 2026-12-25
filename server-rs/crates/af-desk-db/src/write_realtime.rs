@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -71,6 +73,211 @@ pub enum RunnerCommitOutcome {
         code: &'static str,
         reason: Option<String>,
     },
+}
+
+pub const EVENT_BODY_OMITTED_KEY: &str = "bodyOmitted";
+
+fn is_body_omitted(payload: &Value) -> bool {
+    payload.get(EVENT_BODY_OMITTED_KEY).and_then(Value::as_bool) == Some(true)
+}
+
+fn load_items_for_hydration(
+    conn: &Connection,
+    keys: &[(String, String)],
+) -> Result<HashMap<(String, String), Value>, DbError> {
+    if keys.is_empty() || !crate::write_sessions::table_exists_on_conn(conn, "items")? {
+        return Ok(HashMap::new());
+    }
+    let has_purge = crate::write_sessions::table_exists_on_conn(conn, "history_purge")?;
+    let keys_json = serde_json::to_string(keys)?;
+    let sql = if has_purge {
+        "SELECT i.session_id, i.id, i.data \
+         FROM json_each(?1) req \
+         JOIN items i \
+           ON i.session_id = json_extract(req.value, '$[0]') \
+          AND i.id = json_extract(req.value, '$[1]') \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM history_purge hp \
+             WHERE hp.kind = 'session' AND hp.owner_id = i.session_id \
+         )"
+    } else {
+        "SELECT i.session_id, i.id, i.data \
+         FROM json_each(?1) req \
+         JOIN items i \
+           ON i.session_id = json_extract(req.value, '$[0]') \
+          AND i.id = json_extract(req.value, '$[1]')"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([keys_json], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = HashMap::with_capacity(keys.len());
+    for row in rows {
+        let (session_id, item_id, raw_data) = row?;
+        if let Ok(item_val) = serde_json::from_str::<Value>(&raw_data) {
+            out.insert((session_id, item_id), item_val);
+        }
+    }
+    Ok(out)
+}
+
+fn load_room_messages_for_hydration(
+    conn: &Connection,
+    msg_ids: &[String],
+) -> Result<HashMap<(String, String), Value>, DbError> {
+    if msg_ids.is_empty() || !crate::write_sessions::table_exists_on_conn(conn, "p4_room_messages")?
+    {
+        return Ok(HashMap::new());
+    }
+    let has_purge = crate::write_sessions::table_exists_on_conn(conn, "history_purge")?;
+    let ids_json = serde_json::to_string(msg_ids)?;
+    let sql = if has_purge {
+        "SELECT m.msg_id, m.room_id, m.chain_id, m.origin_class, m.author_ref, m.taint, \
+                m.body_text, m.body_sha256, m.envelope_xml, m.created_at, m.seq_order, m.body_ref \
+         FROM p4_room_messages m \
+         WHERE m.msg_id IN (SELECT value FROM json_each(?1)) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM history_purge hp \
+               WHERE hp.kind = 'room' AND hp.owner_id = m.room_id \
+           )"
+    } else {
+        "SELECT m.msg_id, m.room_id, m.chain_id, m.origin_class, m.author_ref, m.taint, \
+                m.body_text, m.body_sha256, m.envelope_xml, m.created_at, m.seq_order, m.body_ref \
+         FROM p4_room_messages m \
+         WHERE m.msg_id IN (SELECT value FROM json_each(?1))"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([ids_json], |row| {
+        let msg_id: String = row.get(0)?;
+        let room_id: String = row.get(1)?;
+        let msg = crate::rooms::map_room_message_row(row)?;
+        Ok((room_id, msg_id, msg))
+    })?;
+    let mut out = HashMap::with_capacity(msg_ids.len());
+    for row in rows {
+        let (room_id, msg_id, msg) = row?;
+        out.insert((room_id, msg_id), msg);
+    }
+    Ok(out)
+}
+
+pub fn hydrate_event_payloads_on_conn(
+    conn: &Connection,
+    events: &mut [EventRecord],
+) -> Result<Vec<bool>, DbError> {
+    let mut item_key_set: HashSet<(String, String)> = HashSet::new();
+    let mut item_keys: Vec<(String, String)> = Vec::new();
+    let mut room_msg_id_set: HashSet<String> = HashSet::new();
+    let mut room_msg_ids: Vec<String> = Vec::new();
+
+    for ev in events.iter() {
+        if !is_body_omitted(&ev.payload) {
+            continue;
+        }
+        match ev.event_type.as_str() {
+            "agent.item.completed" if ev.payload.get("item").is_none() => {
+                let session_id = ev
+                    .session_id
+                    .as_deref()
+                    .or_else(|| ev.payload.get("sessionId").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty());
+                let item_id = ev
+                    .payload
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if let (Some(sid), Some(iid)) = (session_id, item_id) {
+                    let key = (sid.to_string(), iid.to_string());
+                    if item_key_set.insert(key.clone()) {
+                        item_keys.push(key);
+                    }
+                }
+            }
+            "room.message" if ev.payload.get("message").is_none() => {
+                if let Some(mid) = ev
+                    .payload
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && room_msg_id_set.insert(mid.to_string())
+                {
+                    room_msg_ids.push(mid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let items_by_key = load_items_for_hydration(conn, &item_keys)?;
+    let room_msgs_by_key = load_room_messages_for_hydration(conn, &room_msg_ids)?;
+
+    let mut keep = Vec::with_capacity(events.len());
+    for ev in events.iter_mut() {
+        if !is_body_omitted(&ev.payload) {
+            keep.push(true);
+            continue;
+        }
+        match ev.event_type.as_str() {
+            "agent.item.completed" if ev.payload.get("item").is_none() => {
+                let session_id = ev
+                    .session_id
+                    .as_deref()
+                    .or_else(|| ev.payload.get("sessionId").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let item_id = ev
+                    .payload
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let hydrated = match (session_id, item_id) {
+                    (Some(sid), Some(iid)) => items_by_key.get(&(sid, iid)).cloned(),
+                    _ => None,
+                };
+                if let (Some(item_val), Some(obj)) = (hydrated, ev.payload.as_object_mut()) {
+                    obj.remove(EVENT_BODY_OMITTED_KEY);
+                    obj.remove("itemId");
+                    obj.insert("item".to_string(), item_val);
+                    keep.push(true);
+                } else {
+                    keep.push(false);
+                }
+            }
+            "room.message" if ev.payload.get("message").is_none() => {
+                let room_id = ev
+                    .payload
+                    .get("roomId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let msg_id = ev
+                    .payload
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let hydrated = match (room_id, msg_id) {
+                    (Some(rid), Some(mid)) => room_msgs_by_key.get(&(rid, mid)).cloned(),
+                    _ => None,
+                };
+                if let (Some(msg_val), Some(obj)) = (hydrated, ev.payload.as_object_mut()) {
+                    obj.remove(EVENT_BODY_OMITTED_KEY);
+                    obj.remove("messageId");
+                    obj.insert("message".to_string(), msg_val);
+                    keep.push(true);
+                } else {
+                    keep.push(false);
+                }
+            }
+            _ => keep.push(true),
+        }
+    }
+    Ok(keep)
 }
 
 fn ensure_runner_checkpoint_schema(conn: &Connection) -> Result<(), DbError> {
@@ -388,34 +595,59 @@ impl DeskDb {
         if up_to_seq <= after_seq {
             return Ok(Vec::new());
         }
-        let cap = limit.clamp(1, 2000) as i64;
+        let cap = limit.clamp(1, 2000);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, session_id, type, payload, ts FROM events \
-                 WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![after_seq, up_to_seq, cap], |row| {
-                let raw_payload: String = row.get(3)?;
-                let mut payload =
-                    serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
-                let event_type: String = row.get(2)?;
-                if matches!(event_type.as_str(), "project.created" | "project.updated")
-                    && let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
-                    && let std::borrow::Cow::Owned(alias) = crate::models::wire_slug(slug)
-                {
-                    *slug = alias;
-                }
-                Ok(EventRecord {
-                    seq: row.get(0)?,
-                    session_id: row.get(1)?,
-                    event_type,
-                    payload,
-                    ts: row.get(4)?,
-                })
-            })?;
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
+            let mut scan_after = after_seq;
+            while out.len() < cap && scan_after < up_to_seq {
+                let remaining = (cap - out.len()) as i64;
+                let mut batch = {
+                    let mut stmt = conn.prepare(
+                        "SELECT seq, session_id, type, payload, ts FROM events \
+                         WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT ?3",
+                    )?;
+                    let rows =
+                        stmt.query_map(params![scan_after, up_to_seq, remaining], |row| {
+                            let raw_payload: String = row.get(3)?;
+                            let mut payload = serde_json::from_str::<Value>(&raw_payload)
+                                .unwrap_or_else(|_| json!({}));
+                            let event_type: String = row.get(2)?;
+                            if matches!(event_type.as_str(), "project.created" | "project.updated")
+                                && let Some(Value::String(slug)) =
+                                    payload.pointer_mut("/project/slug")
+                                && let std::borrow::Cow::Owned(alias) =
+                                    crate::models::wire_slug(slug)
+                            {
+                                *slug = alias;
+                            }
+                            Ok(EventRecord {
+                                seq: row.get(0)?,
+                                session_id: row.get(1)?,
+                                event_type,
+                                payload,
+                                ts: row.get(4)?,
+                            })
+                        })?;
+                    let mut page = Vec::new();
+                    for row in rows {
+                        page.push(row?);
+                    }
+                    page
+                };
+                let fetched = batch.len();
+                let Some(last_seq) = batch.last().map(|ev| ev.seq) else {
+                    break;
+                };
+                scan_after = last_seq;
+                let keep = hydrate_event_payloads_on_conn(conn, &mut batch)?;
+                for (ev, retained) in batch.into_iter().zip(keep) {
+                    if retained {
+                        out.push(ev);
+                    }
+                }
+                if (fetched as i64) < remaining {
+                    break;
+                }
             }
             Ok(out)
         })
