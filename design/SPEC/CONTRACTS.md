@@ -690,6 +690,24 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
 - **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
+- **대화의 결과물 (`#3224`).** 대화의 턴에서 AI가 만든 문서형 파일을 서버가 결과물로 등록한다. 모든 프로바이더와 모델에 같은 방법을 쓴다. 도구 호출, 파일 변경 신호, 답의 글에 기대지 않는다.
+  - **찾기.** 서버는 턴 시작과 끝에 그 대화의 작업 폴더에서 대상 확장자 파일의 목록을 비교한다. 새로 생겼거나 내용이 바뀐 파일이 대상이다. git 저장소에서는 git이 무시하는 파일을 뺀다.
+  - **대상 확장자.** 문서(`md`, `txt`, `pdf`, `html`, `docx`, `pptx`), 표(`csv`, `tsv`, `xlsx`), 그림(`png`, `jpg`, `jpeg`, `webp`, `gif`, `svg`), 소리(`mp3`, `wav`, `m4a`), 영상(`mp4`, `mov`, `webm`)이다. 코드와 설정 파일은 결과물이 아니며 Diff에서 본다.
+  - **뺀다.** 자격 증명과 보호 경로(§30.6, 읽기 금지 파일 규칙), `.git`, `.agent-flow`, 심볼릭 링크, 작업 폴더 밖의 파일.
+  - **누가 만들었는지 모르면 등록하지 않는다.** 같은 작업 폴더에서 파일을 쓸 수 있는 다른 턴이 겹쳐 돌았으면 그 턴의 파일은 등록하지 않는다. 지어내지 않는다.
+  - **저장.** 서버는 파일을 `<home>/artifacts/<sessionId>/results/`에 복사한다. 원본이 바뀌거나 워크트리를 지워도 그때의 결과물이 남는다. `path`는 서버 데이터 폴더 기준 상대 경로다.
+  - **한도.** 파일당 20MB, 턴당 20개와 합 200MB다. 데이터 볼륨 빈 공간이 2GB 아래면 복사하지 않는다. 못 담은 파일이 있으면 그 대화에 `notice` 항목으로 개수와 이유를 알린다. 조용히 빼지 않는다.
+  - **행.** `sessionId`, `projectId`, `threadId`, `itemId`를 채운다. `itemId`는 그 턴의 마지막 답 항목이고, 답이 없으면 그 턴의 마지막 항목이다. `name`은 작업 폴더 기준 상대 경로다. `kind`는 그림이면 `image`, 나머지는 `file`이다. 같은 대화의 같은 `name`은 같은 결과물의 여러 판이며 가장 새 행이 지금 판이다.
+  - **한 번만.** `id`는 대화, 턴, `name`으로 정한다. 서버를 다시 켜거나 끝 처리를 다시 해도 행이 늘지 않는다.
+  - **실패하거나 멈춘 턴**이 만든 파일도 같은 규칙으로 등록한다.
+  - **등록 실패**는 턴의 결과를 바꾸지 않는다.
+  - **읽기.** `GET /api/artifacts?sessionId=<id>&origin=turn`은 이 규칙으로 등록한 결과물만 새 것부터 준다. 다시 열어도 같은 목록이다. 앱은 직접 고르지 않는다. 내용과 정보는 기존 `GET /api/artifacts/:id`, `…/:id/meta`다.
+  - **권한.** 지금 결과물 읽기 규칙 그대로다. `mobile:standard`와 `mobile:readonly`는 허용된 프로젝트의 것만 읽는다. 허용되지 않은 결과물은 목록에서 빠지고, 직접 부르면 `404 artifact_not_found`다. 휴대폰이 결과물을 만들거나 지우는 새 경로는 없다.
+  - **사건.** 등록하면 기존 `artifact.created`를 보낸다. 프로젝트를 제한한 휴대폰에는 허용 프로젝트의 것만 보낸다.
+  - **옛 자료.** 이전에 만든 파일과 이전 행은 그대로 둔다. `threadId`·`itemId`를 채워 넣지 않는다. 사람 첨부의 등록은 바꾸지 않는다.
+  - **그림 하루 한도.** `itemId`가 있는 행은 그림 엔진의 하루 한도에 세지 않는다.
+  - **완료가 아니다.** 결과물 등록은 `run.done`, 병합, 카드 완료를 뜻하지 않는다. 완료 판정은 `run.done`뿐이다.
+  - **끄기.** 파일 찾기와 복사는 지워도 되는 보조(Class B)다. `AFDESK_B_OFF=1`이면 새로 등록하지 않는다. 이미 등록한 결과물은 그대로 읽는다.
 
 ---
 
@@ -1272,6 +1290,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **일반 Desk 세션 워크트리 생성 출처 (`sessions.worktree_origin`).** 일반 Desk 세션의 `sessions.worktree_origin TEXT NOT NULL DEFAULT 'unknown'`은 §49의 생성 출처다(`desk_created` | `external` | `unknown`). 같은 세션의 `session_worktree_identity:<sessionId>`와 함께 검증한다. 이 열은 Desk의 파일 삭제 권한에만 사용한다.
 - **예산 알림 (`inbox_items`, #2651).** 사용량 기록, `PUT /api/usage/settings`, `usage`를 담은 `PATCH /api/settings` 뒤에 예산의 아는 지출이 `warnAtPercent` 또는 한도에 닿으면 기존 종류 `message`(`notify: needs_you`, `priority: normal`)로 행 하나를 만든다. `id`는 `budget:<budgetId>:<periodStart>:<warn|exceeded>@<기준 금액>`이고(기준 금액은 그 알림이 생기는 USD 금액, 예: 한도 50, 80%면 `warn@40`과 `exceeded@50`) 같은 `id`는 처리하거나 치운 뒤에도 다시 만들지 않는다. 예산마다 열린 알림은 하나이며, 새 알림이 생기거나 기준 금액이 바뀌거나 예산을 지우거나 끄면 앞의 알림을 `resolved`로 바꾼다. 기간이 끝났다는 까닭만으로 바꾸지 않는다. `projectId`는 예산의 프로젝트이고 전체 예산은 `null`이다. 예산에 적힌 등록 id와 저장 id는 같은 프로젝트로 보며, 예산 금액과 알림이 같은 방법으로 찾는다. 제목에 기간, 프로젝트, 아는 금액과 한도를 적고, 가격을 모르는 사용량이 있으면 그 사실도 적는다. 아는 지출만으로 기준에 닿지 않으면 만들지 않는다. 알리기만 하고 실행은 멈추지 않는다.
 - **예산의 하루와 한 달 (#2651).** 예산 알림과 `tzOffsetMinutes`를 보내지 않은 `GET /api/usage/budgets`는 같은 함수로 기간을 센다. 시간대는 `usage-settings.json`의 `timezone`이고, `null`이면 서버 컴퓨터의 시간대다. `tzOffsetMinutes`를 보낸 요청은 그 값을 쓴다.
+- **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
@@ -2259,6 +2278,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 - **PM 작업 세션 표지 (`#2631`, §54.8, `NotBuilt == 0` 래칫 준수).** `sessions.pm_work_tasks`(`CapabilityId::SessionsPmWorkTasks`)를 등록한다. 설정 `sessions.pmWorkTasks`(§50.1)가 `true`일 때만 `available`이다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 정적 라우트 게이트는 `/api/sessions/*/work-tasks`와 그 아래다. 꺼져 있으면 `plan_slices`의 새 필드를 거절하고 작업 세션의 새 턴은 0회다. 화면 네 곳의 연결을 확인하기 전에는 기본값을 바꾸지 않는다. `capabilities.schema`는 `1`을 유지한다.
+
+- **결과물 표지(#3224).** `sessions.results`를 등록한다. `routes: []`다. 기본은 `Unavailable(Disabled)`이며 서버와 웹 검증이 끝나면 연다. 기존 `/api/artifacts`는 이 표지로 닫지 않는다. `items`에 없으면 앱은 대화의 `결과`를 숨긴다. `AFDESK_B_OFF=1`이어도 읽기는 열어 둔다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -5285,3 +5306,7 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 2 | §26 결정 카드 5항에 `file_not_found`·`line_out_of_range` 코드를, 10항에 세 경로의 `file_line` 실재 검증·세션 `genuiBlocks`·A2UI 템플릿을 더했다(`dc3`, #616, 2026-12-09) | 세션 인라인 결정 블록이 코어 정규화를 거치지 않았고(`w7c_tier1_e2e.rs:1181-1213`) `file_line`은 형식만 검사했다(`decision_evidence.rs:478`). 소유자가 생성 시 검증안과 A2UI 선택 화면을 승인했다 | `dc3-core`, `dc3-gpui`, `dc3-web`, `dc3-android`, `dc3-ios` |
 | 3 | §26.8 2항에 근거 종류 `conversation_ref`를, 5항에 `quote_not_found` 코드를, 11항에 대화 인용 원문 대조 규칙(사람이 쓴 메시지만, 형식 규칙, 순서, Class B 끔, 퍼지 묘비, 고정 안내 문구)을, 12항에 선택 지표 저장을 더했다(`dc4`, #618, 2026-12-09) | 결정 카드 근거가 대화 맥락(사용자가 말한 요구·제약)을 가리킬 방법이 없었고, 형식만 확인하는 근거로는 위조 인용을 막을 수 없었다. 소유자가 `messageId` 선택(D2), 안내 문구 변경, 기준선 대기 없는 지침 변경(G-a)을 확정했다(2026-12-09). 지침 변경(G-a)과 회귀 세트는 코드·시험 변경이라 이 문서의 계약 항목에는 없고 `dc4` 노트 §3·§6에 있다 | `dc4-db`, `dc4-core-ref`, `dc4-core-metrics`, `dc4-gpui`, `dc4-web`, `dc4-android`, `dc4-ios` |
 | 4 | §26.8 11항의 저장 규칙(호스트 저장 모드 검증과 클라이언트 공통)을 "`quote`가 비어 있지 않으면"에서 "정리한 `quote`가 비어 있지 않으면"으로 좁혔다. 정리는 Cc와 `is_bidi_or_invisible_control` 목록(U+061C, U+200B–U+200F, U+2028–U+202E, U+2060, U+2066–U+2069, U+FEFF, U+E0000–U+E007F)을 지운 뒤 앞뒤 `White_Space`를 trim하는 순서이며 호스트 저장 유효 인용과 묘비에서는 항등이다. 칩은 정리한 문자열을 보인다. 교차 확인 `conv:` 참조는 `대화 인용`·`삭제된 인용`으로 표시한다(표시 문자열 기준 중복 제거, `dc4`, #618, 2026-12-09) | 클라이언트 구현 리뷰에서 숨김 문자만 든 인용(U+200B·U+FEFF·BEL·RLO)의 판정이 네 클라이언트마다 갈렸고(웹 `trim`, iOS `whitespacesAndNewlines`, Rust `trim`, Android `cleanText`) 유효로 남은 인용이 빈 칩으로 그려졌다. 서버 저장 검증기는 `conversation_ref`를 무조건 통과시켰다(`_ => true`). 공용 픽스처 `03`에 24건을 두어 고정했다 | `dc4-core-ref`, `dc4-gpui`, `dc4-web`, `dc4-android`, `dc4-ios`, `dc4-e2e-gpui`, `dc4-e2e-web`, `dc4-e2e-ios`, `dc4-e2e-android` |
+
+### 2026-12-25 · #3224 AI가 만든 결과물을 대화에 묶기
+
+§7.4, §20.2, §28에 대화의 결과물을 더했다. 이전에는 AI가 만든 문서와 표가 등록되지 않았고 `threadId`·`itemId`가 늘 비었다. 이제 턴이 만든 문서형 파일을 서버가 등록한다. 옛 자료는 빈 채로 둔다.
