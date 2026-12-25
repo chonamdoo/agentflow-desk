@@ -1691,3 +1691,205 @@ esac
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() {
+    let root = unique_temp_dir("artifact-thread-item");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let isolated_home = root.join("home");
+    let isolated_bin = root.join("bin");
+    let work_dir = root.join("ws");
+    fs::create_dir_all(&isolated_home).expect("isolated home");
+    fs::create_dir_all(&isolated_bin).expect("isolated bin");
+    fs::create_dir_all(&work_dir).expect("ws");
+
+    let fake_cli = root.join("fake-cli.sh");
+    write_executable(
+        &fake_cli,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-art-1"}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"claude-art-1","result":"ok","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    );
+
+    let srv = spawn_server_with_isolated_discovery(
+        make_config(lock_home, data_dir.clone()),
+        isolated_home,
+        isolated_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3, 4, 5, 6, 7,
+    ];
+    let png_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes);
+
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": work_dir.display().to_string(),
+            "input": {
+                "text": "initial artifact turn",
+                "attachments": [{
+                    "type": "image",
+                    "mediaType": "image/png",
+                    "name": "initial.png",
+                    "source": { "type": "base64", "data": png_b64 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap1 = wait_for_turn_count_idle(port, &sid, 1).await;
+    assert_eq!(snap1["turns"][0]["status"], "completed");
+
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, session_id, thread_id, item_id, created_at)
+             VALUES ('art-legacy-3224', 'file', 'legacy.txt', 'text/plain', 'artifacts/legacy.txt', 1, ?1, NULL, NULL, '2026-12-01T00:00:00Z')",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy artifact");
+
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/steer"),
+        Some(json!({
+            "input": {
+                "text": "followup artifact turn",
+                "attachments": [{
+                    "type": "image",
+                    "mediaType": "image/png",
+                    "name": "followup.png",
+                    "source": { "type": "base64", "data": png_b64 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap2 = wait_for_turn_count_idle(port, &sid, 2).await;
+    assert_eq!(snap2["turns"][1]["status"], "completed");
+
+    let (status, queued) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({
+            "input": {
+                "text": "queued artifact message",
+                "attachments": [{
+                    "type": "image",
+                    "mediaType": "image/png",
+                    "name": "queued.png",
+                    "source": { "type": "base64", "data": png_b64 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let queued_art_id = queued["message"]["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("queued artifactId")
+        .to_string();
+
+    let items = db.list_items(&sid).expect("items");
+    let initial_item = items
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("initial artifact turn"))
+        .expect("initial user item");
+    let followup_item = items
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("followup artifact turn"))
+        .expect("followup user item");
+    let initial_art_id = initial_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("initial artifactId");
+    let followup_art_id = followup_item.item["input"]["attachments"][0]["source"]["artifactId"]
+        .as_str()
+        .expect("followup artifactId");
+    let initial_item_id = initial_item.item["id"].as_str().expect("initial item id");
+    let followup_item_id = followup_item.item["id"].as_str().expect("followup item id");
+
+    let (status1, list1) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/artifacts?sessionId={sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(status1, StatusCode::OK);
+    let (status2, list2) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/artifacts?sessionId={sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    assert_eq!(list1, list2);
+
+    let entries = list1.as_array().expect("artifacts array");
+    let find_art = |id: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing artifact {id}: {list1}"))
+    };
+
+    let initial_art = find_art(initial_art_id);
+    assert_eq!(
+        initial_art["threadId"].as_str(),
+        Some(initial_item.thread_id.as_str())
+    );
+    assert_eq!(initial_art["itemId"].as_str(), Some(initial_item_id));
+
+    let followup_art = find_art(followup_art_id);
+    assert_eq!(
+        followup_art["threadId"].as_str(),
+        Some(followup_item.thread_id.as_str())
+    );
+    assert_eq!(followup_art["itemId"].as_str(), Some(followup_item_id));
+
+    let queued_art = find_art(&queued_art_id);
+    assert!(queued_art["threadId"].is_null());
+    assert!(queued_art["itemId"].is_null());
+
+    let legacy_art = find_art("art-legacy-3224");
+    assert!(legacy_art["threadId"].is_null());
+    assert!(legacy_art["itemId"].is_null());
+
+    let (meta_status, meta) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/artifacts/{initial_art_id}/meta"),
+        None,
+    )
+    .await;
+    assert_eq!(meta_status, StatusCode::OK);
+    assert_eq!(
+        meta["threadId"].as_str(),
+        Some(initial_item.thread_id.as_str())
+    );
+    assert_eq!(meta["itemId"].as_str(), Some(initial_item_id));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
