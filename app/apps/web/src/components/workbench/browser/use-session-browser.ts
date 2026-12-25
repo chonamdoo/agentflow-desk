@@ -29,10 +29,25 @@ function noteClosed(closed: BrowserDialogClosed): void {
   }
 }
 
+const PERMANENT_BROWSER_ERROR_CODES = new Set([
+  "unauthorized",
+  "forbidden",
+  "capability_unavailable",
+  "browser_unavailable",
+  "session_not_found",
+  "invalid_session_id",
+]);
+
+export interface BrowserFatalError {
+  code: string;
+  message: string;
+}
+
 export interface SessionBrowser {
   connection: BrowserConnection;
   /** Null until the server reported the browser's state. */
   open: boolean | null;
+  fatalError: BrowserFatalError | null;
   tabs: BrowserTab[];
   activeTab: BrowserTab | undefined;
   /** What backs the open browser: native views in the desktop app, or the runner's Chromium. */
@@ -71,6 +86,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
   const [channel, setChannel] = useState<BrowserChannel | null>(null);
   const [connection, setConnection] = useState<BrowserConnection>("connecting");
   const [open, setOpen] = useState<boolean | null>(null);
+  const [fatalError, setFatalError] = useState<BrowserFatalError | null>(null);
   const [tabs, setTabs] = useState<BrowserTab[]>([]);
   const [engine, setEngine] = useState<BrowserEngine | null>(null);
   const [viewport, setViewport] = useState<AppliedViewport | null>(null);
@@ -94,6 +110,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     const ch = client.browser.openChannel(sessionId, native ? { native } : undefined);
     setChannel(ch);
     setOpen(null);
+    setFatalError(null);
     setEngine(null);
     setViewport(null);
     setAgentActing(false);
@@ -150,6 +167,8 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
         for (const l of frameListeners.current) l(msg);
       } else if (msg.type === "error" && msg.code === "browser_not_open") {
         setOpen(false);
+      } else if (msg.type === "error" && PERMANENT_BROWSER_ERROR_CODES.has(msg.code)) {
+        setFatalError({ code: msg.code, message: msg.message });
       } else if (msg.type === "error") {
         toast.error("Browser", { description: msg.message });
       }
@@ -179,6 +198,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     return {
       connection,
       open,
+      fatalError,
       tabs,
       activeTab: tabs.find((t) => t.active) ?? tabs[0],
       engine,
@@ -197,11 +217,13 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
         if (res) setTabs(res.tabs);
       },
       async closeBrowser() {
-        await run("Couldn't close the browser", () => client.browser.close(sessionId));
+        const closed = await run("Couldn't close the browser", async () => {
+          await client.browser.close(sessionId);
+          return true;
+        });
+        if (!closed) return;
         setOpen(false);
         setTabs([]);
-        // A fresh viewer socket waits for the next open (by you or the agent).
-        setGeneration((g) => g + 1);
       },
     } satisfies SessionBrowser;
   }, [
@@ -211,6 +233,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     channel,
     connection,
     open,
+    fatalError,
     tabs,
     engine,
     viewport,

@@ -1,5 +1,5 @@
 import { type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
-import { AlertTriangle, Copy, FileArchive, FileText, Film, Music } from "lucide-react";
+import { AlertTriangle, Copy, FileArchive, FileText, Film, Music, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { useClient } from "@/lib/api";
@@ -12,7 +12,9 @@ import {
 import { copyWithFeedback } from "@/lib/copy";
 import { messageTimestamp } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { foldDigest } from "@/lib/orchestration";
+import { useConnectionStore } from "@/stores/connection";
 import { AnswerMenu } from "./answer-menu";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
@@ -132,7 +134,17 @@ function AttachmentView({
   src: string | undefined;
   fileHref: string | undefined;
 }) {
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const { lang } = useI18n();
+  const socket = useConnectionStore((s) => s.socket);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const disconnected = useClientDisconnected();
+  const [failed, setFailed] = useState<{
+    src: string;
+    period: number;
+    wasDisconnected: boolean;
+    retry: number;
+  } | null>(null);
+  const [retry, setRetry] = useState(0);
 
   if (!attachment || (attachment.type !== "file" && attachment.type !== "image")) {
     return <FileChip label={degradedAttachmentPlaceholder()} unavailable />;
@@ -158,16 +170,62 @@ function AttachmentView({
       />
     );
   }
-  if (failedSrc === src) {
-    return <FileChip label={degradedAttachmentPlaceholder(fallbackLabel)} unavailable />;
+  const recoveredOnline = Boolean(failed?.wasDisconnected && !disconnected);
+  const recoveredSocket = Boolean(
+    failed && failed.period !== connectionPeriod && socket === "open" && !disconnected,
+  );
+  const isFailed =
+    failed !== null &&
+    failed.src === src &&
+    failed.retry === retry &&
+    !recoveredOnline &&
+    !recoveredSocket;
+  if (isFailed) {
+    const retryLabel = lang === "ko" ? "다시 불러오기" : "Retry";
+    const blockedReason = disconnected ? offlineActionErrorMessage(lang) : undefined;
+    return (
+      <span
+        className="inline-flex flex-wrap items-center gap-1.5"
+        data-testid="attachment-load-failed"
+      >
+        <FileChip label={degradedAttachmentPlaceholder(fallbackLabel)} unavailable />
+        <button
+          type="button"
+          data-testid="attachment-retry-button"
+          disabled={disconnected}
+          title={blockedReason ?? retryLabel}
+          onClick={() => {
+            setRetry((n) => n + 1);
+            setFailed(null);
+          }}
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background/60 px-2 text-2xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:min-h-11"
+        >
+          <RotateCcw className="size-3 shrink-0" />
+          <span>{retryLabel}</span>
+        </button>
+        {blockedReason && (
+          <span role="status" className="text-3xs text-muted-foreground">
+            {blockedReason}
+          </span>
+        )}
+      </span>
+    );
   }
   return (
     <ImageThumbnail index={image} className="block overflow-hidden rounded-lg border border-border">
       <img
+        key={retry}
         src={src}
         alt={sanitizeAttachmentName(attachment.name, "Attached image")}
         className="h-28 w-auto max-w-64 object-cover"
-        onError={() => setFailedSrc(src)}
+        onError={() =>
+          setFailed({
+            src,
+            period: connectionPeriod,
+            wasDisconnected: disconnected,
+            retry,
+          })
+        }
       />
     </ImageThumbnail>
   );

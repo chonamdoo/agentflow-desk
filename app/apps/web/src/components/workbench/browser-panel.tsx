@@ -1,10 +1,13 @@
-import type { BrowserInput } from "@codeden/contracts";
+import { type BrowserInput, CAPABILITIES_SCHEMA } from "@codeden/contracts";
 import { Globe, Loader2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { useCapabilities } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { BrowserCanvas } from "./browser/browser-canvas";
@@ -22,6 +25,43 @@ import { VisualDecisionPanel } from "./browser/visual-decision-panel";
  * keys and scrolling go straight to it.
  */
 export function BrowserPanel({ sessionId }: { sessionId: string }) {
+  const { lang } = useI18n();
+  const capabilities = useCapabilities();
+  const unavailable =
+    capabilities?.schema === CAPABILITIES_SCHEMA
+      ? capabilities.items["workbench.browser"]
+      : undefined;
+  if (unavailable?.state === "unavailable") {
+    return (
+      <div className="flex h-full items-center justify-center" data-testid="browser-unavailable">
+        <EmptyState
+          icon={<Globe />}
+          title={
+            lang === "ko"
+              ? "이 서버에서는 브라우저 화면을 쓸 수 없어요"
+              : "The session browser is unavailable on this server"
+          }
+        >
+          {unavailable.reason === "missing_dependency"
+            ? lang === "ko"
+              ? "Chromium 브라우저가 설치돼 있지 않아요."
+              : "Chromium is not installed on this server."
+            : unavailable.reason === "disabled"
+              ? lang === "ko"
+                ? "브라우저 기능이 꺼져 있어요."
+                : "The browser feature is turned off."
+              : lang === "ko"
+                ? "현재 환경에서는 지원하지 않아요."
+                : "This environment does not support the session browser."}
+        </EmptyState>
+      </div>
+    );
+  }
+  return <ActiveBrowserPanel sessionId={sessionId} />;
+}
+
+function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
+  const { lang } = useI18n();
   const nativeCapable = platform.capabilities.nativeBrowser;
   const browser = useSessionBrowser(sessionId, nativeCapable);
   const native = nativeCapable && browser.engine === "native";
@@ -47,6 +87,26 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
     [channel],
   );
 
+  if (browser.fatalError) {
+    return (
+      <div className="flex h-full items-center justify-center" data-testid="browser-unavailable">
+        <EmptyState
+          icon={<Globe />}
+          title={
+            browser.fatalError.code === "unauthorized"
+              ? lang === "ko"
+                ? "다시 로그인한 뒤 브라우저 화면을 열어 주세요"
+                : "Sign in again to open the session browser"
+              : lang === "ko"
+                ? "브라우저 화면을 열 수 없어요"
+                : "Cannot open the session browser"
+          }
+        >
+          {browser.fatalError.message}
+        </EmptyState>
+      </div>
+    );
+  }
   if (browser.open === false) return <ClosedState sessionId={sessionId} browser={browser} />;
   if (browser.open === null) {
     return (
@@ -172,17 +232,32 @@ function BrowserTabs({ sessionId, browser }: { sessionId: string; browser: Sessi
 }
 
 function ClosedState({ sessionId, browser }: { sessionId: string; browser: SessionBrowser }) {
+  const { lang } = useI18n();
+  const disconnected = useClientDisconnected();
+  const blockedReason = disconnected ? offlineActionErrorMessage(lang) : undefined;
   return (
     <div className="flex h-full items-center justify-center" data-testid="browser-closed">
       <EmptyState
         icon={<Globe />}
         title="The session browser is closed"
         action={
-          <div className="flex items-center gap-2">
-            <Button size="sm" onClick={() => void browser.openBrowser()}>
-              <Globe /> Open browser
-            </Button>
-            <DevServerMenu sessionId={sessionId} browser={browser} variant="button" />
+          <div className="flex flex-col items-center gap-2">
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                disabled={disconnected}
+                title={blockedReason}
+                onClick={() => void browser.openBrowser()}
+              >
+                <Globe /> Open browser
+              </Button>
+              <DevServerMenu sessionId={sessionId} browser={browser} variant="button" />
+            </div>
+            {blockedReason && (
+              <p role="status" className="text-2xs text-muted-foreground">
+                {blockedReason}
+              </p>
+            )}
           </div>
         }
       >

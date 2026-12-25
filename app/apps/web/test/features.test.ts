@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newConfigLocation, newConfigTemplate } from "@/components/agents/config-templates";
 import { formToSpec, parsePairs, specToForm } from "@/components/agents/mcp-form";
+import { normalizeBotComputerState } from "@/components/bots/bots-api";
 import { comboFromEvent } from "@/components/settings/voice-controls";
 import { browserSocketQuery, openBrowserSocket } from "@/lib/api/browser-channel";
 import { qs } from "@/lib/api/http-features";
@@ -117,6 +118,52 @@ describe("browser channel", () => {
     expect(FakeSocket.instances).toHaveLength(2);
     ch.close();
     expect(FakeSocket.instances[1]?.readyState).toBe(3);
+  });
+
+  it("stops reconnecting and emits an error on 401 or 503 handshake failure", async () => {
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: { code: "capability_unavailable", message: "No Chromium" } }),
+          { status: 503 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+      );
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const errors: Array<{ code: string; message: string }> = [];
+    const ch503 = openBrowserSocket("ws://127.0.0.1:1", "s1");
+    ch503.onMessage((m) => {
+      if (m.type === "error") errors.push({ code: m.code, message: m.message });
+    });
+    FakeSocket.instances[0]?.close();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(errors).toEqual([{ code: "capability_unavailable", message: "No Chromium" }]);
+    ch503.close();
+
+    const ch401 = openBrowserSocket("ws://127.0.0.1:1", "s1");
+    ch401.onMessage((m) => {
+      if (m.type === "error") errors.push({ code: m.code, message: m.message });
+    });
+    FakeSocket.instances[1]?.close();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(errors[1]?.code).toBe("unauthorized");
+    ch401.close();
+  });
+});
+
+describe("bot computer state normalization", () => {
+  it("maps user_takeover and waiting_approval into web computer states", () => {
+    expect(normalizeBotComputerState("user_takeover")).toBe("human_control");
+    expect(normalizeBotComputerState("idle", "user_takeover")).toBe("human_control");
+    expect(normalizeBotComputerState("waiting_approval")).toBe("wall_wait");
+    expect(normalizeBotComputerState("bot_control")).toBe("bot_control");
+    expect(normalizeBotComputerState("idle")).toBe("idle");
   });
 });
 
