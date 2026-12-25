@@ -220,6 +220,8 @@
   --glow: color-mix(in oklch, var(--ember) 16%, transparent);
   --message: var(--s2);
   --surface: var(--s1);
+  --sheet-scrim: rgba(0, 0, 0, 0.32);
+  --modal-scrim: rgba(0, 0, 0, 0.32);
 }
 
 .dark,
@@ -234,6 +236,8 @@
   --muted: var(--s2);
   --accent: var(--s3);
   --glow: color-mix(in oklch, var(--ember) 12%, transparent);
+  --sheet-scrim: rgba(0, 0, 0, 0.6);
+  --modal-scrim: rgba(0, 0, 0, 0.6);
 }
 
 @layer base {
@@ -419,12 +423,10 @@
     overflow-wrap: anywhere;
   }
   [data-slot="dialog-overlay"] {
-    --sheet-scrim: rgba(0, 0, 0, 0.6);
     background: var(--sheet-scrim);
     backdrop-filter: blur(3px);
   }
   [data-slot="alert-dialog-overlay"] {
-    --modal-scrim: rgba(0, 0, 0, 0.6);
     background: var(--modal-scrim);
     backdrop-filter: none;
   }
