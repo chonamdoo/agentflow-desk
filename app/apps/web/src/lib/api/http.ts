@@ -15,6 +15,7 @@ export interface ApiRequestErrorDetails {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 }
 
 export function capabilityDetails(payload: unknown): ApiRequestErrorDetails | undefined {
@@ -42,6 +43,7 @@ export class ApiRequestError extends Error {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 
   constructor(
     readonly status: number,
@@ -71,6 +73,9 @@ export class ApiRequestError extends Error {
       }
       if ("conflictBody" in details) {
         this.conflictBody = details.conflictBody;
+      }
+      if (details.response !== undefined) {
+        this.response = details.response;
       }
       if (details.capability !== undefined) {
         this.capability = details.capability;
@@ -367,11 +372,12 @@ export function createFetcher(
         onUnauthorized(errCode ?? "unauthorized");
       }
       const capabilityInfo = capabilityDetails(payload);
+      const details = capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails;
       throw new ApiRequestError(
         res.status,
         errCode ?? fallbackCode,
         finalMessage,
-        capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails,
+        res.status === 403 ? { ...details, response: res } : details,
       );
     }
     return res;

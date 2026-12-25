@@ -97,6 +97,11 @@ describe("browser channel", () => {
     );
   });
 
+  it("asks the server for native views only from the desktop window", () => {
+    expect(browserSocketQuery("s1", { native: true })).toBe("sessionId=s1&native=1");
+    expect(browserSocketQuery("s1")).toBe("sessionId=s1");
+  });
+
   it("queues control messages, drops early input, validates server messages and reconnects", () => {
     const ch = openBrowserSocket("ws://127.0.0.1:1", "s1");
     const got: unknown[] = [];
