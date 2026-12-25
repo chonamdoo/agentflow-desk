@@ -100,9 +100,9 @@ test("PR feedback and utility model settings open, save and survive a server res
         .first()
         .click();
       const editor = page.getByTestId("automation-editor");
-      await editor.getByLabel("Name").fill("Fix my pull request");
-      await editor.getByRole("button", { name: /When something happens/ }).click();
-      await editor.getByRole("combobox", { name: "Event" }).click();
+      await editor.getByLabel(/^(Name|이름)$/).fill("Fix my pull request");
+      await editor.getByRole("button", { name: /When something happens|일이 생겼을 때/ }).click();
+      await editor.getByRole("combobox", { name: /^(Event|이벤트)$/ }).click();
       await page
         .getByRole("option", {
           name: /When a session's pull request needs a fix|세션의 PR에 수정이 필요할 때/,
@@ -112,7 +112,7 @@ test("PR feedback and utility model settings open, save and survive a server res
       await page.keyboard.type("Fix the pull request.");
       await shot("automation-pr-feedback-event.png");
       await page
-        .getByRole("button", { name: /^(Create|Save)/ })
+        .getByRole("button", { name: /^(Create|Save|저장)/ })
         .first()
         .click();
       await expect
