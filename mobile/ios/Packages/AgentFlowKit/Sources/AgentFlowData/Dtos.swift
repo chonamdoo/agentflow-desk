@@ -2017,7 +2017,7 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let messages = sortedItems.compactMap(mapSessionItem)
+        let messages = SessionWorkMapper.weave(sortedItems, message: mapSessionItem)
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),

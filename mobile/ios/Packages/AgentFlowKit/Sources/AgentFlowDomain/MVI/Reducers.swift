@@ -2052,7 +2052,8 @@ public struct OrchestratorReducer: MviReducer {
                     attachments: message.attachments,
                     timestamp: message.createdAt ?? Date.distantPast,
                     isError: message.isError,
-                    genuiBlocksJson: message.genuiBlocksJson
+                    genuiBlocksJson: message.genuiBlocksJson,
+                    work: message.work
                 )
             }
             next.persistedMessages = persisted
