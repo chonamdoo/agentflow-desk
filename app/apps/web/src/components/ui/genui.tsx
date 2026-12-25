@@ -669,11 +669,7 @@ export function normalizeServerGenUiBlock(
   };
 }
 
-export function isRenderableGenUiBlock(block: GenUiBlock): block is GenUiAllowedBlock {
-  return isAllowedBlock(block);
-}
-
-function isAllowedBlock(block: GenUiBlock): block is GenUiAllowedBlock {
+export function isAllowedBlock(block: GenUiBlock): block is GenUiAllowedBlock {
   switch (block.kind) {
     case "form":
       return "fields" in block && Array.isArray(block.fields);

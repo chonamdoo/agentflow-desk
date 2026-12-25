@@ -7,7 +7,7 @@ import {
   type GenUiBlock,
   type GenUiFormBlock,
   GenUiSurface,
-  isRenderableGenUiBlock,
+  isAllowedBlock,
   normalizeServerGenUiBlock,
   resolveFieldKey,
 } from "@/components/ui/genui";
@@ -68,7 +68,7 @@ export function renderableDecisionEntries(
       ...(entry.a2ui !== undefined && entry.block.a2ui === undefined ? { a2ui: entry.a2ui } : {}),
       blockId: entry.blockId,
     });
-    if (isRenderableGenUiBlock(generic)) rendered.push({ entry, generic });
+    if (isAllowedBlock(generic)) rendered.push({ entry, generic });
   }
   return rendered;
 }
