@@ -312,7 +312,6 @@ struct SessionActions: View {
                     Button("복원") { archive(false) }
                 } else if !effectivelyArchived {
                     Button("보관") { confirming = true }
-                        .disabled(session.isActiveTurn)
                         .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming) {
                             Button("보관", role: .destructive) { archive(true) }
                             Button("취소", role: .cancel) {}

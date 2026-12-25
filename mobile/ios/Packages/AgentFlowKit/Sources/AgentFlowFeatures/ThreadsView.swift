@@ -548,6 +548,7 @@ public struct BotLiveRunView: View {
     }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.deskRealtimeSignals) private var realtimeSignals
     private let botId: String
     private let botName: String
     private let runId: String?
@@ -634,6 +635,7 @@ public struct BotLiveRunView: View {
     private let dashboardAuthContextKey: String?
     private let dashboardMemoryClient: (any BotDashboardMemoryClientProtocol)?
     private let recallClient: (any ConversationRecallClientProtocol)?
+    private let allowedProjectIds: [String]
     private let onOpenSettings: (() -> Void)?
     private let onUnauthorized: (@MainActor () -> Void)?
     private let modelRepository: (any ComposerModelRepository)?
@@ -772,6 +774,7 @@ public struct BotLiveRunView: View {
         dashboardAuthContextKey: String? = nil,
         dashboardMemoryClient: (any BotDashboardMemoryClientProtocol)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
+        allowedProjectIds: [String] = [],
         onOpenSettings: (() -> Void)? = nil,
         onUnauthorized: (@MainActor () -> Void)? = nil,
         onSendPrompt: @escaping (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void,
@@ -870,6 +873,7 @@ public struct BotLiveRunView: View {
         self.dashboardAuthContextKey = dashboardAuthContextKey
         self.dashboardMemoryClient = dashboardMemoryClient
         self.recallClient = recallClient
+        self.allowedProjectIds = allowedProjectIds
         self.onOpenSettings = onOpenSettings
         self.onUnauthorized = onUnauthorized
         self.modelRepository = modelRepository
@@ -1615,9 +1619,28 @@ public struct BotLiveRunView: View {
         .sheet(item: $evidenceDetailNotice) { link in
             evidenceDetailSheet(link, palette: palette)
         }
-        .task(id: "\(botId)-\(hostId ?? "offline")-\(dashboardAuthContextKey ?? "")") {
+        .task(id: "\(botId)-\(hostId ?? "offline")-\(dashboardAuthContextKey ?? "")-\(allowedProjectIds.joined(separator: ","))") {
             if dashboardMemoryClient != nil {
                 await loadDashboardAndMemory()
+            }
+        }
+        .onChange(of: realtimeSignals.botMemoryToken(for: botId)) { _, _ in
+            guard dashboardMemoryClient != nil else { return }
+            Task {
+                await dashboardMemoryViewModel.reloadMemory(
+                    client: dashboardMemoryClient,
+                    recallClient: recallClient,
+                    onUnauthorized: onUnauthorized
+                )
+            }
+        }
+        .onChange(of: realtimeSignals.botDashboardToken(for: botId)) { _, _ in
+            guard dashboardMemoryClient != nil else { return }
+            Task {
+                await dashboardMemoryViewModel.reloadDashboard(
+                    client: dashboardMemoryClient,
+                    onUnauthorized: onUnauthorized
+                )
             }
         }
         .onChange(of: "\(sessionScope?.rawValue ?? "none"):\(estopActive):\(hostMode?.rawValue ?? "none"):\(hostId ?? "offline")") { _, _ in
@@ -1773,6 +1796,7 @@ public struct BotLiveRunView: View {
             mutationDisabledReason: dashboardDisabledReason,
             client: dashboardMemoryClient,
             recallClient: recallClient,
+            allowedProjectIds: allowedProjectIds,
             onUnauthorized: onUnauthorized
         )
     }

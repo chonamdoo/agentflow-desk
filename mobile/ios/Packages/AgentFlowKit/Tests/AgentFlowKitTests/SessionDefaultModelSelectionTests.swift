@@ -292,4 +292,74 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
         ).state
         XCTAssertNil(state.selectedModel)
     }
+
+    func testProjectSessionReducerSyncsRemoteModelChangeAndClearsSentModel() {
+        let reducer = ProjectSessionReducer()
+        let initial = ProjectSessionSummary(
+            id: "s-sync",
+            projectId: "p1",
+            title: "동기화",
+            status: "idle",
+            provider: "custom-provider-a",
+            model: "model-alpha"
+        )
+        let localPick = ComposerModel(
+            accountId: "acc-1",
+            provider: "custom-provider-a",
+            model: "model-beta",
+            label: "Model Beta"
+        )
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "s-sync", projectName: "P1", cachedSession: initial)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: initial, messages: []), generation: state.loadGeneration)
+        ).state
+        state = reducer.reduce(state: state, intent: .selectModel(localPick)).state
+
+        state = reducer.reduce(state: state, intent: .refresh).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: initial, messages: []), generation: state.loadGeneration)
+        ).state
+        XCTAssertEqual(state.selectedModel, localPick)
+
+        let remotelyChanged = ProjectSessionSummary(
+            id: "s-sync",
+            projectId: "p1",
+            title: "동기화",
+            status: "idle",
+            provider: "custom-provider-b",
+            model: "model-gamma"
+        )
+        state = reducer.reduce(state: state, intent: .refresh).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: remotelyChanged, messages: []), generation: state.loadGeneration)
+        ).state
+        XCTAssertNil(state.selectedModel)
+        XCTAssertEqual(state.session?.provider, "custom-provider-b")
+        XCTAssertEqual(state.session?.model, "model-gamma")
+
+        let sendPick = ComposerModel(
+            accountId: "acc-2",
+            provider: "custom-provider-b",
+            model: "model-delta",
+            label: "Model Delta"
+        )
+        state = reducer.reduce(state: state, intent: .selectModel(sendPick)).state
+        state = reducer.reduce(state: state, intent: .updateComposer("hello")).state
+        let send = reducer.reduce(state: state, intent: .sendMessage)
+        XCTAssertEqual(
+            send.effects,
+            [.postMessage(sessionId: "s-sync", text: "hello", sendToken: 1, model: sendPick, attachments: [])]
+        )
+        let sent = reducer.reduce(
+            state: send.state,
+            intent: .messageSent(sessionId: "s-sync", sentText: "hello", sendToken: 1)
+        )
+        XCTAssertNil(sent.state.selectedModel)
+    }
 }

@@ -97,6 +97,8 @@ public struct ProjectSessionView: View {
             && !estopActive
             && hostMode != .quarantine
             && hostMode != .adopting
+            && (store.state.session ?? cachedSession)?.isArchived != true
+            && !store.state.isDeleted
     }
 
     public var body: some View {
@@ -207,7 +209,7 @@ public struct ProjectSessionView: View {
                         || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
                 } ?? false
                 let disconnected = connectionOffline || state.isOffline
-                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
+                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || state.isDeleted || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 questionCards(after: nil, state: state, isConnected: !disconnected)
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
@@ -369,6 +371,8 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
+        case .deleted(let eventSessionId):
+            store.send(.realtimeDeleted(sessionId: eventSessionId))
         case .subagentUpdated(let eventSessionId, let subagent):
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
         case .disconnected(let eventSessionId):
@@ -516,19 +520,37 @@ public struct ProjectSessionView: View {
         let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
-            let notice = estopActive
-                ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
-                : (hostMode == .quarantine || hostMode == .adopting
-                    ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
-            VStack(spacing: 0) {
-                Rectangle().fill(palette.line2).frame(height: 0.5)
+            let notice: String
+            if state.isDeleted {
+                notice = "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요."
+            } else if (state.session ?? cachedSession)?.isArchived == true {
+                notice = "보관된 대화에는 메시지를 보낼 수 없어요."
+            } else if estopActive {
+                notice = "전체 정지 중에는 메시지를 보낼 수 없습니다."
+            } else if hostMode == .quarantine || hostMode == .adopting {
+                notice = "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+            } else {
+                notice = "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다."
+            }
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                Rectangle().fill(palette.line2).frame(height: AgentFlowBorder.hairline)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u3)
+                    .padding(.top, AgentFlowSpace.u3)
+                if !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(state.composerText)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u3)
+                } else {
+                    Spacer().frame(height: AgentFlowSpace.u3)
+                }
             }
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {

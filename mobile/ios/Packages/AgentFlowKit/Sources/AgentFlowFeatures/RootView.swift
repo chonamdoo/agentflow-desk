@@ -87,6 +87,7 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .environment(\.deskRealtimeSignals, stores.realtimeSignals.snapshot)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope { router.reconcileProjects([]) }
             projectNotes.select(scope)
@@ -449,6 +450,13 @@ public struct RootView: View {
             guard stores.connection.state.activeProfile != nil else { return }
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
                 stores.accountFailover.send(.receivedRealtime(event))
+            }
+        }
+        .task(id: scenePhase == .active ? stores.connection.state.activeProfile?.id : nil) {
+            guard scenePhase == .active, stores.connection.state.activeProfile != nil else { return }
+            for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
+                if Task.isCancelled { break }
+                stores.handleWorkspaceRealtimeEvent(event)
             }
         }
         .background(
@@ -818,6 +826,7 @@ public struct RootView: View {
                 dashboardAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none")",
                 dashboardMemoryClient: stores.connection.state.workspace?.botDashboardMemoryClient(),
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                allowedProjectIds: stores.connection.state.currentDeviceAllowedProjectIds,
                 onOpenSettings: {
                     router.push(.settings)
                 },

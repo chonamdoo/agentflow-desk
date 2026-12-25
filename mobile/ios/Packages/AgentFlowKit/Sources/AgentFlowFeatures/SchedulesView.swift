@@ -29,6 +29,8 @@ struct ScheduleEmptyAction {
 
 public struct SchedulesView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.deskRealtimeSignals) private var realtimeSignals
     private let botRepo: any BotRepository
     private let bots: [BotSummary]
     private let sessionScope: MobileScope?
@@ -203,6 +205,13 @@ public struct SchedulesView: View {
         }
         .task(id: calendarWindow.loadKey) {
             await reload()
+        }
+        .onChange(of: realtimeSignals.scheduleAnyToken) { _, _ in
+            Task { await reload() }
+        }
+        .onChange(of: scenePhase) { oldPhase, newPhase in
+            guard newPhase == .active, oldPhase != .active else { return }
+            Task { await reload() }
         }
         .sheet(isPresented: $showCreateSheet) {
             RoutineEditorSheetView(

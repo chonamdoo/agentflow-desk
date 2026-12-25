@@ -302,6 +302,7 @@ struct ComposerModelPicker: View {
     var compact = false
 
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.deskRealtimeSignals) private var realtimeSignals
     @State private var presented = false
     @State private var models: [ComposerModel]?
     @State private var error: String?
@@ -342,7 +343,7 @@ struct ComposerModelPicker: View {
             .presentationContentInteraction(.scrolls)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(AgentFlowRadius.xl2)
-            .task {
+            .task(id: realtimeSignals.providersRevision) {
                 do {
                     let loaded = try await repository.fetchComposerModels(for: target)
                     models = loaded
