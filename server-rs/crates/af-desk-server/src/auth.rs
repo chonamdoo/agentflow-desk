@@ -1119,7 +1119,9 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
                 path,
                 "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
             )
-            || (*method == Method::DELETE && path == "/api/mobile/devices/current");
+            || (*method == Method::DELETE && path == "/api/mobile/devices/current")
+            || (matches!(*method, Method::POST | Method::DELETE)
+                && path == "/api/mobile/push-token");
         return !readonly_action;
     }
     scope != "mobile:standard" && scope != "mobile:readonly"
