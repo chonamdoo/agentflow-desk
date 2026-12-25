@@ -3351,4 +3351,282 @@ mod tests {
             .expect("human row present");
         assert_eq!(human_row["payload"]["authorId"], "desktop_owner:alice");
     }
+
+    #[test]
+    fn r2_patch_invalidation_non_approval_review_clearing_snapshot_guard_and_lesson_defaults() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let base_prop = json!({
+            "proposalId": "prop-r2-guard",
+            "kind": "lx_experience_draft",
+            "deviceClass": "B",
+            "category": "skills",
+            "recommendationCode": "r2_guard_code",
+            "targetLessonPath": ".agent-flow/lessons/lx-r2/EXPERIENCE.md",
+            "targetSurface": "skills",
+            "lessonId": "lx-r2",
+            "cue": "When verify fails",
+            "lesson": "Initial guidance",
+            "removeWhen": "5 clean runs",
+            "provenance": "ledger",
+            "modelObserved": "model-v1",
+            "authorId": "system:af_retro",
+            "evidence": ["ev-1"],
+        });
+        db.upsert_self_improvement_proposals("proj-r2", std::slice::from_ref(&base_prop))
+            .expect("seed proposal");
+
+        let approve_record = json!({
+            "authorId": "system:af_retro",
+            "authenticatedActor": "reviewer-1",
+            "reviewerId": "reviewer-1",
+            "decision": "approve_draft",
+        });
+        let approved = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("approve");
+        assert_eq!(approved["approvedBy"], "reviewer-1");
+        assert_eq!(approved["reviewStatus"], "reviewed");
+        assert_eq!(approved["lifecyclePhase"], "verification");
+
+        let patched_lesson = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    lesson: Some("Modified guidance after approval"),
+                    actor: Some("owner-1"),
+                    ..Default::default()
+                },
+            )
+            .expect("patch lesson");
+        assert!(patched_lesson["approvedBy"].is_null());
+        assert!(patched_lesson["payload"].get("approvedBy").is_none());
+        assert_eq!(patched_lesson["reviewStatus"], "pending_human_review");
+        assert_eq!(patched_lesson["lifecyclePhase"], "hypothesis");
+        assert_eq!(
+            patched_lesson["payload"]["reviewHistory"]
+                .as_array()
+                .expect("history")
+                .len(),
+            1
+        );
+
+        let reapproved_1 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 1");
+        assert_eq!(reapproved_1["approvedBy"], "reviewer-1");
+        assert_eq!(reapproved_1["lifecyclePhase"], "verification");
+
+        let patched_rw = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    remove_when: Some("10 clean runs"),
+                    actor: Some("owner-1"),
+                    ..Default::default()
+                },
+            )
+            .expect("patch remove_when");
+        assert!(patched_rw["approvedBy"].is_null());
+        assert_eq!(patched_rw["reviewStatus"], "pending_human_review");
+        assert_eq!(patched_rw["lifecyclePhase"], "hypothesis");
+
+        let reapproved_2 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 2");
+        assert_eq!(reapproved_2["approvedBy"], "reviewer-1");
+
+        let dismissed = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    status: Some("dismissed"),
+                    actor: Some("owner-2"),
+                    cancel_reason: Some("Paused"),
+                    ..Default::default()
+                },
+            )
+            .expect("dismiss");
+        assert_eq!(dismissed["status"], "dismissed");
+        assert!(dismissed["approvedBy"].is_null());
+        assert_eq!(dismissed["lifecyclePhase"], "hypothesis");
+
+        let reopened = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    status: Some("proposed"),
+                    actor: Some("owner-2"),
+                    ..Default::default()
+                },
+            )
+            .expect("reopen");
+        assert_eq!(reopened["status"], "proposed");
+        assert!(reopened["approvedBy"].is_null());
+        assert_eq!(reopened["reviewStatus"], "pending_human_review");
+        assert_eq!(reopened["lifecyclePhase"], "hypothesis");
+
+        let reapproved_3 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 3");
+        assert_eq!(reapproved_3["approvedBy"], "reviewer-1");
+        assert_eq!(reapproved_3["lifecyclePhase"], "verification");
+
+        let more_ev = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &json!({
+                    "authorId": "system:af_retro",
+                    "authenticatedActor": "reviewer-2",
+                    "reviewerId": "reviewer-2",
+                    "decision": "request_more_evidence",
+                }),
+                "reviewed",
+                None,
+            )
+            .expect("request more evidence");
+        assert!(more_ev["approvedBy"].is_null());
+        assert!(more_ev["payload"].get("approvedBy").is_none());
+        assert!(more_ev["payload"].get("approvedAt").is_none());
+        assert_eq!(more_ev["reviewedBy"], "reviewer-2");
+        assert_eq!(more_ev["lifecyclePhase"], "hypothesis");
+
+        let mut refresh_same = base_prop;
+        refresh_same["lesson"] = json!("Modified guidance after approval");
+        refresh_same["removeWhen"] = json!("10 clean runs");
+        refresh_same["evidence"] = json!(["ev-2"]);
+        let after_refresh = db
+            .upsert_self_improvement_proposals("proj-r2", &[refresh_same])
+            .expect("refresh after non-approval");
+        assert!(after_refresh[0]["approvedBy"].is_null());
+        assert_eq!(after_refresh[0]["reviewStatus"], "pending_human_review");
+        assert_eq!(after_refresh[0]["lifecyclePhase"], "hypothesis");
+
+        let reapproved_4 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 4");
+        let stale_snapshot_err = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &json!({
+                    "authorId": "system:af_retro",
+                    "authenticatedActor": "reviewer-2",
+                    "reviewerId": "reviewer-2",
+                    "decision": "approve_draft",
+                    "expectedSnapshot": {
+                        "updatedAt": "1999-01-01T00:00:00Z",
+                        "deviceClass": reapproved_4["deviceClass"],
+                        "modelObserved": reapproved_4["modelObserved"],
+                        "provenance": "ledger",
+                        "authorId": "system:af_retro",
+                        "cue": reapproved_4["cue"],
+                        "lesson": reapproved_4["lesson"],
+                        "removeWhen": reapproved_4["removeWhen"],
+                    }
+                }),
+                "reviewed",
+                None,
+            )
+            .expect_err("stale snapshot must be rejected");
+        assert!(matches!(
+            stale_snapshot_err,
+            DbError::Conflict {
+                code: "proposal_modified_during_review",
+                ..
+            }
+        ));
+
+        let rejected = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &json!({
+                    "authorId": "system:af_retro",
+                    "authenticatedActor": "reviewer-2",
+                    "reviewerId": "reviewer-2",
+                    "decision": "reject",
+                    "reason": "Not reproducible",
+                }),
+                "reviewed",
+                Some("dismissed"),
+            )
+            .expect("reject approved proposal");
+        assert_eq!(rejected["status"], "dismissed");
+        assert!(rejected["approvedBy"].is_null());
+        assert!(rejected["payload"].get("approvedBy").is_none());
+        assert!(rejected["payload"].get("approvedAt").is_none());
+        assert_eq!(rejected["lifecyclePhase"], "hypothesis");
+
+        let inserted_lesson = db
+            .upsert_self_improvement_lesson_with_metadata(
+                "proj-r2",
+                "[rollback] Fresh rollback insert check",
+                Some("sess-r2:1"),
+                None,
+            )
+            .expect("insert fresh rollback");
+        assert_eq!(inserted_lesson["occurrenceCount"], 1);
+        assert_eq!(inserted_lesson["occurrenceCountLowerBound"], false);
+
+        let five_days_ago = (Utc::now() - Duration::days(5)).to_rfc3339();
+        let legacy_no_created_text = "[rollback] Legacy row missing createdAt";
+        let legacy_no_created_key = normalize_lesson_dedup_key(legacy_no_created_text);
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
+                 VALUES ('leg-no-created', 'proj-r2', ?1, ?2, ?3, NULL)",
+                params![
+                    legacy_no_created_key,
+                    json!({ "text": legacy_no_created_text, "sourceRef": "sess-leg:1" }).to_string(),
+                    five_days_ago,
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy row without createdAt");
+        let upserted_no_created = db
+            .upsert_self_improvement_lesson_with_metadata(
+                "proj-r2",
+                legacy_no_created_text,
+                Some("sess-leg:2"),
+                None,
+            )
+            .expect("upsert legacy row missing createdAt");
+        assert_eq!(upserted_no_created["createdAt"], five_days_ago);
+    }
 }

@@ -4245,4 +4245,499 @@ mod handoff_guard_tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn decide_rule_cannot_skip_delegate_af() {
+        let (root, db) = open_test_db("skip-delegate");
+        seed_bot_only(&db, "b10-skip-bot");
+        let err = db
+            .create_bot_workflow_definition(
+                "b10-skip-bot",
+                &json!({
+                    "workflowId": "b10-skip-wf",
+                    "name": "Skip Delegate",
+                    "enabled": true,
+                    "steps": [
+                        {
+                            "stepName": "branch",
+                            "kind": "decide_rule",
+                            "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
+                            "thenNextIndex": 2,
+                            "elseNextIndex": 1
+                        },
+                        {
+                            "stepName": "impl",
+                            "kind": "delegate_af",
+                            "repoId": "repo-1",
+                            "taskSummary": "Fix",
+                            "outputKey": "af_out"
+                        },
+                        {
+                            "stepName": "done",
+                            "kind": "ask_owner",
+                            "question": "Done?",
+                            "outputKey": "ok"
+                        }
+                    ]
+                }),
+            )
+            .expect_err("decide_rule jumping over delegate_af must be rejected");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "invalid_workflow_definition",
+                ..
+            }
+        ));
+
+        let steps = vec![
+            json!({
+                "stepName": "branch",
+                "kind": "decide_rule",
+                "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
+                "thenNextIndex": 2,
+                "elseNextIndex": 1
+            }),
+            json!({
+                "stepName": "impl",
+                "kind": "delegate_af",
+                "repoId": "repo-1",
+                "taskSummary": "Fix",
+                "outputKey": "af_out"
+            }),
+            json!({
+                "stepName": "done",
+                "kind": "ask_owner",
+                "question": "Done?",
+                "outputKey": "ok"
+            }),
+        ];
+        let state_str = r#"{"flag":true}"#;
+        let state_sha = sha256_lower_hex(state_str.as_bytes());
+        let now = now_millis();
+        let (run, _, fail_code) = db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) \
+                     VALUES ('b10-skip-run','b10-skip-legacy',1,?1,'b10-skip-bot','PENDING',3,0,0,0,?2,?3,1,1,1,?4,?4)",
+                    params![sha256_lower_hex(b"legacy"), state_str, state_sha, now],
+                )?;
+                execute_steps(c, None, "b10-skip-run", &steps, now, false)
+            })
+            .expect("execute legacy skip run");
+        assert_eq!(run["status"], "FAILED");
+        assert_eq!(run["completedSteps"], 0);
+        assert_eq!(
+            fail_code.as_deref(),
+            Some("E_WORKFLOW_CANNOT_SKIP_DELEGATE")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadline_boundaries_and_paused_bot_toctou_guard_block_with_zero_side_effects() {
+        let (root, db) = open_test_db("deadline-paused");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("c14-bnd-bot")
+            .join("workspace")
+            .join("bnd.txt");
+        seed_bot_and_workflow(&db, "c14-bnd-bot", "c14-bnd-wf", "bnd.txt");
+
+        let s_zero = db
+            .start_bot_workflow_run(
+                "c14-bnd-bot",
+                "c14-bnd-wf",
+                &json!({ "workflowRunId": "c14-dl-zero", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start zero");
+        let hid_zero = s_zero["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_zero")
+            .to_string();
+        for bad_dl in [0i64, -10i64] {
+            db.with_conn(|c| {
+                c.execute(
+                    "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
+                    params![bad_dl, hid_zero],
+                )?;
+                Ok(())
+            })
+            .expect("set bad deadline");
+            let err = db
+                .complete_workflow_handoff_and_advance(
+                    "c14-dl-zero",
+                    &hid_zero,
+                    &json!({ "approved": true }),
+                )
+                .expect_err("non-positive deadline must expire");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Conflict {
+                        code: "handoff_expired",
+                        ..
+                    }
+                ),
+                "bad_dl={bad_dl} err={err:?}"
+            );
+        }
+        assert!(!effect_file.exists());
+
+        let exact_dl = 5_000_000_000_000i64;
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
+                params![exact_dl, hid_zero],
+            )?;
+            Ok(())
+        })
+        .expect("set exact deadline");
+        let files = db.file_step_scope();
+        let err_eq = db
+            .complete_workflow_handoff_with_now(
+                "c14-dl-zero",
+                &hid_zero,
+                &json!({ "approved": true }),
+                files.as_ref(),
+                || exact_dl,
+                false,
+            )
+            .expect_err("deadline_at == now must expire");
+        assert!(
+            matches!(
+                err_eq,
+                DbError::Conflict {
+                    code: "handoff_expired",
+                    ..
+                }
+            ),
+            "unexpected err: {err_eq:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let s_paused = db
+            .start_bot_workflow_run(
+                "c14-bnd-bot",
+                "c14-bnd-wf",
+                &json!({ "workflowRunId": "c14-paused", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start paused");
+        let hid_paused = s_paused["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_paused")
+            .to_string();
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE bots SET state='paused' WHERE bot_id='c14-bnd-bot'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("pause bot without epoch bump");
+        let err_paused = db
+            .complete_workflow_handoff_and_advance(
+                "c14-paused",
+                &hid_paused,
+                &json!({ "approved": true }),
+            )
+            .expect_err("paused bot must fail inside write tx");
+        assert!(
+            matches!(
+                err_paused,
+                DbError::Conflict {
+                    code: "scope_paused",
+                    ..
+                }
+            ),
+            "unexpected err: {err_paused:?}"
+        );
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegate_af_preflight_blocks_prior_file_effects() {
+        let (root, db) = open_test_db("delegate-preflight");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("b10-pre-bot")
+            .join("workspace")
+            .join("early.txt");
+        seed_bot_only(&db, "b10-pre-bot");
+        db.create_bot_workflow_definition(
+            "b10-pre-bot",
+            &json!({
+                "workflowId": "b10-pre-wf",
+                "name": "File Then Delegate",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "write-first",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "early.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "impl",
+                        "kind": "delegate_af",
+                        "repoId": "repo-1",
+                        "taskSummary": "Ship",
+                        "outputKey": "af_out"
+                    }
+                ]
+            }),
+        )
+        .expect("create workflow");
+
+        let err = db
+            .start_bot_workflow_run(
+                "b10-pre-bot",
+                "b10-pre-wf",
+                &json!({
+                    "workflowRunId": "b10-pre-run",
+                    "taint": 0,
+                    "authorityCeiling": 3,
+                    "initialState": { "payload": "MUST_NOT_EXIST" }
+                }),
+            )
+            .expect_err("authorized delegate_af workflow must be rejected before step 0");
+        assert!(
+            matches!(
+                err,
+                DbError::CapabilityUnavailable {
+                    capability: af_protocol::capabilities::CapabilityId::BotsWorkflowHandoffSteps,
+                    reason: af_protocol::capabilities::CapabilityUnavailableReason::Disabled,
+                    ..
+                }
+            ),
+            "unexpected err: {err:?}"
+        );
+        assert!(!effect_file.exists());
+        assert!(
+            db.list_workflow_runs(Some("b10-pre-bot"))
+                .expect("runs")
+                .is_empty()
+        );
+
+        let tainted = db
+            .start_bot_workflow_run(
+                "b10-pre-bot",
+                "b10-pre-wf",
+                &json!({
+                    "workflowRunId": "b10-pre-tainted",
+                    "taint": 1,
+                    "authorityCeiling": 3,
+                    "initialState": { "payload": "MUST_NOT_EXIST" }
+                }),
+            )
+            .expect("tainted run keeps policy NEEDS_YOU outcome");
+        assert_eq!(tainted["workflowRun"]["status"], "NEEDS_YOU");
+        assert_eq!(tainted["workflowRun"]["authorityCeiling"], 1);
+        assert_eq!(tainted["outcome"]["failureCode"], "E_POLICY_ASK_CEILING");
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn definition_change_after_submit_requires_owner() {
+        let (root, db) = open_test_db("d1-def-change");
+        seed_bot_only(&db, "d1-dc-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-dc-bot",
+            "d1-dc-wf",
+            "d1-dc-run",
+            "d1-dc-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-dc-run",
+                "d1-dc-hoff",
+                1,
+                "d1-dc-bot",
+                "delrun-dc-1",
+                "step-dc-1",
+                "repo-1",
+            ))
+            .expect("approve");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-dc-1");
+        db.update_bot_workflow_definition(
+            "d1-dc-bot",
+            "d1-dc-wf",
+            &json!({
+                "steps": [
+                    {
+                        "stepName": "impl",
+                        "kind": "delegate_af",
+                        "repoId": "repo-1",
+                        "taskSummary": "Different task",
+                        "outputKey": "af_out"
+                    }
+                ]
+            }),
+        )
+        .expect("change definition");
+        let after_change = db.list_workflow_steps("d1-dc-run").expect("needs you");
+        assert_eq!(after_change["workflowRun"]["status"], "NEEDS_YOU");
+        let ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-dc-1",
+            "af-dc-1",
+            "repo-1",
+        );
+        let (_, adv) = db
+            .complete_workflow_af_delegation_verified(&ev)
+            .expect("late done after def change ignored");
+        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
+        assert_eq!(
+            db.list_workflow_steps("d1-dc-run")
+                .expect("still needs you")["workflowRun"]["status"],
+            "NEEDS_YOU"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn single_delegate_steps() -> Value {
+        json!([
+            {
+                "stepName": "impl",
+                "kind": "delegate_af",
+                "repoId": "repo-1",
+                "taskSummary": "Fix bug",
+                "outputKey": "af_out"
+            }
+        ])
+    }
+
+    fn seed_bound_delegation(db: &DeskDb, bot_id: &str, key: &str) -> (String, String) {
+        let run = format!("{key}-run");
+        let hoff = format!("{key}-hoff");
+        let (sha, ..) = seed_waiting_delegate_multi_step_run(
+            db,
+            bot_id,
+            &format!("{key}-wf"),
+            &run,
+            &hoff,
+            single_delegate_steps(),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                &run,
+                &hoff,
+                1,
+                bot_id,
+                &format!("{key}-dr"),
+                &format!("{key}-st"),
+                "repo-1",
+            ))
+            .expect("approve delegation");
+        let delegation_id = started.delegation.delegation_id;
+        bind_delegation_running(db, &delegation_id, &format!("{key}-af"));
+        (sha, delegation_id)
+    }
+
+    fn mark_observation_lost(db: &DeskDb, delegation_id: &str, af_run_id: &str) {
+        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
+            delegation_id: delegation_id.to_string(),
+            status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+            af_run_id: Some(af_run_id.to_string()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "reason": "observation_unavailable" })),
+        })
+        .expect("observation lost");
+    }
+
+    fn recreate_identical_delegate_definition(db: &DeskDb, bot_id: &str, wf_id: &str) {
+        db.delete_bot_workflow_definition(bot_id, wf_id)
+            .expect("delete definition");
+        db.create_bot_workflow_definition(
+            bot_id,
+            &json!({
+                "workflowId": wf_id,
+                "name": "Delegate Flow",
+                "enabled": true,
+                "steps": single_delegate_steps(),
+            }),
+        )
+        .expect("recreate identical definition");
+    }
+
+    #[test]
+    fn invalidated_delegation_stays_closed_after_identical_definition_returns() {
+        let (root, db) = open_test_db("d1-invalidated-return");
+        seed_bot_only(&db, "d1-re-bot");
+        for (key, observation_lost, toggle_enabled) in [
+            ("re-run-recreate", false, false),
+            ("re-run-toggle", false, true),
+            ("re-lost-recreate", true, false),
+            ("re-lost-toggle", true, true),
+        ] {
+            let (wf, run) = (format!("{key}-wf"), format!("{key}-run"));
+            let (pinned_sha, delegation_id) = seed_bound_delegation(&db, "d1-re-bot", key);
+            if observation_lost {
+                mark_observation_lost(&db, &delegation_id, &format!("{key}-af"));
+            }
+            if toggle_enabled {
+                for enabled in [false, true] {
+                    let patch = json!({ "enabled": enabled });
+                    db.update_bot_workflow_definition("d1-re-bot", &wf, &patch)
+                        .expect("toggle enabled");
+                }
+            } else {
+                recreate_identical_delegate_definition(&db, "d1-re-bot", &wf);
+            }
+
+            let def = db
+                .get_bot_workflow_definition("d1-re-bot", &wf)
+                .expect("current definition");
+            let before = db.list_workflow_steps(&run).expect("before");
+            let wf_run = &before["workflowRun"];
+            assert_eq!(jstr(&def, "definitionSha256"), pinned_sha, "{key}");
+            assert_eq!(wf_run["definitionVersion"], def["version"], "{key}");
+            assert_eq!(wf_run["status"], "NEEDS_YOU", "{key}");
+            assert_eq!(wf_run["completedSteps"], 0, "{key}");
+
+            let recoverable = db
+                .list_recoverable_workflow_af_delegations()
+                .expect("recoverable");
+            assert!(recoverable.is_empty(), "{key}");
+
+            let record_before = db.get_af_delegation(&delegation_id).expect("record");
+            let evidence = build_valid_evidence(
+                &delegation_id,
+                &format!("{key}-st"),
+                &format!("{key}-af"),
+                "repo-1",
+            );
+            let (record, advance) = db
+                .complete_workflow_af_delegation_verified(&evidence)
+                .expect("late completion ignored");
+            assert_eq!(advance, WorkflowDelegationAdvance::Ignored, "{key}");
+            assert_eq!(record, record_before, "{key}");
+            let seal = db.get_af_run_seal(&delegation_id).expect("read seal");
+            assert!(seal.is_none(), "{key}");
+            let after = db.list_workflow_steps(&run).expect("after");
+            assert_eq!(after, before, "{key}");
+            assert_eq!(after["handoffs"][0]["state"], "superseded", "{key}");
+
+            let cancelled = db.cancel_workflow_run(&run).expect("owner cancel");
+            assert_eq!(cancelled["status"], "CANCELLED", "{key}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

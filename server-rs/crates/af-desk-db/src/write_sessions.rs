@@ -6331,6 +6331,8 @@ mod tests {
         let proj_dir = base.join("proj");
         std::fs::create_dir_all(&wt_sub).unwrap();
         std::fs::create_dir_all(&proj_dir).unwrap();
+        let wt_file = wt.join("README.md");
+        std::fs::write(&wt_file, "hi").unwrap();
 
         let ext_link = base.join("ext-link");
         std::os::unix::fs::symlink(&wt_sub, &ext_link).unwrap();
@@ -6354,6 +6356,22 @@ mod tests {
             .to_string_lossy()
             .to_string();
 
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &format!("{wt_s}/packages/../../outside"),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &wt_file.to_string_lossy(),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
         assert_eq!(
             super::resolve_session_cwd_from_project(Some(&wt_s), &ext_link_s, Some(&proj_s)),
             wt_s

@@ -11989,4 +11989,147 @@ mod bot_name_dedup_tests {
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
+
+    #[test]
+    fn bot_write_mode_defaults_read_only_persists_workspace_write_and_rejects_invalid() {
+        let (dir, db) = open_temp_db();
+        let created = db
+            .create_bot(&json!({
+                "displayName": "Writer Bot",
+                "role": "coder"
+            }))
+            .expect("create default bot");
+        let bot_id = created["botId"].as_str().expect("botId");
+        assert_eq!(created["writeMode"], "read_only");
+
+        let updated = db
+            .update_bot(bot_id, &json!({ "writeMode": "workspace_write" }))
+            .expect("patch writeMode");
+        assert_eq!(updated["writeMode"], "workspace_write");
+
+        let detail = db.get_bot_detail_payload(bot_id).expect("detail");
+        assert_eq!(detail["writeMode"], "workspace_write");
+
+        let err = db
+            .update_bot(bot_id, &json!({ "writeMode": "full_bypass" }))
+            .expect_err("invalid writeMode must be rejected");
+        assert!(matches!(
+            err,
+            crate::DbError::InvalidInput {
+                code: "invalid_bot_write_mode",
+                ..
+            }
+        ));
+
+        let imported_bot = db
+            .create_bot(&json!({
+                "displayName": "Imported Bot",
+                "role": "coder",
+                "origin": "imported",
+                "writeMode": "workspace_write"
+            }))
+            .expect("create imported bot");
+        assert_eq!(imported_bot["writeMode"], "read_only");
+
+        let first_party_preset_bot = db
+            .create_bot(&json!({
+                "displayName": "MVP App Builder",
+                "role": "coder",
+                "originTemplateId": "mvp-app-builder"
+            }))
+            .expect("create first-party preset bot");
+        assert_eq!(first_party_preset_bot["writeMode"], "read_only");
+        let first_party_id = first_party_preset_bot["botId"]
+            .as_str()
+            .expect("first-party id");
+        let first_party_patched = db
+            .update_bot(first_party_id, &json!({ "writeMode": "workspace_write" }))
+            .expect("owner must be able to toggle first-party preset to workspace_write");
+        assert_eq!(first_party_patched["writeMode"], "workspace_write");
+
+        let trusted_tpl_bot = db
+            .create_bot(&json!({
+                "displayName": "UI Preset Bot",
+                "role": "ui-designer",
+                "originTemplateId": "ui-design",
+                "writeMode": "workspace_write"
+            }))
+            .expect("create trusted preset bot");
+        assert_eq!(trusted_tpl_bot["writeMode"], "workspace_write");
+
+        let coding_lead_bot = db
+            .create_bot(&json!({
+                "displayName": "Coding Lead Bot",
+                "role": "coder",
+                "originTemplateId": "coding-lead",
+                "writeMode": "workspace_write"
+            }))
+            .expect("create coding-lead preset bot");
+        assert_eq!(coding_lead_bot["writeMode"], "workspace_write");
+
+        for (label, payload) in [
+            (
+                "imported",
+                json!({
+                    "displayName": "Imported Flag Bot",
+                    "role": "coder",
+                    "imported": true,
+                    "writeMode": "workspace_write"
+                }),
+            ),
+            (
+                "externalTemplate",
+                json!({
+                    "displayName": "External Template Bot",
+                    "role": "coder",
+                    "externalTemplate": true,
+                    "writeMode": "workspace_write"
+                }),
+            ),
+            (
+                "lockSafeTier",
+                json!({
+                    "displayName": "Safe Tier Locked Bot",
+                    "role": "coder",
+                    "lockSafeTier": true,
+                    "writeMode": "workspace_write"
+                }),
+            ),
+        ] {
+            let locked_bot = db.create_bot(&payload).expect(label);
+            assert_eq!(
+                locked_bot["writeMode"], "read_only",
+                "{label} must default read_only"
+            );
+            let locked_id = locked_bot["botId"].as_str().expect("locked id");
+            let locked_patch_err = db
+                .update_bot(locked_id, &json!({ "writeMode": "workspace_write" }))
+                .expect_err("locked bot must not elevate to workspace_write via PATCH");
+            assert!(
+                matches!(
+                    locked_patch_err,
+                    crate::DbError::Forbidden {
+                        code: "bot_write_mode_locked",
+                        ..
+                    }
+                ),
+                "{label} PATCH must return bot_write_mode_locked"
+            );
+        }
+
+        let imported_id = imported_bot["botId"].as_str().expect("imported id");
+        let locked_patch_err = db
+            .update_bot(imported_id, &json!({ "writeMode": "workspace_write" }))
+            .expect_err("imported origin bot must not elevate to workspace_write via PATCH");
+        assert!(matches!(
+            locked_patch_err,
+            crate::DbError::Forbidden {
+                code: "bot_write_mode_locked",
+                ..
+            }
+        ));
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
 }

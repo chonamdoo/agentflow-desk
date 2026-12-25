@@ -2549,4 +2549,101 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn legacy_single_pk_work_items_table_preserves_assignee_dependencies_and_revision() {
+        let db = open_test_db();
+        let (sess_a, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create sess a");
+        let (sess_b, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create sess b");
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE session_work_items;
+                 CREATE TABLE session_work_items (
+                     id TEXT PRIMARY KEY,
+                     session_id TEXT NOT NULL,
+                     project_id TEXT,
+                     origin_turn_seq INTEGER NOT NULL,
+                     title TEXT NOT NULL,
+                     assignee TEXT,
+                     depends_on_json TEXT NOT NULL DEFAULT '[]',
+                     verbatim_constraint TEXT,
+                     status TEXT NOT NULL,
+                     evidence_ref TEXT,
+                     revision INTEGER NOT NULL DEFAULT 1,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
+                     CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
+                 );",
+            )?;
+            conn.execute(
+                "INSERT INTO session_work_items
+                 (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
+                 VALUES ('wi-1', ?1, NULL, 1, 'Legacy A', 'agent-7', '[\"wi-0\",\"wi-9\"]', 'Keep me', 'in_progress', NULL, 5, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                [&sess_a.id],
+            )?;
+            super::ensure_work_items_schema(conn)?;
+            super::ensure_work_items_schema(conn)
+        })
+        .expect("migrate legacy table with populated columns");
+
+        let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
+        assert_eq!(a_items.len(), 1);
+        assert_eq!(a_items[0].assignee.as_deref(), Some("agent-7"));
+        assert_eq!(
+            a_items[0].depends_on,
+            vec!["wi-0".to_string(), "wi-9".to_string()]
+        );
+        assert_eq!(a_items[0].revision, 5);
+        assert_eq!(a_items[0].status, "in_progress");
+
+        let b_out = db
+            .upsert_session_work_item(
+                &sess_b.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-1".to_string()),
+                    title: "New B".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("insert same id in sess b after migration");
+        assert!(b_out.created);
+    }
+
+    #[test]
+    fn revoke_all_session_work_items_tokens_deletes_only_session_work_items_role() {
+        let db = open_test_db();
+        db.issue_mcp_token("wi-tok-1", "session_work_items", "sess-1", None)
+            .expect("issue wi 1");
+        db.issue_mcp_token("wi-tok-2", "session_work_items", "sess-2", None)
+            .expect("issue wi 2");
+        db.issue_mcp_token("other-tok-1", "session", "sess-1", None)
+            .expect("issue other");
+        let deleted = db
+            .revoke_all_session_work_items_tokens()
+            .expect("revoke all session_work_items");
+        assert_eq!(deleted, 2);
+        assert_eq!(db.verify_mcp_token("wi-tok-1").expect("verify wi 1"), None);
+        assert_eq!(db.verify_mcp_token("wi-tok-2").expect("verify wi 2"), None);
+        assert_eq!(
+            db.verify_mcp_token("other-tok-1").expect("verify other"),
+            Some(("session".to_string(), "sess-1".to_string()))
+        );
+        assert_eq!(
+            db.revoke_all_session_work_items_tokens()
+                .expect("revoke idempotent"),
+            0
+        );
+    }
 }

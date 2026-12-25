@@ -3630,4 +3630,330 @@ mod tests {
         assert_eq!(read_conversation_quote(&unrelated), Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn option1_autonomy_defaults_inheritance_and_unattended_protection() {
+        assert_eq!(
+            normalize_autonomy_level(Some("read_only")),
+            Some("read_only")
+        );
+        assert_eq!(
+            normalize_autonomy_level(Some(" readonly ")),
+            Some("read_only")
+        );
+        assert_eq!(
+            normalize_autonomy_level(Some("read-only")),
+            Some("read_only")
+        );
+        assert_eq!(normalize_autonomy_level(Some("auto")), Some("auto"));
+        assert_eq!(
+            normalize_autonomy_level(Some(" SUPERVISED ")),
+            Some("supervised")
+        );
+        assert_eq!(normalize_autonomy_level(Some("full")), Some("full"));
+        assert_eq!(normalize_autonomy_level(Some("assisted")), None);
+        assert_eq!(normalize_autonomy_level(Some("")), None);
+        assert_eq!(normalize_autonomy_level(None), None);
+
+        let defs = default_settings_json();
+        assert_eq!(defs["autonomy"]["default"], json!("auto"));
+
+        let dir = temp_dir("option1-autonomy");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(&proj_dir).expect("mkdir proj");
+        let (proj, _) = db
+            .create_project(&json!({ "path": proj_dir.display().to_string(), "name": "Opt1" }))
+            .expect("create project");
+
+        let human_default = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("human default");
+        assert_eq!(human_default["autonomy"], json!("auto"));
+        assert_eq!(human_default["startMeta"]["autonomyExplicit"], json!(false));
+
+        db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "full" } }))
+            .expect("set global full");
+        let human_settings_full = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "claude" }),
+        )
+        .expect("human inherits settings full");
+        assert_eq!(human_settings_full["autonomy"], json!("full"));
+        assert_eq!(
+            human_settings_full["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+        let pm_stays_read_only = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "pm",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "claude" }),
+        )
+        .expect("pm stays read_only under full global setting");
+        assert_eq!(pm_stays_read_only["autonomy"], json!("read_only"));
+        assert_eq!(
+            pm_stays_read_only["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+
+        let unattended_blocked = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "claude", "startedBy": { "kind": "cron" } }),
+        )
+        .expect("unattended blocked");
+        assert_eq!(unattended_blocked["autonomy"], json!("supervised"));
+        assert_eq!(
+            unattended_blocked["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+
+        db.update_project(&proj.id, &json!({ "autonomy": "supervised" }))
+            .expect("set project autonomy");
+        let human_proj_override = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("project autonomy overrides settings");
+        assert_eq!(human_proj_override["autonomy"], json!("supervised"));
+        assert_eq!(
+            human_proj_override["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+
+        let human_explicit = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex", "autonomy": "full" }),
+        )
+        .expect("explicit overrides project");
+        assert_eq!(human_explicit["autonomy"], json!("full"));
+        assert_eq!(human_explicit["startMeta"]["autonomyExplicit"], json!(true));
+
+        db.update_project(&proj.id, &json!({ "autonomy": null }))
+            .expect("clear project autonomy");
+        db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "read_only" } }))
+            .expect("set global read_only");
+        let human_read_only = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("human inherits settings read_only");
+        assert_eq!(human_read_only["autonomy"], json!("read_only"));
+        assert_eq!(
+            human_read_only["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obsolete_auto_failover_keys_rejected_on_write_while_fallbacks_and_mobile_preserved() {
+        let dir = temp_dir("obsolete-failover-write-reject");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let baseline = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "providers": {
+                        "fallbacks": {
+                            "orchestrator": [{ "provider": "claude", "model": "claude-sonnet-4-6" }]
+                        },
+                        "projects": {
+                            "proj-1": {
+                                "code_implement": {
+                                    "provider": "codex",
+                                    "model": "gpt-5.4",
+                                    "fallback": [{ "provider": "claude", "model": "claude-sonnet-4-6" }]
+                                }
+                            }
+                        },
+                        "autoFailoverScopes": {
+                            "bots": false,
+                            "sessions": true
+                        }
+                    },
+                    "mobile": {
+                        "allowConversationAccountSwitch": true
+                    }
+                }),
+            )
+            .expect("valid baseline patch");
+        assert_eq!(
+            baseline["providers"]["fallbacks"]["orchestrator"][0]["model"],
+            json!("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            baseline["providers"]["projects"]["proj-1"]["code_implement"]["fallback"][0]["provider"],
+            json!("claude")
+        );
+        assert_eq!(
+            baseline["providers"]["autoFailoverScopes"],
+            json!({ "bots": false, "sessions": true })
+        );
+        assert!(read_mobile_allow_conversation_account_switch(&baseline));
+
+        let saved_before = fs::read_to_string(&file).expect("read baseline file");
+        let seq_before = db.head_seq().expect("seq before");
+
+        for obsolete in [
+            json!({ "providers": { "failoverChain": [{ "provider": "claude", "model": "claude-sonnet-4-6" }] } }),
+            json!({ "providers": { "failoverChain": [] } }),
+            json!({ "providers": { "failoverChain": null } }),
+            json!({ "providers": { "returnOnReset": true } }),
+            json!({ "providers": { "returnOnReset": false } }),
+            json!({ "providers": { "returnOnReset": null } }),
+            json!({ "providers": { "autoFailoverScopes": { "roles": true } } }),
+            json!({ "providers": { "autoFailoverScopes": { "roles": false } } }),
+            json!({ "providers": { "autoFailoverScopes": { "afPreStart": true } } }),
+            json!({ "providers": { "autoFailoverScopes": { "bots": true, "afPreStart": false } } }),
+        ] {
+            let err = db
+                .patch_settings_json(&dir, &obsolete)
+                .expect_err(&format!("obsolete patch must fail: {obsolete}"));
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        ..
+                    }
+                ),
+                "{obsolete}: {err:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&file).expect("disk unchanged"),
+                saved_before
+            );
+            assert_eq!(db.head_seq().expect("seq unchanged"), seq_before);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_on_disk_auto_failover_keys_preserved_on_read_without_runtime_restoration() {
+        let dir = temp_dir("legacy-failover-read-compat");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let legacy = json!({
+            "version": 1,
+            "theme": "dark",
+            "providers": {
+                "failoverChain": [{ "provider": "claude", "model": "claude-sonnet-4-6" }],
+                "returnOnReset": true,
+                "autoFailoverScopes": {
+                    "roles": true,
+                    "afPreStart": true,
+                    "bots": false,
+                    "sessions": true
+                },
+                "fallbacks": {
+                    "orchestrator": [{ "provider": "codex", "model": "gpt-5.4" }]
+                },
+                "projects": {
+                    "proj-legacy": {
+                        "code_review": {
+                            "provider": "claude",
+                            "model": "claude-sonnet-4-6",
+                            "fallback": [{ "provider": "codex", "model": "gpt-5.4" }]
+                        }
+                    }
+                }
+            },
+            "mobile": {
+                "allowConversationAccountSwitch": true
+            }
+        });
+        let raw_text = legacy.to_string();
+        fs::write(&file, &raw_text).expect("write legacy settings");
+
+        let view = try_read_settings_json(&dir).expect("read legacy settings without crashing");
+        assert_eq!(
+            fs::read_to_string(&file).expect("disk original preserved on read"),
+            raw_text
+        );
+        let providers = view["providers"].as_object().expect("providers object");
+        assert!(providers.get("failoverChain").is_none());
+        assert!(providers.get("returnOnReset").is_none());
+        let scopes = providers["autoFailoverScopes"]
+            .as_object()
+            .expect("autoFailoverScopes object");
+        assert!(scopes.get("roles").is_none());
+        assert!(scopes.get("afPreStart").is_none());
+        assert_eq!(scopes.get("bots"), Some(&json!(false)));
+        assert_eq!(scopes.get("sessions"), Some(&json!(true)));
+        assert_eq!(
+            view["providers"]["fallbacks"]["orchestrator"][0]["model"],
+            json!("gpt-5.4")
+        );
+        assert_eq!(
+            view["providers"]["projects"]["proj-legacy"]["code_review"]["fallback"][0]["provider"],
+            json!("codex")
+        );
+        assert!(read_mobile_allow_conversation_account_switch(&view));
+
+        let updated = db
+            .patch_settings_json(&dir, &json!({ "theme": "light" }))
+            .expect("unrelated patch succeeds against legacy disk settings");
+        assert_eq!(updated["theme"], json!("light"));
+        assert!(updated["providers"].get("failoverChain").is_none());
+        assert!(updated["providers"].get("returnOnReset").is_none());
+        assert!(
+            updated["providers"]["autoFailoverScopes"]
+                .get("roles")
+                .is_none()
+        );
+        assert!(
+            updated["providers"]["autoFailoverScopes"]
+                .get("afPreStart")
+                .is_none()
+        );
+        assert_eq!(
+            updated["providers"]["autoFailoverScopes"]["bots"],
+            json!(false)
+        );
+        assert_eq!(
+            updated["providers"]["autoFailoverScopes"]["sessions"],
+            json!(true)
+        );
+        assert_eq!(
+            updated["providers"]["fallbacks"]["orchestrator"][0]["model"],
+            json!("gpt-5.4")
+        );
+        assert!(read_mobile_allow_conversation_account_switch(&updated));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
