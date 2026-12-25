@@ -1,4 +1,5 @@
 pub mod decision_metrics;
+pub(crate) mod etag;
 pub mod inbox_search;
 pub mod projects;
 pub(crate) mod registry;
