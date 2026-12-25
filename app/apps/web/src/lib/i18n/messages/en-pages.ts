@@ -698,21 +698,28 @@ export const enPages = {
   "agents.tab.skills": "Skills",
   "agents.tab.subagents": "Subagents",
   "agents.tab.mcp": "MCP servers",
-  "af.attach.noScope":
-    "This task has no run scope, so no worker can join it. Reset the run scope, then start it again.",
-  "af.attach.unsupported": "This provider can't be connected automatically.",
-  "af.attach.needsPerson":
-    "This task has no permission to run on its own, so it needs an interactive session.",
+  "af.attach.noScope": "This task started without an isolation setup, so the AI can't continue it.",
+  "af.attach.noScopeNext": "Next: run af scope init on the computer, then start the task again.",
+  "af.attach.unsupported": "This provider can't continue a task automatically.",
+  "af.attach.unsupportedNext":
+    "Next: continue it yourself on the computer, or start again with another provider.",
+  "af.attach.needsPerson": "With the current permission, the AI can't continue on its own.",
   "af.attach.needsPersonNext":
-    "Next: continue this task yourself on the computer, or check the permission of the project or bot that started it. A changed permission applies to tasks you start after that.",
+    "Next: continue it yourself on the computer, or check the permission of the project or bot that started it. A changed permission applies to tasks you start after that.",
   "af.attach.providerNotLocked":
-    "This provider isn't in the provider lock list, so no worker can join.",
-  "af.attach.backedOff": "Resting after repeated quick exits",
+    "Couldn't start because this provider's program could not be verified.",
+  "af.attach.providerNotLockedNext": "Next: check on the computer that the provider is installed.",
+  "af.attach.backedOff": "It keeps closing right after it starts, so it is resting for a while",
+  "af.attach.backedOffNext":
+    "Next: if you wait, it tries again on its own. If this keeps happening, check this task on the computer.",
   "af.attach.exits": "exits: {count}",
-  "af.attach.retryAt": "retry: {time}",
-  "af.attach.stalled": "The connection stopped after turns without progress",
+  "af.attach.retryAt": "next try: {time}",
+  "af.attach.stalled": "Stopped because there was no progress",
+  "af.attach.stalledNext":
+    "Next: check the task on the computer, then press 다시 붙이기 (reattach).",
   "af.attach.turns": "turns: {count}",
   "af.attach.other": "Couldn't connect",
+  "af.attach.otherNext": "Next: check the state of this task on the computer.",
   "agents.mcp.savedOnly":
     "External MCP servers saved here are for reference. AgentFlow doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
   "agents.mcp.empty": "Servers you add show up here.",

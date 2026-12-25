@@ -16,7 +16,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { formatAttachBlockedReason } from "./af-attach";
+import { attachBlockedNextKey, formatAttachBlockedReason } from "./af-attach";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
 import { AfRequestBanner } from "./af-request-banner";
 import {
@@ -425,9 +425,7 @@ export function AfCardRow({
           <AlertTriangle className="size-3.5 shrink-0" />
           <div className="min-w-0">
             <p>{formatAttachBlockedReason(attachBlocked, lang)}</p>
-            {attachBlocked.code === "needs_interactive_session" && (
-              <p data-testid="af-card-attach-next">{t("af.attach.needsPersonNext")}</p>
-            )}
+            <p data-testid="af-card-attach-next">{t(attachBlockedNextKey(attachBlocked.code))}</p>
           </div>
         </div>
       )}
