@@ -1148,6 +1148,8 @@ async fn persist_generated_test_artifact(
             sha256: Some(&sha_clone),
             project_id: pid_clone.as_deref(),
             session_id: None,
+            thread_id: None,
+            item_id: None,
         })?;
         db.get_artifact(&aid_clone)
     })
