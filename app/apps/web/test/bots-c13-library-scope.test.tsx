@@ -337,4 +337,139 @@ describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and g
     expect(bundleCalls.filter((p) => p.includes("/api/bots/bot-b/"))).toEqual([]);
     expect(bundleCalls).toEqual(["/api/bots/bot-a/pages/page-a-1/bundle"]);
   });
+
+  it("asks for the latest conversation on A->B->A switch and replaces cached rows when conversationId changes", async () => {
+    const botAReturnDeferred = deferred<Response>();
+    const botAMessageUrls: string[] = [];
+    let botAMessageCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const parsed = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+        "http://localhost",
+      );
+      const path = parsed.pathname;
+      if (path === "/api/bots/status") {
+        return Promise.resolve(
+          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
+        );
+      }
+      if (path === "/api/bots") {
+        return Promise.resolve(jsonResponse({ bots: [BOT_A, BOT_B] }));
+      }
+      if (path === "/api/bots/bot-a/messages") {
+        botAMessageCalls += 1;
+        botAMessageUrls.push(`${parsed.pathname}${parsed.search}`);
+        if (botAMessageCalls === 1) {
+          return Promise.resolve(
+            jsonResponse({
+              ok: true,
+              botId: "bot-a",
+              conversationId: "conv-a-1",
+              hasMore: false,
+              nextBeforeSeq: null,
+              messages: [
+                {
+                  messageId: "m-a-1",
+                  conversationId: "conv-a-1",
+                  botId: "bot-a",
+                  seq: 1,
+                  pageSeq: "10",
+                  role: "assistant",
+                  content: "첫 대화 메시지",
+                  phase: "done",
+                  isFinal: true,
+                  createdAt: 1000,
+                },
+              ],
+            }),
+          );
+        }
+        return botAReturnDeferred.promise;
+      }
+      if (path === "/api/bots/bot-b/messages") {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            botId: "bot-b",
+            conversationId: "conv-b-1",
+            hasMore: false,
+            nextBeforeSeq: null,
+            messages: [
+              {
+                messageId: "m-b-1",
+                conversationId: "conv-b-1",
+                botId: "bot-b",
+                seq: 1,
+                pageSeq: "11",
+                role: "assistant",
+                content: "베타 대화 메시지",
+                phase: "done",
+                isFinal: true,
+                createdAt: 1001,
+              },
+            ],
+          }),
+        );
+      }
+      if (path.endsWith("/library")) {
+        return Promise.resolve(jsonResponse({ entries: [], total: 0 }));
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return Promise.resolve(jsonResponse({ runs: [], blocks: [] }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const { rerender } = renderWithClient(
+      <BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-a" />,
+    );
+    await waitFor(() => expect(screen.getByText("첫 대화 메시지")).toBeTruthy());
+
+    rerender(
+      <ClientWrapper>
+        <BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-b" />
+      </ClientWrapper>,
+    );
+    await waitFor(() => expect(screen.getByText("베타 대화 메시지")).toBeTruthy());
+
+    rerender(
+      <ClientWrapper>
+        <BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-a" />
+      </ClientWrapper>,
+    );
+    await waitFor(() => expect(botAMessageCalls).toBe(2));
+    expect(screen.getByText("첫 대화 메시지")).toBeTruthy();
+    for (const rawUrl of botAMessageUrls) {
+      expect(new URL(rawUrl, "http://localhost").searchParams.get("conversationId")).toBeNull();
+    }
+
+    botAReturnDeferred.resolve(
+      jsonResponse({
+        ok: true,
+        botId: "bot-a",
+        conversationId: "conv-a-2",
+        hasMore: false,
+        nextBeforeSeq: null,
+        messages: [
+          {
+            messageId: "m-a-2",
+            conversationId: "conv-a-2",
+            botId: "bot-a",
+            seq: 1,
+            pageSeq: "20",
+            role: "assistant",
+            content: "새 대화 메시지",
+            phase: "done",
+            isFinal: true,
+            createdAt: 2000,
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => expect(screen.getByText("새 대화 메시지")).toBeTruthy());
+    expect(screen.queryByText("첫 대화 메시지")).toBeNull();
+    expect(botAMessageCalls).toBe(2);
+  });
 });

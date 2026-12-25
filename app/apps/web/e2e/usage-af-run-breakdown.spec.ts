@@ -1,9 +1,36 @@
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
+import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
+
+async function api<T>(
+  server: E2eServer,
+  page: Page,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${server.token}` },
+    data: body,
+  });
+  expect(res.status(), `${method} ${path}: ${await res.text()}`).toBeLessThan(300);
+  return (await res.json()) as T;
+}
+
+function withDb(home: string, body: (db: DatabaseSync) => void): void {
+  const db = new DatabaseSync(join(home, "agentflow.db"), { timeout: 5_000 });
+  try {
+    body(db);
+  } finally {
+    db.close();
+  }
+}
 
 function seedUsageDatabases(homeDir: string, projectId: string, projectPath: string): void {
   const today = new Date().toISOString().slice(0, 10);
@@ -171,4 +198,140 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
 
     expect(pageErrors).toEqual([]);
   });
+});
+
+test("open /reports and today usage follow finished and failed turns, and an archived session reads PR checks once", async ({
+  page,
+}) => {
+  test.setTimeout(150_000);
+  const server = await startE2eServer({
+    env: (base, env) => {
+      const bin = join(base, "usage-live-provider");
+      const okResult = JSON.stringify({
+        type: "result",
+        subtype: "success",
+        session_id: "usage-live-session",
+        result: "OK",
+        modelUsage: {
+          [discoveredModel]: { inputTokens: 1000, outputTokens: 200, contextWindow: 200_000 },
+        },
+      });
+      const failResult = JSON.stringify({
+        type: "result",
+        is_error: true,
+        session_id: "usage-live-session",
+        result: "Turn failed intentionally",
+        modelUsage: {
+          [discoveredModel]: { inputTokens: 2000, outputTokens: 300, contextWindow: 200_000 },
+        },
+      });
+      writeFileSync(
+        bin,
+        `#!/bin/sh
+input="$(cat)"
+case "$* $input" in
+  *"[FAIL_TURN]"*) printf '%s\\n' '${failResult}' ;;
+  *) printf '%s\\n' '${okResult}' ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      return { ...withClaudeDiscovery(base, env), AFDESK_TEST_PROVIDER_BIN: bin };
+    },
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(server.launchUrl);
+    await api(server, page, "POST", "/setup/complete", {});
+    await api(server, page, "PATCH", "/settings", { appearance: { language: "ko" } });
+
+    const { project } = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
+      name: "live usage repo",
+      kind: "github",
+      github: { owner: "acme", repo: "demo" },
+      path: server.repo,
+    });
+    const created = await api<{ session: { id: string } }>(server, page, "POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      model: discoveredModel,
+      purpose: "live usage",
+      workKey: "usage:live",
+    });
+    const liveSessionId = created.session.id;
+
+    await test.step("open /reports refreshes after turn.completed and today usage refreshes after agent.turn.failed", async () => {
+      await page.goto(`${server.url}/reports`);
+      await expect(page.getByTestId("reports-page")).toBeVisible();
+      const todayLink = page.getByTestId("statusbar-today");
+      await expect(todayLink).toHaveAttribute("data-state", "ready");
+      const initialToday = (await todayLink.textContent()) ?? "";
+      expect(initialToday).toContain("오늘 0");
+
+      await api(server, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
+        text: "complete turn",
+      });
+      await expect(page.getByTestId("usage-tokens")).toContainText("1k", { timeout: 30_000 });
+      await expect(todayLink).toContainText("오늘 1", { timeout: 30_000 });
+
+      await api(server, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
+        text: "[FAIL_TURN] fail turn",
+      });
+      await expect(todayLink).toContainText("오늘 2", { timeout: 30_000 });
+      await expect(page.getByTestId("usage-tokens")).toContainText("4k", { timeout: 30_000 });
+    });
+
+    await test.step("archived session fetches PR checks once", async () => {
+      const archivedCreated = await api<{ session: { id: string } }>(
+        server,
+        page,
+        "POST",
+        "/sessions",
+        {
+          projectId: project.id,
+          role: "agent",
+          provider: "claude",
+          model: discoveredModel,
+          purpose: "archived pr",
+          workKey: "usage:archived",
+        },
+      );
+      const archivedId = archivedCreated.session.id;
+      const now = new Date().toISOString();
+      withDb(server.home, (db) => {
+        db.prepare(
+          `INSERT INTO github_prs (
+            project_id, number, title, state, url, head_branch, base_branch, head_sha, checks,
+            session_id, author, review_decision, reviews, mergeable, linked_issues,
+            requested_reviewers, commits, created_at, updated_at, merged_at, closed_at, synced_at
+          ) VALUES (?, 42, 'Archived PR', 'open', 'https://github.com/acme/demo/pull/42', 'feat/archived', 'main', 'abcdef1', ?, ?, 'octo', 'none', '[]', 'mergeable', '[]', '[]', '[]', ?, ?, NULL, NULL, ?)`,
+        ).run(
+          project.id,
+          JSON.stringify([{ name: "ci", status: "completed", conclusion: "success" }]),
+          archivedId,
+          now,
+          now,
+          now,
+        );
+      });
+      await api(server, page, "POST", `/sessions/${encodeURIComponent(archivedId)}/archive`, {});
+
+      let githubRequests = 0;
+      page.on("request", (req) => {
+        if (new URL(req.url()).pathname === `/api/sessions/${archivedId}/github`) {
+          githubRequests += 1;
+        }
+      });
+
+      await page.goto(`${server.url}/sessions/${archivedId}`);
+      await expect(
+        page.getByTestId("session-github-badges").locator('[data-checks="success"]'),
+      ).toBeVisible({ timeout: 30_000 });
+      expect(githubRequests).toBe(1);
+    });
+  } finally {
+    await server.stop();
+  }
 });

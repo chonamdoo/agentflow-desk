@@ -33,6 +33,7 @@ import {
   isLoadingOlderBotMessages,
   resetBotTranscriptOnReconnect,
   shouldReleaseBotStream,
+  switchBotTranscript,
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
@@ -787,9 +788,7 @@ function ScopedBotsPage({
       const [scoped, runs, messagesRes, genUiBlocks] = await Promise.all([
         fetchBotScopedData(botId, signal),
         fetchBotRuns(botId, signal),
-        fetchBotMessages(botId, signal, {
-          ...(messagesReq.conversationId ? { conversationId: messagesReq.conversationId } : {}),
-        }),
+        fetchBotMessages(botId, signal),
         fetchBotGenUiBlocks(botId, signal),
       ]);
       if (
@@ -824,12 +823,34 @@ function ScopedBotsPage({
       }
       if (messagesRes !== null) {
         const latest = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
-        const result = applyLatestBotMessagesPage(latest, messagesReq, messagesRes);
+        const respConversationId = messagesRes.conversationId?.trim() || null;
+        const canSwitchConversation =
+          latest.botId === messagesReq.botId &&
+          latest.olderLoadGeneration === messagesReq.generation &&
+          latest.conversationId === messagesReq.conversationId &&
+          latest.conversationId !== null &&
+          respConversationId !== null &&
+          respConversationId !== latest.conversationId;
+        const targetState = canSwitchConversation
+          ? switchBotTranscript(latest, botId, respConversationId)
+          : latest;
+        const targetReq: BotLatestMessagesRequest = canSwitchConversation
+          ? {
+              botId,
+              conversationId: respConversationId,
+              generation: targetState.olderLoadGeneration,
+            }
+          : messagesReq;
+        const result = applyLatestBotMessagesPage(targetState, targetReq, messagesRes);
         if (result.applied) {
           commitTranscript(botId, result.state);
           setStreamingMessageByBotId((prev) => {
             const stream = prev[botId] ?? null;
-            if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
+            if (
+              !stream ||
+              (stream.conversationId === result.state.conversationId &&
+                !shouldReleaseBotStream(stream, result.state.rows, null))
+            ) {
               return prev;
             }
             return { ...prev, [botId]: null };
