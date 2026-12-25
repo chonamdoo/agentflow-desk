@@ -499,6 +499,7 @@ function Insert({
         type="button"
         size="sm"
         variant="outline"
+        className="max-sm:min-h-11 pointer-coarse:min-h-11"
         aria-describedby={notice}
         disabled={insert.isPending}
         onClick={() =>

@@ -255,7 +255,7 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
     role: "engineer",
     agentHarness: "agy",
     model: "offline-model",
-    writeMode: "read_only",
+    writeMode: "workspace_write",
   });
   await openAsk(page);
   await page.getByTestId("device-ask-bot").click();
