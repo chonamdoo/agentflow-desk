@@ -11,7 +11,7 @@ esac
 case " $* " in
   *" -p "*)
     printf '%s\\n---\\n' "$*" >> "\${0%/*}/calls"
-    while IFS= read -r line; do printf '%s\\n' "$line" >> "\${0%/*}/calls"; done
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line" >> "\${0%/*}/calls"; done
     echo '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"정원에서 신청한 사람 수를 빼요."}]}}'
     echo '{"type":"result","subtype":"success","is_error":false,"result":"정원에서 신청한 사람 수를 빼요."}' ;;
 esac
@@ -116,7 +116,13 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       );
       return pm ? JSON.stringify(await api("GET", `/sessions/${pm.id}`)) : "";
     };
-    await side.getByRole("button", { name: "PM 대화에 알려 주기" }).click();
+    const draft = await box.inputValue();
+    await side.getByRole("button", { name: "본 대화에 넣기" }).click();
+    await expect(box).toHaveValue(`${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
+    await expect(box).toBeFocused();
+    expect(await turnCount(session.id)).toBe(1);
+    await box.fill(draft);
+    await side.getByRole("button", { name: "PM에게 전하기" }).click();
     await expect(
       side.getByRole("button", { name: "PM에게 알려 줬어요 · 대화 열기" }),
     ).toBeVisible();
