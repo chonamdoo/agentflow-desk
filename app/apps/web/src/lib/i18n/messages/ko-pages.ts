@@ -2095,7 +2095,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "schedules.status.cancelled": "취소됨",
   "schedules.nextRun": "다음 실행: {time}",
   "schedules.noNextRun": "다음 실행 없음",
-  "workItems.loadingItems": "작업 항목을 불러오는 중...",
+  "workItems.loadingItems": "할 일을 불러오는 중이에요...",
   "workItems.loadingHistory": "이력을 불러오는 중...",
   "botModel.loading": "모델 목록 불러오는 중...",
   "botModel.default": "봇 기본값",

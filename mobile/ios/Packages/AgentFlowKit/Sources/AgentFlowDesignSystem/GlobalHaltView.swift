@@ -4,14 +4,16 @@ import SwiftUI
 public struct GlobalHaltView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let state: GlobalHaltState
+    private let hasNoComputer: Bool
     private let onIntent: (GlobalHaltIntent) -> Void
 
     @State private var engageReason: String = ""
     @State private var confirmingIntent = false
     @State private var diagnosticsExpanded = false
 
-    public init(state: GlobalHaltState, onIntent: @escaping (GlobalHaltIntent) -> Void) {
+    public init(state: GlobalHaltState, hasNoComputer: Bool = false, onIntent: @escaping (GlobalHaltIntent) -> Void) {
         self.state = state
+        self.hasNoComputer = hasNoComputer
         self.onIntent = onIntent
     }
 
@@ -42,10 +44,10 @@ public struct GlobalHaltView: View {
                 }
 
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(
-                        title: state.statusKnown ? "처리하지 못했습니다" : "정지 상태를 확인하지 못했습니다",
-                        detail: error
-                    )
+                    RefusalNoticeBanner(title: "처리하지 못했습니다", detail: error)
+                }
+                if let error = state.statusError {
+                    RefusalNoticeBanner(title: "정지 상태를 확인하지 못했습니다", detail: error)
                 }
 
                 InlineNotice(
@@ -85,8 +87,10 @@ public struct GlobalHaltView: View {
         .navigationTitle("전체 정지")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(palette.bg, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         #endif
-        .confirmationDialog("전체 정지를 해제할까요?", isPresented: $confirmingIntent, titleVisibility: .visible) {
+        .alert("전체 정지를 해제할까요?", isPresented: $confirmingIntent) {
             Button("멈춤 해제 진행") {
                 onIntent(.beginReleaseStep1)
                 onIntent(.advanceReleaseStep2)
@@ -102,7 +106,7 @@ public struct GlobalHaltView: View {
             Text("전체 정지 상태를 아직 모릅니다")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
-            Text(state.errorMessage == nil ? "호스트에 상태를 묻는 중입니다." : "호스트가 응답하기 전에는 멈춤 여부를 알 수 없습니다. 연결을 확인하고 다시 시도해 주세요.")
+            Text(unknownReason)
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg2)
             Button { onIntent(.refresh) } label: {
@@ -114,6 +118,12 @@ public struct GlobalHaltView: View {
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
+    }
+
+    private var unknownReason: String {
+        if hasNoComputer { return "연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 정지 상태를 확인합니다." }
+        if state.statusError == nil { return "호스트에 상태를 묻는 중입니다." }
+        return "호스트가 응답하기 전에는 멈춤 여부를 알 수 없습니다. 연결을 확인하고 다시 시도해 주세요."
     }
 
     private func activeBanner(palette: AgentFlowPalette) -> some View {
@@ -223,6 +233,15 @@ public struct GlobalHaltView: View {
             }
             .buttonStyle(SurfaceSecondaryButtonStyle())
             .disabled(state.releaseStep == .step2Biometric || state.isSubmitting)
+
+            if state.releaseStep == .step2Biometric {
+                Button { onIntent(.cancelRelease) } label: {
+                    Text("1단계 취소").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(state.isSubmitting)
+                .accessibilityIdentifier("halt-release-cancel")
+            }
 
             Button {
                 onIntent(.confirmRelease)

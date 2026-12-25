@@ -2116,7 +2116,7 @@ export const enPages = {
   "schedules.status.cancelled": "Cancelled",
   "schedules.nextRun": "Next run: {time}",
   "schedules.noNextRun": "No next run",
-  "workItems.loadingItems": "Loading work items...",
+  "workItems.loadingItems": "Loading to-dos...",
   "workItems.loadingHistory": "Loading history...",
   "botModel.loading": "Loading models...",
   "botModel.default": "Bot default",
