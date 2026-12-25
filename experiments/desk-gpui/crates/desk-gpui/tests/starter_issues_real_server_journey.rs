@@ -406,7 +406,11 @@ fn verify_code19_issue_link_persisted(
         }
     };
 
-    let detail = get_json_sync(env.base_url, &format!("/api/sessions/{session_id}"), env.token)?;
+    let detail = get_json_sync(
+        env.base_url,
+        &format!("/api/sessions/{session_id}"),
+        env.token,
+    )?;
     let session = &detail["session"];
     if session["workKey"].as_str() != Some("issue:42") {
         return Err(format!(

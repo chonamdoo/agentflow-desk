@@ -882,28 +882,20 @@ async fn verify_code5_scope_persists_after_commit(
     click_node(cx, window, "inspector-tab-workbench");
     enter_commit_message(cx, app, window, "uncommitted commit").await;
     click_node(cx, window, "wb-git-commit-btn");
-    wait_for_ui(
-        cx,
-        app,
-        "post-commit refresh in Uncommitted scope",
-        |cx| {
-            let committed = git_commit_count(repo_dir) == commits_before + 1;
-            let refreshed = app
-                .read_with(cx, |app, cx| {
-                    app.diff_pane.read(cx).diff_apply_count() > applies_before_uncommitted
-                })
-                .expect("read post-commit apply count");
-            committed && refreshed
-        },
-    )
+    wait_for_ui(cx, app, "post-commit refresh in Uncommitted scope", |cx| {
+        let committed = git_commit_count(repo_dir) == commits_before + 1;
+        let refreshed = app
+            .read_with(cx, |app, cx| {
+                app.diff_pane.read(cx).diff_apply_count() > applies_before_uncommitted
+            })
+            .expect("read post-commit apply count");
+        committed && refreshed
+    })
     .await;
     app.read_with(cx, |app, cx| {
         let dp = app.diff_pane.read(cx);
         assert_eq!(dp.scope, DiffScopeChoice::Uncommitted);
-        assert_eq!(
-            dp.last_applied_diff_scope(),
-            Some(&DiffScope::Uncommitted)
-        );
+        assert_eq!(dp.last_applied_diff_scope(), Some(&DiffScope::Uncommitted));
         assert!(dp.files.is_empty());
     })
     .expect("assert uncommitted scope preserved after commit");
@@ -1101,8 +1093,7 @@ async fn verify_i3379_git_and_preview_flows(
     seed_diff_turn_evidence(&flow.root.join("data/agentflow.db"), &session_a, "turn-1");
     wait_for_ui(cx, app, "i3379 sessions hydrated", |cx| {
         app.read_with(cx, |app, _| {
-            app.sessions_meta.contains_key(&session_a)
-                && app.sessions_meta.contains_key(&session_b)
+            app.sessions_meta.contains_key(&session_a) && app.sessions_meta.contains_key(&session_b)
         })
         .expect("read i3379 sessions")
     })
