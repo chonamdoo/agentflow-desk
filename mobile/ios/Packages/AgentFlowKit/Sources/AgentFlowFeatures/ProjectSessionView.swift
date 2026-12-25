@@ -143,7 +143,7 @@ public struct ProjectSessionView: View {
                             estopActive: estopActive,
                             hostMode: hostMode,
                             isConnected: hostId != nil
-                        ),
+                        ) && session?.isArchived != true,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
                     )

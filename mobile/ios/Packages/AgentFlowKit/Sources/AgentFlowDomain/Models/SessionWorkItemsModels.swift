@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum SessionWorkItemStatus: String, CaseIterable, Sendable, Equatable, Hashable, Codable {
@@ -287,14 +288,38 @@ public enum SessionWorkItemsPolicy {
             && hostMode != .adopting
     }
 
+    public static func normalizedOptionalText(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public static func transitionIdempotencyKey(
+        sessionId: String,
+        workItemId: String,
+        expectedRevision: Int,
+        status: SessionWorkItemStatus,
+        evidenceRef: String?
+    ) -> String {
+        let normalizedEvidence = normalizedOptionalText(evidenceRef)
+        let evidencePart = normalizedEvidence.map { "\($0.utf8.count):\($0)" } ?? "-1:"
+        let preimage = "\(sessionId.utf8.count):\(sessionId)|\(workItemId.utf8.count):\(workItemId)|\(expectedRevision)|\(status.rawValue)|\(evidencePart)"
+        let hex = SHA256.hash(data: Data(preimage.utf8))
+            .prefix(8)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return "ios-tr-\(expectedRevision)-\(status.rawValue)-\(hex)"
+    }
+
     public static func validateTransition(
         targetStatus: SessionWorkItemStatus?,
         evidenceRef: String?
     ) -> String? {
         if targetStatus == .verifiedDone {
-            let trimmed = evidenceRef?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if trimmed.isEmpty {
-                return "검증 완료로 닫으려면 종결 증거(evidenceRef)를 입력해야 합니다."
+            if normalizedOptionalText(evidenceRef) == nil {
+                return "완료로 바꾸려면 확인한 근거를 입력해 주세요."
             }
         }
         return nil
@@ -305,7 +330,19 @@ public enum SessionWorkItemsPolicy {
         switch domainError {
         case .serverRefused(let code, _):
             let lowered = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return lowered.contains("revision") || lowered.contains("conflict") || lowered == "http_409"
+            switch lowered {
+            case "work_item_unmet_dependencies",
+                 "work_item_terminal_revival_blocked",
+                 "work_item_idempotency_conflict",
+                 "session_archived":
+                return false
+            case "work_item_revision_conflict",
+                 "revision_conflict",
+                 "http_409":
+                return true
+            default:
+                return false
+            }
         case .networkFailure(let message):
             return message.contains("HTTP 409")
         default:
@@ -313,24 +350,75 @@ public enum SessionWorkItemsPolicy {
         }
     }
 
+    private static func containsHangul(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) }
+    }
+
     public static func userFacingError(_ error: Error) -> String {
         if isStaleRevisionConflict(error) {
-            return "다른 기기나 턴에서 항목이 이미 변경되었습니다(구버전 충돌). 최신 목록을 다시 불러왔습니다."
+            return "다른 기기나 대화에서 할 일이 먼저 바뀌었어요. 최신 목록을 다시 불러왔어요."
         }
         if let domainError = error as? DomainError {
             switch domainError {
             case .unauthorized:
                 return "기기 권한이 철회되었거나 만료되었습니다. 다시 연결한 뒤 확인하세요."
             case .actionForbiddenOnMobile:
-                return "읽기 전용 연결에서는 작업 항목을 수정할 수 없습니다."
+                return "읽기 전용 연결에서는 할 일을 바꿀 수 없어요."
+            case .networkFailure(let message):
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                return containsHangul(trimmed)
+                    ? trimmed
+                    : "서버와 연결하지 못했어요. 연결 상태를 확인한 뒤 다시 시도해 주세요."
+            case .transportFailure(_, let message):
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                return containsHangul(trimmed)
+                    ? trimmed
+                    : "연결이 끊겨 요청을 확인하지 못했어요. 연결 상태를 확인한 뒤 다시 시도해 주세요."
             case .serverRefused(let code, let message):
-                let lowered = code.lowercased()
-                if lowered == "mobile_readonly" || lowered == "readonly_scope" || lowered == "forbidden" {
-                    return "읽기 전용 연결 또는 권한 부족으로 작업 항목을 변경할 수 없습니다."
+                let lowered = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                switch lowered {
+                case "work_item_unmet_dependencies":
+                    return "먼저 끝나야 할 일이 아직 남아 있어요. 먼저 할 일을 끝낸 뒤 다시 시도해 주세요."
+                case "work_item_terminal_revival_blocked":
+                    return "이미 끝냈거나 뺀 할 일은 이 요청으로 다시 열 수 없어요."
+                case "work_item_idempotency_conflict":
+                    return "같은 요청 번호로 다른 내용이 들어왔어요. 새로고침한 뒤 다시 시도해 주세요."
+                case "session_archived":
+                    return "보관한 대화나 프로젝트에서는 할 일을 바꿀 수 없어요."
+                case "evidence_required_for_completion":
+                    return "완료로 바꾸려면 확인한 근거를 입력해 주세요."
+                case "provider_checklist_not_completion_evidence":
+                    return "AI가 적은 할 일 목록은 완료 근거로 쓸 수 없어요."
+                case "work_item_limit_exceeded":
+                    return "이 대화에 넣을 수 있는 할 일 개수를 넘었어요."
+                case "work_item_not_found":
+                    return "할 일을 찾지 못했어요. 새로고침한 뒤 다시 확인해 주세요."
+                case "work_item_self_dependency",
+                     "work_item_dependency_cycle",
+                     "work_item_dependency_not_found",
+                     "invalid_work_item_dependencies_too_many":
+                    return "먼저 할 일 연결이 올바르지 않아요. 목록을 확인한 뒤 다시 시도해 주세요."
+                case "invalid_work_item_title", "invalid_work_item_title_too_long":
+                    return "할 일 제목을 확인해 주세요."
+                case "invalid_work_item_assignee_too_long":
+                    return "담당자 이름이 너무 길어요."
+                case "invalid_work_item_constraint_too_long":
+                    return "지켜야 할 조건이 너무 길어요."
+                case "invalid_work_item_evidence_too_long":
+                    return "확인한 근거가 너무 길어요."
+                case "mobile_readonly", "readonly_scope", "forbidden":
+                    return "읽기 전용 연결 또는 권한 부족으로 할 일을 바꿀 수 없어요."
+                default:
+                    return UserFacingCopy.refusalMessageKo(
+                        code: code,
+                        fallback: message.isEmpty ? "서버가 할 일 변경을 거절했어요. 잠시 후 다시 시도해 주세요." : message
+                    )
                 }
-                return UserFacingCopy.refusalMessageKo(code: code, fallback: message.isEmpty ? "서버가 작업 항목 변경을 거절했습니다." : message)
             default:
-                return domainError.userFacingMessageKo
+                let fallback = domainError.userFacingMessageKo.trimmingCharacters(in: .whitespacesAndNewlines)
+                return containsHangul(fallback)
+                    ? fallback
+                    : "할 일 요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요."
             }
         }
         return UserFacingCopy.errorMessageKo(error)

@@ -21,8 +21,18 @@ public final class SessionWorkItemsViewModel {
     public private(set) var isLoadingHistory: Bool = false
     public private(set) var isMutating: Bool = false
     public private(set) var isRunDoneTruth: Bool = false
+    public private(set) var evidenceDraftsByItemId: [String: String] = [:]
     public var errorMessage: String?
     public var conflictNotice: String?
+
+    private struct PendingCreateFingerprint: Equatable {
+        let sessionId: String
+        let hostId: String
+        let authContextKey: String
+        let title: String
+        let assignee: String?
+        let verbatimConstraint: String?
+    }
 
     private var activeSessionId: String?
     private var activeHostId: String?
@@ -30,8 +40,41 @@ public final class SessionWorkItemsViewModel {
     private var loadGeneration: UInt64 = 0
     private var historyGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
+    private var pendingCreateFingerprint: PendingCreateFingerprint?
+    private var pendingCreateIdempotencyKey: String?
 
     public init() {}
+
+    public func evidenceDraft(for item: SessionWorkItem) -> String {
+        evidenceDraftsByItemId[item.id] ?? item.evidenceRef ?? ""
+    }
+
+    public func setEvidenceDraft(_ text: String, forItemId itemId: String) {
+        evidenceDraftsByItemId[itemId] = text
+    }
+
+    public func clearDrafts() {
+        evidenceDraftsByItemId = [:]
+    }
+
+    private static func mergeMonotonicWorkItems(
+        existing: [SessionWorkItem],
+        incoming: [SessionWorkItem]
+    ) -> [SessionWorkItem] {
+        guard !existing.isEmpty else { return incoming }
+        let existingById = Dictionary(
+            existing.map { ($0.id, $0) },
+            uniquingKeysWith: { first, second in
+                second.revision >= first.revision ? second : first
+            }
+        )
+        return incoming.map { item in
+            if let previous = existingById[item.id], previous.revision > item.revision {
+                return previous
+            }
+            return item
+        }
+    }
 
     public func load(
         sessionId: String,
@@ -55,6 +98,9 @@ public final class SessionWorkItemsViewModel {
             historyEntries = []
             conflictNotice = nil
             isMutating = false
+            pendingCreateFingerprint = nil
+            pendingCreateIdempotencyKey = nil
+            evidenceDraftsByItemId = [:]
         }
         errorMessage = nil
 
@@ -77,7 +123,7 @@ public final class SessionWorkItemsViewModel {
                   activeAuthContextKey == resolvedAuthKey else {
                 return
             }
-            items = snapshot.workItems
+            items = Self.mergeMonotonicWorkItems(existing: items, incoming: snapshot.workItems)
             isRunDoneTruth = false
         } catch {
             guard loadGeneration == gen,
@@ -159,6 +205,28 @@ public final class SessionWorkItemsViewModel {
             return false
         }
 
+        let cleanAssignee = SessionWorkItemsPolicy.normalizedOptionalText(assignee)
+        let cleanConstraint = SessionWorkItemsPolicy.normalizedOptionalText(verbatimConstraint)
+        let fingerprint = PendingCreateFingerprint(
+            sessionId: sessionId,
+            hostId: hostId,
+            authContextKey: resolvedAuthKey,
+            title: trimmedTitle,
+            assignee: cleanAssignee,
+            verbatimConstraint: cleanConstraint
+        )
+        let idempotencyKey: String
+        if pendingCreateFingerprint == fingerprint, let existingKey = pendingCreateIdempotencyKey {
+            idempotencyKey = existingKey
+        } else {
+            let generated = "ios-create-\(UUID().uuidString.lowercased())"
+            pendingCreateFingerprint = fingerprint
+            pendingCreateIdempotencyKey = generated
+            idempotencyKey = generated
+        }
+
+        loadGeneration &+= 1
+        isLoading = false
         mutationGeneration &+= 1
         let mutGen = mutationGeneration
         isMutating = true
@@ -175,8 +243,9 @@ public final class SessionWorkItemsViewModel {
                 sessionId: sessionId,
                 input: SessionWorkItemCreateInput(
                     title: trimmedTitle,
-                    assignee: assignee?.trimmingCharacters(in: .whitespacesAndNewlines),
-                    verbatimConstraint: verbatimConstraint?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    assignee: cleanAssignee,
+                    verbatimConstraint: cleanConstraint,
+                    idempotencyKey: idempotencyKey
                 )
             )
             guard mutationGeneration == mutGen,
@@ -185,7 +254,11 @@ public final class SessionWorkItemsViewModel {
                   activeAuthContextKey == resolvedAuthKey else {
                 return false
             }
-            items = result.workItems
+            pendingCreateFingerprint = nil
+            pendingCreateIdempotencyKey = nil
+            loadGeneration &+= 1
+            isLoading = false
+            items = Self.mergeMonotonicWorkItems(existing: items, incoming: result.workItems)
             isRunDoneTruth = false
             return true
         } catch {
@@ -226,6 +299,17 @@ public final class SessionWorkItemsViewModel {
             return false
         }
 
+        let cleanEvidence = SessionWorkItemsPolicy.normalizedOptionalText(evidenceRef)
+        let idempotencyKey = SessionWorkItemsPolicy.transitionIdempotencyKey(
+            sessionId: sessionId,
+            workItemId: item.id,
+            expectedRevision: item.revision,
+            status: status,
+            evidenceRef: cleanEvidence
+        )
+
+        loadGeneration &+= 1
+        isLoading = false
         mutationGeneration &+= 1
         let mutGen = mutationGeneration
         isMutating = true
@@ -243,8 +327,9 @@ public final class SessionWorkItemsViewModel {
                 workItemId: item.id,
                 input: SessionWorkItemTransitionInput(
                     status: status,
-                    evidenceRef: evidenceRef,
-                    expectedRevision: item.revision
+                    evidenceRef: cleanEvidence,
+                    expectedRevision: item.revision,
+                    idempotencyKey: idempotencyKey
                 )
             )
             guard mutationGeneration == mutGen,
@@ -253,7 +338,9 @@ public final class SessionWorkItemsViewModel {
                   activeAuthContextKey == resolvedAuthKey else {
                 return false
             }
-            items = result.workItems
+            loadGeneration &+= 1
+            isLoading = false
+            items = Self.mergeMonotonicWorkItems(existing: items, incoming: result.workItems)
             isRunDoneTruth = false
             return true
         } catch {
@@ -292,8 +379,18 @@ public final class SessionWorkItemsViewModel {
             evidenceRef: evidenceRef,
             repository: repository
         )
+        let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
+        guard activeSessionId == sessionId,
+              activeHostId == hostId,
+              activeAuthContextKey == resolvedAuthKey else {
+            return .failed
+        }
         if ok {
+            evidenceDraftsByItemId.removeValue(forKey: item.id)
             return .succeeded
+        }
+        if let evidenceRef {
+            evidenceDraftsByItemId[item.id] = evidenceRef
         }
         if conflictNotice != nil {
             return .dismissedForConflict
@@ -323,7 +420,6 @@ public struct SessionWorkItemsSectionView: View {
     @State private var newTitle = ""
     @State private var newAssignee = ""
     @State private var newConstraint = ""
-    @State private var evidenceInput = ""
 
     public init(
         sessionId: String,
@@ -351,7 +447,7 @@ public struct SessionWorkItemsSectionView: View {
                     isExpanded.toggle()
                 } label: {
                     HStack(spacing: AgentFlowSpace.u2) {
-                        Text("세션 작업 체크리스트")
+                        Text("할 일")
                             .font(AgentFlowFont.ui.weight(.semibold))
                             .foregroundStyle(palette.fg)
                         StatusPill(
@@ -472,6 +568,13 @@ public struct SessionWorkItemsSectionView: View {
             showingCreateSheet = false
             pendingVerifyItem = nil
             showingHistorySheet = false
+            viewModel.clearDrafts()
+        }
+        .onChange(of: sessionId) { _, _ in
+            showingCreateSheet = false
+            pendingVerifyItem = nil
+            showingHistorySheet = false
+            viewModel.clearDrafts()
         }
         .sheet(isPresented: $showingCreateSheet) {
             NavigationStack {
@@ -500,8 +603,8 @@ public struct SessionWorkItemsSectionView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("저장") {
                             let title = newTitle
-                            let assignee = newAssignee.isEmpty ? nil : newAssignee
-                            let constraint = newConstraint.isEmpty ? nil : newConstraint
+                            let assignee = SessionWorkItemsPolicy.normalizedOptionalText(newAssignee)
+                            let constraint = SessionWorkItemsPolicy.normalizedOptionalText(newConstraint)
                             Task {
                                 let ok = await viewModel.createItem(
                                     sessionId: sessionId,
@@ -533,7 +636,13 @@ public struct SessionWorkItemsSectionView: View {
                     }
                     Section("종결 증거 입력 (필수)") {
                         Text(item.title).font(AgentFlowFont.ui.weight(.semibold))
-                        TextField("예: commit SHA, test log path", text: $evidenceInput)
+                        TextField(
+                            "예: 커밋 번호, 시험 기록 경로",
+                            text: Binding(
+                                get: { viewModel.evidenceDraft(for: item) },
+                                set: { viewModel.setEvidenceDraft($0, forItemId: item.id) }
+                            )
+                        )
                             .accessibilityIdentifier("session-work-items-verify-evidence-input")
                         Text(SessionWorkItemsPolicy.runDoneBoundaryNoticeKo)
                             .font(AgentFlowFont.xxxs)
@@ -549,7 +658,7 @@ public struct SessionWorkItemsSectionView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("완료 기록") {
-                            let evidence = evidenceInput
+                            let evidence = viewModel.evidenceDraft(for: item)
                             Task {
                                 let outcome = await viewModel.submitVerification(
                                     sessionId: sessionId,
@@ -561,10 +670,7 @@ public struct SessionWorkItemsSectionView: View {
                                     repository: repository
                                 )
                                 switch outcome {
-                                case .succeeded:
-                                    evidenceInput = ""
-                                    pendingVerifyItem = nil
-                                case .dismissedForConflict:
+                                case .succeeded, .dismissedForConflict:
                                     pendingVerifyItem = nil
                                 case .failed:
                                     break
@@ -572,7 +678,11 @@ public struct SessionWorkItemsSectionView: View {
                             }
                         }
                         .accessibilityIdentifier("session-work-items-verify-submit-button")
-                        .disabled(evidenceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating)
+                        .disabled(
+                            viewModel.evidenceDraft(for: item)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .isEmpty || viewModel.isMutating
+                        )
                     }
                 }
             }
@@ -705,7 +815,6 @@ public struct SessionWorkItemsSectionView: View {
                     }
                     actionButton("검증 완료", palette: palette) {
                         viewModel.errorMessage = nil
-                        evidenceInput = item.evidenceRef ?? ""
                         pendingVerifyItem = item
                     }
                     .disabled(!canMutate || viewModel.isMutating)
@@ -725,6 +834,25 @@ public struct SessionWorkItemsSectionView: View {
                         }
                     }
                     .disabled(!canMutate || viewModel.isMutating)
+                }
+            } else if canMutate {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                    actionButton("다시 열기", palette: palette) {
+                        Task {
+                            await viewModel.transitionItem(
+                                sessionId: sessionId,
+                                hostId: hostId,
+                                authContextKey: resolvedAuthContextKey,
+                                canMutate: canMutate,
+                                item: item,
+                                to: .open,
+                                evidenceRef: nil,
+                                repository: repository
+                            )
+                        }
+                    }
+                    .disabled(viewModel.isMutating)
+                    .accessibilityIdentifier("session-work-items-reopen-\(item.id)")
                 }
             }
         }
