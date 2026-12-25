@@ -27,8 +27,8 @@ export function SpotCheckSection({ item, projectId }: { item: FactoryItem; proje
                 <span className="font-medium">Set aside for a quick look</span>
                 <span className="text-muted-foreground">
                   {" "}
-                  ({reason.label.toLowerCase()}, merged {ago(check.sampledAt)}). Read the change,
-                  then record what you found. Nothing waits on it.
+                  ({reason.label.toLowerCase()}, merged {ago(check.sampledAt, "en")}). Read the
+                  change, then record what you found. Nothing waits on it.
                 </span>
               </span>
             </p>
@@ -55,7 +55,8 @@ export function SpotCheckSection({ item, projectId }: { item: FactoryItem; proje
               <p>
                 {check.state === "problem" ? "A person found a problem" : "Looks good to a person"}
                 <span className="text-muted-foreground">
-                  {check.checkedAt && ` · ${ago(check.checkedAt)}`} · {reason.label.toLowerCase()}
+                  {check.checkedAt && ` · ${ago(check.checkedAt, "en")}`} ·{" "}
+                  {reason.label.toLowerCase()}
                 </span>
               </p>
               {check.note && (

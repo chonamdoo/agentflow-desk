@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use crate::boot_hold::boot_hold_response;
 use crate::config::HostMode;
-use crate::routes_batch1::parse_query_map;
+use crate::features::read_api::registry::Registry;
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const ONCALL_REPRO_SCHEMA_VERSION: &str = "oncall-repro/1";
@@ -659,11 +660,34 @@ async fn handle_list_repro_runs(ctx: &OncallReproContext<'_>) -> Response<Full<B
         Ok(runs) => runs,
         Err(err) => return error_response(err, ctx),
     };
-    let bindings = match load_qa_bindings(ctx.db).await {
+    let mut bindings = match load_qa_bindings(ctx.db).await {
         Ok(b) => b,
         Err(err) => return error_response(err, ctx),
     };
 
+    let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+    if scope.is_restricted() {
+        let visible = match ctx.db {
+            Some(db) => run_db(db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                runs.retain(|plan| {
+                    let binding = bindings.get(&plan.plan_id);
+                    scope.allows_or_projectless(
+                        binding.and_then(|binding| binding["projectId"].as_str()),
+                        &aliases,
+                    )
+                });
+                Ok((runs, bindings))
+            })
+            .await
+            .map_err(OncallError::from_db),
+            None => Ok((Vec::new(), bindings)),
+        };
+        (runs, bindings) = match visible {
+            Ok(visible) => visible,
+            Err(err) => return error_response(err, ctx),
+        };
+    }
     for plan in &mut runs {
         sanitize_loaded_plan(plan);
     }

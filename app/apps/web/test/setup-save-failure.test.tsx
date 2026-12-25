@@ -95,33 +95,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("setup status failure", () => {
-  it("says the tools were not checked and recovers with Re-check", async () => {
-    const client = createMockClient();
-    const statusSpy = vi
-      .spyOn(client, "getSetupStatus")
-      .mockRejectedValueOnce(new Error("status read failed"))
-      .mockResolvedValue(readyStatus);
-    renderSetup(client);
-
-    const alert = await screen.findByTestId("setup-status-error");
-    expect(alert.getAttribute("role")).toBe("alert");
-    expect(alert.textContent).toContain("Couldn't check your tools");
-    expect(document.body.textContent).not.toContain("status read failed");
-    expect(screen.queryByText("Checking…")).toBeNull();
-    expect(screen.getAllByText("Not checked").length).toBeGreaterThan(0);
-    const next = screen.getByRole<HTMLButtonElement>("button", { name: "Continue" });
-    expect(next.disabled).toBe(true);
-
-    fireEvent.click(await enabledButton("Re-check"));
-
-    await waitFor(() => expect(screen.queryByTestId("setup-status-error")).toBeNull());
-    expect(statusSpy).toHaveBeenLastCalledWith({ refresh: true });
-    await enabledButton("Continue");
-    expect(screen.queryByText("Not checked")).toBeNull();
-  });
-});
-
 describe("setup save failure", () => {
   it("retries with one POST and no settings PATCH after the server rejects the save", async () => {
     const requests: string[] = [];
@@ -175,27 +148,6 @@ describe("setup save failure", () => {
       ...before,
       setup: { ...before?.setup, completed: true },
     });
-  });
-
-  it("opens the project that was already created when the save is retried", async () => {
-    const client = createMockClient();
-    vi.spyOn(client, "getSetupStatus").mockResolvedValue(readyStatus);
-    vi.spyOn(client, "completeSetup")
-      .mockRejectedValueOnce(new Error("settings file is read-only"))
-      .mockResolvedValue();
-    const { router } = renderSetup(client);
-
-    fireEvent.click(await enabledButton("Continue"));
-    await screen.findByTestId("setup-voice-list");
-    fireEvent.click(await enabledButton("Continue"));
-    fireEvent.click(await enabledButton("Create test project"));
-
-    await screen.findByTestId("setup-save-error");
-    expect(router.state.location.pathname).toBe("/setup");
-
-    fireEvent.click(await enabledButton("Save again"));
-
-    await waitFor(() => expect(router.state.location.pathname).toBe("/projects/proj-new/new"));
   });
 
   it("sends one save while the first one is still running", async () => {

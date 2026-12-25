@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.ReviewConfigMapper
+import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ReviewConfigContext
 import com.agentflow.mobile.domain.repository.ReviewConfigOverview
@@ -82,6 +83,7 @@ class ReviewConfigRepositoryImpl @Inject constructor(
             projects = snapshot.projects.filter { it.archivedAt.isNullOrBlank() }
                 .map { ReviewProjectOption(it.id, it.name?.trim()?.takeIf { name -> name.isNotEmpty() } ?: it.path.ifBlank { it.id }) },
             attempts = ReviewConfigMapper.attemptsByProject(snapshot),
+            providers = mapProviderDirectory(snapshot.providers),
         )
     }
 

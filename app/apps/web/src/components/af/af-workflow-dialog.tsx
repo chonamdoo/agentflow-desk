@@ -58,6 +58,7 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { snapshotKey, useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import { AfMinApprovalsField } from "./af-min-approvals-field";
 import {
   evaluateAfStartProviderBlock,
   isAfCodingProviderId,
@@ -1364,18 +1365,16 @@ export function AfWorkflowDialog({
 
                           {selectedStage.kind === "review" && (
                             <div className="space-y-2">
-                              <div className="space-y-1">
-                                <div className="text-[11px] font-medium text-[var(--fg3)]">
-                                  최소 승인 수
-                                </div>
-                                <div
-                                  id="af-inspector-min-approvals"
-                                  data-testid="af-inspector-min-approvals"
-                                  className="flex h-7 items-center rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-2.5 text-xs text-[var(--fg2)]"
-                                >
-                                  {selectedStage.minApprovals ?? DEFAULT_REVIEW_MIN_APPROVALS}
-                                </div>
-                              </div>
+                              <AfMinApprovalsField
+                                value={selectedStage.minApprovals}
+                                disabled={draft.readOnly}
+                                onChange={(minApprovals) =>
+                                  updateStage(selectedStage.name, (stage) => ({
+                                    ...stage,
+                                    minApprovals,
+                                  }))
+                                }
+                              />
                               <AfReviewPanel
                                 projectId={projectId}
                                 status={reviewStatus}
@@ -1628,14 +1627,14 @@ export function AfWorkflowDialog({
 
                         <p
                           data-testid="af-wf-model-priority-summary"
-                          className="text-[11px] text-[var(--fg3)]"
+                          className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
                         >
                           {AF_MODEL_PRIORITY_SUMMARY}
                         </p>
 
                         <div className="space-y-2">
                           <div className="space-y-1">
-                            <span className="text-[11px] font-medium text-[var(--fg2)]">
+                            <span className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
                               프로바이더
                             </span>
                             <div className="flex flex-wrap gap-1.5">
@@ -1685,7 +1684,7 @@ export function AfWorkflowDialog({
                             </div>
                             <p
                               data-testid="af-wf-provider-scope-hint"
-                              className="text-[11px] text-[var(--fg3)]"
+                              className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
                             >
                               코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
                               (Antigravity는 홈·봇 대화에서 사용)
@@ -1701,7 +1700,7 @@ export function AfWorkflowDialog({
                                 }
                                 data-block-code={workflowProviderBlock.code}
                                 data-provider={workflowProviderBlock.provider}
-                                className="mt-[var(--s1u)] text-[11px] text-[var(--refusal)]"
+                                className="mt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--refusal)]"
                               >
                                 {workflowProviderBlock.title}: {workflowProviderBlock.reason}
                               </p>
@@ -1712,7 +1711,7 @@ export function AfWorkflowDialog({
                             <div className="space-y-1">
                               <label
                                 htmlFor="af-wf-default-model"
-                                className="text-[11px] font-medium text-[var(--fg2)]"
+                                className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]"
                               >
                                 기본 모델
                               </label>
@@ -1751,7 +1750,7 @@ export function AfWorkflowDialog({
                             <div className="space-y-1">
                               <label
                                 htmlFor="af-wf-default-effort"
-                                className="text-[11px] font-medium text-[var(--fg2)]"
+                                className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]"
                               >
                                 추론 강도
                               </label>
@@ -1783,7 +1782,7 @@ export function AfWorkflowDialog({
                           data-testid="af-wf-defaults-overview"
                           className="space-y-1.5 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/70 p-2.5"
                         >
-                          <div className="text-[11px] font-medium text-[var(--fg2)]">
+                          <div className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
                             흐름별 적용 현황
                           </div>
                           <div className="flex flex-wrap gap-1.5">
@@ -1799,7 +1798,7 @@ export function AfWorkflowDialog({
                                   data-testid={`af-wf-overview-item-${item.id}`}
                                   onClick={() => selectExistingItem(item)}
                                   className={cn(
-                                    "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[11px] transition-colors",
+                                    "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[length:var(--t-2xs)] transition-colors",
                                     active
                                       ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
                                       : "border-[var(--line)] bg-[var(--s1)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",

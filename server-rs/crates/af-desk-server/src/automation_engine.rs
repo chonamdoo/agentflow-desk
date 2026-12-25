@@ -15,7 +15,7 @@ use af_desk_db::automation_guards_pr_feedback::{
 };
 use af_desk_db::automations_schedule::AutomationScheduleSnapshot;
 use af_desk_db::write::{AutomationRunSpec, now_millis};
-use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin};
+use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin, new_session_provider_id};
 use af_desk_db::{
     AutomationRecord, AutomationRunRecord, DbError, DeskDb, read_automations_enabled,
     read_settings_json,
@@ -25,7 +25,12 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 use url::Url;
 
+use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::{
+    automation_run_in_scope, default_project_in_scope, retain_automations,
+};
 use crate::power_gate::PowerGate;
 use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch3::Batch3State;
@@ -228,24 +233,25 @@ fn conflict_db(code: &'static str, msg: impl Into<String>) -> DbError {
     }
 }
 
-fn emit_guard_audit_event(
-    db: &DeskDb,
-    automation_id: &str,
-    decision: &str,
-    reason: &str,
-    timezone: Option<&str>,
+struct GuardAuditEvent<'a> {
+    automation_id: &'a str,
+    decision: &'a str,
+    reason: &'a str,
+    timezone: Option<&'a str>,
     limit: Option<i64>,
     observed: Option<i64>,
-    next_eligible_at: Option<&str>,
-) {
+    next_eligible_at: Option<&'a str>,
+}
+
+fn emit_guard_audit_event(db: &DeskDb, event: GuardAuditEvent<'_>) {
     let payload = json!({
-        "automationId": automation_id,
-        "decision": decision,
-        "reason": reason,
-        "timezone": timezone,
-        "limit": limit,
-        "observed": observed,
-        "nextEligibleAt": next_eligible_at,
+        "automationId": event.automation_id,
+        "decision": event.decision,
+        "reason": event.reason,
+        "timezone": event.timezone,
+        "limit": event.limit,
+        "observed": event.observed,
+        "nextEligibleAt": event.next_eligible_at,
     });
     let _ = db.append_event(None, "automation.guard.decision", &payload);
 }
@@ -253,33 +259,21 @@ fn emit_guard_audit_event(
 fn emit_guard_audit_event_for_slot(
     sched_state: &mut AutomationSchedulerState,
     db: &DeskDb,
-    automation_id: &str,
     scope_key: &str,
     slot_key: &str,
-    decision: &str,
-    reason: &str,
-    timezone: Option<&str>,
-    limit: Option<i64>,
-    observed: Option<i64>,
-    next_eligible_at: Option<&str>,
+    event: GuardAuditEvent<'_>,
 ) {
     let key = format!(
-        "{automation_id}|{scope_key}|{slot_key}|{decision}|{reason}|{}",
-        next_eligible_at.unwrap_or("")
+        "{}|{scope_key}|{slot_key}|{}|{}|{}",
+        event.automation_id,
+        event.decision,
+        event.reason,
+        event.next_eligible_at.unwrap_or("")
     );
     if !sched_state.should_emit_audit(key) {
         return;
     }
-    emit_guard_audit_event(
-        db,
-        automation_id,
-        decision,
-        reason,
-        timezone,
-        limit,
-        observed,
-        next_eligible_at,
-    );
+    emit_guard_audit_event(db, event);
 }
 
 fn read_cursor_snapshot(
@@ -825,7 +819,9 @@ pub(crate) fn build_automation_list_items(
     data_dir: Option<&Path>,
     list: &[AutomationRecord],
     scope_project_id: Option<&str>,
+    scope: &RecallProjectScope,
 ) -> Result<Vec<Value>, DbError> {
+    let aliases = Registry::aliases(db)?;
     let runs = db.list_scheduled_runs(200)?;
     let mut latest: BTreeMap<String, &AutomationRunRecord> = BTreeMap::new();
     for r in &runs {
@@ -834,9 +830,17 @@ pub(crate) fn build_automation_list_items(
         {
             continue;
         }
-        latest.entry(r.automation_id.clone()).or_insert(r);
+        if latest.contains_key(&r.automation_id)
+            || !automation_run_in_scope(db, &aliases, scope, &r.id)?
+        {
+            continue;
+        }
+        latest.insert(r.automation_id.clone(), r);
     }
-    let context = AutomationListContext::load(db, data_dir)?;
+    let mut context = AutomationListContext::load(db, data_dir)?;
+    context
+        .active_project_ids
+        .retain(|id| scope.allows(Some(id), &aliases));
     let mut items = Vec::with_capacity(list.len());
     for auto in list {
         items.push(context.list_item(auto, latest.get(&auto.id).copied(), scope_project_id));
@@ -847,9 +851,10 @@ pub(crate) fn build_automation_list_items(
 pub fn build_automation_list_response(
     db: &DeskDb,
     data_dir: Option<&Path>,
+    list: &[AutomationRecord],
+    scope: &RecallProjectScope,
 ) -> Result<(usize, Vec<Value>), DbError> {
-    let list = db.list_automations()?;
-    let items = build_automation_list_items(db, data_dir, &list, None)?;
+    let items = build_automation_list_items(db, data_dir, list, None, scope)?;
     let active = items
         .iter()
         .filter(|item| {
@@ -1570,15 +1575,39 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
     }
 }
 
-fn resolve_automation_provider(auto: &AutomationRecord, settings: &Value) -> String {
-    jstr(&auto.action, "provider")
+fn resolve_automation_provider(
+    auto: &AutomationRecord,
+    settings: &Value,
+) -> Result<String, DbError> {
+    let requested = jstr(&auto.action, "provider")
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             crate::policy_shadow::resolve_default_provider_for_kind(
                 crate::policy_shadow::DefaultProviderKind::Automation,
                 settings,
             )
-        })
+        });
+    new_session_provider_id(&requested)
+}
+
+fn fail_admitted_run(
+    db: &DeskDb,
+    run_id: &str,
+    reason: &DbError,
+) -> Result<AutomationRunRecord, DbError> {
+    let error = json!({ "message": reason.to_string() });
+    let failed = bind_admitted_run_session(db, run_id, None, "failed", true, Some(&error))?;
+    if let Some(waiting_session_id) = failed.session_id.as_deref() {
+        db.append_session_turn_with_model(
+            waiting_session_id,
+            "stop",
+            &json!({}),
+            None,
+            &TurnEffortPatch::default(),
+            TurnOrigin::Host,
+        )?;
+    }
+    Ok(failed)
 }
 
 pub async fn execute_manual_automation_run(
@@ -1656,7 +1685,7 @@ pub async fn execute_manual_automation_run(
                     Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
                     None => false,
                 };
-                let resolved_provider = resolve_automation_provider(&auto, &settings);
+                let resolved_provider = resolve_automation_provider(&auto, &settings)?;
                 let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
                 let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
                 let (auto_autonomy_input, auto_grant) =
@@ -1942,7 +1971,6 @@ pub(crate) async fn execute_automation_run_at(
     trigger_context: Option<&Value>,
     slot_work_key: Option<&str>,
     now_ms: i64,
-    force: bool,
 ) -> Result<AutomationRunRecord, AutomationExecuteError> {
     execute_automation_run_inner(
         runtime,
@@ -1952,8 +1980,8 @@ pub(crate) async fn execute_automation_run_at(
             triggered_by,
             trigger_context,
             slot_work_key,
-            check_overlap: !force && triggered_by == "manual",
-            force,
+            check_overlap: triggered_by == "manual",
+            force: false,
             allow_when_disabled: triggered_by == "manual",
             promote_run_id: None,
             now_ms: Some(now_ms),
@@ -1998,49 +2026,59 @@ async fn execute_automation_run_inner(
             Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
             None => false,
         };
-        let resolved_provider = resolve_automation_provider(&auto, &settings);
         let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
         let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
-        let (auto_autonomy_input, auto_grant) =
-            crate::policy_shadow::build_automation_autonomy_input(
-                &db,
-                &settings,
-                &auto,
-                actor_grant,
-                &resolved_provider,
-                requested_model.as_deref(),
-            );
-        let auto_write_targets = crate::policy_shadow::resolve_write_targets_input_on_db(
-            &db,
-            eff_pid.as_deref(),
-            None,
-            None,
-            &auto_autonomy_input,
-        );
-        let policy_enforced = match crate::policy_shadow::enforce_provider_policy(
-            crate::policy_shadow::ProviderPolicyParams {
-                db: &db,
-                data_dir: &data_dir,
-                host_mode,
-                scope_paused: global_paused,
-                project_paused,
-                requested_provider: &resolved_provider,
-                requested_model: requested_model.as_deref(),
-                requested_account: requested_account.as_deref(),
-                account_ready: true,
-                backup_accounts: Vec::new(),
-                write_targets: auto_write_targets,
-                autonomy: auto_autonomy_input,
-            },
-        ) {
-            Ok(enforced) => enforced,
-            Err(reason) => return Err(AutomationExecuteError::PolicyDenied(reason)),
+        let judged = match resolve_automation_provider(&auto, &settings) {
+            Ok(provider) => {
+                let (autonomy_input, grant) = crate::policy_shadow::build_automation_autonomy_input(
+                    &db,
+                    &settings,
+                    &auto,
+                    actor_grant,
+                    &provider,
+                    requested_model.as_deref(),
+                );
+                let write_targets = crate::policy_shadow::resolve_write_targets_input_on_db(
+                    &db,
+                    eff_pid.as_deref(),
+                    None,
+                    None,
+                    &autonomy_input,
+                );
+                let enforced = crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db: &db,
+                        data_dir: &data_dir,
+                        host_mode,
+                        scope_paused: global_paused,
+                        project_paused,
+                        requested_provider: &provider,
+                        requested_model: requested_model.as_deref(),
+                        requested_account: requested_account.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_targets,
+                        autonomy: autonomy_input,
+                    },
+                )
+                .map_err(AutomationExecuteError::PolicyDenied)?;
+                Ok((autonomy_input, grant, enforced))
+            }
+            Err(err) if trig == "manual" && promote_run_id.is_none() => return Err(err.into()),
+            Err(unregistered) => {
+                crate::policy_shadow::enforce_stop_policy(
+                    &db,
+                    host_mode,
+                    global_paused,
+                    project_paused,
+                )
+                .map_err(AutomationExecuteError::PolicyDenied)?;
+                Err(unregistered)
+            }
         };
-        let policy_resolved = policy_enforced.resolved_model;
-        let effective_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
-        let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
-        let resolved_provider = policy_resolved.provider;
-        let update_in_progress = provider_update_exec.is_provider_id_updating(&resolved_provider);
+        let update_in_progress = judged.as_ref().is_ok_and(|(_, _, enforced)| {
+            provider_update_exec.is_provider_id_updating(&enforced.resolved_model.provider)
+        });
         let retried_later = trig == "event" && wk_clone.is_some();
         if update_in_progress && (trig == "manual" || retried_later) {
             return Err(AutomationExecuteError::ProviderUpdateInProgress);
@@ -2177,13 +2215,15 @@ async fn execute_automation_run_inner(
                 let decision = if record_skip_run { "skipped" } else { "deferred" };
                 emit_guard_audit_event(
                     &db,
-                    &auto.id,
-                    decision,
-                    effective_reason.as_str(),
-                    tz_label,
-                    audit.limit,
-                    audit.observed,
-                    next_eligible.as_deref(),
+                    GuardAuditEvent {
+                        automation_id: &auto.id,
+                        decision,
+                        reason: effective_reason.as_str(),
+                        timezone: tz_label,
+                        limit: audit.limit,
+                        observed: audit.observed,
+                        next_eligible_at: next_eligible.as_deref(),
+                    },
                 );
                 if effective_reason == AutomationGuardDenyReason::DuplicateSlot && trig != "manual" {
                     return Err(bad_db("automation_slot_taken", "Automation slot already recorded").into());
@@ -2220,6 +2260,16 @@ async fn execute_automation_run_inner(
                 return Err(err.into());
             }
         };
+        let (auto_autonomy_input, auto_grant, policy_enforced) = match judged {
+            Ok(judged) => judged,
+            Err(unregistered) => {
+                return Ok(Err(fail_admitted_run(&db, &admitted_run_id, &unregistered)?));
+            }
+        };
+        let policy_resolved = policy_enforced.resolved_model;
+        let effective_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
+        let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
+        let resolved_provider = policy_resolved.provider;
         let shadow_db = Arc::clone(&db);
         let shadow_data_dir = data_dir.clone();
         let shadow_auto_id = auto.id.clone();
@@ -2857,15 +2907,17 @@ pub async fn run_automation_scheduler_tick(
                 emit_guard_audit_event_for_slot(
                     sched_state,
                     &runtime.db,
-                    &auto_id,
                     scope_key,
                     &format!("wait:{wait_run_id}"),
-                    "deferred",
-                    reason,
-                    timezone.as_deref(),
-                    limit,
-                    observed,
-                    next_eligible_at.as_deref(),
+                    GuardAuditEvent {
+                        automation_id: &auto_id,
+                        decision: "deferred",
+                        reason,
+                        timezone: timezone.as_deref(),
+                        limit,
+                        observed,
+                        next_eligible_at: next_eligible_at.as_deref(),
+                    },
                 );
             }
         }
@@ -2985,15 +3037,17 @@ pub async fn run_automation_scheduler_tick(
                 emit_guard_audit_event_for_slot(
                     sched_state,
                     &runtime.db,
-                    &auto.id,
                     scope_key,
                     "invalid_guards",
-                    "skipped",
-                    "invalid_guards",
-                    tz_name,
-                    None,
-                    None,
-                    None,
+                    GuardAuditEvent {
+                        automation_id: &auto.id,
+                        decision: "skipped",
+                        reason: "invalid_guards",
+                        timezone: tz_name,
+                        limit: None,
+                        observed: None,
+                        next_eligible_at: None,
+                    },
                 );
                 continue;
             };
@@ -3034,15 +3088,17 @@ pub async fn run_automation_scheduler_tick(
                     emit_guard_audit_event_for_slot(
                         sched_state,
                         &runtime.db,
-                        &auto.id,
                         scope_key,
                         &live_due.to_string(),
-                        "skipped",
-                        "missed_policy_skip",
-                        tz_name,
-                        None,
-                        Some(downtime_count as i64),
-                        None,
+                        GuardAuditEvent {
+                            automation_id: &auto.id,
+                            decision: "skipped",
+                            reason: "missed_policy_skip",
+                            timezone: tz_name,
+                            limit: None,
+                            observed: Some(downtime_count as i64),
+                            next_eligible_at: None,
+                        },
                     );
                 }
                 (vec![live_due], true)
@@ -3086,15 +3142,17 @@ pub async fn run_automation_scheduler_tick(
                 emit_guard_audit_event_for_slot(
                     sched_state,
                     &runtime.db,
-                    &auto.id,
                     scope_key,
                     &now_ms.div_euclid(60_000).to_string(),
-                    "skipped",
-                    "missed_policy_skip",
-                    tz_name,
-                    None,
-                    Some(observed),
-                    None,
+                    GuardAuditEvent {
+                        automation_id: &auto.id,
+                        decision: "skipped",
+                        reason: "missed_policy_skip",
+                        timezone: tz_name,
+                        limit: None,
+                        observed: Some(observed),
+                        next_eligible_at: None,
+                    },
                 );
             }
             let Some(latest_due) = cursor_res.candidate_slot_ms else {
@@ -3121,15 +3179,17 @@ pub async fn run_automation_scheduler_tick(
                             emit_guard_audit_event_for_slot(
                                 sched_state,
                                 &runtime.db,
-                                &auto.id,
                                 scope_key,
                                 &slot_key,
-                                "deferred",
-                                "quiet_hours",
-                                jstr(qh, "timezone").or(quiet_tz_name),
-                                None,
-                                None,
-                                next_eligible.as_deref(),
+                                GuardAuditEvent {
+                                    automation_id: &auto.id,
+                                    decision: "deferred",
+                                    reason: "quiet_hours",
+                                    timezone: jstr(qh, "timezone").or(quiet_tz_name),
+                                    limit: None,
+                                    observed: None,
+                                    next_eligible_at: next_eligible.as_deref(),
+                                },
                             );
                             continue;
                         }
@@ -3138,15 +3198,17 @@ pub async fn run_automation_scheduler_tick(
                         emit_guard_audit_event_for_slot(
                             sched_state,
                             &runtime.db,
-                            &auto.id,
                             scope_key,
                             &slot_key,
-                            "skipped",
-                            "invalid_quiet_hours",
-                            jstr(qh, "timezone").or(quiet_tz_name),
-                            None,
-                            None,
-                            None,
+                            GuardAuditEvent {
+                                automation_id: &auto.id,
+                                decision: "skipped",
+                                reason: "invalid_quiet_hours",
+                                timezone: jstr(qh, "timezone").or(quiet_tz_name),
+                                limit: None,
+                                observed: None,
+                                next_eligible_at: None,
+                            },
                         );
                         continue;
                     }
@@ -3169,15 +3231,17 @@ pub async fn run_automation_scheduler_tick(
                     emit_guard_audit_event_for_slot(
                         sched_state,
                         &runtime.db,
-                        &auto.id,
                         scope_key,
                         &slot_key,
-                        "deferred",
-                        "max_concurrent",
-                        tz_name,
-                        Some(effective_max_concurrent),
-                        Some(active_reserved),
-                        None,
+                        GuardAuditEvent {
+                            automation_id: &auto.id,
+                            decision: "deferred",
+                            reason: "max_concurrent",
+                            timezone: tz_name,
+                            limit: Some(effective_max_concurrent),
+                            observed: Some(active_reserved),
+                            next_eligible_at: None,
+                        },
                     );
                     continue;
                 }
@@ -3253,15 +3317,17 @@ pub async fn run_automation_scheduler_tick(
                     emit_guard_audit_event_for_slot(
                         sched_state,
                         &runtime.db,
-                        &auto.id,
                         scope_key,
                         &slot_key,
-                        "skipped",
-                        "quiet_hours",
-                        jstr(qh, "timezone").or(quiet_tz_name),
-                        None,
-                        None,
-                        next_eligible.as_deref(),
+                        GuardAuditEvent {
+                            automation_id: &auto.id,
+                            decision: "skipped",
+                            reason: "quiet_hours",
+                            timezone: jstr(qh, "timezone").or(quiet_tz_name),
+                            limit: None,
+                            observed: None,
+                            next_eligible_at: next_eligible.as_deref(),
+                        },
                     );
                 }
                 let base_wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
@@ -3313,7 +3379,6 @@ pub async fn run_automation_scheduler_tick(
                 None,
                 Some(&slot_key),
                 now_ms,
-                false,
             )
             .await
             {
@@ -3540,9 +3605,46 @@ pub async fn dispatch_automation_event(
     project_id: Option<&str>,
     payload: &Value,
 ) -> Vec<AutomationRunRecord> {
-    dispatch_automation_event_with_outcome(runtime, event_type, project_id, payload)
+    let scope = RecallProjectScope::Unrestricted;
+    dispatch_automation_event_with_outcome(runtime, event_type, project_id, payload, &scope)
         .await
         .0
+}
+
+pub(crate) fn runs_in_every_project(target: &Value) -> bool {
+    target_project_id(target).is_none() && !is_bot_targeted_automation(target)
+}
+
+pub(crate) fn automation_run_project(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+    automation_id: &str,
+    requested: Option<String>,
+) -> Result<Option<String>, DbError> {
+    if !scope.is_restricted() || requested.as_deref().is_some_and(|id| !id.is_empty()) {
+        return Ok(requested);
+    }
+    if !runs_in_every_project(&db.get_automation(automation_id)?.target) {
+        return Ok(None);
+    }
+    default_project_in_scope(db, &Registry::aliases(db)?, scope).map(Some)
+}
+
+fn event_automations(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+) -> Result<(Vec<AutomationRecord>, Option<String>), DbError> {
+    let mut automations = db.list_automations()?;
+    if !scope.is_restricted() {
+        return Ok((automations, None));
+    }
+    let aliases = Registry::aliases(db)?;
+    retain_automations(db, &aliases, scope, &mut automations)?;
+    let default_project = default_project_in_scope(db, &aliases, scope).ok();
+    if default_project.is_none() {
+        automations.retain(|automation| !runs_in_every_project(&automation.target));
+    }
+    Ok((automations, default_project))
 }
 
 pub(crate) async fn dispatch_automation_event_with_outcome(
@@ -3550,11 +3652,14 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
     event_type: &str,
     project_id: Option<&str>,
     payload: &Value,
+    scope: &RecallProjectScope,
 ) -> (Vec<AutomationRunRecord>, bool) {
     if is_internal_lifecycle_event(event_type) {
         return (Vec::new(), false);
     }
-    let Ok(automations) = run_db_err(&runtime.db, DeskDb::list_automations).await else {
+    let event_scope = scope.clone();
+    let listed = run_db_err(&runtime.db, move |db| event_automations(db, &event_scope)).await;
+    let Ok((automations, default_project)) = listed else {
         return (Vec::new(), true);
     };
     let safe_payload = sanitize_automation_event_payload(event_type, payload);
@@ -3576,7 +3681,13 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
         {
             continue;
         }
-        let explicit_or_target = project_id.or(target_pid).map(ToString::to_string);
+        let default_pid = default_project
+            .as_deref()
+            .filter(|_| runs_in_every_project(&auto.target));
+        let explicit_or_target = project_id
+            .or(target_pid)
+            .or(default_pid)
+            .map(ToString::to_string);
         let auto_c = auto.clone();
         let ev_data_dir = runtime.data_dir.clone();
         let ev_host_mode = runtime.state.current_host_mode();
@@ -3753,6 +3864,266 @@ mod tests {
             data_dir,
         };
         (root, runtime, proj.id)
+    }
+
+    fn stored_run_statuses(runtime: &AutomationRuntime, automation_id: &str) -> Vec<String> {
+        runtime
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT status FROM automation_runs WHERE automation_id = ?1 ORDER BY rowid",
+                )?;
+                let rows = stmt.query_map([automation_id], |row| row.get(0))?;
+                Ok(rows.collect::<Result<Vec<String>, _>>()?)
+            })
+            .expect("read runs")
+    }
+
+    fn enqueue_waiting_run(
+        runtime: &AutomationRuntime,
+        automation_id: &str,
+        pid: &str,
+    ) -> (String, String) {
+        let (session, _) = runtime
+            .db
+            .create_session(
+                &json!({
+                    "title": "waiting",
+                    "provider": "claude",
+                    "projectId": pid,
+                    "startedBy": { "kind": "user" },
+                    "startMeta": { "autonomyExplicit": true, "elevationGrant": "owner" },
+                    "status": "queued"
+                }),
+                af_desk_db::UsageInitiatorKind::Automation,
+            )
+            .expect("waiting session");
+        let outcome = runtime
+            .db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id,
+                project_id: Some(pid),
+                triggered_by: "manual",
+                slot_key: None,
+                work_key_override: None,
+                session_id: Some(&session.id),
+                now_ms: now_millis(),
+                max_concurrent: 1,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: true,
+                mode: AutomationAdmissionMode::EnqueueWait,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("enqueue");
+        match outcome {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => (run_id, session.id),
+            other => panic!("expected waiting row, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_provider_is_refused_only_after_stop_and_guard_checks() {
+        let (root, runtime, pid) = test_db_runtime("unregistered-guards");
+        let settings_path = runtime.data_dir.join("settings.json");
+        let create = |enabled: bool, guards: Value| {
+            runtime
+                .db
+                .create_automation(&json!({
+                    "name": "guarded",
+                    "enabled": enabled,
+                    "trigger": { "type": "manual" },
+                    "action": { "type": "start_session", "prompt": "hi", "provider": "cursor" },
+                    "guards": guards,
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .expect("create automation")
+        };
+        let run = async |automation_id: &str| {
+            execute_automation_run(
+                &runtime,
+                automation_id,
+                Some(&pid),
+                "event",
+                None,
+                Some("s"),
+            )
+            .await
+        };
+
+        let off = create(false, json!({}));
+        assert!(matches!(
+            run(&off.id).await,
+            Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                code: "disabled",
+                ..
+            }))
+        ));
+        assert!(stored_run_statuses(&runtime, &off.id).is_empty());
+
+        let quiet = create(
+            true,
+            json!({ "quietHours": { "start": "00:00", "end": "23:59", "timezone": "UTC" } }),
+        );
+        let at_noon = Utc
+            .with_ymd_and_hms(2026, 6, 10, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let skipped = execute_automation_run_at(
+            &runtime,
+            &quiet.id,
+            Some(&pid),
+            "event",
+            None,
+            Some("s"),
+            at_noon,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("quiet hours must leave a skipped record"));
+        assert_eq!(skipped.status, "skipped");
+
+        let stopped = create(true, json!({}));
+        let paused = json!({ "automations": { "enabled": false } });
+        std::fs::write(&settings_path, paused.to_string()).expect("pause");
+        assert!(matches!(
+            run(&stopped.id).await,
+            Err(AutomationExecuteError::PolicyDenied(
+                af_protocol::policy::PolicyDenyReason::ScopePaused
+            ))
+        ));
+        assert!(stored_run_statuses(&runtime, &stopped.id).is_empty());
+        std::fs::write(&settings_path, "{}").expect("resume");
+        let failed = run(&stopped.id)
+            .await
+            .unwrap_or_else(|_| panic!("the refusal must leave a run record after the pause"));
+        assert_eq!(failed.status, "failed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_run_of_an_unregistered_provider_ends_with_its_session_unless_cancelled() {
+        let (root, runtime, pid) = test_db_runtime("unregistered-waiting");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "waiting",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "hi", "provider": "claude" },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create automation");
+        let (cancelled_id, _) = enqueue_waiting_run(&runtime, &auto.id, &pid);
+        let (waiting_id, session_id) = enqueue_waiting_run(&runtime, &auto.id, &pid);
+        runtime
+            .db
+            .update_automation(
+                &auto.id,
+                &json!({ "action": { "type": "start_session", "prompt": "hi", "provider": "cursor" } }),
+            )
+            .expect("switch to a retired provider");
+        cancel_automation_run_with_turn(None, &runtime.db, &cancelled_id)
+            .await
+            .expect("cancel");
+
+        assert!(matches!(
+            promote_waiting_automation_run(&runtime, &cancelled_id, PROMOTE_OWNER_ACTOR).await,
+            Err(AutomationExecuteError::Db(DbError::Conflict {
+                code: "invalid_admission_state",
+                ..
+            }))
+        ));
+        let failed = promote_waiting_automation_run(&runtime, &waiting_id, PROMOTE_OWNER_ACTOR)
+            .await
+            .unwrap_or_else(|_| panic!("the refusal must end the waiting run"));
+        assert_eq!(failed.id, waiting_id);
+        assert_eq!(failed.session_id.as_deref(), Some(session_id.as_str()));
+        assert!(failed.error.expect("error").to_string().contains("cursor"));
+        assert_eq!(
+            stored_run_statuses(&runtime, &auto.id),
+            ["cancelled", "failed"]
+        );
+        let session = runtime.db.get_session(&session_id).expect("session");
+        assert_eq!(session.status, "stopped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_automation_of_an_unregistered_provider_fails_by_name_without_a_session() {
+        let (root, runtime, pid) = test_db_runtime("unregistered-provider");
+        let settings = json!({ "providers": { "disabled": ["gemini"], "allowlist": [
+                { "provider": "cursor", "model": "default", "account": "default" }
+            ] } });
+        std::fs::write(runtime.data_dir.join("settings.json"), settings.to_string())
+            .expect("write settings");
+
+        for name in ["cursor", "gemini", "never-registered"] {
+            let auto = runtime
+                .db
+                .create_automation(&json!({
+                    "name": name,
+                    "enabled": true,
+                    "trigger": { "type": "manual" },
+                    "action": { "type": "start_session", "prompt": "hi", "provider": name },
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .expect("create automation");
+
+            let by_hand = execute_manual_automation_run(
+                &runtime,
+                &auto.id,
+                Some(&pid),
+                None,
+                false,
+                None,
+                "owner",
+            )
+            .await;
+            assert!(
+                matches!(
+                    by_hand,
+                    Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                        code: "unknown_provider",
+                        ..
+                    }))
+                ),
+                "{name}"
+            );
+
+            let run =
+                execute_automation_run(&runtime, &auto.id, Some(&pid), "event", None, Some(name))
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: the refusal must leave a run record"));
+            assert_eq!((run.status.as_str(), run.session_id), ("failed", None));
+            let error = run.error.expect("error").to_string();
+            assert!(error.contains(name), "{error}");
+
+            let redelivered =
+                execute_automation_run(&runtime, &auto.id, Some(&pid), "event", None, Some(name))
+                    .await;
+            assert!(
+                matches!(
+                    redelivered,
+                    Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                        code: "automation_slot_taken",
+                        ..
+                    }))
+                ),
+                "{name}"
+            );
+            assert_eq!(stored_run_statuses(&runtime, &auto.id), ["failed"]);
+        }
+        let sessions: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+            })
+            .expect("count sessions");
+        assert_eq!(sessions, 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -4162,44 +4533,50 @@ mod tests {
         emit_guard_audit_event_for_slot(
             &mut dedup_state,
             &runtime.db,
-            &auto.id,
             &pid,
             "slot-1",
-            "deferred",
-            "quiet_hours",
-            Some("UTC"),
-            None,
-            None,
-            Some("2026-06-10T05:00:00Z"),
+            GuardAuditEvent {
+                automation_id: &auto.id,
+                decision: "deferred",
+                reason: "quiet_hours",
+                timezone: Some("UTC"),
+                limit: None,
+                observed: None,
+                next_eligible_at: Some("2026-06-10T05:00:00Z"),
+            },
         );
         let c1 = runtime.db.list_events_after(0, 200).unwrap().len();
         emit_guard_audit_event_for_slot(
             &mut dedup_state,
             &runtime.db,
-            &auto.id,
             &pid,
             "slot-1",
-            "deferred",
-            "quiet_hours",
-            Some("UTC"),
-            None,
-            None,
-            Some("2026-06-10T05:00:00Z"),
+            GuardAuditEvent {
+                automation_id: &auto.id,
+                decision: "deferred",
+                reason: "quiet_hours",
+                timezone: Some("UTC"),
+                limit: None,
+                observed: None,
+                next_eligible_at: Some("2026-06-10T05:00:00Z"),
+            },
         );
         let c2 = runtime.db.list_events_after(0, 200).unwrap().len();
         assert_eq!(c1, c2);
         emit_guard_audit_event_for_slot(
             &mut dedup_state,
             &runtime.db,
-            &auto.id,
             &pid,
             "slot-2",
-            "deferred",
-            "quiet_hours",
-            Some("UTC"),
-            None,
-            None,
-            Some("2026-06-11T05:00:00Z"),
+            GuardAuditEvent {
+                automation_id: &auto.id,
+                decision: "deferred",
+                reason: "quiet_hours",
+                timezone: Some("UTC"),
+                limit: None,
+                observed: None,
+                next_eligible_at: Some("2026-06-11T05:00:00Z"),
+            },
         );
         let c3 = runtime.db.list_events_after(0, 200).unwrap().len();
         assert_eq!(c3, c2 + 1);
@@ -5190,139 +5567,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
-    async fn quiet_hours_respects_stop_hold_global_pause_and_skip_next() {
-        let (root, runtime, pid) = test_db_runtime("quiet-stop-policy");
-        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
-        let t_before = Utc
-            .with_ymd_and_hms(2026, 6, 10, 2, 59, 0)
+    fn june_10_ms(hour: u32, minute: u32, second: u32) -> i64 {
+        Utc.with_ymd_and_hms(2026, 6, 10, hour, minute, second)
             .unwrap()
-            .timestamp_millis();
-        let t_quiet = Utc
-            .with_ymd_and_hms(2026, 6, 10, 3, 0, 30)
-            .unwrap()
-            .timestamp_millis();
+            .timestamp_millis()
+    }
 
-        let auto_skip = runtime
-            .db
-            .create_automation(&json!({
-                "name": "Quiet Skip Stop",
-                "enabled": true,
-                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
-                "action": { "type": "start_session", "prompt": "run" },
-                "guards": {
-                    "overlapPolicy": "skip-if-running",
-                    "maxConcurrent": 1,
-                    "catchUpMissed": false,
-                    "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
-                },
-                "target": { "type": "project", "projectId": pid }
-            }))
-            .expect("create auto_skip");
-        let auto_catch = runtime
-            .db
-            .create_automation(&json!({
-                "name": "Quiet CatchUp Stop",
-                "enabled": true,
-                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
-                "action": { "type": "start_session", "prompt": "run" },
-                "guards": {
-                    "overlapPolicy": "skip-if-running",
-                    "maxConcurrent": 1,
-                    "catchUpMissed": true,
-                    "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
-                },
-                "target": { "type": "project", "projectId": pid }
-            }))
-            .expect("create auto_catch");
+    async fn assert_stop_keeps_due_slot_and_skip_next(
+        label: &str,
+        set_stopped: fn(&AutomationRuntime, bool),
+    ) {
+        let (root, runtime, pid) = test_db_runtime(label);
+        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+        let create = |name: &str, catch_up_missed: bool| {
+            runtime
+                .db
+                .create_automation(&json!({
+                    "name": name,
+                    "enabled": true,
+                    "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                    "action": { "type": "start_session", "prompt": "run" },
+                    "guards": {
+                        "overlapPolicy": "skip-if-running",
+                        "maxConcurrent": 1,
+                        "catchUpMissed": catch_up_missed,
+                        "quietHours": { "start": "02:00", "end": "06:00", "timezone": "UTC" }
+                    },
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .expect("create automation")
+        };
+        let auto_skip = create("Quiet Skip Stop", false);
+        let auto_catch = create("Quiet CatchUp Stop", true);
         runtime
             .db
             .set_automation_schedule_flag(&auto_skip.id, &pid, None, Some(true), false)
             .expect("set skip_next");
+        let has_skip = || {
+            let snap = runtime.db.load_automation_schedule_snapshot().unwrap();
+            resolve_project_schedule_state(&auto_skip, Some(&pid), &snap).has_skip
+        };
+        let catch_up_pending =
+            || read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3);
+        let count_runs = |filter: &str| -> i64 {
+            runtime
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        &format!("SELECT COUNT(*) FROM automation_runs WHERE {filter}"),
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("count runs")
+        };
 
-        runtime.db.set_estop(true).expect("estop on");
-        let mut sched = AutomationSchedulerState::new(t_before);
-        let estop_runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, t_quiet).await;
-        assert!(estop_runs.is_empty());
-        assert_eq!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
-            None
-        );
-        let snap_estop = runtime.db.load_automation_schedule_snapshot().unwrap();
-        assert!(resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_estop).has_skip);
-        runtime.db.set_estop(false).expect("estop off");
+        set_stopped(&runtime, true);
+        let mut sched = AutomationSchedulerState::new(june_10_ms(2, 59, 0));
+        let stopped_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(3, 0, 30)).await;
+        assert!(stopped_runs.is_empty(), "{label}");
+        assert_eq!(count_runs("1 = 1"), 0, "{label}");
+        assert_eq!(catch_up_pending(), None, "{label}");
+        assert!(has_skip(), "{label}");
 
-        runtime.state.set_host_mode(Some(
-            crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::BootHold)
-                .mode_handle(),
-        ));
-        let mut sched_hold = AutomationSchedulerState::new(t_quiet);
-        let hold_runs =
-            run_automation_scheduler_tick(&runtime, &gate, &mut sched_hold, t_quiet + 60_000).await;
-        assert!(hold_runs.is_empty());
-        assert_eq!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
-            None
-        );
-        runtime.state.set_host_mode(Some(
-            crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::Normal)
-                .mode_handle(),
-        ));
-
-        std::fs::write(
-            runtime.data_dir.join("settings.json"),
-            serde_json::to_string(&json!({ "automations": { "enabled": false } })).unwrap(),
-        )
-        .expect("global pause");
-        let mut sched_pause = AutomationSchedulerState::new(t_quiet + 60_000);
-        let pause_runs =
-            run_automation_scheduler_tick(&runtime, &gate, &mut sched_pause, t_quiet + 120_000)
-                .await;
-        assert!(pause_runs.is_empty());
-        assert_eq!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
-            None
-        );
-        let written_runs: i64 = runtime
-            .db
-            .with_conn(|conn| {
-                Ok(conn.query_row("SELECT COUNT(*) FROM automation_runs", [], |row| row.get(0))?)
-            })
-            .expect("count runs");
-        assert_eq!(written_runs, 0);
-        let snap_pause = runtime.db.load_automation_schedule_snapshot().unwrap();
-        assert!(resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_pause).has_skip);
-
-        std::fs::write(
-            runtime.data_dir.join("settings.json"),
-            serde_json::to_string(&json!({ "automations": { "enabled": true } })).unwrap(),
-        )
-        .expect("global resume");
-        let t_next_hour_before = Utc
-            .with_ymd_and_hms(2026, 6, 10, 3, 59, 0)
-            .unwrap()
-            .timestamp_millis();
-        let t_next_hour = Utc
-            .with_ymd_and_hms(2026, 6, 10, 4, 0, 30)
-            .unwrap()
-            .timestamp_millis();
-        let mut sched_active = AutomationSchedulerState::new(t_next_hour_before);
+        set_stopped(&runtime, false);
+        let mut sched = AutomationSchedulerState::new(june_10_ms(3, 59, 0));
         let active_runs =
-            run_automation_scheduler_tick(&runtime, &gate, &mut sched_active, t_next_hour).await;
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(4, 0, 30)).await;
         let skip_row = active_runs
             .iter()
             .find(|r| r.automation_id == auto_skip.id)
-            .expect("skip_next consumed during quiet hours");
-        assert_eq!(skip_row.status, "skipped");
-        assert_eq!(skip_row.skip_reason.as_deref(), Some("skip_next"));
-        let snap_after = runtime.db.load_automation_schedule_snapshot().unwrap();
-        assert!(!resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_after).has_skip);
-        assert!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid)
-                .and_then(|c| c.3)
-                .is_some()
+            .expect("skip_next consumed after release");
+        assert_eq!(skip_row.status, "skipped", "{label}");
+        assert_eq!(
+            skip_row.skip_reason.as_deref(),
+            Some("skip_next"),
+            "{label}"
         );
+        assert!(!has_skip(), "{label}");
+        assert!(catch_up_pending().is_some(), "{label}");
+
+        let mut sched = AutomationSchedulerState::new(june_10_ms(4, 59, 0));
+        let later_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(5, 0, 30)).await;
+        let later_row = later_runs
+            .iter()
+            .find(|r| r.automation_id == auto_skip.id)
+            .expect("next slot recorded");
+        assert_eq!(
+            later_row.skip_reason.as_deref(),
+            Some("quiet_hours"),
+            "{label}"
+        );
+        assert_eq!(count_runs("skip_reason = 'skip_next'"), 1, "{label}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn estop_keeps_due_slot_and_skip_next_until_released() {
+        assert_stop_keeps_due_slot_and_skip_next("stop-estop", |runtime, stopped| {
+            runtime.db.set_estop(stopped).expect("set estop");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn boot_hold_keeps_due_slot_and_skip_next_until_released() {
+        assert_stop_keeps_due_slot_and_skip_next("stop-boot-hold", |runtime, stopped| {
+            let mode = if stopped {
+                af_protocol::host_mode::HostMode::BootHold
+            } else {
+                af_protocol::host_mode::HostMode::Normal
+            };
+            runtime.state.set_host_mode(Some(
+                crate::routes_wave0::HostRuntimeState::new(mode).mode_handle(),
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn global_pause_keeps_due_slot_and_skip_next_until_released() {
+        assert_stop_keeps_due_slot_and_skip_next("stop-global-pause", |runtime, stopped| {
+            std::fs::write(
+                runtime.data_dir.join("settings.json"),
+                json!({ "automations": { "enabled": !stopped } }).to_string(),
+            )
+            .expect("write automations setting");
+        })
+        .await;
     }
 
     #[tokio::test]

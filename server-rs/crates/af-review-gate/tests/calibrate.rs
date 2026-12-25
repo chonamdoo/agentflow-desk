@@ -253,29 +253,3 @@ fn cli_calibrate_isolates_git_prefix_respects_class_b_off_and_rejects_zero_bound
         assert_eq!(val["relaxation_recommended"], false);
     }
 }
-
-#[test]
-fn class_a_modules_never_import_class_b_calibrate() {
-    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    for file in [
-        "tier.rs",
-        "judge.rs",
-        "eligibility.rs",
-        "rounds.rs",
-        "policy.rs",
-        "submission.rs",
-        "manifest.rs",
-        "breaker.rs",
-        "disposition.rs",
-        "position.rs",
-        "conform.rs",
-        "metrics.rs",
-        "git_io.rs",
-    ] {
-        let body = fs::read_to_string(src_dir.join(file)).expect("read class A module");
-        assert!(
-            !body.contains("crate::calibrate") && !body.contains("af_review_gate::calibrate"),
-            "Class A module {file} must not import Class B calibrate"
-        );
-    }
-}

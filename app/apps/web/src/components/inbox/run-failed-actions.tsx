@@ -13,6 +13,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { useUiStore } from "@/stores/ui";
+import { RoutineRunActions } from "./routine-run-actions";
 
 /** Why Retry would only fail again, from the session's provider's setup check; null when it can run. */
 function retryBlocked(
@@ -69,6 +70,20 @@ export function RunFailedActions({
   });
   if (isAfInboxItem(item) || isComputedPrOutageItem(item)) return null;
   const attempts = inboxAttempts(item);
+  const failedTimes = attempts > 1 && (
+    <span className="font-mono text-2xs text-muted-foreground tabular-nums">
+      Failed {attempts} times
+    </span>
+  );
+  if (!item.sessionId) {
+    return (
+      <>
+        <RoutineRunActions item={item} busy={busy} />
+        {dismissButton}
+        {failedTimes}
+      </>
+    );
+  }
   return (
     <>
       <Button
@@ -86,11 +101,7 @@ export function RunFailedActions({
         </Button>
       )}
       {dismissButton}
-      {attempts > 1 && (
-        <span className="font-mono text-2xs text-muted-foreground tabular-nums">
-          Failed {attempts} times
-        </span>
-      )}
+      {failedTimes}
       {blocked && (
         <p
           className="w-full rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_8%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"

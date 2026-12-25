@@ -22,6 +22,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/shared_mcp_servers.rs"]
+mod shared_mcp_servers;
+
 const TEST_TOKEN: &str = "agent-config-unified-test-token-0123456789abcdef0123456789";
 const ISOLATED_ENV_KEY: &str = "AF_AGENT_CONFIG_TEST_ISOLATED";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1838,7 +1841,16 @@ async fn agent_config_mcp_promotes_legacy_servers_without_duplicates_or_cross_pr
     let promoted_raw: Value =
         serde_json::from_str(&fs::read_to_string(&mcp_file).expect("read promoted"))
             .expect("parse promoted");
-    assert_eq!(promoted_raw["servers"], json!({}));
+    assert_eq!(
+        promoted_raw["servers"],
+        json!({
+            "legacy-fs": {
+                "type": "stdio",
+                "command": "node",
+                "args": ["legacy-fs.js"]
+            }
+        })
+    );
 
     let loaded_claude =
         af_desk_server::agent_instructions::discover_loaded_session_config_with_context(
@@ -1862,7 +1874,7 @@ async fn agent_config_mcp_promotes_legacy_servers_without_duplicates_or_cross_pr
         .iter()
         .filter_map(|e| e.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(agy_names, vec!["agy-only"]);
+    assert_eq!(agy_names, vec!["agy-only", "legacy-fs"]);
 
     let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
     let bot_preview_promoted = db
@@ -1872,9 +1884,23 @@ async fn agent_config_mcp_promotes_legacy_servers_without_duplicates_or_cross_pr
         .iter()
         .filter_map(|e| e.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(bot_names_promoted, vec!["legacy-fs", "agy-only"]);
+    assert_eq!(bot_names_promoted, vec!["agy-only", "legacy-fs"]);
 
     let mut hybrid_doc = promoted_raw;
+    hybrid_doc["entries"]
+        .as_array_mut()
+        .expect("hybrid entries")
+        .insert(
+            0,
+            json!({
+                "provider": "claude",
+                "scope": "user",
+                "name": "legacy-fs",
+                "spec": { "type": "stdio", "command": "node", "args": ["legacy-fs.js"] },
+                "file": "agent-config-mcp.json",
+                "projectId": null
+            }),
+        );
     hybrid_doc.as_object_mut().expect("hybrid object").insert(
         "servers".to_string(),
         json!({
@@ -1955,7 +1981,7 @@ async fn agent_config_mcp_promotes_legacy_servers_without_duplicates_or_cross_pr
     let after_del_raw: Value =
         serde_json::from_str(&fs::read_to_string(&mcp_file).expect("read after del"))
             .expect("parse after del");
-    assert_eq!(after_del_raw["servers"], json!({}));
+    assert_eq!(after_del_raw["servers"], hybrid_doc["servers"]);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
