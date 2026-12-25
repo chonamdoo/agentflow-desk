@@ -1,7 +1,9 @@
 package com.agentflow.mobile
 
-import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -11,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -154,7 +157,10 @@ class ArchivedConversationTest {
 
     private fun showArchiveOf(project: String) {
         awaitShown("project-$project", true)
-        composeRule.onNodeWithTag("project-$project").performScrollTo().performClick()
+        composeRule.onNodeWithTag("project-$project")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performSemanticsAction(SemanticsActions.OnClick)
         awaitShown("project-manage-toggle", true)
         composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
         composeRule.onNodeWithText("보관함").performScrollTo().performClick()
