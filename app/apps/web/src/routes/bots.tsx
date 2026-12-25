@@ -592,6 +592,23 @@ function ScopedBotsPage({
 
   useEffect(() => {
     mountedRef.current = true;
+    let reloadAfterPurge = false;
+    const reloadPurgedBot = () => {
+      const conn = useConnectionStore.getState();
+      const currentBotId = effectiveSelectedBotIdRef.current;
+      if (
+        !reloadAfterPurge ||
+        !mountedRef.current ||
+        !currentBotId ||
+        conn.auth !== "ok" ||
+        conn.disconnected ||
+        conn.checkingDrafts
+      ) {
+        return;
+      }
+      reloadAfterPurge = false;
+      void loadBotScopeRef.current(currentBotId);
+    };
     const unsubscribeScope = subscribeBotConversationAuthAndScope({
       purgeAll: () => {
         botScopeSeqRef.current += 1;
@@ -601,25 +618,15 @@ function ScopedBotsPage({
         setBotRunsByBotId({});
         setGenUiBlocksByBotId({});
         setStreamingMessageByBotId({});
-        queueMicrotask(() => {
-          const conn = useConnectionStore.getState();
-          const currentBotId = effectiveSelectedBotIdRef.current;
-          if (
-            !mountedRef.current ||
-            !currentBotId ||
-            conn.auth !== "ok" ||
-            conn.disconnected ||
-            conn.checkingDrafts
-          ) {
-            return;
-          }
-          void loadBotScopeRef.current(currentBotId);
-        });
+        reloadAfterPurge = true;
+        queueMicrotask(reloadPurgedBot);
       },
     });
+    const unsubscribeReload = useConnectionStore.subscribe(() => queueMicrotask(reloadPurgedBot));
     return () => {
       mountedRef.current = false;
       unsubscribeScope();
+      unsubscribeReload();
       releaseRoomCreate.current?.();
       releaseRoomCreate.current = null;
       hydrationAbortRef.current?.abort();
