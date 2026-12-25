@@ -1,9 +1,14 @@
-import { type InboxItem, type InboxItemKind, inboxWaitsOnYou } from "@codeden/contracts";
+import {
+  type InboxItem,
+  type InboxItemKind,
+  inboxWaitsOnYou,
+  isKnownInboxItemKind,
+} from "@codeden/contracts";
 
 export type InboxFilter = "all" | "asks" | "reviews" | "problems";
 
 export interface InboxGroup {
-  id: InboxItemKind;
+  id: InboxItemKind | "other";
   title: string;
   items: InboxItem[];
 }
@@ -23,7 +28,12 @@ const GROUPS: { id: InboxGroup["id"]; title: string; filter: Exclude<InboxFilter
   { id: "triage", title: "Triage decisions", filter: "asks" },
   { id: "automation_result", title: "Automation results", filter: "reviews" },
   { id: "message", title: "Messages", filter: "reviews" },
+  { id: "other", title: "Other notices", filter: "reviews" },
 ];
+
+function groupIdOf(item: Pick<InboxItem, "kind">): InboxGroup["id"] {
+  return isKnownInboxItemKind(item.kind) ? item.kind : "other";
+}
 
 const priorityRank = { high: 0, normal: 1, low: 2 };
 
@@ -35,7 +45,7 @@ export function groupInbox(items: InboxItem[], filter: InboxFilter = "all"): Inb
       id: g.id,
       title: g.title,
       items: open
-        .filter((i) => i.kind === g.id)
+        .filter((i) => groupIdOf(i) === g.id)
         .sort(
           (a, b) =>
             priorityRank[a.priority] - priorityRank[b.priority] ||
@@ -50,7 +60,7 @@ export function recentInboxItems(items: InboxItem[], filter: InboxFilter): Inbox
     .filter(
       (item) =>
         item.status !== "open" &&
-        (filter === "all" || GROUPS.some((g) => g.id === item.kind && g.filter === filter)),
+        (filter === "all" || GROUPS.some((g) => g.id === groupIdOf(item) && g.filter === filter)),
     )
     .slice(0, 5);
 }
@@ -60,6 +70,10 @@ export function isAfInboxItem(item: Pick<InboxItem, "id"> & { resolution?: unkno
     (typeof item.id === "string" && item.id.startsWith("af:")) ||
     Boolean((item.resolution as { af?: unknown } | null | undefined)?.af)
   );
+}
+
+export function isBudgetAlert(item: Pick<InboxItem, "id" | "kind">): boolean {
+  return item.kind === "message" && item.id.startsWith("budget:");
 }
 
 export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; stay: InboxItem[] } {

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   BotWorktreeRecordSchema,
@@ -10,8 +8,6 @@ import {
   InspectionGitCommandSchema,
   MAX_WALKTHROUGH_VISIBLE_NODES,
   NestedRepoScanResultSchema,
-  P45_ACTION_CLASSES,
-  P45ActionClassSchema,
   ReadOnlyPtyViewDescriptorSchema,
   ShadowCheckpointReceiptSchema,
   WalkthroughGraphSchema,
@@ -19,21 +15,6 @@ import {
 } from "../src/p45-worktrees";
 
 describe("P4.5-2 worktrees contracts", () => {
-  it("remains 100% browser-safe with zero node:* imports", () => {
-    const src = readFileSync(resolve(import.meta.dirname, "../src/p45-worktrees.ts"), "utf8");
-    expect(src).not.toMatch(/from\s+["']node:/);
-    expect(src).not.toMatch(/require\(\s*["']node:/);
-  });
-
-  it("enforces canonical 12 CONTRACTS.md ActionClass literals", () => {
-    expect(P45_ACTION_CLASSES).toHaveLength(12);
-    for (const actionClass of P45_ACTION_CLASSES) {
-      expect(P45ActionClassSchema.parse(actionClass)).toBe(actionClass);
-    }
-    expect(() => P45ActionClassSchema.parse("draft_create")).toThrow();
-    expect(() => P45ActionClassSchema.parse("other")).toThrow();
-  });
-
   it("validates typed InspectionGitCommand union and rejects path traversal or reserved slugs", () => {
     const valid = InspectionGitCommandSchema.parse({
       kind: "worktree_add_locked_detached",

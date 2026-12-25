@@ -13,6 +13,7 @@ import {
   summaryLabel,
   summaryState,
 } from "@/lib/github-checks";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { CheckGlyph, checkToneClass } from "./check-glyph";
 
@@ -52,6 +53,7 @@ export function ChecksBadge({
   withCount?: boolean;
   className?: string;
 }) {
+  useI18n();
   const state = summaryState(checks);
   const label = summaryLabel(checks);
   return (
@@ -83,6 +85,7 @@ export function CheckIcon({ status, conclusion }: { status: string; conclusion: 
 /** Short human label for one check ("Running", "Passed", "Timed out"), tinted by its state. */
 export function CheckLabel({ status, conclusion }: { status: string; conclusion: string | null }) {
   const state = checkState(status, conclusion);
+  const { t } = useI18n();
   const { label, tone } = CHECK_STATES[state];
   return (
     <span
@@ -91,7 +94,7 @@ export function CheckLabel({ status, conclusion }: { status: string; conclusion:
         tone === "running" || tone === "failed" ? checkToneClass(state) : "text-muted-foreground",
       )}
     >
-      {label}
+      {t(label)}
     </span>
   );
 }

@@ -8,8 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -23,11 +23,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -308,16 +311,19 @@ fun PersonalAssistantScreen(
                             color = tokens.fg,
                         )
                         state.availableCalendars.forEach { cal ->
+                            val chosen = cal.calendarId in state.selectedCalendarIds
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(chosen, enabled = state.canShareDeviceData, role = Role.Checkbox) {
+                                        onToggleCalendar(cal.calendarId)
+                                    }
+                                    .heightIn(min = 48.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             ) {
-                                Checkbox(
-                                    checked = cal.calendarId in state.selectedCalendarIds,
-                                    onCheckedChange = { onToggleCalendar(cal.calendarId) },
-                                    enabled = state.canShareDeviceData,
-                                )
-                                Column(modifier = Modifier.padding(start = AgentFlowSpacing.s1u)) {
+                                DsCheckbox(checked = chosen, enabled = state.canShareDeviceData)
+                                Column {
                                     Text(
                                         text = cal.displayName,
                                         style = MaterialTheme.typography.bodyMedium,
