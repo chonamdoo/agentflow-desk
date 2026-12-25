@@ -551,7 +551,7 @@ cargo_names() {
     | @tsv' > "$map" || die "cargo 의 JSON 출력을 읽지 못했습니다 ($pkg)."
   [ -s "$map" ] || die "cargo 가 만든 시험 실행 파일이 0개입니다 ($pkg)."
 
-  awk -F '\t' -v pkg="$pkg" '
+  awk -F '\t' -v pkg="$pkg" -v suites="$SUITE_PKGS" -v suite="$MERGED_BIN" '
     NR == FNR { label[$1] = $2; next }
     /^ +Running .*\)$/ {
       file = $0
@@ -566,7 +566,15 @@ cargo_names() {
     /: test$/ {
       if (current == "") { print "FAIL: 실행 파일을 알 수 없는 시험: " $0 > "/dev/stderr"; exit 1 }
       sub(/: test$/, "")
-      print pkg, current, $0
+      target = current
+      name = $0
+      if (target == suite && index(suites, " " pkg " ")) {
+        at = index(name, "::")
+        if (!at) { print "FAIL: 파일 이름이 없는 합친 시험: " name > "/dev/stderr"; exit 1 }
+        target = substr(name, 1, at - 1)
+        name = substr(name, at + 2)
+      }
+      print pkg, target, name
     }
   ' "$map" "$raw" || die "cargo 시험 목록을 읽지 못했습니다 ($pkg)."
 }

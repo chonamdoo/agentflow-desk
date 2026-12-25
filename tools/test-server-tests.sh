@@ -2316,12 +2316,19 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
     for (i = 1; i < count; i++) if (flag[i] == "--test") print flag[i + 1]
   }' "$FAKE_DIR/ssot" | LC_ALL=C sort -u)"
   db_total=0
-  for name in $db_names; do
-    db_total=$((db_total + 1))
-    echo "af-desk-db test $name live_db_test" >> "$FAKE_DIR/universe"
-    ! grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" \
-      || echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
-  done
+  if [ "$db_names" = all ]; then
+    for name in $(awk '/^mod [A-Za-z0-9_]+;$/ { sub(/;$/, "", $2); print $2 }' "$db/tests/suite/all.rs" | LC_ALL=C sort -u); do
+      db_total=$((db_total + 1))
+      echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
+    done
+  else
+    for name in $db_names; do
+      db_total=$((db_total + 1))
+      echo "af-desk-db test $name live_db_test" >> "$FAKE_DIR/universe"
+      ! grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" \
+        || echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
+    done
+  fi
   [ "$db_total" -gt 0 ] || fail "live SSOT names no database test file"
   packages_from_universe
   run_ok "${run[@]}" run
