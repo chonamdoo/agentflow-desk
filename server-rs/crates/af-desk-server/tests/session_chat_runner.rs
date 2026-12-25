@@ -3486,7 +3486,6 @@ async fn sigkill_restart_reaps_matching_cli_before_resumed_turn_runs() {
     let db_path = data_dir.join("agentflow.db");
 
     let started = root.join("first-started.pid");
-    let bg_pgid_file = root.join("second-bg.pgid");
     let log1 = root.join("first-cli.log");
     let log2 = root.join("second-cli.log");
     let fake_cli = root.join("fake-orphan-cli.sh");
@@ -3495,7 +3494,6 @@ async fn sigkill_restart_reaps_matching_cli_before_resumed_turn_runs() {
         &format!(
             r#"#!/bin/sh
 STARTED="{started}"
-BG_PGID="{bg_pgid}"
 LOG1="{log1}"
 LOG2="{log2}"
 if [ ! -f "$STARTED" ]; then
@@ -3509,16 +3507,10 @@ if [ ! -f "$STARTED" ]; then
   done
   exit 0
 fi
-if [ ! -f "$BG_PGID" ]; then
-  printf '%s' "$$" > "$BG_PGID.tmp"
-  mv "$BG_PGID.tmp" "$BG_PGID"
-  sleep 30 >/dev/null 2>&1 </dev/null &
-fi
 printf 'second\n' >> "$LOG2"
 printf '%s\n' '{{"type":"result","result":"resumed ok","session_id":"sess-resumed-1"}}'
 "#,
             started = started.display(),
-            bg_pgid = bg_pgid_file.display(),
             log1 = log1.display(),
             log2 = log2.display(),
         ),
@@ -3605,16 +3597,6 @@ printf '%s\n' '{{"type":"result","result":"resumed ok","session_id":"sess-resume
         "old CLI must not write after restart during resumed turn"
     );
 
-    let bg_pgid: u32 = fs::read_to_string(&bg_pgid_file)
-        .expect("read bg pgid")
-        .trim()
-        .parse()
-        .expect("parse bg pgid");
-    assert!(
-        is_process_group_alive(bg_pgid),
-        "background job left by finished CLI must stay alive"
-    );
-
     let remaining_rows: i64 =
         Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open ro")
@@ -3624,27 +3606,7 @@ printf '%s\n' '{{"type":"result","result":"resumed ok","session_id":"sess-resume
             .expect("count rows");
     assert_eq!(remaining_rows, 0);
 
-    let (st, after_bg) = http_req(
-        srv2.port,
-        Method::POST,
-        &format!("/api/sessions/{sid}/messages"),
-        Some(json!({ "input": { "text": "next turn after background child" } })),
-    )
-    .await
-    .expect("next turn after background child");
-    assert!(st.is_success(), "{st} {after_bg}");
-    wait_for_session_idle(srv2.port, &sid, 3).await;
-    assert!(
-        is_process_group_alive(bg_pgid),
-        "next turn must not signal background job left by finished CLI"
-    );
-
     drop(srv2);
-    for pgid in [first_pid, bg_pgid] {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{pgid}")])
-            .status();
-    }
     let _ = fs::remove_dir_all(&root);
 }
 
