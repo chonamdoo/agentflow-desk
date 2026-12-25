@@ -1515,8 +1515,11 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     .expect("write settings");
 
     let failing_af = fail_af_root.join("failing-af.sh");
-    fs::write(&failing_af, "#!/bin/sh\necho 'retro broken' >&2\nexit 2\n")
-        .expect("write failing af");
+    fs::write(
+        &failing_af,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"state-root\" ]; then printf '{\"resolved\":\"%s/state-root\",\"source\":\"env\"}\\n' \"$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\"; exit 0; fi\necho 'retro broken' >&2\nexit 2\n",
+    )
+    .expect("write failing af");
     fs::set_permissions(&failing_af, fs::Permissions::from_mode(0o755)).expect("chmod failing af");
 
     let fail_af_srv = spawn_isolated_server(
