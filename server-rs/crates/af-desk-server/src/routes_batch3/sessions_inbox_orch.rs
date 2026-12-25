@@ -958,6 +958,22 @@ async fn dispatch_session_turn_action_locked(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
+            let chat_account_unavailable =
+                !selection.as_ref().is_some_and(|s| s.picks_host_login())
+                    && crate::session_runner::chat_account_is_unavailable(
+                        db,
+                        &sid_c,
+                        req_provider,
+                        req_account,
+                    )?;
+            let skip_chat_account_policy = chat_account_unavailable
+                && (db.session_has_client_message(&sid_c, &body)?
+                    || crate::session_runner::calls_a_bot(db, &body)?);
+            let policy_account = if skip_chat_account_policy {
+                None
+            } else {
+                crate::policy_shadow::precheck_account(db, req_provider, req_account)
+            };
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -967,7 +983,7 @@ async fn dispatch_session_turn_action_locked(
                     project_paused: false,
                     requested_provider: req_provider,
                     requested_model: req_model,
-                    requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
+                    requested_account: policy_account,
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -982,16 +998,7 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
-            if !selection.as_ref().is_some_and(|s| s.picks_host_login())
-                && crate::session_runner::chat_account_is_unavailable(
-                    db,
-                    &sid_c,
-                    req_provider,
-                    req_account,
-                )?
-                && !db.session_has_client_message(&sid_c, &body)?
-                && !crate::session_runner::calls_a_bot(db, &body)?
-            {
+            if chat_account_unavailable && !skip_chat_account_policy {
                 return Err(DbError::Conflict {
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
