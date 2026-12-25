@@ -17,7 +17,13 @@ if (args[0] === "auth") {
   process.exit(0);
 }
 const input = createInterface({input: process.stdin, crlfDelay: Infinity})[Symbol.asyncIterator]();
-const { value = "" } = await Promise.race([input.next(), sleep(500, {})]);
+const streamInput = args.some((a, i) => a === "--input-format" && args[i + 1] === "stream-json");
+let value = "";
+if (streamInput) {
+  value = (await Promise.race([input.next(), sleep(500, {})])).value ?? "";
+} else {
+  for await (const line of input) value += line + "\n";
+}
 const tags = [...(args.join(" ") + "\n" + value).matchAll(/AFX-([A-Z0-9]+)/g)];
 const tag = tags.at(-1)?.[1] ?? "NONE";
 const dir = dirname(process.argv[1]);

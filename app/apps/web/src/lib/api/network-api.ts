@@ -430,6 +430,13 @@ export function mockNetworkApi(): NetworkApi {
           env: "mock-host-id",
           scope,
         });
+        const pairParams = new URLSearchParams({
+          host: baseUrl,
+          code,
+          env: "mock-host-id",
+          version: "0.1.0",
+          scope,
+        });
         tailscaleStatus = {
           ...tailscaleStatus,
           state: "pairing_open",
@@ -439,6 +446,7 @@ export function mockNetworkApi(): NetworkApi {
           pairId,
           code,
           qrUri: `afdesk-pair://v1?${params.toString()}`,
+          pairUri: `agentflow://pair?${pairParams.toString()}`,
           scope,
           host,
           expiresAt,

@@ -649,6 +649,11 @@ export const enSettings = {
   "settings.network.offToast": "Network access is off",
   "settings.network.changeError": "Network access not changed",
   "settings.network.signOutError": "Not signed out",
+  "settings.network.alreadySignedOut": "This device was already signed out. Refreshed the list.",
+  "settings.network.revokeLocalOnly":
+    "Sign out devices from this computer. Remote sessions cannot revoke devices.",
+  "settings.network.mobileDevicesAbove":
+    "Paired mobile devices are listed above. The button below signs out every device.",
   "settings.network.unavailable":
     "This AgentFlow server doesn't offer network access yet. Start AgentFlow with AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable Tailscale mobile pairing.",
   "settings.network.kindLocal": "This computer",
@@ -683,6 +688,7 @@ export const enSettings = {
   "settings.network.tsGenerateQr": "Generate pairing QR",
   "settings.network.tsScanHeading": "Scan with AgentFlow Mobile",
   "settings.network.tsHost": "Host",
+  "settings.network.tsVerificationCode": "Verification code",
   "settings.network.tsCopyUri": "Copy URI",
   "settings.network.tsCopyUriToast": "Pairing URI copied",
   "settings.network.tsCopyMobileLink": "Copy mobile link",
