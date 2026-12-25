@@ -5118,6 +5118,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
         }
     }
     let prev_disabled = disabled_providers_from_settings(&base);
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
     crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
@@ -5126,6 +5127,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::sync_compaction_fields(&mut base, Some(patch));
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
     crate::settings::normalize_provider_policy_in_place(&mut base);

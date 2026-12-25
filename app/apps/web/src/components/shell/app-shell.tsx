@@ -21,7 +21,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { useToggleRightPanel } from "@/lib/side-chat";
+import { keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
   RIGHT,
@@ -178,7 +178,9 @@ function Workspace() {
     sheetPanels: viewport.sheetPanels,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const panel = sideChatParentId && (hasWorkbench || hasSideChat) ? sideChatParentId : null;
+  const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
+  const panel =
+    sideChatParentId && (hasWorkbench || hasSideChat || hasChild) ? sideChatParentId : null;
 
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
@@ -276,6 +278,7 @@ function Workspace() {
               showCloseButton={false}
               className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
               data-testid="right-sheet"
+              onInteractOutside={keepOpenOnToast}
             >
               <SheetTitle className="sr-only">Session panel</SheetTitle>
               <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>

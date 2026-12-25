@@ -1283,7 +1283,6 @@ export const enPages = {
   "setup.neutralHint": "CLI is installed. Sign-in is verified when you start a session.",
   "setup.checking": "Checking…",
   "setup.commandCopied": "Command copied",
-  "setup.optionalProviders": "Optional providers (OpenCode, Cursor)",
   "setup.noProvidersBefore":
     "No subscription CLI provider is ready yet. You can open AgentFlow now, and sign in to Claude Code, Codex, or Antigravity (agy) before starting a run. Use ",
   "setup.noProvidersAfter": " to enter now and return to First-run setup anytime from Settings.",
