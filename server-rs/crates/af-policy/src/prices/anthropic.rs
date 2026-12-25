@@ -1,0 +1,25 @@
+use super::{ModelPrice, price};
+
+pub(crate) const MODELS: &[ModelPrice] = &[
+    price("claude-fable-5-2", "Fable 5.2", 8.0, 40.0, 0.2, 10.0),
+    price("claude-fable-5-1", "Fable 5.1", 10.0, 50.0, 0.25, 12.5),
+    price("claude-fable-5", "Fable 5", 10.0, 50.0, 1.0, 12.5),
+    price("claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
+    price("claude-opus-5", "Opus 5", 5.0, 25.0, 0.5, 6.25),
+    price("claude-opus-4-8", "Opus 4.8", 5.0, 25.0, 0.5, 6.25),
+    price("claude-opus-4-7", "Opus 4.7", 5.0, 25.0, 0.5, 6.25),
+    price("claude-opus-4-6", "Opus 4.6", 5.0, 25.0, 0.5, 6.25),
+    price("claude-opus-4-5", "Opus 4.5", 5.0, 25.0, 0.5, 6.25),
+    price("claude-opus-4-1", "Opus 4.1", 15.0, 75.0, 1.5, 18.75),
+    price("claude-opus-4", "Opus 4", 15.0, 75.0, 1.5, 18.75),
+    price("claude-sonnet-5-5", "Sonnet 5.5", 2.0, 10.0, 0.1, 2.5),
+    price("claude-sonnet-5", "Sonnet 5", 2.0, 10.0, 0.2, 2.5),
+    price("claude-sonnet-4-6", "Sonnet 4.6", 3.0, 15.0, 0.3, 3.75),
+    price("claude-sonnet-4-5", "Sonnet 4.5", 3.0, 15.0, 0.3, 3.75),
+    price("claude-haiku-5-5", "Haiku 5.5", 0.1, 0.5, 0.01, 0.125),
+    price("claude-haiku-4-5", "Haiku 4.5", 1.0, 5.0, 0.1, 1.25),
+    price("fable", "Fable (latest)", 8.0, 40.0, 0.2, 10.0),
+    price("opus", "Opus (latest)", 4.0, 20.0, 0.2, 5.0),
+    price("sonnet", "Sonnet (latest)", 2.0, 10.0, 0.1, 2.5),
+    price("haiku", "Haiku (latest)", 0.1, 0.5, 0.01, 0.125),
+];

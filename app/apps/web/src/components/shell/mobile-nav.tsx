@@ -1,5 +1,5 @@
 import { Link, useParams, useRouterState } from "@tanstack/react-router";
-import { Folder, Home, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
+import { Folder, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
@@ -8,6 +8,7 @@ import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
@@ -84,12 +85,13 @@ export function MobileBottomNav({
   const confirmCount = useConfirmCount();
 
   const projects = snapshot?.projects ?? [];
+  const lastProjectId = useLayoutStore((s) => s.lastConversation?.projectId);
+  const open = projects.filter((project) => !project.archivedAt);
   const activeProject =
-    (params.projectId
-      ? projects.find((project) => project.id === params.projectId && !project.archivedAt)
-      : undefined) ?? projects.find((project) => !project.archivedAt);
+    open.find((project) => project.id === params.projectId) ??
+    open.find((project) => project.id === lastProjectId) ??
+    open[0];
 
-  const isHome = activeTab === "home";
   const isInbox = activeTab === "inbox";
   const isProjects = activeTab === "projects";
   const isBots = activeTab === "bots";
@@ -104,16 +106,6 @@ export function MobileBottomNav({
       className="mobile-bottom-nav shrink-0"
     >
       <div data-testid="mobile-bottom-nav-pill">
-        <Link
-          to="/"
-          data-testid="mobile-tab-home"
-          data-active={isHome ? "true" : "false"}
-          aria-current={isHome ? "page" : undefined}
-          className={tabClass}
-        >
-          <Home className="size-5 shrink-0" />
-          <span>{t("nav.home")}</span>
-        </Link>
         <Link
           to="/inbox"
           data-testid="mobile-tab-inbox"

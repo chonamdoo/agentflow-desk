@@ -31,11 +31,21 @@ pub(crate) fn conversation_quote_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+pub(crate) const APPROVED_RECALL_PREREQUISITES_VERIFIED: bool = true;
+
 fn approved_recall_state_from(settings: Option<&serde_json::Value>) -> State {
-    if settings
-        .and_then(|s| s.pointer("/sessions/approvedRecall"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+    approved_recall_state_with(settings, APPROVED_RECALL_PREREQUISITES_VERIFIED)
+}
+
+fn approved_recall_state_with(
+    settings: Option<&serde_json::Value>,
+    prerequisites_verified: bool,
+) -> State {
+    if prerequisites_verified
+        && settings
+            .and_then(|s| s.pointer("/sessions/approvedRecall"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
     {
         State::Available
     } else {
@@ -52,6 +62,23 @@ pub(crate) fn approved_recall_state(probe: &ProbeCtx<'_>) -> State {
     match probe.settings_value() {
         Some(settings) => approved_recall_state_from(Some(settings)),
         None => approved_recall_state_for_data_dir(probe.data_dir_path()),
+    }
+}
+
+pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return State::Unavailable(Reason::Disabled);
+    }
+    probe
+        .completion_checks_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
+fn session_delete_state(_: &ProbeCtx<'_>) -> State {
+    if std::env::var("AFDESK_SESSION_DELETE_OFF").is_ok_and(|raw| raw.trim() == "1") {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        State::Available
     }
 }
 
@@ -108,6 +135,11 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::SessionsDelete,
+        routes: &[route(Verb::Delete, "/api/sessions/*")],
+        state: session_delete_state,
+    },
+    Row {
         capability: Capability::SessionsPrFeedback,
         routes: &[],
         state: available,
@@ -157,6 +189,11 @@ pub(super) const ROWS: &[Row] = &[
         ],
         state: pm_work_tasks_state,
     },
+    Row {
+        capability: Capability::SessionsCompletionChecks,
+        routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
+        state: completion_checks_state,
+    },
 ];
 
 #[cfg(test)]
@@ -197,5 +234,18 @@ mod tests {
             let settings = serde_json::json!({ "sessions": { "approvedRecall": value } });
             assert_eq!(approved_recall_state_from(Some(&settings)), disabled);
         }
+    }
+
+    #[test]
+    fn approved_recall_stays_off_while_release_prerequisites_are_unverified() {
+        let on = serde_json::json!({ "sessions": { "approvedRecall": true } });
+        assert_eq!(
+            approved_recall_state_with(Some(&on), false),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            approved_recall_state_with(Some(&on), true),
+            State::Available
+        );
     }
 }

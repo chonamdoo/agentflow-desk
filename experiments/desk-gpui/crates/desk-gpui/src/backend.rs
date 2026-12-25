@@ -4183,6 +4183,7 @@ impl BackendController {
         plan_sha: String,
         action: desk_protocol::SwarmBatchDecisionAction,
         generation: u64,
+        compositions_shown: bool,
     ) {
         let backend = Arc::clone(self);
         self.runtime.spawn(async move {
@@ -4195,7 +4196,13 @@ impl BackendController {
             let result = match client {
                 Some(client) => {
                     client
-                        .decide_swarm_batch(&project_id, &batch_id, &plan_sha, action)
+                        .decide_shown_swarm_batch(
+                            &project_id,
+                            &batch_id,
+                            &plan_sha,
+                            action,
+                            compositions_shown,
+                        )
                         .await
                 }
                 None => Err(desk_protocol::DeskError::SessionRevoked),

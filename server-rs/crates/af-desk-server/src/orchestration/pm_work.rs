@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
-    DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkRequestPhase,
-    WorkSendOutcome,
+    COMPOSITION_CHANGED, DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion,
+    WorkRequestPhase, WorkSendOutcome,
 };
 use af_protocol::host_mode::HostMode;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
-use super::pm_mcp::{PmAdmissionVerdict, PmToolError};
+use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
 use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -380,16 +380,36 @@ impl WorkSupervisor {
             let started = backend
                 .dispatch_work_run(&task.slice, &work, snapshot.done_checks())
                 .await;
+            if started
+                .as_ref()
+                .is_err_and(|error| error.code == COMPOSITION_CHANGED)
+            {
+                let task_id = task.slice.slice_id.clone();
+                return run_db(&self.db, move |db| db.refuse_pm_slice_start(&task_id))
+                    .await
+                    .is_ok();
+            }
             return started.is_ok() || !is_deferred(started.err().as_ref());
         }
-        if backend.admit_work_session(&task.slice).await != PmAdmissionVerdict::Admitted {
+        let Some(slot) = backend.admit_work_session(&task.slice).await else {
             return false;
-        }
+        };
         let first_message = first_message(task, &work, &snapshot.tasks);
         let done_checks = snapshot.done_checks();
         let task_id = task.slice.slice_id.clone();
-        match run_db(&self.db, move |db| {
-            db.start_pm_work_session(&task_id, &done_checks, &first_message)
+        let checks_enabled = crate::completion_checks::is_feature_enabled(&self.state);
+        let data_dir = self.data_dir.clone();
+        let moved = match run_db(&self.db, move |db| {
+            let started = db.start_pm_work_session(&task_id, &done_checks, &first_message)?;
+            if let Some(Ok(session)) = started.session_id.as_deref().map(|id| db.get_session(id)) {
+                crate::completion_checks::show_approved_commands_on_db(
+                    db,
+                    checks_enabled,
+                    &data_dir,
+                    session,
+                );
+            }
+            Ok(started)
         })
         .await
         {
@@ -398,7 +418,9 @@ impl WorkSupervisor {
                 true
             }
             Err(_) => false,
-        }
+        };
+        slot.release().await;
+        moved
     }
 
     async fn deliver_next(&self, task: &PmWorkTask) -> bool {
@@ -406,10 +428,18 @@ impl WorkSupervisor {
         else {
             return false;
         };
-        let backend = self.backend(&task.slice.project_id);
-        if backend.admit_work_session(&task.slice).await != PmAdmissionVerdict::Admitted {
+        let task_id = task.slice.slice_id.clone();
+        let resumable = run_db(&self.db, move |db| {
+            db.check_pm_work_task_resumable(&task_id)
+        })
+        .await;
+        if resumable.is_err() {
             return false;
         }
+        let backend = self.backend(&task.slice.project_id);
+        let Some(slot) = backend.admit_work_session(&task.slice).await else {
+            return false;
+        };
         let delivered = deliver_work_message_to_session(
             &self.db,
             &self.state,
@@ -419,6 +449,7 @@ impl WorkSupervisor {
             message,
         )
         .await;
+        slot.release().await;
         let task_id = task.slice.slice_id.clone();
         let key = message.key.clone();
         match delivered {

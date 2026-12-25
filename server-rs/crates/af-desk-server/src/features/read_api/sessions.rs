@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use af_desk_db::DbError;
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
 use http::StatusCode;
@@ -22,11 +22,21 @@ use super::registry::Registry;
 
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
 
+fn with_limit_resume(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<Value, DbError> {
+    let mut detail = serde_json::to_value(session)?;
+    detail["limitResume"] = crate::limit_resume::view(db, data_dir, &session.id)?;
+    Ok(detail)
+}
+
 async fn work_tasks_view(
     ctx: &Batch1Context<'_>,
     session_id: &str,
 ) -> Result<Option<Value>, DbError> {
-    let (Some(work_tasks), Ok(scope)) = (ctx.work_tasks.as_ref(), &ctx.recall_scope) else {
+    let Some(work_tasks) = ctx.work_tasks.as_ref() else {
         return Ok(None);
     };
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
@@ -45,12 +55,13 @@ async fn work_tasks_view(
         return Ok(None);
     };
     let project_id = snapshot.project_id.clone();
-    let scope = scope.clone();
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
     Ok(allowed.then(|| snapshot.to_json(chrono::Utc::now())))
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/sessions" {
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("projectId").cloned();
@@ -59,16 +70,29 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            let mut project_id = project_id;
-            if let Some(id) = &mut project_id {
-                registry.storage_id(id);
-            }
+            let db_project_filter = if scope.is_restricted() {
+                None
+            } else {
+                project_id.clone().map(|mut id| {
+                    registry.storage_id(&mut id);
+                    id
+                })
+            };
             let mut sessions = db.list_visible_sessions(
-                project_id.as_deref(),
+                db_project_filter.as_deref(),
                 role.as_deref(),
                 status.as_deref(),
                 include_archived,
             )?;
+            if scope.is_restricted() {
+                sessions.retain(|session| {
+                    scope.allows_requested(
+                        project_id.as_deref(),
+                        session.project_id.as_deref(),
+                        &registry,
+                    )
+                });
+            }
             for session in &mut sessions {
                 registry.session(session);
             }
@@ -82,9 +106,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/sessions/resumable" {
-        let res = run_db(ctx.db, |db| {
-            let mut sessions = db.list_resumable_sessions()?;
+        let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
+            let mut sessions =
+                db.list_resumable_sessions(scope.allowed_ids(None, &registry).as_deref())?;
             for session in &mut sessions {
                 if let Some(id) = &mut session.project_id {
                     registry.public_id(id);
@@ -118,44 +143,33 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let subagent_control = ctx.subagent_control.clone();
             let session_id = id.clone();
             let res = run_db(ctx.db, move |db| {
-                let mut session = db.get_session(&id)?;
-                session.validate_wire_role()?;
-                let raw_project_id = session.project_id.clone();
+                let mut detail = db.session_detail(&id)?;
+                let raw_project_id = detail.session.project_id.clone();
                 let aliases = Registry::aliases(db)?;
-                let threads = db.list_threads(&id)?;
-                let turns = db.list_turns(&id)?;
-                let mut items = db.list_items(&id)?;
-                for rec in &mut items {
+                for rec in &mut detail.items {
                     crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
                         &mut rec.item,
                     ));
                 }
-                let queued = db.list_queued_messages(&id)?;
                 let attached_control = subagent_control.as_ref().is_some_and(|ctrl| {
                     ctrl.coordinator.enrich_items_for_http(
                         &crate::subagent_control::HttpEnrichContext {
                             db,
                             data_dir: &data_dir,
-                            session: &session,
+                            session: &detail.session,
                             raw_project_id: raw_project_id.as_deref(),
                             aliases: &aliases,
-                            threads: &threads,
+                            threads: &detail.threads,
                         },
-                        &mut items,
+                        &mut detail.items,
                         ctrl,
                     )
                 });
-                aliases.session(&mut session);
-                Ok((
-                    json!({
-                        "session": session,
-                        "threads": threads,
-                        "turns": turns,
-                        "items": items,
-                        "queuedMessages": queued,
-                    }),
-                    attached_control,
-                ))
+                aliases.session(&mut detail.session);
+                let session = with_limit_resume(db, &data_dir, &detail.session)?;
+                let mut detail = serde_json::to_value(&detail)?;
+                detail["session"] = session;
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {
@@ -259,7 +273,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                 }
                 aliases.session(&mut snapshot.session);
-                Ok((snapshot, attached_control))
+                let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let mut detail = serde_json::to_value(&snapshot)?;
+                detail["session"] = session;
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {
@@ -293,20 +310,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("export") => {
             let res = run_db(ctx.db, move |db| {
-                let mut session = db.get_session(&id)?;
-                session.validate_wire_role()?;
-                Registry::aliases(db)?.session(&mut session);
-                let threads = db.list_threads(&id)?;
-                let turns = db.list_turns(&id)?;
-                let mut items = db.list_items(&id)?;
-                for rec in &mut items {
+                let mut detail = db.session_detail(&id)?;
+                Registry::aliases(db)?.session(&mut detail.session);
+                for rec in &mut detail.items {
                     crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
                         &mut rec.item,
                     ));
                 }
                 Ok(
                     crate::features::read_api::session_export::build_session_export_payload(
-                        &session, &threads, &turns, &items,
+                        &detail.session,
+                        &detail.threads,
+                        &detail.turns,
+                        &detail.items,
                     ),
                 )
             })
@@ -698,4 +714,172 @@ fn read_session_file_content(
         "truncated": size_bytes > MAX_READ_FILE_BYTES as u64,
     });
     json_response_opts(StatusCode::OK, &payload, csp_host, skip_csp)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::rusqlite;
+    use af_desk_db::rusqlite::functions::FunctionFlags;
+    use af_desk_db::write_sessions::TurnOrigin;
+    use http_body_util::BodyExt;
+
+    use super::*;
+    use crate::providers::SupportedProvider;
+
+    type FinishTurn = Box<dyn FnOnce() -> Result<(), DbError> + Send>;
+
+    async fn get(db: &Arc<DeskDb>, data_dir: &Path, path: &str) -> Value {
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ctx = Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "desktop_owner:local-human",
+            db,
+            af_attach: None,
+            data_dir,
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: None,
+            usage_cache: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: crate::config::HostMode::Normal,
+            raw_query: None,
+            capability_probe: crate::capability::ProbeCtx::default(),
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
+            subagent_control: None,
+            work_tasks: None,
+        };
+        let resp = handle(path, &ctx).await.expect("session route");
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        serde_json::from_slice(&bytes).expect("json")
+    }
+
+    fn finish_turn_while_threads_are_read(
+        db: &DeskDb,
+        finish: FinishTurn,
+    ) -> Arc<Mutex<Option<FinishTurn>>> {
+        let pending = Arc::new(Mutex::new(Some(finish)));
+        let hook = Arc::clone(&pending);
+        db.with_conn(|conn| {
+            conn.create_scalar_function(
+                "finish_turn_once",
+                0,
+                FunctionFlags::SQLITE_UTF8,
+                move |_| -> rusqlite::Result<i64> {
+                    if let Some(finish) = hook.lock().expect("hook").take() {
+                        finish().map_err(|err| {
+                            rusqlite::Error::UserFunctionError(err.to_string().into())
+                        })?;
+                    }
+                    Ok(1)
+                },
+            )?;
+            conn.execute_batch(
+                "CREATE TEMP VIEW threads AS SELECT * FROM main.threads WHERE finish_turn_once() = 1;",
+            )?;
+            Ok(())
+        })
+        .expect("install hook");
+        pending
+    }
+
+    #[tokio::test]
+    async fn session_reads_never_mix_a_finished_turn_with_an_unfinished_session() {
+        let cases = SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+            .chain(["local-llm"])
+            .flat_map(|provider| [(provider, "", ""), (provider, "/export", "/json")]);
+        for (provider, suffix, root) in cases {
+            let dir = std::env::temp_dir().join(format!("af-torn-read-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("temp dir");
+            let db_path = dir.join("agentflow.db");
+            let migrations = af_desk_db::test_support::migrations_dir();
+            let db = Arc::new(DeskDb::open(&db_path, Some(&migrations)).expect("db"));
+            let writer = DeskDb::open(&db_path, Some(&migrations)).expect("writer");
+            let (session, _) = db
+                .create_session(
+                    &json!({ "cwd": dir.display().to_string() }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .expect("session");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                    [session.id.as_str(), provider],
+                )?;
+                Ok(())
+            })
+            .expect("store provider");
+            let stored = db.get_session(&session.id).expect("stored session");
+            assert_eq!(stored.provider, provider);
+            let turn = db
+                .append_session_turn_message(
+                    &session.id,
+                    "messages",
+                    &json!({ "input": { "text": "hi" }, "whenBusy": "queue" }),
+                    TurnOrigin::Host,
+                )
+                .expect("turn");
+            let sid = session.id.clone();
+            let pending = finish_turn_while_threads_are_read(
+                &db,
+                Box::new(move || {
+                    let id = |key: &str| turn[key].as_str().unwrap_or_default().to_string();
+                    writer
+                        .complete_session_turn(
+                            &sid,
+                            &id("threadId"),
+                            &id("turnId"),
+                            "done",
+                            Some("resume-1"),
+                            None,
+                        )
+                        .map(|_| ())
+                }),
+            );
+            let path = format!("/sessions/{}{suffix}", session.id);
+            let seen = |body: &Value| {
+                let at = |key: &str| {
+                    body.pointer(&format!("{root}{key}"))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                (at("/session/status"), at("/turns/0/status"))
+            };
+
+            let during = get(&db, &dir, &path).await;
+            assert!(pending.lock().expect("hook").is_none(), "{provider} {path}");
+            assert_eq!(
+                seen(&during),
+                (json!("running"), json!("running")),
+                "{provider} {path}: {during}"
+            );
+
+            let after = get(&db, &dir, &path).await;
+            assert_eq!(
+                seen(&after),
+                (json!("idle"), json!("completed")),
+                "{provider} {path}: {after}"
+            );
+            if suffix.is_empty() {
+                assert_eq!(
+                    during["session"]["resumeToken"],
+                    Value::Null,
+                    "{provider}: {during}"
+                );
+                assert_eq!(
+                    after["session"]["resumeToken"], "resume-1",
+                    "{provider}: {after}"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }

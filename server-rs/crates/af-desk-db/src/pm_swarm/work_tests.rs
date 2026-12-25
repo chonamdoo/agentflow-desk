@@ -330,7 +330,10 @@ fn work_requests_do_not_close_through_the_generic_inbox() {
             .expect_err("generic change");
         assert_eq!(code_of(&err), "work_request_needs_answer");
     }
-    let err = fx.db.retry_inbox_item(&request.id).expect_err("retry");
+    let err = fx
+        .db
+        .retry_inbox_item(&request.id, None)
+        .expect_err("retry");
     assert_eq!(code_of(&err), "work_request_needs_answer");
     let err = fx
         .answer(

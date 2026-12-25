@@ -2565,6 +2565,10 @@ def call_ro(url, token, tool_name):
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
+if sys.argv[-1] == "-":
+    sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
+    sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 argv = sys.argv[1:]
 url = None
 for item in argv:
@@ -2811,6 +2815,10 @@ import json
 import os
 import sys
 
+if sys.argv[-1] == "-":
+    sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
+    sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 argv = sys.argv[1:]
 url = None
 for item in argv:

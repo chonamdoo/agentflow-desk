@@ -1,5 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(crate) mod acp_todos;
+pub(crate) mod acp_tool_calls;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -9,9 +11,18 @@ pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod codex_auth;
+mod codex_login_dirs;
 pub mod contract;
 pub mod drivers;
+pub mod feature_flags;
 pub mod live_progress;
+pub mod login_dirs;
+mod stream_tool_calls;
+#[cfg(feature = "synthetic-provider")]
+pub mod synthetic;
+pub(crate) mod tool_calls;
+
+pub use feature_flags::{SkillOverrideStore, SkillSpec};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -19,9 +30,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::SessionRecord;
+use af_protocol::policy::ConfigWriteRoot;
+pub use af_protocol::providers::UsageMode;
+use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
@@ -35,18 +50,34 @@ use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
 use self::codex::CodexAdapter;
 pub use self::live_progress::StructuredProgressSupport;
+#[cfg(feature = "synthetic-provider")]
+use self::synthetic::{SyntheticAdapter, SyntheticLocalAdapter};
 
 macro_rules! supported_providers {
-    ($($variant:ident => $adapter:ident),+ $(,)?) => {
+    ($($(#[$meta:meta])* $variant:ident => $adapter:ident),+ $(,)?) => {
         /// Closed set of official runtime conversation providers supported by AgentFlow Desk.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[repr(usize)]
-        pub enum SupportedProvider { $($variant),+ }
+        pub enum SupportedProvider { $($(#[$meta])* $variant),+ }
 
         impl SupportedProvider {
             /// Canonical ordered list of all supported providers.
-            pub const ALL: [SupportedProvider; [$(stringify!($variant)),+].len()] =
-                [$(SupportedProvider::$variant),+];
+            pub const ALL: [SupportedProvider; ProviderId::ALL.len()] =
+                [$($(#[$meta])* SupportedProvider::$variant),+];
+
+            /// Returns the shared registration this provider was built from.
+            pub const fn provider_id(self) -> ProviderId {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => ProviderId::$variant),+
+                }
+            }
+
+            /// Returns the adapter side of a shared registration.
+            pub const fn from_provider_id(id: ProviderId) -> Self {
+                match id {
+                    $($(#[$meta])* ProviderId::$variant => SupportedProvider::$variant),+
+                }
+            }
 
             /// Zero-based index into `SupportedProvider::ALL` for fixed-size per-provider arrays.
             pub const fn ordinal(self) -> usize {
@@ -56,19 +87,19 @@ macro_rules! supported_providers {
             /// Returns the static descriptor for this provider.
             pub const fn descriptor(self) -> &'static ProviderDescriptor {
                 match self {
-                    $(SupportedProvider::$variant => &<$adapter as ProviderAdapter>::DESCRIPTOR),+
+                    $($(#[$meta])* SupportedProvider::$variant => &<$adapter as ProviderAdapter>::DESCRIPTOR),+
                 }
             }
 
             pub fn skill_transport(self) -> SkillTransport {
                 match self {
-                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
                 }
             }
 
             pub const fn multi_account_capabilities(self) -> MultiAccountCapabilities {
                 match self {
-                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
                 }
             }
 
@@ -77,10 +108,8 @@ macro_rules! supported_providers {
                     || self.multi_account_capabilities().individual_logout
             }
 
-            pub fn min_usage_fetch_interval_secs(self) -> u64 {
-                match self {
-                    $(SupportedProvider::$variant => $adapter.min_usage_fetch_interval_secs()),+
-                }
+            pub const fn min_usage_fetch_interval_secs(self) -> u64 {
+                self.descriptor().min_usage_interval_secs
             }
 
             pub async fn probe_account_identity(
@@ -88,7 +117,7 @@ macro_rules! supported_providers {
                 ctx: &AccountIdentityProbeContext<'_>,
             ) -> AccountIdentityProbeOutcome {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.probe_account_identity(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe_account_identity(ctx).await),+
                 }
             }
 
@@ -97,14 +126,14 @@ macro_rules! supported_providers {
                 ctx: &AccountLogoutContext<'_>,
             ) -> Result<AccountLogoutResult, AccountLogoutError> {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.logout_isolated_account(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.logout_isolated_account(ctx).await),+
                 }
             }
 
             /// Builds a `TurnTransport` for the given normalized `TurnRequest`.
             pub fn launch(self, request: &TurnRequest<'_>) -> TurnTransport {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.launch(request)),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.launch(request)),+
                 }
             }
 
@@ -115,14 +144,14 @@ macro_rules! supported_providers {
             pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
-                    $(SupportedProvider::$variant => $adapter.checked_launch(request)),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.checked_launch(request)),+
                 }
             }
 
             /// Probes installation and authentication status for this provider.
             pub async fn probe_setup(self, env: &SetupProbeEnv) -> SetupCheck {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.probe(env).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe(env).await),+
                 }
             }
 
@@ -132,7 +161,7 @@ macro_rules! supported_providers {
                 ctx: &DiscoveryContext<'_>,
             ) -> Result<Vec<Value>, String> {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.discover(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.discover(ctx).await),+
                 }
             }
 
@@ -146,6 +175,7 @@ macro_rules! supported_providers {
             ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
                 match self {
                     $(
+                        $(#[$meta])*
                         SupportedProvider::$variant => {
                             $adapter.probe_quota(data_dir, home, env_path, account).await
                         }
@@ -160,11 +190,15 @@ supported_providers! {
     Claude => ClaudeAdapter,
     Codex => CodexAdapter,
     Agy => AgyAdapter,
+    #[cfg(feature = "synthetic-provider")]
+    Synthetic => SyntheticAdapter,
+    #[cfg(feature = "synthetic-provider")]
+    SyntheticLocal => SyntheticLocalAdapter,
 }
 
 pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
 
-pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only). Select Claude or Codex instead.";
+pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only).";
 
 pub const fn is_read_only_or_unattended_permission(
     profile: ToolProfile,
@@ -179,6 +213,10 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
+pub fn agy_read_only_unavailable_message() -> String {
+    feature_flags::read_only_refusal(AGY_READ_ONLY_UNAVAILABLE_MESSAGE)
+}
+
 pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
     match read_only_lock_state(SupportedProvider::Agy, data_dir) {
         Some((_, crate::capability::State::Unavailable(reason))) => reason,
@@ -190,7 +228,7 @@ pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError 
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
         reason: agy_read_only_lock_reason(data_dir),
-        message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: agy_read_only_unavailable_message(),
     }
 }
 
@@ -298,7 +336,7 @@ pub fn read_only_lock_rejection(
         ProviderError::CapabilityUnavailable {
             capability: spec.capability,
             reason,
-            message: spec.unavailable_message.to_string(),
+            message: feature_flags::read_only_refusal(spec.unavailable_message),
         }
     })
 }
@@ -586,7 +624,7 @@ pub fn agy_read_only_unavailable_response(
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     agy_read_only_unavailable_response_with_message(
         data_dir,
-        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        &agy_read_only_unavailable_message(),
         csp_host,
         skip_csp,
     )
@@ -676,6 +714,10 @@ impl TurnExecutionEvidence {
         }
     }
 
+    pub fn produced_nothing(&self) -> bool {
+        self.tool_use_count == 0 && self.output_text_bytes == 0
+    }
+
     pub fn is_side_effect_free(&self) -> bool {
         self.tool_use_count == 0
             && self.unknown_tool_or_block_count == 0
@@ -732,23 +774,87 @@ pub struct ProviderDescriptor {
     pub instructions: InstructionPolicy,
     pub models: ModelPolicy,
     pub quota_refresh: QuotaRefreshPolicy,
+    pub limit_scope: LimitScope,
+    pub min_usage_interval_secs: u64,
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
+    pub login_store: Option<LoginStoreSpec>,
+    pub login_dir_rule: login_dirs::LoginDirRule,
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
     pub cli_update: CliUpdateSpec,
+    pub skills: SkillSpec,
 }
 
 impl ProviderDescriptor {
-    /// Returns `true` when `raw` matches the canonical id or any alias case-insensitively.
-    pub fn matches(&self, raw: &str) -> bool {
-        let key = raw.trim();
-        self.id.eq_ignore_ascii_case(key)
-            || self
-                .aliases
+    /// Returns the settings directories this provider keeps under a home or project root.
+    pub fn settings_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let config_dir = self.config_root.map(|spec| spec.dir);
+        let sync_dir = self
+            .cli_sync
+            .map(|spec| spec.user_dir)
+            .filter(|dir| Some(*dir) != config_dir);
+        config_dir.into_iter().chain(sync_dir)
+    }
+
+    /// Returns home-relative directories that hold this provider's settings or login.
+    pub fn private_home_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let settings_dirs: Vec<&str> = self.settings_dirs().collect();
+        let login_dirs = self.login_store.map_or(&[][..], |spec| spec.home_dirs);
+        self.settings_dirs()
+            .chain(login_dirs.iter().copied().filter(move |dir| {
+                !settings_dirs
+                    .iter()
+                    .any(|root| Path::new(dir).starts_with(root))
+            }))
+    }
+
+    /// Returns credential files as home-relative `<dir>/<file>` paths.
+    pub fn credential_files(&self) -> impl Iterator<Item = String> + use<> {
+        let in_config_root = self.config_root.into_iter().flat_map(|spec| {
+            spec.blocked_files
                 .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(key))
+                .map(move |file| format!("{}/{file}", spec.dir))
+        });
+        let in_login_store = self.login_store.into_iter().flat_map(|spec| {
+            spec.home_dirs
+                .iter()
+                .flat_map(move |dir| spec.files.iter().map(move |file| format!("{dir}/{file}")))
+        });
+        in_config_root.chain(in_login_store)
+    }
+
+    /// Returns the bare names of this provider's credential files.
+    pub fn credential_file_names(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let blocked_files = self.config_root.map_or(&[][..], |spec| spec.blocked_files);
+        let login_files = self.login_store.map_or(&[][..], |spec| spec.files);
+        blocked_files.iter().chain(login_files).copied()
+    }
+
+    /// Returns environment variables that can carry this provider's credentials or billing route.
+    pub fn credential_env_vars(&self) -> impl Iterator<Item = &'static str> + use<> {
+        self.account_env
+            .subscription_env_removals
+            .iter()
+            .copied()
+            .chain(
+                self.account_env
+                    .isolated_only_subscription_removals
+                    .iter()
+                    .copied(),
+            )
+            .chain([self.account_env.api_key.api_key_var])
+            .chain(self.account_env.api_key.base_url_var)
+            .chain(
+                self.account_env
+                    .api_key
+                    .clear_vars_without_endpoint
+                    .iter()
+                    .copied(),
+            )
+            .chain(self.account_env.api_key.always_clear_vars.iter().copied())
+            .filter(|key| !key.is_empty())
     }
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
@@ -774,9 +880,9 @@ impl ProviderDescriptor {
             enabled,
             setup_label: self.setup.label.to_string(),
             setup_subtitle: self.setup.subtitle.to_string(),
-            login_command: Some(self.setup.login_command.to_string()),
+            login_command: self.setup.sign_in_command().map(ToString::to_string),
             login_deferred_to_session: match self.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             },
             manual_refresh_only: match self.quota_refresh {
@@ -806,7 +912,23 @@ impl ProviderDescriptor {
                 per_account_usage_source: multi.per_account_usage_source,
                 latest_version_check: multi.latest_version_check,
                 opt_in_auto_update: multi.opt_in_auto_update,
+                interactive_question: self.capabilities.interactive_question,
+                subagent_stop: self.capabilities.subagent_stop,
+                history_hide: self.capabilities.history_hide,
+                hooks: self.capabilities.hooks,
+                skill_switches: self.capabilities.skill_switches,
+                visual_decision: self.models.visual_decision,
             },
+            limit_scope: self.limit_scope.as_str().to_string(),
+            usage_mode: self.capabilities.usage_mode.as_str().to_string(),
+            usage_tokens: UsageTokensDto {
+                input_includes_cache_writes: self
+                    .capabilities
+                    .usage_tokens
+                    .input_includes_cache_writes,
+                reasoning_outside_output: self.capabilities.usage_tokens.reasoning_outside_output,
+            },
+            min_usage_interval_secs: self.min_usage_interval_secs,
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
                 .cli_sync
@@ -829,6 +951,15 @@ pub struct SetupSpec {
 }
 
 impl SetupSpec {
+    pub const fn sign_in_command(&self) -> Option<&'static str> {
+        match self.login_verification {
+            LoginVerification::CliStatusCommand | LoginVerification::DeferredToSession => {
+                Some(self.login_command)
+            }
+            LoginVerification::NotRequired => None,
+        }
+    }
+
     /// Returns `true` when `raw` matches a legacy synthetic account alias for this provider.
     pub fn matches_legacy_account_alias(&self, raw: &str) -> bool {
         let key = raw.trim();
@@ -909,6 +1040,7 @@ pub struct CliUpdateSpec {
 pub enum LoginVerification {
     CliStatusCommand,
     DeferredToSession,
+    NotRequired,
 }
 
 /// How role and shared `INSTRUCTIONS.md` prompts are injected across initial and resumed turns.
@@ -917,6 +1049,8 @@ pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
     pub reports_compaction: bool,
+    pub session_self_read_root_files: &'static [&'static str],
+    pub bot_self_read_root_files: &'static [&'static str],
 }
 
 /// What Desk last delivered as the response style for a resumed conversation.
@@ -1005,6 +1139,16 @@ impl InstructionChannel {
 pub struct ModelPolicy {
     pub refresh: ModelRefreshPolicy,
     pub reasoning_effort: bool,
+    pub visual_decision: VisualDecisionSupport,
+}
+
+/// Which of a provider's models may choose the next action from a screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualDecisionSupport {
+    EveryModel,
+    ListedModels,
+    Unsupported,
 }
 
 /// Whether live model discovery refreshes automatically in the background or only on manual trigger.
@@ -1035,6 +1179,15 @@ pub struct CliSyncSpec {
 pub struct ConfigRootSpec {
     pub dir: &'static str,
     pub blocked_files: &'static [&'static str],
+    pub write_root: ConfigWriteRoot,
+}
+
+/// Login locations of a CLI whose credentials are not covered by `config_root`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoginStoreSpec {
+    pub home_dirs: &'static [&'static str],
+    pub files: &'static [&'static str],
+    pub data_dirs: &'static [&'static str],
 }
 
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
@@ -1063,6 +1216,8 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
+    #[cfg(any(test, feature = "synthetic-provider"))]
+    Custom(&'static str),
 }
 
 impl ProfileDirEnv {
@@ -1072,6 +1227,8 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
+            #[cfg(any(test, feature = "synthetic-provider"))]
+            Self::Custom(name) => name,
         }
     }
 }
@@ -1089,6 +1246,14 @@ pub struct ApiKeyEnv {
 #[derive(Debug, Clone, Copy)]
 pub struct TurnSpec {
     pub startup_timeout: StartupTimeout,
+    pub output: TurnOutput,
+}
+
+/// Format of the text a provider process writes during a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutput {
+    Stream(StreamDialect),
+    AcpEvents,
 }
 
 /// Whether a provider uses standard turn timeout or an initial output startup guard.
@@ -1096,14 +1261,6 @@ pub struct TurnSpec {
 pub enum StartupTimeout {
     Standard,
     CodexAppServer,
-}
-
-/// How turn usage accounting aggregates token/cost records across turns in a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UsageMode {
-    PerTurnDelta,
-    CumulativeThread,
-    DeduplicatedAcpSession,
 }
 
 /// Behavioral feature flags advertised to callers and the GPUI client.
@@ -1116,10 +1273,46 @@ pub struct Capabilities {
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
     pub supports_isolated_bot_resume: bool,
+    pub supports_session_continuation: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
+    pub usage_tokens: UsageTokenOverlap,
     pub live_todo_stream: StructuredProgressSupport,
     pub live_subagent_stream: StructuredProgressSupport,
+    pub live_tool_approval: bool,
+    pub interactive_question: bool,
+    pub subagent_stop: bool,
+    pub history_hide: bool,
+    pub hooks: bool,
+    pub skill_switches: bool,
+    pub cli_memory: CliMemory,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CliMemory {
+    NeverSaves,
+    AutoSaves {
+        turn_off: fn(&mut TurnTransport) -> Result<(), ProviderError>,
+    },
+    Unknown,
+}
+
+impl CliMemory {
+    pub(crate) fn turn_off(self, transport: &mut TurnTransport) -> Result<(), ProviderError> {
+        match self {
+            Self::NeverSaves => Ok(()),
+            Self::AutoSaves { turn_off } => turn_off(transport),
+            Self::Unknown => Err(cli_memory_not_off()),
+        }
+    }
+}
+
+pub(crate) fn cli_memory_not_off() -> ProviderError {
+    ProviderError::CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId::PersonalDeviceQuery,
+        reason: crate::capability::Reason::MissingDependency,
+        message: "휴대폰에서 받은 글을 이 AI에 보내지 않았습니다. 이 AI가 대화를 따로 기억하지 않게 막을 수 있는지 확인되지 않았습니다. 다른 AI를 고르거나 새 대화를 시작하세요.".to_string(),
+    }
 }
 
 /// Bot/room routing communication mechanism used by a provider.
@@ -1147,6 +1340,18 @@ pub struct ProviderDescriptorDto {
     pub cli_sync_supported: bool,
     pub cli_sync_path: Option<String>,
     pub config_root: Option<String>,
+    pub limit_scope: String,
+    pub usage_mode: String,
+    pub usage_tokens: UsageTokensDto,
+    pub min_usage_interval_secs: u64,
+}
+
+/// Wire form of `UsageTokenOverlap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTokensDto {
+    pub input_includes_cache_writes: bool,
+    pub reasoning_outside_output: bool,
 }
 
 /// Wire enum for `ProviderDescriptorDto.modelRefresh`.
@@ -1248,6 +1453,146 @@ pub struct ProviderCapabilitiesDto {
     pub latest_version_check: bool,
     #[serde(default)]
     pub opt_in_auto_update: bool,
+    pub interactive_question: bool,
+    pub subagent_stop: bool,
+    pub history_hide: bool,
+    pub hooks: bool,
+    pub skill_switches: bool,
+    pub visual_decision: VisualDecisionSupport,
+}
+
+const fn is_guardable_login_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'.' {
+        return false;
+    }
+    let mut segment_start = 0;
+    let mut index = 0;
+    while index <= bytes.len() {
+        if index == bytes.len() || bytes[index] == b'/' {
+            let is_relative_segment = match index - segment_start {
+                0 => true,
+                1 => bytes[segment_start] == b'.',
+                2 => bytes[segment_start] == b'.' && bytes[segment_start + 1] == b'.',
+                _ => false,
+            };
+            if is_relative_segment {
+                return false;
+            }
+            segment_start = index + 1;
+        } else if matches!(
+            bytes[index],
+            0..=b' ' | 0x7f | b'\\' | b'A'..=b'Z' | b'*' | b'?'
+        ) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn is_guardable_settings_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' {
+            return false;
+        }
+        index += 1;
+    }
+    is_guardable_login_dir(dir)
+}
+
+const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let config_ok = match descriptor.config_root {
+        Some(spec) => is_guardable_settings_dir(spec.dir),
+        None => true,
+    };
+    let sync_ok = match descriptor.cli_sync {
+        Some(spec) => is_guardable_settings_dir(spec.user_dir),
+        None => true,
+    };
+    config_ok && sync_ok
+}
+
+const fn is_guardable_data_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    !bytes.is_empty()
+}
+
+const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let Some(spec) = descriptor.login_store else {
+        return true;
+    };
+    let mut index = 0;
+    while index < spec.home_dirs.len() {
+        if !is_guardable_login_dir(spec.home_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    let mut index = 0;
+    while index < spec.data_dirs.len() {
+        if !is_guardable_data_dir(spec.data_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn declares_one_login_rule(setup: &SetupSpec) -> bool {
+    match setup.login_verification {
+        LoginVerification::CliStatusCommand | LoginVerification::DeferredToSession => {
+            !setup.login_command.is_empty()
+        }
+        LoginVerification::NotRequired => {
+            setup.login_command.is_empty() && setup.login_args.is_empty()
+        }
+    }
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < SupportedProvider::ALL.len() {
+        assert!(
+            declares_one_login_rule(&SupportedProvider::ALL[index].descriptor().setup),
+            "a provider without a sign-in uses LoginVerification::NotRequired and no login command"
+        );
+        assert!(
+            has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
+            "config_root and cli_sync must use a lowercase single-segment dot directory"
+        );
+        assert!(
+            has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
+            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments, and data_dirs must be single lowercase names"
+        );
+        index += 1;
+    }
+};
+
+pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
+    let registered = SupportedProvider::ALL
+        .into_iter()
+        .map(SupportedProvider::descriptor);
+    #[cfg(test)]
+    let registered = registered.chain([&tests::SYNTHETIC_DESCRIPTOR, &tests::LOCAL_DESCRIPTOR]);
+    registered
+}
+
+pub(crate) fn private_home_dirs_of_other_providers(
+    owner: SupportedProvider,
+) -> impl Iterator<Item = &'static str> {
+    registered_descriptors()
+        .filter(move |descriptor| descriptor.id != owner.descriptor().id)
+        .flat_map(ProviderDescriptor::private_home_dirs)
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -1315,17 +1660,6 @@ pub trait ProviderAdapter:
     const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
         MultiAccountCapabilities::DEFAULT_DISABLED;
     const DESCRIPTOR: ProviderDescriptor;
-
-    fn min_usage_fetch_interval_secs(&self) -> u64 {
-        if matches!(
-            SupportedProvider::from_id(Self::DESCRIPTOR.id),
-            Ok(SupportedProvider::Agy)
-        ) {
-            crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS
-        } else {
-            crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
-        }
-    }
 
     fn probe_account_identity(
         &self,
@@ -1775,7 +2109,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             None,
-            outside_checkout,
+            &RepoInstructionFiles::outside_checkout(outside_checkout),
             include_response_style,
         )
     }
@@ -1784,14 +2118,14 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         project_id: Option<&str>,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         include_response_style: bool,
     ) -> Self {
         let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
             data_dir,
             project_dir,
             project_id,
-            outside_checkout,
+            repo_instruction_files,
             include_response_style,
         );
         Self {
@@ -1804,7 +2138,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         no_comment_policy: bool,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
@@ -1812,7 +2146,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             no_comment_policy,
-            outside_checkout,
+            repo_instruction_files,
             role,
             project_id,
         );
@@ -2328,9 +2662,12 @@ pub struct TurnRequest<'a> {
 /// Concrete arguments and environment overrides for spawning a provider child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
+    pub login_guard: login_dirs::LoginDirGuard,
+    pub settings_at: Option<usize>,
 }
 
 /// Output stream dialect parsed by `drivers::run_one_shot`.
@@ -2416,6 +2753,29 @@ impl SupportedProvider {
         self.descriptor().capabilities.supports_isolated_bot_resume
     }
 
+    /// Returns the CLI output dialect, or `None` when turns run over ACP.
+    pub const fn stream_dialect(self) -> Option<StreamDialect> {
+        match self.descriptor().turn.output {
+            TurnOutput::Stream(dialect) => Some(dialect),
+            TurnOutput::AcpEvents => None,
+        }
+    }
+
+    /// Returns `true` when `model` may choose the next action from a screenshot.
+    pub fn supports_visual_decision(self, model: &str) -> bool {
+        match self.descriptor().models.visual_decision {
+            VisualDecisionSupport::EveryModel => true,
+            VisualDecisionSupport::ListedModels => {
+                af_protocol::providers::model_traits(model).visual_decision
+            }
+            VisualDecisionSupport::Unsupported => false,
+        }
+    }
+
+    pub const fn supports_session_continuation(self) -> bool {
+        self.descriptor().capabilities.supports_session_continuation
+    }
+
     pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {
         self.descriptor().capabilities.live_todo_stream
     }
@@ -2426,12 +2786,10 @@ impl SupportedProvider {
 
     /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.
     pub fn from_id(raw: &str) -> Result<Self, ProviderError> {
-        let key = raw.trim();
-        Self::ALL
-            .into_iter()
-            .find(|provider| provider.descriptor().matches(key))
+        ProviderId::resolve(raw)
+            .map(Self::from_provider_id)
             .ok_or_else(|| ProviderError::Unsupported {
-                raw: key.to_owned(),
+                raw: raw.trim().to_owned(),
             })
     }
 
@@ -2466,13 +2824,561 @@ impl SupportedProvider {
                 IsolationScope::AfWorker => codex::CODEX_AF_WORKER_ISOLATION_ARGS.to_vec(),
             },
             Self::Agy => AGY_ACP_ARGS.to_vec(),
+            #[cfg(feature = "synthetic-provider")]
+            _ => synthetic::SYNTHETIC_ISOLATION_ARGS.to_vec(),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod chat_text;
+
+    pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "synthetic",
+        aliases: &[],
+        cli_sync: None,
+        config_root: Some(ConfigRootSpec {
+            dir: ".synthetic",
+            blocked_files: &["synthetic-login.json"],
+            write_root: ConfigWriteRoot::Home,
+        }),
+        login_store: Some(LoginStoreSpec {
+            home_dirs: &[".synthetic-store", ".config/synthetic"],
+            files: &["synthetic-store.json"],
+            data_dirs: &["synthetic-gated"],
+        }),
+        account_env: AccountEnvSpec {
+            profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
+            subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
+            isolated_only_subscription_removals: &["SYNTHETIC_ISOLATED_TOKEN"],
+            api_key: ApiKeyEnv {
+                api_key_var: "SYNTHETIC_API_KEY",
+                base_url_var: Some("SYNTHETIC_BASE_URL"),
+                clear_vars_without_endpoint: &["SYNTHETIC_API_BASE"],
+                always_clear_vars: &["SYNTHETIC_ALT_KEY"],
+            },
+        },
+        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+    };
+
+    pub(crate) static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "synthetic-local",
+        aliases: &[],
+        cli_sync: None,
+        config_root: None,
+        login_store: None,
+        login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
+        account_env: AccountEnvSpec {
+            profile_dir: ProfileDirEnv::Custom(""),
+            subscription_env_removals: &[],
+            isolated_only_subscription_removals: &[],
+            api_key: ApiKeyEnv {
+                api_key_var: "",
+                base_url_var: None,
+                clear_vars_without_endpoint: &[],
+                always_clear_vars: &[],
+            },
+        },
+        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+    };
+
+    #[test]
+    fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {
+        for descriptor in registered_descriptors() {
+            assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
+            assert!(has_guardable_login_dirs(descriptor), "{}", descriptor.id);
+            let is_local = descriptor.id == LOCAL_DESCRIPTOR.id;
+            assert_eq!(
+                descriptor.settings_dirs().count() == 0,
+                is_local,
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                descriptor.credential_files().count() == 0,
+                is_local,
+                "{}",
+                descriptor.id
+            );
+            let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
+            assert_eq!(
+                env_vars.contains(&descriptor.account_env.api_key.api_key_var),
+                !is_local,
+                "{}",
+                descriptor.id
+            );
+            assert!(!env_vars.contains(&""), "{}", descriptor.id);
+            for key in descriptor.account_env.isolated_only_subscription_removals {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            if let Some(base_url_var) = descriptor.account_env.api_key.base_url_var {
+                assert!(
+                    env_vars.contains(&base_url_var),
+                    "{} {base_url_var}",
+                    descriptor.id
+                );
+            }
+            for key in descriptor.account_env.api_key.clear_vars_without_endpoint {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            for key in descriptor.account_env.api_key.always_clear_vars {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+        }
+        assert_eq!(
+            registered_descriptors().count(),
+            SupportedProvider::ALL.len() + 2
+        );
+        let unguardable = ProviderDescriptor {
+            config_root: Some(ConfigRootSpec {
+                dir: "plain",
+                blocked_files: &[],
+                write_root: ConfigWriteRoot::Home,
+            }),
+            ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+        };
+        assert!(!has_guardable_settings_dirs(&unguardable));
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "plain",
+            ".config/nested",
+            ".config\\nested",
+            ".Mixed",
+            ".glob*",
+            ".wild?",
+            ".with space",
+            ".tab\tname",
+        ] {
+            assert!(!is_guardable_settings_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_settings_dir(".synthetic-cli"));
+        for rejected in [
+            "",
+            "synthetic/login",
+            "/.synthetic",
+            ".synthetic/",
+            ".synthetic//login",
+            ".synthetic/./login",
+            ".synthetic/../login",
+            ".synthetic/Login",
+            ".Synthetic/login",
+            ".synthetic\\login",
+            ".synthetic/*",
+        ] {
+            assert!(!is_guardable_login_dir(rejected), "{rejected}");
+        }
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "../synthetic",
+            "a/b",
+            "/a",
+            "Synthetic",
+            "a b",
+            "*",
+        ] {
+            assert!(!is_guardable_data_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_data_dir("synthetic-gated"));
+        for accepted in [".synthetic", ".synthetic/login", ".config/synthetic"] {
+            assert!(is_guardable_login_dir(accepted), "{accepted}");
+        }
+    }
+
+    #[test]
+    fn every_descriptor_repeats_its_shared_registration() {
+        let registered: Vec<SupportedProvider> = ProviderId::ALL
+            .iter()
+            .copied()
+            .map(SupportedProvider::from_provider_id)
+            .collect();
+        assert_eq!(registered, SupportedProvider::ALL);
+        for provider in SupportedProvider::ALL {
+            let registration = provider.provider_id().registration();
+            let descriptor = provider.descriptor();
+            assert_eq!(descriptor.id, registration.id);
+            assert_eq!(descriptor.aliases, registration.aliases);
+            assert_eq!(descriptor.display_name, registration.display_name);
+            assert_eq!(descriptor.limit_scope, registration.limit_scope);
+            assert_eq!(descriptor.capabilities.usage_mode, registration.usage_mode);
+            assert_eq!(
+                descriptor.capabilities.usage_tokens,
+                registration.usage_tokens
+            );
+            assert_eq!(
+                descriptor.cli_update.managed_local_cli,
+                registration.managed_local_cli
+            );
+        }
+    }
+
+    #[test]
+    fn declared_fields_match_the_rules_the_current_consumers_apply() {
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
+        for provider in SupportedProvider::ALL {
+            let descriptor = provider.descriptor();
+            let dto = descriptor.to_dto(true);
+            assert_eq!(dto.limit_scope, descriptor.limit_scope.as_str());
+            assert_eq!(dto.usage_mode, descriptor.capabilities.usage_mode.as_str());
+            assert_eq!(
+                dto.usage_tokens.input_includes_cache_writes,
+                descriptor
+                    .capabilities
+                    .usage_tokens
+                    .input_includes_cache_writes
+            );
+            assert_eq!(
+                dto.usage_tokens.reasoning_outside_output,
+                descriptor
+                    .capabilities
+                    .usage_tokens
+                    .reasoning_outside_output
+            );
+            assert_eq!(
+                dto.min_usage_interval_secs,
+                descriptor.min_usage_interval_secs
+            );
+            assert_eq!(
+                provider.min_usage_fetch_interval_secs(),
+                descriptor.min_usage_interval_secs
+            );
+            assert_eq!(
+                dto.capabilities.interactive_question,
+                descriptor.capabilities.interactive_question
+            );
+            assert_eq!(
+                dto.capabilities.subagent_stop,
+                descriptor.capabilities.subagent_stop
+            );
+            assert_eq!(
+                dto.capabilities.history_hide,
+                descriptor.capabilities.history_hide
+            );
+            assert_eq!(dto.capabilities.hooks, descriptor.capabilities.hooks);
+            assert_eq!(
+                dto.capabilities.skill_switches,
+                descriptor.capabilities.skill_switches
+            );
+            assert_eq!(
+                dto.capabilities.visual_decision,
+                descriptor.models.visual_decision
+            );
+
+            for model in [
+                "opus",
+                "sonnet",
+                "claude-haiku-5-5",
+                "gpt-5.4",
+                "never-seen",
+            ] {
+                for window in ["weekly-opus", "seven_day_haiku", "5h", "model:never-seen"] {
+                    let scope = window
+                        .strip_prefix("model:")
+                        .filter(|_| descriptor.limit_scope != LimitScope::Account)
+                        .or_else(|| descriptor.limit_scope.model_scope(window));
+                    assert_eq!(
+                        af_protocol::providers::window_covers_model(provider.id(), window, model),
+                        scope.is_some_and(|scope| model.contains(scope)),
+                        "{} {window} {model}",
+                        provider.id()
+                    );
+                }
+                assert_eq!(
+                    af_desk_db::resolve_known_model_context_window(provider.id(), Some(model)),
+                    af_protocol::providers::model_traits(model).context_window,
+                    "{} {model}",
+                    provider.id()
+                );
+            }
+            for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
+                if descriptor.limit_scope.model_scope(window).is_some() {
+                    assert!(!crate::account_failover::is_account_wide_window_id(
+                        provider.id(),
+                        window
+                    ));
+                }
+            }
+            for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {
+                assert_eq!(
+                    provider.supports_visual_decision(model),
+                    crate::bot_chat_runner::visual_decision::supported_subscription(
+                        &af_desk_db::write_sessions::ChatTurnModel {
+                            provider: provider.id().to_string(),
+                            model: model.to_string(),
+                            account_id: None,
+                            effort: None,
+                            clear_effort: false,
+                            subscription_only: true,
+                            preserve_account_if_same_provider: false,
+                        }
+                    ),
+                    "{} {model}",
+                    provider.id()
+                );
+            }
+
+            let sid = format!("declared-usage-{}", provider.id());
+            db.record_turn_usage(af_desk_db::RecordTurnUsageInput {
+                session_id: sid.clone(),
+                turn_id: "turn-1".to_string(),
+                thread_id: "thread-1".to_string(),
+                project_id: None,
+                provider: provider.id().to_string(),
+                account_id: None,
+                model: "test-model".to_string(),
+                role: "worker".to_string(),
+                source: "session".to_string(),
+                automation_id: None,
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 30,
+                reasoning_tokens: 15,
+                reported_cost_usd: None,
+                ts: Some("2026-12-22T00:00:00Z".to_string()),
+                turn_kind: None,
+                api_request_count: None,
+                last_context_tokens: None,
+                cache_write_5m_tokens: None,
+                cache_write_1h_tokens: None,
+                idle_gap_ms: None,
+                prefix_sha256: None,
+                peak_context_tokens: None,
+                started_at: None,
+                usage_observed: true,
+                initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
+            })
+            .expect("record turn usage");
+            let summary = db.usage_session(&sid).expect("usage summary");
+            let expected_input = if descriptor
+                .capabilities
+                .usage_tokens
+                .input_includes_cache_writes
+            {
+                70
+            } else {
+                100
+            };
+            let expected_total = expected_input
+                + 20
+                + 30
+                + if descriptor
+                    .capabilities
+                    .usage_tokens
+                    .reasoning_outside_output
+                {
+                    15
+                } else {
+                    0
+                };
+            assert_eq!(
+                summary.totals.input_tokens,
+                expected_input,
+                "{}",
+                provider.id()
+            );
+            assert_eq!(
+                summary.totals.total_tokens,
+                expected_total,
+                "{}",
+                provider.id()
+            );
+
+            let expected_min_interval = match provider {
+                SupportedProvider::Agy => crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS,
+                SupportedProvider::Claude | SupportedProvider::Codex => {
+                    crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
+                }
+                #[cfg(feature = "synthetic-provider")]
+                _ => crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
+            };
+            assert_eq!(
+                descriptor.min_usage_interval_secs,
+                expected_min_interval,
+                "{}",
+                provider.id()
+            );
+
+            let (
+                expected_usage_mode,
+                expected_question,
+                expected_subagent_stop,
+                expected_history_hide,
+                expected_hooks,
+                expected_skill_switches,
+            ) = match provider {
+                SupportedProvider::Claude => {
+                    (UsageMode::PerTurnDelta, true, true, false, true, true)
+                }
+                SupportedProvider::Codex => {
+                    (UsageMode::CumulativeThread, false, false, true, false, true)
+                }
+                SupportedProvider::Agy => (
+                    UsageMode::DeduplicatedAcpSession,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+                #[cfg(feature = "synthetic-provider")]
+                _ => (UsageMode::PerTurnDelta, false, false, false, false, false),
+            };
+            assert_eq!(descriptor.capabilities.usage_mode, expected_usage_mode);
+            assert_eq!(
+                descriptor.capabilities.interactive_question,
+                expected_question
+            );
+            assert_eq!(
+                descriptor.capabilities.subagent_stop,
+                expected_subagent_stop
+            );
+            assert_eq!(descriptor.capabilities.history_hide, expected_history_hide);
+            assert_eq!(descriptor.capabilities.hooks, expected_hooks);
+            assert_eq!(
+                descriptor.capabilities.skill_switches,
+                expected_skill_switches
+            );
+        }
+    }
+
+    #[test]
+    fn declared_feature_flags_match_what_each_feature_does_today() {
+        let home = std::env::temp_dir().join(format!("af-declared-{}", uuid::Uuid::new_v4()));
+        for skills in [
+            ".claude/skills",
+            ".codex/skills",
+            ".gemini/antigravity-cli/skills",
+        ] {
+            let skill = home.join(skills).join("probe");
+            std::fs::create_dir_all(&skill).expect("skill dir");
+            std::fs::write(skill.join("SKILL.md"), "---\nname: probe\n---\n").expect("skill");
+        }
+        for (path, switched_off) in [
+            (
+                ".claude/settings.json",
+                r#"{"skillOverrides":{"probe":"off"}}"#,
+            ),
+            (
+                ".codex/config.toml",
+                "[[skills.config]]\nname = \"probe\"\nenabled = false\n",
+            ),
+        ] {
+            std::fs::write(home.join(path), switched_off).expect("switch");
+        }
+        let skills =
+            crate::agent_instructions::discover_agent_skills_with_overrides(&home, None, None);
+        let hooks = crate::agent_instructions::discover_hooks_with_sources(&home, None, None, None);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(skills.iter().any(|skill| skill["enabled"] == true));
+
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
+        let coordinator = crate::subagent_control::SubagentControlCoordinator::default();
+        for provider in SupportedProvider::ALL {
+            let id = provider.id();
+            let declared = provider.descriptor().capabilities;
+            assert_eq!(
+                skills
+                    .iter()
+                    .any(|skill| skill["provider"] == id && skill["enabled"] == false),
+                declared.skill_switches,
+                "{id} skills"
+            );
+            assert_eq!(
+                hooks["sources"]
+                    .as_array()
+                    .expect("hook sources")
+                    .iter()
+                    .any(|source| source["provider"] == id),
+                declared.hooks,
+                "{id} hooks"
+            );
+
+            let session = db
+                .create_session(
+                    &json!({"provider": id, "cwd": "/tmp"}),
+                    af_desk_db::UsageInitiatorKind::Owner,
+                )
+                .expect("create session")
+                .0;
+            assert_eq!(session.provider, id);
+            let questions = [json!({
+                "id": "q1",
+                "question": "Which?",
+                "options": [{"label": "A"}, {"label": "B"}],
+            })];
+            let ask = |provider_asks_questions: fn(&str) -> bool| {
+                let refused = db
+                    .create_live_session_user_question_unless_estopped(
+                        &af_desk_db::CreateLiveSessionQuestionInput {
+                            session_id: &session.id,
+                            turn_id: "turn-1",
+                            request_id: "request-1",
+                            title: "title",
+                            body: "body",
+                            questions: &questions,
+                            provider_asks_questions,
+                        },
+                    )
+                    .expect_err("the session has no turn to attach a question to");
+                matches!(
+                    refused,
+                    af_desk_db::DbError::Conflict {
+                        code: "unsupported_provider",
+                        ..
+                    }
+                )
+            };
+            assert_eq!(
+                !ask(feature_flags::asks_interactive_questions),
+                declared.interactive_question,
+                "{id} question"
+            );
+            assert!(!ask(|_| true), "{id} question follows the caller's flag");
+
+            assert_eq!(
+                coordinator.register_local_agent_handle(
+                    crate::subagent_control::SubagentTargetBinding {
+                        project_id: None,
+                        session_id: session.id.clone(),
+                        parent_thread_id: "root".to_string(),
+                        turn_id: "turn-1".to_string(),
+                        item_id: "item-1".to_string(),
+                        child_thread_id: "child-1".to_string(),
+                        provider: id.to_string(),
+                        task_id: "task-1".to_string(),
+                        execution_gen: 0,
+                    },
+                    crate::subagent_control::claude_control_channel().0,
+                ),
+                declared.subagent_stop,
+                "{id} subagent stop"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "synthetic-provider"))]
+    #[test]
+    fn default_server_build_excludes_synthetic_provider() {
+        assert!(SupportedProvider::from_id("synthetic").is_err());
+        assert!(SupportedProvider::from_id("synthetic-cli").is_err());
+        assert!(
+            all_provider_dtos(None, &[])
+                .iter()
+                .all(|dto| dto.id != "synthetic")
+        );
+    }
 
     #[test]
     fn response_style_delivery_table_covers_every_provider_resume_and_style_state() {
@@ -2511,6 +3417,8 @@ mod tests {
                         (SupportedProvider::Codex | SupportedProvider::Agy, true) => {
                             resumed_without_compaction_report[index]
                         }
+                        #[cfg(feature = "synthetic-provider")]
+                        (_, true) => resumed_without_compaction_report[index],
                     };
                     assert_eq!(
                         got, want,
@@ -2524,6 +3432,8 @@ mod tests {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         };
         for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
             let got = reporting.response_style_delivery(ResponseStyleTurnInput {
@@ -2931,7 +3841,7 @@ mod tests {
                             ),
                             "{cell}"
                         );
-                        assert_ne!(err.message(), AGY_READ_ONLY_UNAVAILABLE_MESSAGE);
+                        assert_ne!(err.message(), agy_read_only_unavailable_message());
                     } else {
                         assert!(verdict.is_ok(), "{cell}");
                     }

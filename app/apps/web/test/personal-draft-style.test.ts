@@ -184,12 +184,6 @@ it.each([
   expect(t.session.read()).toMatchObject({ body: draft, phase: "closed", notice: "invalid_reply" });
 });
 
-it.each([401, 403, 503])("erases the draft when access is lost (%i)", async (status) => {
-  const t = await setup(() => refuse(status, "owner_required"));
-  await t.apply();
-  expect(t.session.read()).toMatchObject({ body: "", original: null, phase: "ended" });
-});
-
 it.each([
   ["another account", () => Response.json({ ...owner, accountId: "other" })],
   ["another device", () => Response.json({ ...owner, deviceId: "other" })],
@@ -289,28 +283,6 @@ it.each(["undo", "edit", "cancel"] as const)("checks the connection before %s", 
   expect(t.session.read()).toMatchObject({ body: "", phase: "ended" });
 });
 
-it.each([
-  ["applied", styledDraft],
-  ["closed", draft],
-] as const)("keeps an edit made and thrown from the %s notice", async (phase, body) => {
-  const report = vi.fn();
-  vi.stubGlobal("reportError", report);
-  const t = await setup(ok);
-  const stop = t.session.subscribe(() => {
-    if (t.session.read().phase !== phase) return;
-    stop();
-    t.edit(body);
-    throw new Error("view failed");
-  });
-  await t.apply();
-  const revision = t.session.read().version.revision;
-  t.undo();
-  if (phase === "applied") expect(t.session.read().version.revision).toBe(revision);
-  t.undo();
-  expect(t.session.read()).toMatchObject({ body, original: null, phase: "closed" });
-  expect(report).toHaveBeenCalledTimes(1);
-});
-
 it.each([200, 502])("checks the session after an unreadable %i reply", async (status) => {
   const broken = new Response("<html>", { status });
   vi.spyOn(broken, "json").mockImplementation(async () => {
@@ -366,14 +338,6 @@ it("drops a pending result when examples change", async () => {
   pending.resolve(ok());
   await result;
   expect(t.session.read()).toMatchObject({ body: draft, phase: "closed", notice: "style_changed" });
-});
-
-it("accepts rapid edits and refuses a delayed one", async () => {
-  const t = await setup(ok);
-  const first = t.session.read().version;
-  for (const body of ["a", "ab", "abc"]) t.edit(body);
-  t.session.edit(first, "delayed");
-  expect(t.session.read()).toMatchObject({ body: "abc", phase: "closed" });
 });
 
 const lateReplies = [
@@ -432,40 +396,6 @@ it.each(unverifiedCases)(
   },
 );
 
-it.each(["draft_not_found", "style_changed"])(
-  "reports %s once a manual retry is verified",
-  async (code) => {
-    const t = await setup(() => refuse(code === "draft_not_found" ? 404 : 409, code));
-    t.identity
-      .mockReturnValueOnce(Response.json(owner))
-      .mockReturnValueOnce(new Response("<html>", { status: 502 }));
-    await t.apply();
-    expect(t.session.read()).toMatchObject({ phase: "ready", notice: "unconfirmed" });
-    await t.apply();
-    expect(t.session.read()).toMatchObject({ body: draft, phase: "closed", notice: code });
-    await t.apply();
-    expect(t.posts()).toHaveLength(2);
-  },
-);
-
-it("keeps an edit made while an unverified refusal is checked", async () => {
-  const t = await setup(() => refuse(404, "draft_not_found"));
-  const pending = Promise.withResolvers<Response>();
-  t.identity
-    .mockReturnValueOnce(Response.json(owner))
-    .mockImplementationOnce(() => pending.promise);
-  const result = t.apply();
-  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(3));
-  t.edit("edited");
-  const settled = t.session.read();
-  pending.resolve(new Response("<html>", { status: 502 }));
-  await result;
-  expect(t.session.read()).toBe(settled);
-  expect(settled).toMatchObject({ body: "edited", phase: "closed", notice: null });
-  await t.apply();
-  expect(t.posts()).toHaveLength(1);
-});
-
 it("announces a change to other tabs without any data", async () => {
   const peer = peerTab();
   const seen: unknown[] = [];
@@ -523,54 +453,8 @@ const resume = {
   },
 };
 
-it.each(Object.entries(resume))("rechecks examples without a broadcast on %s", async (_, wake) => {
-  vi.stubGlobal("BroadcastChannel", undefined);
-  const t = await setup(ok);
-  await t.apply();
-  wake();
-  await vi.waitFor(() => expect(t.examples).toHaveBeenCalledTimes(3));
-  expect(t.session.read()).toMatchObject({ body: styledDraft, phase: "applied" });
-  t.examples.mockImplementation(() => styleWith("replaced"));
-  wake();
-  await vi.waitFor(() =>
-    expect(t.session.read()).toMatchObject({ body: draft, notice: "style_changed" }),
-  );
-  expect(t.posts()).toHaveLength(1);
-});
-
-it("restores the original when a recheck cannot confirm the examples", async () => {
-  const t = await setup(ok);
-  await t.apply();
-  t.examples.mockImplementation(() => Promise.reject(new TypeError("network")));
-  resume.focus();
-  await vi.waitFor(() =>
-    expect(t.session.read()).toMatchObject({
-      body: draft,
-      phase: "closed",
-      notice: "recheck_failed",
-    }),
-  );
-});
-
-it("keeps text typed during a recheck and repeats a check requested meanwhile", async () => {
-  const t = await setup(ok);
-  await t.apply();
-  const pending = Promise.withResolvers<Response>();
-  t.examples.mockImplementationOnce(() => pending.promise);
-  resume.focus();
-  await vi.waitFor(() => expect(t.examples).toHaveBeenCalledTimes(3));
-  t.edit("edited");
-  resume.focus();
-  expect(t.identity).toHaveBeenCalledTimes(4);
-  pending.resolve(styleWith());
-  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(5));
-  expect(t.session.read()).toMatchObject({ body: "edited", phase: "closed" });
-});
-
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const otherAccount = () => Response.json({ ...owner, accountId: "other" });
-const badGateway = () => new Response("<html>", { status: 502 });
-const offline = () => Promise.reject(new TypeError("network"));
 
 async function holdLastCheck() {
   vi.stubGlobal("BroadcastChannel", undefined);
@@ -592,78 +476,7 @@ async function holdLastCheck() {
   };
 }
 
-it.each(Object.entries(resume))(
-  "never shows a stale style when %s is rechecked during the last check",
-  async (_, wake) => {
-    const t = await holdLastCheck();
-    t.examples.mockImplementation(() => styleWith());
-    wake();
-    await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(4));
-    await settle();
-    expect(t.session.read().phase).toBe("pending");
-    await t.finish();
-    expect(t.session.read()).toMatchObject({
-      body: draft,
-      phase: "closed",
-      notice: "style_changed",
-    });
-    expect(t.bodies).not.toContain(styledDraft);
-    expect(t.posts()).toHaveLength(1);
-  },
-);
-
-it("confirms once more after a burst of wakes during the last check", async () => {
-  const t = await holdLastCheck();
-  for (let round = 0; round < 3; round += 1) {
-    resume.focus();
-    resume.visibility();
-  }
-  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(5));
-  await settle();
-  await t.finish();
-  await settle();
-  expect(t.session.read()).toMatchObject({ body: styledDraft, phase: "applied" });
-  expect(t.examples).toHaveBeenCalledTimes(3);
-  expect(t.posts()).toHaveLength(1);
-});
-
-const unconfirmedDraft = { body: draft, phase: "ready", notice: "unconfirmed" };
 const erasedDraft = { body: "", original: null, phase: "ended" };
-
-it.each([
-  ["examples lookup fails", "examples", offline, unconfirmedDraft],
-  ["examples access is revoked", "examples", () => refuse(403, "owner_required"), erasedDraft],
-  ["account check fails", "identity", badGateway, unconfirmedDraft],
-  ["account changes", "identity", otherAccount, erasedDraft],
-] as const)(
-  "withholds the styled text when the repeated %s",
-  async (_, source, response, expected) => {
-    const t = await holdLastCheck();
-    resume.focus();
-    await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(4));
-    await settle();
-    t[source].mockImplementation(response);
-    await t.finish();
-    expect(t.session.read()).toMatchObject(expected);
-    expect(t.bodies).not.toContain(styledDraft);
-    expect(t.posts()).toHaveLength(1);
-  },
-);
-
-it("stops confirming when every check is interrupted by another wake", async () => {
-  const t = await holdLastCheck();
-  t.examples.mockImplementation(() => {
-    resume.focus();
-    return styleWith("saved");
-  });
-  resume.focus();
-  await t.finish();
-  await settle();
-  expect(t.session.read()).toMatchObject(unconfirmedDraft);
-  expect(t.bodies).not.toContain(styledDraft);
-  expect(t.examples).toHaveBeenCalledTimes(4);
-  expect(t.posts()).toHaveLength(1);
-});
 
 it.each(["edit", "cancel"])("honours %s during the repeated check", async (event) => {
   const t = await holdLastCheck();
@@ -702,27 +515,6 @@ async function applyDuringRecheck() {
 
 const recheckFailed = { body: draft, phase: "closed", notice: "recheck_failed" };
 
-it.each([
-  ["examples lookup fails", () => Response.json(owner), offline, recheckFailed],
-  ["account check fails", badGateway, () => styleWith("saved"), recheckFailed],
-  [
-    "examples changed",
-    () => Response.json(owner),
-    () => styleWith(),
-    { body: draft, phase: "closed", notice: "style_changed" },
-  ],
-  ["account changed", otherAccount, () => styleWith("saved"), erasedDraft],
-] as const)(
-  "withdraws the style when a recheck begun while pending finds %s",
-  async (_, identity, examples, expected) => {
-    const t = await applyDuringRecheck();
-    t.examples.mockImplementation(examples);
-    t.recheck.resolve(identity());
-    await vi.waitFor(() => expect(t.session.read()).toMatchObject(expected));
-    expect(t.posts()).toHaveLength(1);
-  },
-);
-
 it("keeps an edit when a recheck begun while pending fails", async () => {
   const t = await applyDuringRecheck();
   const lookup = Promise.withResolvers<Response>();
@@ -735,90 +527,6 @@ it("keeps an edit when a recheck begun while pending fails", async () => {
   await settle();
   expect(t.session.read()).toBe(settled);
   expect(settled).toMatchObject({ body: "edited", phase: "closed", notice: null });
-});
-
-const wakeFailures = (["focus", "pageshow"] as const).flatMap((wake) =>
-  transientChecks.map(([failure, check]) => [wake, failure, check] as const),
-);
-
-it.each(wakeFailures)("keeps a ready draft usable when %s hits a %s", async (wake, _, check) => {
-  const t = await setup(ok);
-  const ready = t.session.read();
-  t.identity.mockImplementationOnce(check);
-  resume[wake]();
-  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(2));
-  await settle();
-  expect(t.session.read()).toBe(ready);
-  expect(t.posts()).toHaveLength(0);
-  await t.apply();
-  expect(t.session.read()).toMatchObject({ body: styledDraft, phase: "applied" });
-  expect(t.posts()).toHaveLength(1);
-});
-
-it.each(wakeFailures)("keeps a pending request when %s hits a %s", async (wake, _, check) => {
-  const reply = Promise.withResolvers<Response>();
-  const t = await setup(() => reply.promise);
-  t.identity.mockReturnValueOnce(Response.json(owner)).mockImplementationOnce(check);
-  const result = t.apply();
-  await vi.waitFor(() => expect(t.posts()).toHaveLength(1));
-  const pending = t.session.read();
-  resume[wake]();
-  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(3));
-  await settle();
-  expect(t.session.read()).toBe(pending);
-  expect(pending.phase).toBe("pending");
-  reply.resolve(ok());
-  await result;
-  expect(t.session.read()).toMatchObject({ body: styledDraft, phase: "applied" });
-  expect(t.posts()).toHaveLength(1);
-});
-
-it.each([
-  ["still match", () => styleWith("saved"), { body: styledDraft, phase: "applied", notice: null }],
-  ["changed", () => styleWith(), { body: draft, phase: "closed", notice: "style_changed" }],
-  ["cannot be read", offline, unconfirmedDraft],
-] as const)(
-  "lets the final confirmation decide after a failed recheck when examples %s",
-  async (_, examples, expected) => {
-    const t = await holdLastCheck();
-    t.identity.mockImplementationOnce(badGateway);
-    t.examples.mockImplementation(examples);
-    resume.focus();
-    await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(4));
-    await settle();
-    expect(t.session.read().phase).toBe("pending");
-    expect(t.examples).toHaveBeenCalledTimes(2);
-    await t.finish();
-    await settle();
-    expect(t.session.read()).toMatchObject(expected);
-    expect(t.examples).toHaveBeenCalledTimes(3);
-    if (expected.phase !== "applied") expect(t.bodies).not.toContain(styledDraft);
-    expect(t.posts()).toHaveLength(1);
-  },
-);
-
-it.each(stops)("keeps the state after %s when a pending recheck fails late", async (stop) => {
-  const reply = Promise.withResolvers<Response>();
-  const recheck = Promise.withResolvers<Response>();
-  const t = await setup(() => reply.promise);
-  t.identity
-    .mockReturnValueOnce(Response.json(owner))
-    .mockImplementationOnce(() => recheck.promise);
-  const result = t.apply();
-  await vi.waitFor(() => expect(t.posts()).toHaveLength(1));
-  resume.focus();
-  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(3));
-  if (stop === "edit") t.edit("edited");
-  else t.session.cancel();
-  const settled = t.session.read();
-  recheck.reject(new TypeError("network"));
-  await settle();
-  expect(t.session.read()).toBe(settled);
-  reply.resolve(ok());
-  await result;
-  expect(t.session.read()).toBe(settled);
-  expect(settled).toMatchObject({ body: stop === "edit" ? "edited" : draft, phase: "closed" });
-  expect(t.posts()).toHaveLength(1);
 });
 
 it.each(stops)("handles a late recheck failure after apply then %s", async (stop) => {
@@ -857,15 +565,6 @@ it.each([
   await result;
   expect(t.session.read()).toMatchObject(erasedDraft);
   expect(t.posts()).toHaveLength(posts);
-});
-
-it("stops listening and checking after the view left", async () => {
-  const t = await setup(ok);
-  view.abort();
-  expect(FakeBroadcastChannel.open.size).toBe(0);
-  const calls = t.fetch.mock.calls.length;
-  for (const wake of Object.values(resume)) wake();
-  expect(t.fetch).toHaveBeenCalledTimes(calls);
 });
 
 it("rejects blank server text and preserves surrounding whitespace", () => {

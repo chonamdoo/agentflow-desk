@@ -1112,6 +1112,7 @@ fn approve_plan(stage: &mut Stage<'_>) -> Result<(), String> {
             request.plan_sha,
             request.action,
             request.generation,
+            request.compositions_shown,
         );
     })
 }

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::limit_resume::{LimitResumeReason, end_limit_resume_on_conn};
 use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::write::append_event_on_conn;
 use crate::write_sessions::create_session_on_conn_with_data_dir;
@@ -14,6 +15,7 @@ pub const PAUSED_BY_USER: &str = "user";
 pub const PAUSED_BY_RESTART: &str = "server_restarted";
 pub const PAUSED_BY_INTERRUPT: &str = "turn_interrupted";
 pub const START_FAILED: &str = "start_failed";
+pub const COMPOSITION_CHANGED: &str = "composition_changed";
 
 const CONTINUE_TEXT: &str = "멈췄던 작업을 이어서 진행해 주세요.";
 const STOPPED_BEFORE_SEND: &str = "비상 정지 때문에 보내지 않았어요.";
@@ -314,10 +316,21 @@ fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
     })
 }
 
+fn session_is_deleted(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NOT NULL)",
+        [session_id],
+        |r| r.get(0),
+    )?)
+}
+
 fn attach_session_facts(conn: &Connection, task: &mut PmWorkTask) -> Result<(), DbError> {
     let Some(session_id) = task.session_id.as_deref() else {
         return Ok(());
     };
+    if session_is_deleted(conn, session_id)? {
+        return Ok(());
+    }
     task.turn = conn
         .query_row(
             "SELECT id, status, started_at, completed_at, \
@@ -376,6 +389,29 @@ fn load_work_task(
     Ok(task)
 }
 
+pub struct DeleteWork {
+    pub own_task: Option<String>,
+    pub tasks: Vec<PmWorkTask>,
+    pub estop: bool,
+    pub estop_epoch: i64,
+}
+
+pub(crate) fn delete_work_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<DeleteWork, DbError> {
+    let (parent, own_task) = match load_work_task(conn, "session_id", session_id)? {
+        Some(task) => (task.parent_session_id, Some(task.slice.slice_id)),
+        None => (session_id.to_string(), None),
+    };
+    Ok(DeleteWork {
+        own_task,
+        tasks: list_on_conn(conn, &parent)?,
+        estop: crate::write_realtime::read_estop_flag_on_conn(conn)?,
+        estop_epoch: crate::write_bots::estop_epoch_on_conn(conn)?,
+    })
+}
+
 fn require_work_task(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
     load_work_task(conn, "slice_id", task_id)?.ok_or_else(|| DbError::NotFound {
         code: "work_task_not_found",
@@ -416,6 +452,35 @@ fn list_on_conn(conn: &Connection, parent_session_id: &str) -> Result<Vec<PmWork
     Ok(tasks)
 }
 
+fn withdraw_waiting_on_conn(conn: &Connection, refused: &PmWorkTask) -> Result<(), DbError> {
+    let siblings = list_on_conn(conn, &refused.parent_session_id)?;
+    let mut over = HashSet::from([refused.slice_ref.clone()]);
+    loop {
+        let next: Vec<&PmWorkTask> = siblings
+            .iter()
+            .filter(|other| {
+                other.slice.plan_id == refused.slice.plan_id
+                    && !over.contains(&other.slice_ref)
+                    && other.depends_on.iter().any(|needed| over.contains(needed))
+            })
+            .collect();
+        if next.is_empty() {
+            return Ok(());
+        }
+        for other in next {
+            over.insert(other.slice_ref.clone());
+            if other.slice.state == SliceState::Approved {
+                transition_slice_on_conn(
+                    conn,
+                    &other.slice.slice_id,
+                    SliceState::Approved,
+                    SliceState::Withdrawn,
+                )?;
+            }
+        }
+    }
+}
+
 fn check_parent_on_conn(
     conn: &Connection,
     project_id: &str,
@@ -424,7 +489,7 @@ fn check_parent_on_conn(
 ) -> Result<(), DbError> {
     let matches: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND project_id = ?2 \
-         AND role = 'pm' AND (?3 OR archived_at IS NULL))",
+         AND role = 'pm' AND deleted_at IS NULL AND (?3 OR archived_at IS NULL))",
         params![parent_session_id, project_id, allow_archived],
         |r| r.get(0),
     )?;
@@ -530,6 +595,24 @@ fn check_place_on_conn(conn: &Connection, task: &PmWorkTask) -> Result<(), DbErr
         ));
     }
     Ok(())
+}
+
+pub(crate) fn is_work_task_closed_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let Some(task) = load_work_task(conn, "session_id", session_id)? else {
+        return Ok(false);
+    };
+    let is_project_removed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NOT NULL)",
+        [&task.slice.project_id],
+        |r| r.get(0),
+    )?;
+    Ok(is_project_removed
+        || task.pause().is_some()
+        || task.is_accepted()
+        || task.slice.state == SliceState::Withdrawn)
 }
 
 fn check_startable(
@@ -1032,6 +1115,9 @@ impl DeskDb {
 
     pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {
         self.with_conn(|conn| {
+            if session_is_deleted(conn, session_id)? {
+                return Ok(WorkSessionNotes::default());
+            }
             let latest = |kind: &str| -> Result<Option<Value>, DbError> {
                 let raw: Option<String> = conn
                     .query_row(
@@ -1103,7 +1189,9 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT parent_session_id FROM pm_swarm_slices \
-                 WHERE parent_session_id IS NOT NULL ORDER BY parent_session_id",
+                 WHERE parent_session_id IS NOT NULL \
+                 AND parent_session_id NOT IN (SELECT id FROM sessions WHERE deleted_at IS NOT NULL) \
+                 ORDER BY parent_session_id",
             )?;
             Ok(stmt
                 .query_map([], |r| r.get(0))?
@@ -1145,6 +1233,24 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Option<PmWorkTask>, DbError> {
         self.with_conn(|conn| load_work_task(conn, "session_id", session_id))
+    }
+
+    pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
+        self.with_write_tx(|conn| {
+            let slice = require_slice(conn, slice_id)?;
+            if !matches!(slice.state, SliceState::Approved | SliceState::Unknown) {
+                return Ok(());
+            }
+            transition_slice_on_conn(conn, slice_id, slice.state, SliceState::Withdrawn)?;
+            conn.execute(
+                "UPDATE pm_swarm_slices SET failure_code = ?2 WHERE slice_id = ?1",
+                params![slice_id, COMPOSITION_CHANGED],
+            )?;
+            match load_work_task(conn, "slice_id", slice_id)? {
+                Some(task) => withdraw_waiting_on_conn(conn, &task),
+                None => Ok(()),
+            }
+        })
     }
 
     pub fn claim_pm_work_run(
@@ -1333,6 +1439,9 @@ impl DeskDb {
             if !task.is_paused_by_user() {
                 mark_paused(conn, task_id, &now_iso(), PAUSED_BY_USER)?;
             }
+            if let Some(session_id) = task.session_id.as_deref() {
+                end_limit_resume_on_conn(conn, session_id, LimitResumeReason::Stopped)?;
+            }
             require_work_task(conn, task_id)
         })
     }
@@ -1392,11 +1501,29 @@ impl DeskDb {
 
     pub fn active_pm_work_sessions(&self) -> Result<Vec<(String, String)>, DbError> {
         self.with_conn(|conn| {
-            Ok(unfinished_session_tasks(conn)?
+            let mut stmt = conn.prepare("SELECT provider FROM sessions WHERE id = ?1")?;
+            unfinished_session_tasks(conn)?
                 .into_iter()
                 .filter(PmWorkTask::has_active_turn)
-                .filter_map(|task| Some((task.session_id?, task.slice.pinned_provider)))
-                .collect())
+                .filter_map(|task| task.session_id)
+                .map(|session_id| -> Result<(String, String), DbError> {
+                    let provider = stmt.query_row([&session_id], |r| r.get(0))?;
+                    Ok((session_id, provider))
+                })
+                .collect()
+        })
+    }
+
+    pub fn pm_work_session_provider(&self, slice_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT s.provider FROM pm_swarm_slices p \
+                     JOIN sessions s ON s.id = p.session_id WHERE p.slice_id = ?1",
+                    [slice_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
         })
     }
 }

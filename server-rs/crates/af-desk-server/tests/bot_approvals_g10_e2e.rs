@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -235,6 +235,129 @@ impl Drop for MockUpstream {
             let _ = tx.send(());
         }
     }
+}
+
+fn action_ids(card: &Value) -> Vec<&str> {
+    card["actions"]
+        .as_array()
+        .expect("card actions")
+        .iter()
+        .map(|action| action["action"].as_str().expect("action"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stopped_run_offers_only_cancel_whatever_the_provider_while_other_cards_stay_answerable()
+{
+    let h = Harness::start("stopped-any-provider").await;
+    let p = h.port();
+    for (index, provider) in [Some("codex"), Some("provider-not-seen-before"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut bot = json!({
+            "slug": format!("stopped-{index}"),
+            "displayName": format!("Stopped {index}"),
+            "role": "ops"
+        });
+        if let Some(provider) = provider {
+            bot["agentHarness"] = json!(provider);
+        }
+        let (st, created) = req_json(p, "POST", "/api/bots", Some(bot)).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let bot_id = created["bot"]["botId"]
+            .as_str()
+            .or_else(|| created["botId"].as_str())
+            .expect("botId")
+            .to_string();
+        let stopped = format!("run-stopped-{index}");
+        let unrecorded = format!("run-unrecorded-{index}");
+        let waiting = format!("run-waiting-{index}");
+        let now = now_millis();
+        h.db()
+            .with_conn(|conn| {
+                for (run_id, state) in [
+                    (&stopped, "NEEDS_YOU"),
+                    (&unrecorded, "NEEDS_YOU"),
+                    (&waiting, "WAITING_APPROVAL"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+                         VALUES (?1, ?2, 'inbox', ?1, 'owner', 0, 2, 1, ?3, 1000, ?4, ?4)",
+                        af_desk_db::rusqlite::params![run_id, &bot_id, state, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed runs");
+        let mut approvals = Vec::new();
+        for (run_id, action_class) in [(&stopped, "resume_run"), (&waiting, "write_scoped")] {
+            let (st, approval) = req_json(
+                p,
+                "POST",
+                &format!("/api/bots/{bot_id}/approvals"),
+                Some(json!({
+                    "runId": run_id,
+                    "stepId": format!("step-{run_id}"),
+                    "actionClass": action_class,
+                    "tool": "schedule.pick",
+                    "target": "weekly-digest",
+                    "questionOptions": ["오전 9시", "오후 2시"]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{approval}");
+            approvals.push(approval);
+        }
+
+        let (st, listed) = req_json(p, "GET", "/api/bots/approvals", None).await;
+        assert_eq!(st, StatusCode::OK, "{listed}");
+        let card = |run_id: &str| {
+            listed["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .find(|card| card["runId"] == run_id)
+                .unwrap_or_else(|| panic!("card for {run_id}: {listed}"))
+        };
+        assert_eq!(action_ids(card(&stopped)), ["deny"], "{provider:?}");
+        assert_eq!(action_ids(card(&unrecorded)), ["deny"], "{provider:?}");
+        assert_eq!(
+            action_ids(card(&waiting)),
+            ["approve", "deny"],
+            "{provider:?}"
+        );
+
+        let answer = |selected: &str| {
+            json!({
+                "kind": "answer",
+                "botId": bot_id,
+                "runId": stopped,
+                "selectedOption": selected,
+                "approvalId": approvals[0]["approvalId"],
+                "payloadSha256": approvals[0]["payloadSha256"],
+                "policyEpoch": approvals[0]["policyEpoch"]
+            })
+        };
+        let dispatch = "/api/bots/tickets/dispatch";
+        let (st, refused) = req_json(p, "POST", dispatch, Some(answer("오전 9시"))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider:?}: {refused}");
+        assert_eq!(refused["error"]["code"], "action_unavailable");
+        let (st, cancelled) = req_json(p, "POST", dispatch, Some(answer("cancel"))).await;
+        assert_eq!(st, StatusCode::OK, "{provider:?}: {cancelled}");
+        assert_eq!(cancelled["status"], "CANCELLED");
+
+        let waiting_id = approvals[1]["approvalId"].as_str().expect("approvalId");
+        let (st, approved) = req_json(
+            p,
+            "POST",
+            &format!("/api/bots/{bot_id}/approvals/{waiting_id}/approve"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider:?}: {approved}");
+    }
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -544,9 +667,22 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{good_opt}");
-    assert_eq!(good_opt["status"], "RUNNING");
-    assert_eq!(good_opt["selectedOption"], "오전 9시");
+    assert_eq!(st, StatusCode::CONFLICT, "{good_opt}");
+    assert_eq!(good_opt["error"]["code"], "action_unavailable");
+
+    let (st, still_waiting) = req_json(p, "GET", "/api/bots/approvals", None).await;
+    assert_eq!(st, StatusCode::OK, "{still_waiting}");
+    assert_eq!(still_waiting["cards"].as_array().unwrap().len(), 2);
+
+    let (st, denied_q1) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals/{ny_aid}/deny"),
+        Some(json!({ "reason": "operator_cancelled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{denied_q1}");
+    assert_eq!(denied_q1["status"], "denied");
 
     let (st, cancel_via_answer_route) = req_json(
         p,
@@ -2275,4 +2411,173 @@ async fn session_question_r1_hydration_liveness_retry_and_auth_e2e() {
     assert_eq!(retry_replay_resp["idempotentReplay"], true);
 
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn bulk_dismiss_from_an_old_screen_keeps_a_finished_notice_finished_e2e() {
+    let h = Harness::start("inbox-bulk").await;
+    let p = h.port();
+    let db = h.db();
+    db.with_conn(|conn| {
+        for id in ["inbox-bulk-open", "inbox-bulk-done"] {
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, created_at, updated_at) VALUES (?1, 'message', 'open', 'normal', 'needs_you', ?1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                [id],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed inbox items");
+    let status_of = |id: &str| db.get_inbox_item(id).expect("inbox item").status;
+
+    let (st, finished) = req_json(
+        p,
+        "POST",
+        "/api/inbox/inbox-bulk-done/resolve",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{finished}");
+
+    let ids = json!({ "ids": ["inbox-bulk-open", "inbox-bulk-done"] });
+    let (st, dismissed) = req_json(p, "POST", "/api/inbox/dismiss", Some(ids.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{dismissed}");
+    assert_eq!(dismissed["updated"], 1);
+    assert_eq!(status_of("inbox-bulk-open"), "dismissed");
+    assert_eq!(status_of("inbox-bulk-done"), "resolved");
+
+    let (st, restored) = req_json(p, "POST", "/api/inbox/restore", Some(ids)).await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(restored["updated"], 1);
+    assert_eq!(status_of("inbox-bulk-open"), "open");
+    assert_eq!(status_of("inbox-bulk-done"), "resolved");
+    h.shutdown().await;
+}
+
+fn approval_inserts_without_announcement(source: &str) -> (usize, Vec<usize>) {
+    let lines: Vec<&str> = source.lines().collect();
+    let inserts: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            lines[i]
+                .split("INTO bot_approvals")
+                .skip(1)
+                .any(|rest| !rest.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
+        })
+        .collect();
+    let mut checked = 0;
+    let mut silent = Vec::new();
+    for (n, &at) in inserts.iter().enumerate() {
+        let item = (0..=at)
+            .rev()
+            .find(|&i| lines[i].starts_with(char::is_alphabetic))
+            .unwrap_or(0);
+        let in_test_module =
+            item > 0 && lines[item].starts_with("mod ") && lines[item - 1] == "#[cfg(test)]";
+        let values = (at..lines.len())
+            .find(|&i| lines[i].contains("VALUES"))
+            .map_or(at, |i| (i + 1).min(lines.len() - 1));
+        let statement = lines[at..=values].join(" ");
+        if in_test_module || (statement.contains("'approved'") && !statement.contains("'pending'"))
+        {
+            continue;
+        }
+        checked += 1;
+        let indent = (0..=at)
+            .rev()
+            .map(|i| lines[i])
+            .find(|line| {
+                let code = line.trim_start();
+                code.contains("fn ")
+                    && ["fn ", "pub", "async ", "const ", "unsafe "]
+                        .iter()
+                        .any(|start| code.starts_with(start))
+            })
+            .map_or(0, |line| line.len() - line.trim_start().len());
+        let close = format!("{}}}", " ".repeat(indent));
+        let end = (at..lines.len())
+            .find(|&i| lines[i] == close)
+            .unwrap_or(lines.len());
+        let end = inserts.get(n + 1).map_or(end, |&next| next.min(end));
+        if !lines[at..end]
+            .iter()
+            .any(|line| line.contains("\"bot.approval.created\""))
+        {
+            silent.push(at + 1);
+        }
+    }
+    (checked, silent)
+}
+
+fn product_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read source folder") {
+        let path = entry.expect("source entry").path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.is_dir() {
+            if name != "tests" {
+                product_sources(&path, out);
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn every_new_waiting_approval_is_announced_where_it_is_saved() {
+    let announced = "impl Db {\n    pub fn ask(&self) {\n        tx.execute(\n            \"INSERT INTO bot_approvals (status) \\\n             VALUES ('pending')\",\n        )?;\n        append(\"bot.approval.created\");\n    }\n}\n";
+    let silent = announced.replace("bot.approval.created", "connector.send_requested");
+    let elsewhere = format!("{silent}\nfn later() {{\n    append(\"bot.approval.created\");\n}}\n");
+    let twice = announced.replace(
+        "        append(",
+        "        tx.execute(\"INSERT INTO bot_approvals VALUES (?1)\")?;\n        append(",
+    );
+    let already_approved = silent.replace("'pending'", "'approved'");
+    let test_only = format!("#[cfg(test)]\nmod tests {{\n{silent}");
+    let other_table = silent.replace("bot_approvals", "bot_approvals_archive");
+    for (sample, expected) in [
+        (announced, (1, vec![])),
+        (silent.as_str(), (1, vec![4])),
+        (elsewhere.as_str(), (1, vec![4])),
+        (twice.as_str(), (2, vec![4])),
+        (already_approved.as_str(), (0, vec![])),
+        (other_table.as_str(), (0, vec![])),
+    ] {
+        assert_eq!(
+            approval_inserts_without_announcement(sample),
+            expected,
+            "{sample}"
+        );
+    }
+    let indented_test = test_only.replace("\nimpl Db {", "\n    impl Db {");
+    assert_eq!(
+        approval_inserts_without_announcement(&indented_test),
+        (0, vec![])
+    );
+
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&crates).expect("read crates") {
+        let src = entry.expect("crate").path().join("src");
+        if src.is_dir() {
+            product_sources(&src, &mut files);
+        }
+    }
+    let mut checked = 0;
+    let mut silent = Vec::new();
+    for file in &files {
+        let (found, lines) =
+            approval_inserts_without_announcement(&fs::read_to_string(file).expect("read source"));
+        checked += found;
+        silent.extend(
+            lines
+                .into_iter()
+                .map(|line| format!("{}:{line}", file.display())),
+        );
+    }
+    assert!(checked > 0, "no approval insert was found");
+    assert!(
+        silent.is_empty(),
+        "send bot.approval.created in the same function as the new bot_approvals row:\n{}",
+        silent.join("\n")
+    );
 }

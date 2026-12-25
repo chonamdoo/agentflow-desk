@@ -3,6 +3,7 @@ import { AlertTriangle, Gauge, OctagonX } from "lucide-react";
 import { ProviderMark } from "@/components/common/bits";
 import { Meter } from "@/components/ui/design-system";
 import { ago, until } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { PROVIDER_NAMES } from "./format";
 
@@ -54,6 +55,7 @@ function headline(w: RateLimitWindow, tone: Tone): string {
 }
 
 function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: number }) {
+  const { lang, t } = useI18n();
   const tone = toneOf(w, warnPercent);
   const used = w.usedPercent;
   const asOf = (used !== null ? w.usedPercentAt : null) ?? w.observedAt;
@@ -91,11 +93,13 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
         <span>
           {w.resetsAt
             ? tone === "stale"
-              ? `Reset ${ago(w.resetsAt)}`
-              : `Resets ${until(w.resetsAt)}`
-            : "Reset time not reported"}
+              ? t("time.resetDone", { time: ago(w.resetsAt, lang) })
+              : t("time.resetNext", { time: until(w.resetsAt, lang) })
+            : t("time.resetUnknown")}
         </span>
-        <span title={new Date(asOf).toLocaleString()}>as of {ago(asOf)}</span>
+        <span title={new Date(asOf).toLocaleString()}>
+          {t("time.asOf", { ago: ago(asOf, lang) })}
+        </span>
       </div>
     </div>
   );

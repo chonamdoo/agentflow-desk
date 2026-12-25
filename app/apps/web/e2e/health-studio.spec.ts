@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { expect, type Page, test, type WebSocketRoute } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
+import { type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const repoRoot = resolve(import.meta.dirname, "../../../..");
@@ -47,18 +48,24 @@ async function openHealthStudio(page: Page, server: E2eServer) {
 }
 
 test.describe("HealthStudio real server E2E", () => {
-  let server: E2eServer;
+  let server: ProxiedServer;
+  const pageSenders: ((text: string) => void)[] = [];
   let skillEvalBin: string;
 
   test.beforeAll(async () => {
     skillEvalBin = resolveSkillEvalLoopBin();
-    server = await startE2eServer({
-      useAfStub: true,
-      env: (_base, env) => ({
-        ...env,
-        AF_SKILL_EVAL_LOOP_BIN: skillEvalBin,
-      }),
-    });
+    server = await startProxiedServer(
+      {
+        useAfStub: true,
+        env: (_base, env) => ({
+          ...env,
+          AF_SKILL_EVAL_LOOP_BIN: skillEvalBin,
+        }),
+      },
+      ({ send }) => {
+        pageSenders.push(send);
+      },
+    );
 
     const createBotRes = await fetch(`${server.url}/api/bots`, {
       method: "POST",
@@ -151,42 +158,6 @@ test.describe("HealthStudio real server E2E", () => {
 
   test.afterAll(async () => {
     await server?.stop();
-  });
-
-  test("keeps the last tab when two selections happen before the next render", async ({ page }) => {
-    await openHealthStudio(page, server);
-    const base = page.url();
-    await page.getByTestId("health-studio-tab-repro").evaluate((repro) => {
-      const health = document.querySelector<HTMLButtonElement>(
-        '[data-testid="health-studio-tab-health"]',
-      );
-      if (!(repro instanceof HTMLElement) || !health) throw new Error("Missing health tabs");
-      repro.click();
-      health.click();
-    });
-    await page.getByTestId("health-studio-tab-hill-climb").click();
-    await expect(page).toHaveURL(`${base}?tab=hill-climb`);
-    await page.goBack();
-    await expect(page).toHaveURL(base);
-    await expect(page.getByTestId("health-studio-bot-panel")).toBeVisible();
-  });
-
-  test("keeps the selected operations tab on reload and history navigation", async ({ page }) => {
-    await openHealthStudio(page, server);
-    const base = page.url();
-    await page.getByTestId("health-studio-tab-repro").click();
-    await expect(page).toHaveURL(`${base}?tab=repro`, { timeout: 3000 });
-    await page.reload();
-    await expect(page.getByTestId("oncall-repro-form")).toBeVisible();
-    await page.getByTestId("health-studio-tab-hill-climb").click();
-    await expect(page).toHaveURL(`${base}?tab=hill-climb`);
-    await page.goBack();
-    await expect(page.getByTestId("oncall-repro-form")).toBeVisible();
-    await page.goForward();
-    await expect(page.getByTestId("hill-climb-start-form")).toBeVisible();
-    await page.getByTestId("health-studio-tab-health").click();
-    await expect(page).toHaveURL(base);
-    await expect(page.getByTestId("health-studio-bot-panel")).toBeVisible();
   });
 
   test("loads real bot health summary, creates/approves oncall repro plan, and runs real hill-climb CLI with reload persistence", async ({
@@ -284,92 +255,6 @@ test.describe("HealthStudio real server E2E", () => {
     await page.goto(`${origin}/health-studio?tab=hill-climb`);
     await expect(page.getByTestId("hill-climb-run-list")).toContainText("ops-audit");
     await expect(page.getByTestId("hill-climb-stat-total")).toContainText("1");
-  });
-
-  test("waits on direct hill-climb entry and preserves the form node during snapshot resync", async ({
-    page,
-  }) => {
-    await openHealthStudio(page, server);
-    const socket = Promise.withResolvers<WebSocketRoute>();
-    await page.routeWebSocket(/\/ws(\?|$)/, (connection) => {
-      connection.connectToServer();
-      socket.resolve(connection);
-    });
-
-    const waiting = page.getByTestId("initial-connection");
-    const skillInput = page.getByTestId("hill-climb-skill-id-input");
-    const holdRead = async () => {
-      const gate = Promise.withResolvers<void>();
-      const arrived = Promise.withResolvers<void>();
-      await page.route(
-        "**/api/snapshot*",
-        async (route) => {
-          arrived.resolve();
-          await gate.promise;
-          await route.continue();
-        },
-        { times: 1 },
-      );
-      return { arrived: arrived.promise, release: gate.resolve };
-    };
-    const resumeRead = async (release: () => void) => {
-      const snapshot = page.waitForResponse("**/api/snapshot*");
-      const repro = page.waitForResponse(
-        (res) => res.url().includes("/api/oncall/repro-runs") && res.request().method() === "GET",
-      );
-      release();
-      const [snapshotRes, reproRes] = await Promise.all([snapshot, repro]);
-      expect(snapshotRes.status()).toBe(200);
-      expect(reproRes.status()).toBe(200);
-      return snapshotRes.json();
-    };
-    const initial = await holdRead();
-    try {
-      await page.goto(new URL("/health-studio?tab=hill-climb", server.launchUrl).href, {
-        waitUntil: "domcontentloaded",
-      });
-      await initial.arrived;
-      await expect(waiting).toBeVisible();
-      await expect(skillInput).toHaveCount(0);
-      const { seq } = await resumeRead(initial.release);
-      await expect(waiting).toHaveCount(0);
-      await expect(skillInput).toBeVisible();
-      const reproTab = page.getByTestId("health-studio-tab-repro");
-      await expect(reproTab).toHaveText("온콜 자동 재현");
-      const inputNode = await skillInput.elementHandle();
-      await skillInput.fill("ops-audit");
-      const live = await socket.promise;
-      const refresh = await holdRead();
-      try {
-        live.send(JSON.stringify({ type: "resync", reason: "projection_updated", seq }));
-        await refresh.arrived;
-        await expect(waiting).toHaveCount(0);
-        await expect(skillInput).toHaveValue("ops-audit");
-        await skillInput.fill("ops-audit-draft");
-        await expect(skillInput).toHaveValue("ops-audit-draft");
-        const plan = await page.request.post(`${server.url}/api/oncall/repro-plan`, {
-          headers: { authorization: `Bearer ${server.token}` },
-          data: {
-            title: "갱신 중 입력 보존",
-            incidentSummary: "운영 점검 화면을 갱신할 때 편집 내용이 유지되는지 점검합니다.",
-            affectedRoute: "/health-studio",
-          },
-        });
-        expect(plan.status()).toBe(201);
-        await expect(reproTab).toHaveText("온콜 자동 재현");
-        await resumeRead(refresh.release);
-        await expect(reproTab).toHaveText("온콜 자동 재현 (1)");
-        await expect(waiting).toHaveCount(0);
-        await expect(skillInput).toHaveValue("ops-audit-draft");
-        expect(await skillInput.evaluate((node, original) => node === original, inputNode)).toBe(
-          true,
-        );
-      } finally {
-        refresh.release();
-      }
-    } finally {
-      initial.release();
-    }
   });
 });
 

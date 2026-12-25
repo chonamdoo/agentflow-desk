@@ -397,6 +397,9 @@ pub struct ProjectExceptionItem {
 pub struct LiveRunRef {
     /// Run identifier exactly as reported by the board.
     pub run_id: String,
+    /// Request that started the run, when the board names one.
+    #[serde(default)]
+    pub request_id: Option<String>,
     /// Board waiting classification of the run.
     pub waiting: af_factory_core::WaitingKind,
 }

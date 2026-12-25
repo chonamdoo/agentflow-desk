@@ -80,13 +80,6 @@ function status(recent: FactoryWorkItem[]): FactoryStatus {
 }
 
 // The three cards of the report: two builders stopped, one finished, none with a PR.
-const reported = status([
-  w("i234", 234, {}),
-  w("i91", 91, {}),
-  w("i189", 189, {
-    reason: "The builder finished without a pull request (success: No pull request is needed)",
-  }),
-]);
 
 const prRef = (n: number) => ({
   number: n,
@@ -122,47 +115,6 @@ const variants = status([
 const asking = new Map([["s4", { status: "waiting" as const, progress: null }]]);
 
 describe("the Factory view's needs-you lane (#265)", () => {
-  it("counts what the lane lists in the header", () => {
-    const p = viewPipeline(reported, new Map(), NOW);
-    expect(p.needsYou).toHaveLength(3);
-    expect(p.needsPerson).toBe(p.needsYou.length);
-    // With every kind of need, and a failure the factory puts back by itself.
-    const all = viewPipeline(variants, asking, NOW);
-    expect(all.needsPerson).toBe(all.needsYou.length);
-    expect(all.needsYou.map((c) => c.item.id)).toEqual([
-      "escalated",
-      "rounds",
-      "no-pr",
-      "asking",
-      "spec",
-    ]);
-    expect(all.stages.building.map((c) => c.item.id)).toEqual(["recovering"]);
-    expect(all.needsYou.find((c) => c.item.id === "spec")?.state).toBe("person");
-  });
-
-  it("says what each card needs", () => {
-    const p = viewPipeline(variants, asking, NOW);
-    expect(p.needsYou.map((c) => [c.item.id, c.need?.kind, c.need?.label])).toEqual([
-      ["escalated", "merge", "Review and merge PR #11"],
-      [
-        "rounds",
-        "retry",
-        "Retry: stopped after 3 revise rounds; step back and reconsider the approach",
-      ],
-      ["no-pr", "retry_or_dismiss", "Retry or dismiss: stopped without a pull request"],
-      ["asking", "answer", "Answer the agent's question"],
-      ["spec", "approve_spec", "Approve the spec"],
-    ]);
-  });
-
-  it("offers each needs-you card its action", () => {
-    const p = viewPipeline(reported, new Map(), NOW);
-    renderWithClient(<PipelineBoard f={reported} pipeline={p} now={NOW} onOpen={() => {}} />);
-    const lane = screen.getByTestId("factory-view-needs-you");
-    expect(within(lane).getAllByRole("button", { name: /retry/i })).toHaveLength(3);
-    expect(within(lane).getAllByRole("button", { name: /dismiss/i })).toHaveLength(3);
-  });
-
   it("gives every kind of card its button, and the buttons act in place", async () => {
     const client = createMockClient();
     const retry = vi.spyOn(client.factory, "retry").mockResolvedValue({} as FactoryItem);

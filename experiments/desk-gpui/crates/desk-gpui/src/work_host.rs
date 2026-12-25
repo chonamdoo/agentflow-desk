@@ -32,7 +32,7 @@ use crate::{CenterMode, DeskApp, should_show_diff_after_load};
 
 #[derive(Default)]
 pub(crate) struct WorkHost {
-    board: WorkBoardState,
+    pub(crate) board: WorkBoardState,
     owners: HashMap<String, String>,
     worktree_branches: Vec<(String, String)>,
     run_prs: Vec<(String, i64)>,

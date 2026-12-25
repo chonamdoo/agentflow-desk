@@ -24,7 +24,7 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::features::realtime::mcp_endpoint::McpCaller;
 use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
-use crate::providers::{SessionWorkItemsMcpAttachment, SupportedProvider};
+use crate::providers::{SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
@@ -268,8 +268,8 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     .await
     .ok()?;
 
-    let claude_config_guard = match provider {
-        SupportedProvider::Claude => {
+    let claude_config_guard = match provider.skill_transport() {
+        SkillTransport::StdioConfig => {
             let tmp_dir = data_dir.join("tmp");
             match TempMcpConfigFile::create_with_prefix(
                 &tmp_dir,
@@ -286,7 +286,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
                 }
             }
         }
-        SupportedProvider::Codex | SupportedProvider::Agy => None,
+        SkillTransport::Host | SkillTransport::Stdio | SkillTransport::SandboxedStdio => None,
     };
     let mcp_config_path = claude_config_guard
         .as_ref()
