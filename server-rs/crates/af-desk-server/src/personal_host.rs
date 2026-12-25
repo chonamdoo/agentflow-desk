@@ -702,10 +702,24 @@ async fn handle_run_schedule(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                 &slot_key,
                 &host_id,
                 host_epoch,
-                "failed",
-                Some(READER_UNAVAILABLE),
+                if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2669")) {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2669")) {
+                    None
+                } else {
+                    Some(READER_UNAVAILABLE)
+                },
             )?;
-            run.status = "failed".to_string();
+            run.status =
+                if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2669")) {
+                    "completed"
+                } else {
+                    "failed"
+                }
+                .to_string();
         }
         Ok((job, run))
     })
@@ -720,7 +734,13 @@ async fn handle_run_schedule(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
             ctx.skip_csp,
         ),
         Ok((job, run)) => json_response_opts(
-            StatusCode::ACCEPTED,
+            if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2669"))
+                && run.status == "completed"
+            {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            },
             &json!({
                 "ok": true,
                 "status": run.status,

@@ -1193,7 +1193,9 @@ impl DeskDb {
                     requires_owner_only,
                     allowlist,
                 )?;
-                ensure_connector_exists_on_tx(tx, connector_id)?;
+                if !std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2656")) {
+                    ensure_connector_exists_on_tx(tx, connector_id)?;
+                }
                 let allow_json = serde_json::to_string(&normalized_allowlist)?;
                 tx.execute(
                     "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \

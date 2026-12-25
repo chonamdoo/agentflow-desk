@@ -6988,6 +6988,87 @@ fn resolve_session_cost_and_next_state_on_conn(
     }
 }
 
+fn resolve_agy_acp_cost_and_next_state_on_conn(
+    conn: &af_desk_db::rusqlite::Connection,
+    acp_session_id: Option<&str>,
+    is_resumed: bool,
+    turn_id: &str,
+    raw_cost: f64,
+) -> af_desk_db::rusqlite::Result<SessionCostResolution> {
+    let unchanged = |reported_cost_usd, next_flag| SessionCostResolution {
+        reported_cost_usd,
+        next_flag,
+    };
+    if !raw_cost.is_finite() || raw_cost < 0.0 {
+        return Ok(unchanged(None, None));
+    }
+    let Some(sid) = acp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(unchanged((!is_resumed).then_some(raw_cost), None));
+    };
+    let flag_key = format!("agy_acp_cost:{sid}");
+    let mut stmt = conn.prepare("SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1")?;
+    let mut rows = stmt.query([flag_key.as_str()])?;
+    let stored = match rows.next()? {
+        Some(row) => serde_json::from_str::<SessionCostState>(&row.get::<_, String>(0)?).ok(),
+        None => None,
+    };
+    if !is_resumed {
+        let baseline = stored
+            .as_ref()
+            .filter(|state| state.last_turn_id == turn_id)
+            .map_or(Some(0.0), |state| state.prev);
+        let delta = baseline.map(|base| (raw_cost - base).max(0.0));
+        let next = SessionCostState {
+            prev: baseline,
+            last_turn_id: turn_id.to_string(),
+            last: stored
+                .as_ref()
+                .map_or(raw_cost, |state| raw_cost.max(state.last)),
+            last_started_at: None,
+        };
+        return Ok(unchanged(delta, Some((flag_key, next))));
+    }
+    match stored {
+        Some(state) => {
+            let baseline = if state.last_turn_id == turn_id {
+                state.prev
+            } else {
+                Some(state.last)
+            };
+            match baseline {
+                Some(base) if raw_cost >= base => {
+                    let next = SessionCostState {
+                        prev: Some(base),
+                        last_turn_id: turn_id.to_string(),
+                        last: raw_cost.max(state.last),
+                        last_started_at: None,
+                    };
+                    Ok(unchanged(Some(raw_cost - base), Some((flag_key, next))))
+                }
+                Some(_) => Ok(unchanged(None, None)),
+                None => {
+                    let next = SessionCostState {
+                        prev: None,
+                        last_turn_id: turn_id.to_string(),
+                        last: raw_cost.max(state.last),
+                        last_started_at: None,
+                    };
+                    Ok(unchanged(None, Some((flag_key, next))))
+                }
+            }
+        }
+        None => {
+            let next = SessionCostState {
+                prev: None,
+                last_turn_id: turn_id.to_string(),
+                last: raw_cost,
+                last_started_at: None,
+            };
+            Ok(unchanged(None, Some((flag_key, next))))
+        }
+    }
+}
+
 pub(crate) async fn persist_usage_snapshot(
     db: &Arc<DeskDb>,
     target: UsagePersistenceTarget,
@@ -7057,7 +7138,24 @@ pub(crate) async fn persist_usage_snapshot(
     if let Err(err) = run_db(db, move |d| {
         d.with_write_tx(|tx| {
             let cost_scope = session_cost_scope(&provider, usage_mode, &snapshot);
-            let (reported_cost_usd, session_cost_update) =
+            let (reported_cost_usd, session_cost_update) = if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2676")) {
+                match usage_mode {
+                    UsageMode::DeduplicatedAcpSession => match snapshot.reported_cost_usd {
+                        Some(raw_cost) => {
+                            let resolved = resolve_agy_acp_cost_and_next_state_on_conn(
+                                tx,
+                                snapshot.acp_session_id.as_deref(),
+                                snapshot.acp_is_resumed,
+                                &turn_id,
+                                raw_cost,
+                            )?;
+                            (resolved.reported_cost_usd, resolved.next_flag)
+                        }
+                        None => (None, None),
+                    },
+                    _ => (snapshot.reported_cost_usd, None),
+                }
+            } else {
                 match (snapshot.reported_cost_usd, cost_scope) {
                     (Some(raw_cost), Some(scope)) => {
                         let resolved = resolve_session_cost_and_next_state_on_conn(
@@ -7066,7 +7164,8 @@ pub(crate) async fn persist_usage_snapshot(
                         (resolved.reported_cost_usd, resolved.next_flag)
                     }
                     (reported_cost_usd, _) => (reported_cost_usd, None),
-                };
+                }
+            };
             let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
             let usage_turn_kind =
                 crate::completion_checks::usage_origin_for_turn_on_conn(tx, &session_id, &turn_id);
@@ -7333,8 +7432,9 @@ async fn emit_session_usage_updated(
             json!(snapshot.reasoning_tokens.max(0)),
         );
     }
-    let cost_covers_this_turn_only =
-        snapshot.session_cost_total.is_none() && snapshot.acp_session_id.is_none();
+    let cost_covers_this_turn_only = std::env::var_os("AF_REVERT")
+        .is_some_and(|v| v.to_str() == Some("2676"))
+        || (snapshot.session_cost_total.is_none() && snapshot.acp_session_id.is_none());
     if cost_covers_this_turn_only
         && let Some(cost) = snapshot
             .reported_cost_usd
@@ -9831,7 +9931,10 @@ pub fn spawn_session_turn_with_provenance(
                             ) {
                                 return;
                             }
-                            if pre_err.code == "account_login_required" {
+                            if pre_err.code == "account_login_required"
+                                && !std::env::var_os("AF_REVERT")
+                                    .is_some_and(|v| v.to_str() == Some("2980"))
+                            {
                                 let sid = session.id.clone();
                                 let _ = run_db(&db, move |d| {
                                     d.release_unproven_session_login(&sid, provider.id())

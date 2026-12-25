@@ -1009,7 +1009,8 @@ impl ChatTurnModel {
             0
         };
         let preserve_account_flag: i64 = i64::from(
-            keeps_chat_account
+            (keeps_chat_account
+                && !std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("3009")))
                 || (self.preserve_account_if_same_provider && self.account_id.is_none()),
         );
         let prev_identity: Option<(String, Option<String>)> = conn
@@ -1125,8 +1126,11 @@ pub(crate) fn session_login_on_conn(
     session_id: &str,
     provider: &str,
 ) -> Result<Option<Option<String>>, DbError> {
-    Ok(recorded_session_login_on_conn(conn, session_id, provider)?
-        .map(|login| login.filter(|account| !account.starts_with("default:"))))
+    let recorded = recorded_session_login_on_conn(conn, session_id, provider)?;
+    if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2980")) {
+        return Ok(recorded);
+    }
+    Ok(recorded.map(|login| login.filter(|account| !account.starts_with("default:"))))
 }
 
 fn recorded_session_login_on_conn(
@@ -4351,7 +4355,10 @@ impl DeskDb {
                 }
                 if let Some(selected) = turn_model_on_conn(tx, &sid, &trid)? {
                     selected.apply(tx, &sid, calls_bot)?;
-                    if !calls_bot && selected.picks_host_login() {
+                    if !std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("3009"))
+                        && !calls_bot
+                        && selected.picks_host_login()
+                    {
                         remember_picked_host_login_on_conn(tx, &sid, &selected.provider)?;
                     }
                 } else {
@@ -5146,16 +5153,27 @@ impl DeskDb {
                 None => {
                     session_login_on_conn(tx, session_id, provider)?
                         .is_some_and(|used| used.as_deref() == account_id)
-                        && tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM turns t \
-                             WHERE t.session_id = ?1 AND t.status = 'completed' AND (\
-                             EXISTS(SELECT 1 FROM usage_ledger u WHERE u.session_id = ?1 \
-                             AND u.turn_id = t.id AND u.provider = ?2) \
-                             OR NOT EXISTS(SELECT 1 FROM usage_ledger u \
-                             WHERE u.session_id = ?1 AND u.turn_id = t.id)))",
-                            params![session_id, provider],
-                            |row| row.get(0),
-                        )?
+                        && if std::env::var_os("AF_REVERT")
+                            .is_some_and(|v| v.to_str() == Some("2980"))
+                        {
+                            tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM turns \
+                                 WHERE session_id = ?1 AND status = 'completed')",
+                                [session_id],
+                                |row| row.get::<_, bool>(0),
+                            )?
+                        } else {
+                            tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM turns t \
+                                 WHERE t.session_id = ?1 AND t.status = 'completed' AND (\
+                                 EXISTS(SELECT 1 FROM usage_ledger u WHERE u.session_id = ?1 \
+                                 AND u.turn_id = t.id AND u.provider = ?2) \
+                                 OR NOT EXISTS(SELECT 1 FROM usage_ledger u \
+                                 WHERE u.session_id = ?1 AND u.turn_id = t.id)))",
+                                params![session_id, provider],
+                                |row| row.get::<_, bool>(0),
+                            )?
+                        }
                 }
             };
             let login = json!({ "accountId": account_id, "answered": answered });

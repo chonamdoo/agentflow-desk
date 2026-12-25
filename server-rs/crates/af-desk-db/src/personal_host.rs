@@ -703,7 +703,13 @@ impl DeskDb {
                     .unwrap_or_default();
                 return Err(DbError::Conflict {
                     code: "duplicate_scheduled_read",
-                    message: format!("Scheduled read slot is already recorded as {status}{reason}"),
+                    message: if std::env::var_os("AF_REVERT")
+                        .is_some_and(|v| v.to_str() == Some("2669"))
+                    {
+                        "Scheduled read slot already executed or running".into()
+                    } else {
+                        format!("Scheduled read slot is already recorded as {status}{reason}")
+                    },
                 });
             }
             if job.missed_run_policy == "skip" {

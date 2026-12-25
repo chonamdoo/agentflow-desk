@@ -2517,7 +2517,10 @@ pub(crate) fn ingest_claude_value(
     }
     let ev_type = val.get("type").and_then(Value::as_str);
     let ev_subtype = val.get("subtype").and_then(Value::as_str);
-    if ev_type == Some("system") && ev_subtype == Some("init") {
+    if ev_type == Some("system")
+        && ev_subtype == Some("init")
+        && !std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2676"))
+    {
         snapshot.session_cost_total = session_cost_total_from_init(val);
     }
     if ev_type == Some("compact_boundary")

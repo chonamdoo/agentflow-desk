@@ -795,6 +795,23 @@ fn release_prerequisite_unmet_response_for(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Option<Response<Full<Bytes>>> {
+    if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2682")) {
+        if body
+            .pointer("/providers/multiAccountLogin")
+            .and_then(Value::as_bool)
+            == Some(true)
+            && !verified.multi_account_login
+        {
+            return Some(json_error_opts(
+                StatusCode::CONFLICT,
+                "release_prerequisite_unmet",
+                "Release prerequisites for providers.multiAccountLogin are not yet verified.",
+                csp_host,
+                skip_csp,
+            ));
+        }
+        return None;
+    }
     if !is_owner {
         return None;
     }

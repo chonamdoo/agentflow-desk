@@ -50,6 +50,9 @@ impl VerifiedMaterial {
 }
 
 fn attach_if_supported(body: &mut Value, attachment: Value) {
+    if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2612")) {
+        return;
+    }
     let mut candidate = body.clone();
     let nested = candidate
         .get("input")
@@ -195,7 +198,13 @@ pub(crate) async fn prompt_with_material(
     match delivery {
         Some(delivery) => material_block(db, data_dir, delivery, recipient)
             .await
-            .map(|block| prepend_one_shot_quote_block(prompt, &block)),
+            .map(|block| {
+                if std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2612")) {
+                    prompt.to_string()
+                } else {
+                    prepend_one_shot_quote_block(prompt, &block)
+                }
+            }),
         None => Ok(prompt.to_string()),
     }
 }
@@ -207,7 +216,13 @@ pub(crate) fn prepend_turn_references(
 ) -> String {
     let blocks: Vec<&str> = quote_block
         .into_iter()
-        .chain(material.map(TurnMaterial::block))
+        .chain(
+            material
+                .filter(|_| {
+                    !std::env::var_os("AF_REVERT").is_some_and(|v| v.to_str() == Some("2612"))
+                })
+                .map(TurnMaterial::block),
+        )
         .collect();
     if blocks.is_empty() {
         prompt.to_string()
