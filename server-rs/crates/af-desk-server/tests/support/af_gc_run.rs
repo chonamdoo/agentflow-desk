@@ -708,7 +708,7 @@ async fn gc_run_keeps_a_folder_with_an_open_terminal() {
     rig.refused(
         "open terminal",
         StatusCode::CONFLICT,
-        "worktree_active_session",
+        "worktree_open_terminal",
     )
     .await;
 }
@@ -775,6 +775,80 @@ async fn gc_run_keeps_a_folder_whose_branch_cannot_be_asked_about() {
         "cleanup_unverified",
     )
     .await;
+
+    let own_branch = format!("int-{RUN}");
+    let other = "019a1b2c-3d4e-7f80-9123-0123456789ab";
+    let admin = rig.project.join(".git/worktrees").join(&own_branch);
+    let head = git(&rig.project, &["rev-parse", &own_branch]);
+    let marker_file = rig
+        .project
+        .join(".git/agent-flow/runs")
+        .join(RUN)
+        .join("gc-run.json");
+    let marker = |run: &str, path: &Path| {
+        json!({
+            "run": run,
+            "path": path.to_str().expect("utf8"),
+            "head": head,
+            "identity": {
+                "entry": format!("int-{run}"),
+                "dev": 1u64,
+                "ino": 2u64,
+                "btime_ns": 3u64
+            }
+        })
+        .to_string()
+    };
+    fs::create_dir_all(marker_file.parent().expect("marker parent")).expect("marker dir");
+    fs::write(&marker_file, marker(RUN, &folder)).expect("write marker");
+    rig.refused(
+        "broken git file even with matching marker",
+        StatusCode::CONFLICT,
+        "cleanup_unverified",
+    )
+    .await;
+    fs::remove_file(folder.join(".git")).expect("remove broken git file");
+    fs::remove_file(&marker_file).expect("remove marker");
+    rig.refused(
+        "missing git file without marker",
+        StatusCode::CONFLICT,
+        "cleanup_unverified",
+    )
+    .await;
+    fs::write(&marker_file, marker(other, &folder)).expect("write other run marker");
+    rig.refused(
+        "missing git file with another run marker",
+        StatusCode::CONFLICT,
+        "cleanup_unverified",
+    )
+    .await;
+    fs::write(&marker_file, marker(RUN, &rig.project)).expect("write wrong path marker");
+    rig.refused(
+        "missing git file with another path marker",
+        StatusCode::CONFLICT,
+        "cleanup_unverified",
+    )
+    .await;
+    fs::write(&marker_file, marker(RUN, &folder)).expect("write matching marker");
+    git(&rig.project, &["branch", "feat/handoff", &head]);
+    fs::write(admin.join("HEAD"), "ref: refs/heads/feat/handoff\n")
+        .expect("point admin HEAD to feature branch");
+    rig.put("open-pr", "feat/handoff");
+    rig.refused(
+        "missing git file with marker and open PR",
+        StatusCode::CONFLICT,
+        "pull_request_open",
+    )
+    .await;
+    rig.drop_file("open-pr");
+    fs::write(
+        admin.join("HEAD"),
+        format!("ref: refs/heads/{own_branch}\n"),
+    )
+    .expect("restore admin HEAD");
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "interrupted folder: {body}");
+    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
 }
 
 #[tokio::test]

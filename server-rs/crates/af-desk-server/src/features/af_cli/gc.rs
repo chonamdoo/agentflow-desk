@@ -26,6 +26,9 @@ use crate::routes_wave0::json_error_opts;
 use crate::worktree_retirement::{git_stdout, has_history_only_commits};
 
 pub(crate) const GC_RUN_KIT_CAPABILITY: &str = "afdesk/11";
+const GC_RUN_MARKER: &str = "gc-run.json";
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
+const MAX_GIT_META_BYTES: u64 = 4096;
 
 struct Refusal {
     status: StatusCode,
@@ -101,7 +104,7 @@ pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Fu
             ctx.skip_csp,
         );
     }
-    if let Err(refusal) = check(ctx, &root, run).await {
+    if let Err(refusal) = check(ctx, &root, &git_dir, run).await {
         return refuse(refusal, ctx.csp_host, ctx.skip_csp);
     }
     let argv = ["gc", "--run", run].map(str::to_string);
@@ -178,7 +181,12 @@ fn common_git_dir(root: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Refusal> {
+async fn check(
+    ctx: &Batch2Context<'_>,
+    root: &Path,
+    git_dir: &Path,
+    run: &str,
+) -> Result<(), Refusal> {
     let (board, folders) = read_board(ctx, root).await?;
     let Some(entry) = board.find_run(Some(&RunId::new(run)), None, None) else {
         return Err(Refusal {
@@ -221,7 +229,7 @@ async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Re
         .map(|(other, _)| other)
         .chain([run.to_string()])
         .collect();
-    let branch = inspect_folder(&folder).await?;
+    let branch = inspect_folder(git_dir, run, &folder).await?;
     match blocking_pull_request(root, &board, &users, branch.as_deref()).await {
         Ok(None) => {}
         Ok(Some(Block::Open(number))) => {
@@ -270,7 +278,7 @@ async fn refuse_if_in_use(
     match live_terminal {
         Some(false) => Ok(()),
         Some(true) => Err(conflict(
-            "worktree_active_session",
+            "worktree_open_terminal",
             "이 폴더에 열린 터미널이 있어 지우지 않았습니다. 터미널을 닫은 뒤 다시 시도해 주세요.",
         )),
         None => Err(unknown(
@@ -285,19 +293,26 @@ async fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(raw).ok()
 }
 
-async fn inspect_folder(folder: &str) -> Result<Option<String>, Refusal> {
+async fn inspect_folder(
+    git_dir: &Path,
+    run: &str,
+    folder: &str,
+) -> Result<Option<String>, Refusal> {
     let path = Path::new(folder);
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(unknown("지울 폴더를", err)),
-    }
+    };
     let unreadable = || {
         unknown(
             "체크아웃한 브랜치를",
             "git이 이 폴더를 작업 폴더로 읽지 못했습니다",
         )
     };
+    if let Some(admin) = interrupted_admin_dir(git_dir, run, folder, path, &meta) {
+        return inspect_interrupted_admin(git_dir, path, &admin).await;
+    }
     let top = git_text(path, &["rev-parse", "--show-toplevel"])
         .await
         .ok_or_else(unreadable)?;
@@ -317,6 +332,202 @@ async fn inspect_folder(folder: &str) -> Result<Option<String>, Refusal> {
         .await
         .ok_or_else(unreadable)?;
     Ok(Some(branch.trim().to_string()).filter(|branch| !branch.is_empty()))
+}
+
+fn interrupted_admin_dir(
+    git_dir: &Path,
+    run: &str,
+    folder: &str,
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> Option<PathBuf> {
+    if !meta.is_dir() {
+        return None;
+    }
+    if !matches!(
+        std::fs::symlink_metadata(path.join(".git")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return None;
+    }
+    let entry = read_matching_gc_marker(git_dir, run, folder)?;
+    Some(git_dir.join("worktrees").join(entry))
+}
+
+fn read_matching_gc_marker(git_dir: &Path, run: &str, folder: &str) -> Option<String> {
+    let mut dir = git_dir.to_path_buf();
+    for part in ["agent-flow", "runs", run] {
+        dir.push(part);
+        if !matches!(std::fs::symlink_metadata(&dir), Ok(meta) if meta.is_dir()) {
+            return None;
+        }
+    }
+    let bytes = read_regular_nofollow(&dir.join(GC_RUN_MARKER), MAX_MARKER_BYTES)?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = value.as_object()?;
+    if obj.len() != 4 {
+        return None;
+    }
+    if obj.get("run")?.as_str()? != run || obj.get("path")?.as_str()? != folder {
+        return None;
+    }
+    let head = obj.get("head")?.as_str()?;
+    if !is_commit_sha(head) {
+        return None;
+    }
+    let identity = obj.get("identity")?.as_object()?;
+    if !identity
+        .keys()
+        .all(|key| matches!(key.as_str(), "entry" | "dev" | "ino" | "btime_ns"))
+    {
+        return None;
+    }
+    let expected_entry = format!("int-{run}");
+    if identity.get("entry")?.as_str()? != expected_entry {
+        return None;
+    }
+    identity.get("dev")?.as_u64()?;
+    identity.get("ino")?.as_u64()?;
+    if identity
+        .get("btime_ns")
+        .is_some_and(|value| !value.is_null() && value.as_u64().is_none())
+    {
+        return None;
+    }
+    Some(expected_entry)
+}
+
+fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn read_regular_nofollow(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
+async fn inspect_interrupted_admin(
+    git_dir: &Path,
+    path: &Path,
+    admin: &Path,
+) -> Result<Option<String>, Refusal> {
+    let unreadable = || {
+        unknown(
+            "체크아웃한 브랜치를",
+            "끊긴 워크트리의 git 관리 항목을 읽지 못했습니다",
+        )
+    };
+    if !matches!(
+        std::fs::symlink_metadata(git_dir.join("worktrees")),
+        Ok(meta) if meta.is_dir()
+    ) || !matches!(std::fs::symlink_metadata(admin), Ok(meta) if meta.is_dir())
+    {
+        return Err(unreadable());
+    }
+    if !admin_matches_folder(git_dir, path, admin) {
+        return Err(unreadable());
+    }
+    let branch = read_admin_branch(admin).ok_or_else(unreadable)?;
+    if !admin_reflog_safe(admin) {
+        return Err(unknown(
+            "이 폴더의 HEAD 기록을",
+            "git 관리 항목의 기록 파일을 읽지 못했습니다",
+        ));
+    }
+    let history_only = has_history_only_commits(admin)
+        .await
+        .ok_or_else(|| unknown("이 폴더의 HEAD 기록을", "git이 기록을 읽지 못했습니다"))?;
+    if history_only {
+        return Err(conflict(
+            "cleanup_unverified",
+            "이 폴더의 HEAD 기록에만 남은 커밋이 있어 워크트리를 지우지 않았습니다.",
+        ));
+    }
+    Ok(branch)
+}
+
+fn admin_matches_folder(git_dir: &Path, path: &Path, admin: &Path) -> bool {
+    let Some(gitdir_bytes) = read_regular_nofollow(&admin.join("gitdir"), MAX_GIT_META_BYTES)
+    else {
+        return false;
+    };
+    let listed_bytes = gitdir_bytes.trim_ascii_end();
+    #[cfg(unix)]
+    let listed_path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(listed_bytes))
+    };
+    #[cfg(not(unix))]
+    let Some(listed_path) = std::str::from_utf8(listed_bytes).ok().map(PathBuf::from) else {
+        return false;
+    };
+    let canonical_pointer = std::fs::canonicalize(path).ok().map(|dir| dir.join(".git"));
+    if listed_path != path.join(".git") && Some(&listed_path) != canonical_pointer.as_ref() {
+        return false;
+    }
+    let Some(common_bytes) = read_regular_nofollow(&admin.join("commondir"), MAX_GIT_META_BYTES)
+    else {
+        return false;
+    };
+    let Ok(common_text) = std::str::from_utf8(&common_bytes) else {
+        return false;
+    };
+    let common_rel = common_text.trim();
+    if common_rel.is_empty() {
+        return false;
+    }
+    matches!(
+        (
+            std::fs::canonicalize(admin.join(common_rel)),
+            std::fs::canonicalize(git_dir),
+        ),
+        (Ok(listed_common), Ok(expected_common)) if listed_common == expected_common
+    )
+}
+
+fn read_admin_branch(admin: &Path) -> Option<Option<String>> {
+    let bytes = read_regular_nofollow(&admin.join("HEAD"), MAX_GIT_META_BYTES)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let content = text.trim_end_matches(['\r', '\n']);
+    if let Some(target) = content.strip_prefix("ref: ") {
+        let branch = target.strip_prefix("refs/heads/")?;
+        if branch.is_empty() || branch.bytes().any(|byte| byte.is_ascii_control()) {
+            return None;
+        }
+        return Some(Some(branch.to_string()));
+    }
+    is_commit_sha(content).then_some(None)
+}
+
+fn admin_reflog_safe(admin: &Path) -> bool {
+    let logs = admin.join("logs");
+    match std::fs::symlink_metadata(&logs) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        _ => return false,
+    }
+    match std::fs::symlink_metadata(logs.join("HEAD")) {
+        Ok(meta) => meta.is_file(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 async fn read_board(
