@@ -454,6 +454,9 @@ class UpdatesRepositoryImpl @Inject constructor(
         } catch (_: IOException) {
             sawIoError = true
         } catch (_: SerializationException) {
+            if (capabilitiesError == null) {
+                capabilitiesError = "전체 정지 상태 응답 형식이 올바르지 않습니다."
+            }
         }
 
         var serverUpdate: ServerDeskUpdateStatus? = null
