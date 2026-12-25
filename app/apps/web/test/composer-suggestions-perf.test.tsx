@@ -376,6 +376,41 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     expect(box.getAttribute("aria-activedescendant")).toBe(alphaId);
   });
 
+  it("moves the highlight to the best command when commands arrive late", async () => {
+    vi.useFakeTimers();
+    type Commands = Awaited<ReturnType<NonNullable<CodeDenClient["listGlobalSlashCommands"]>>>;
+    const commands = deferred<Commands>();
+    const client = createStaticClient({ listGlobalSlashCommands: () => commands.promise });
+    renderWithClient(
+      <Composer
+        draftKey="s-commands-late"
+        source={{
+          kind: "role",
+          role: "orchestrator",
+          projectId: null,
+          provider: "brand-new-local",
+        }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    typeIntoComposer(box, "/d");
+    await flushTimers();
+    expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1);
+
+    await act(async () => {
+      commands.resolve([{ name: "deploy", description: "Deploy", kind: "command" }]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box.value).toBe("/deploy ");
+  });
+
   it("starts from the first row when the menu closes, reopens or the query changes", async () => {
     vi.useFakeTimers();
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {

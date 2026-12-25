@@ -262,7 +262,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     index: number;
     key: string | null;
   }>({ resetKey, index: 0, key: null });
-  const initialItem = open ? items[0] : undefined;
+  const initialItem = open && trigger?.kind === "mention" ? items[0] : undefined;
   const nextSelection =
     selection.resetKey !== resetKey
       ? {
@@ -297,10 +297,11 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   const loading =
     !unauthorized &&
     (trigger?.kind === "mention"
-      ? (allowBots && bots.isPending) ||
+      ? (allowBots && bots.isPending && bots.fetchStatus !== "paused") ||
         (mentionsSupported &&
+          mentions.fetchStatus !== "paused" &&
           (mentions.isPending || (mentions.isPlaceholderData && items.length === 0)))
-      : commandsSupported && commands.isPending);
+      : commandsSupported && commands.isPending && commands.fetchStatus !== "paused");
   return {
     trigger,
     items,
