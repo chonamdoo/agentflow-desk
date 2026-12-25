@@ -10277,7 +10277,7 @@ mod tests {
                     &json!({
                         "provider": "claude",
                         "role": role,
-                        "projectId": if role == "pm" { json!(project.id) } else { Value::Null },
+                        "projectId": (role == "pm").then_some(&project.id),
                         "cwd": "/tmp/arch-proj"
                     }),
                     crate::write_usage::UsageInitiatorKind::Unknown,
