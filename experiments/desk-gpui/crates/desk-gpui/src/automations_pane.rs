@@ -405,9 +405,13 @@ fn kept_values(value: &Value, editable: &[&str]) -> String {
         .filter(|(key, value)| !editable.contains(&key.as_str()) && !value.is_null())
         .map(|(key, value)| {
             let label = kept_label(key);
-            match value.as_str() {
-                Some(text) => format!("{label}: {text}"),
-                None => format!("{label}: {value}"),
+            match (key.as_str(), value.as_str()) {
+                ("autonomy", Some(text)) => {
+                    let display = crate::settings_pane::autonomy_label_ko(text);
+                    format!("{label}: {display}")
+                }
+                (_, Some(text)) => format!("{label}: {text}"),
+                (_, None) => format!("{label}: {value}"),
             }
         })
         .collect::<Vec<_>>()
@@ -3479,5 +3483,29 @@ mod tests {
         assert_eq!(name, "Morning Sync");
         assert_eq!(at, "2026-12-22T09:00:00Z");
         assert!(skipped);
+    }
+
+    #[test]
+    fn kept_values_formats_known_autonomy_and_preserves_unknown_raw() {
+        assert_eq!(
+            kept_values(&json!({ "autonomy": "read_only" }), &[]),
+            "권한: 읽기 전용"
+        );
+        assert_eq!(
+            kept_values(&json!({ "autonomy": "supervised" }), &[]),
+            "권한: 승인 후 실행"
+        );
+        assert_eq!(
+            kept_values(&json!({ "autonomy": "auto" }), &[]),
+            "권한: 자동"
+        );
+        assert_eq!(
+            kept_values(&json!({ "autonomy": "full" }), &[]),
+            "권한: 전체 허용"
+        );
+        assert_eq!(
+            kept_values(&json!({ "autonomy": "future_mode" }), &[]),
+            "권한: future_mode"
+        );
     }
 }

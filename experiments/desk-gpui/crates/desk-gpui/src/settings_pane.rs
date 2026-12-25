@@ -409,29 +409,25 @@ const AUTONOMY_LEVEL_CARDS: &[(&str, &str, &str)] = &[
     (
         "read_only",
         "읽기 전용",
-        "파일을 읽고 점검만 하며 수정·커밋·푸시는 하지 않습니다.",
+        "파일을 읽기만 해요. 고치거나 커밋하지 않아요.",
     ),
     (
         "supervised",
-        "승인 필요",
-        "모든 파일 수정과 명령 실행 전에 사람 승인을 요청합니다.",
+        "승인 후 실행",
+        "파일을 고치거나 명령을 실행하기 전에 물어봐요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
     ),
     (
         "auto",
-        "자동 · 워크스페이스 편집 (기본 권장)",
-        "작업트리 안의 파일 편집과 일반 명령을 자동으로 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.",
+        "자동",
+        "묻지 않고 스스로 진행해요. 무엇을 막는지는 프로바이더마다 달라요.",
     ),
-    (
-        "full",
-        "전체 허용 (위험 · 모든 확인 건너뛰기)",
-        "확인 창과 샌드박스 제한을 건너뛰고 모든 도구를 바로 실행합니다. 신뢰할 수 있는 작업에만 사용하세요.",
-    ),
+    ("full", "전체 허용", "묻지 않고 모두 실행해요."),
 ];
 
 fn autonomy_badge_spec(level: &str) -> (&'static str, &'static str, StatusTone) {
     match level {
-        "read_only" => ("○", "읽기만", StatusTone::Idle),
-        "supervised" => ("●", "매번 확인", StatusTone::Needs),
+        "read_only" => ("○", "읽기 전용", StatusTone::Idle),
+        "supervised" => ("●", "승인 후 실행", StatusTone::Needs),
         "auto" => ("✓", "기본 권장", StatusTone::Done),
         "full" => ("!", "위험", StatusTone::Failed),
         _ => ("•", "기타", StatusTone::Idle),
@@ -456,10 +452,11 @@ fn resolve_project_autonomy(proj: &Project, global_default: &str) -> String {
         .to_string()
 }
 
-fn autonomy_label_ko(level: &str) -> &str {
+pub(crate) fn autonomy_label_ko(level: &str) -> &str {
+    let target = normalize_autonomy_level(Some(level)).unwrap_or(level);
     AUTONOMY_LEVEL_CARDS
         .iter()
-        .find(|(id, _, _)| *id == level)
+        .find(|(id, _, _)| *id == target)
         .map(|(_, title, _)| *title)
         .unwrap_or(level)
 }
@@ -3950,7 +3947,7 @@ impl SettingsPane {
             palette,
             "기본 실행 권한",
             Some(
-                "사람이 연 코딩 세션은 기본으로 작업트리 안 편집을 자동 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.",
+                "사람이 연 코딩 세션은 기본으로 자동 권한을 써요. 무엇을 막는지는 프로바이더마다 달라요. 무인 스케줄·외부 봇은 별도로 보호돼요.",
             ),
         );
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -4058,7 +4055,7 @@ impl SettingsPane {
                 .border_color(danger_border)
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(danger_fg)
-                .child("경고: 전체 허용(위험) 모드가 켜져 있습니다. 사람이 연 코딩 세션은 확인과 샌드박스 제한을 건너뛰며 실행됩니다. 무인 스케줄·외부 봇은 별도 보호 규칙으로 계속 제한됩니다.")
+                .child("경고: 전체 허용 모드가 켜져 있어요. 사람이 연 코딩 세션은 묻지 않고 모두 실행해요. 무인 스케줄·외부 봇은 별도 보호 규칙으로 계속 제한돼요.")
         } else {
             well_surface(palette)
                 .w_full()
@@ -4067,7 +4064,7 @@ impl SettingsPane {
                 .py(px(space::legacy::PX9))
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
-                .child("기본 권장 모드는 작업트리 안 편집만 자동 허용합니다. 필요할 때 위에서 '전체 허용 (위험 · 모든 확인 건너뛰기)'을 원클릭으로 켤 수 있으며, 무인 스케줄·외부 봇은 별도로 보호됩니다.")
+                .child("자동 모드는 묻지 않고 스스로 진행하며 무엇을 막는지는 프로바이더마다 달라요. 필요할 때 위에서 '전체 허용'을 바로 켤 수 있고, 무인 스케줄·외부 봇은 별도로 보호돼요.")
         };
         autonomy_card = autonomy_card.child(self.probe_children(
             "autonomy-guard-notice",
@@ -7248,6 +7245,11 @@ mod tests {
             "당신",
             "AI 제공자",
             "사용자 승인",
+            "승인 필요",
+            "매번 확인",
+            "자동 · 워크스페이스 편집 (기본 권장)",
+            "전체 허용 (위험 · 모든 확인 건너뛰기)",
+            "작업트리 안",
         ] {
             assert!(!prod_src.contains(stale), "stale literal copy: {stale}");
         }
@@ -7259,8 +7261,14 @@ mod tests {
             "버전 확인",
             "자동 작업 전체 정지",
             "허용된 외부 모델 주소(HTTPS)",
-            "자동 · 워크스페이스 편집 (기본 권장)",
-            "전체 허용 (위험 · 모든 확인 건너뛰기)",
+            "읽기 전용",
+            "파일을 읽기만 해요. 고치거나 커밋하지 않아요.",
+            "승인 후 실행",
+            "파일을 고치거나 명령을 실행하기 전에 물어봐요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
+            "자동",
+            "묻지 않고 스스로 진행해요. 무엇을 막는지는 프로바이더마다 달라요.",
+            "전체 허용",
+            "묻지 않고 모두 실행해요.",
             "응답 말투",
             "말투 적용",
         ] {
@@ -7269,6 +7277,21 @@ mod tests {
                 "missing updated copy: {required}"
             );
         }
+    }
+
+    #[test]
+    fn autonomy_label_ko_maps_four_levels_and_keeps_unknown_raw() {
+        assert_eq!(autonomy_label_ko("read_only"), "읽기 전용");
+        assert_eq!(autonomy_label_ko("  READ-ONLY "), "읽기 전용");
+        assert_eq!(autonomy_label_ko("supervised"), "승인 후 실행");
+        assert_eq!(autonomy_label_ko("SUPERVISED"), "승인 후 실행");
+        assert_eq!(autonomy_label_ko("auto"), "자동");
+        assert_eq!(autonomy_label_ko("full"), "전체 허용");
+        assert_eq!(autonomy_label_ko("  FULL "), "전체 허용");
+        assert_eq!(autonomy_label_ko("future_level"), "future_level");
+        assert_eq!(autonomy_label_ko(""), "");
+        assert_eq!(autonomy_badge_spec("read_only").1, "읽기 전용");
+        assert_eq!(autonomy_badge_spec("supervised").1, "승인 후 실행");
     }
 
     #[test]
