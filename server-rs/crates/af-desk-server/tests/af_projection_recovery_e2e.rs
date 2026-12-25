@@ -1604,7 +1604,7 @@ async fn af_act_board_revalidation_and_computed_inbox_e2e() {
 }
 
 fn run_git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

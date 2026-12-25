@@ -3134,6 +3134,16 @@ async fn refused_unsaved_and_repeated_personal_requests_are_not_announced() {
     let captured = register_phones(&h).await;
     let names = HashMap::from([(scope.bot_id.clone(), "PA13 Action Bot".to_string())]);
 
+    let (st, kept_open) = grant_action(
+        h.port(),
+        &scope.slack_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "channel.send",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{kept_open}");
     grant_mail(&h, &scope, true).await;
     let refused_action = propose_mail(&h, &scope, "refused").await;
     let refused_draft = draft_mail(&h, &scope, "refused").await;
