@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use af_protocol::providers::{PRICE_CATALOGS, ProviderId, usage_token_overlap};
+use af_protocol::providers::{
+    PRICE_CATALOGS, ProviderId, provider_display_name, usage_token_overlap,
+};
 use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
@@ -4982,13 +4984,7 @@ fn normalize_usage_source(raw: &str, automation_id: Option<&str>) -> &'static st
 }
 
 fn usage_provider_label(provider: &str) -> &str {
-    match provider {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "gemini" => "Gemini",
-        "agy" => "Antigravity",
-        _ => provider,
-    }
+    provider_display_name(provider)
 }
 
 fn usage_role_label(role: &str) -> &str {
