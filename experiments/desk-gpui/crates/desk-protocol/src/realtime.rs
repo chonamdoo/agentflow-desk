@@ -261,6 +261,7 @@ pub enum RealtimeNotice {
     FactoryChanged {
         project_id: String,
     },
+    FactoryStopChanged,
     AutomationsUpdated {
         automation_id: Option<String>,
         event_type: String,
@@ -665,6 +666,7 @@ impl RealtimeLoop {
                 let mut next_last_seq = self.state_tx.borrow().last_seq;
                 let mut changed_sessions = BTreeSet::new();
                 let mut factory_projects = BTreeSet::new();
+                let mut factory_stop_changed = false;
                 let mut inbox_changed = false;
                 let mut open_inbox_count = 0usize;
                 let mut extra_notices: Vec<RealtimeNotice> = Vec::new();
@@ -677,7 +679,22 @@ impl RealtimeLoop {
                         if let Some(project_id) = factory_project_id(raw) {
                             factory_projects.insert(project_id.to_string());
                         }
-                        if let Some(snapshot) = state.snapshot.as_mut() {
+                        if raw.event_type == "settings.updated" {
+                            let prev_stop = state
+                                .snapshot
+                                .as_ref()
+                                .map(|snapshot| factory_stop_marker(&snapshot.settings));
+                            if let Some(snapshot) = state.snapshot.as_mut() {
+                                apply_domain_event(snapshot, raw);
+                            }
+                            let next_stop = state
+                                .snapshot
+                                .as_ref()
+                                .map(|snapshot| factory_stop_marker(&snapshot.settings));
+                            if state.snapshot.is_none() || prev_stop != next_stop {
+                                factory_stop_changed = true;
+                            }
+                        } else if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
                         }
                         extra_notices.extend(classify_realtime_event_notices(raw));
@@ -718,6 +735,9 @@ impl RealtimeLoop {
                     let _ = self
                         .notice_tx
                         .send(RealtimeNotice::FactoryChanged { project_id });
+                }
+                if factory_stop_changed {
+                    let _ = self.notice_tx.send(RealtimeNotice::FactoryStopChanged);
                 }
                 if inbox_changed {
                     let _ = self.notice_tx.send(RealtimeNotice::InboxUpdated {
@@ -920,6 +940,17 @@ fn factory_project_id(raw: &RawEventEnvelope) -> Option<&str> {
         return None;
     }
     raw.payload.get("projectId")?.as_str()
+}
+
+fn factory_stop_marker(settings: &Value) -> (Option<bool>, Option<u64>) {
+    (
+        settings
+            .pointer("/factory/killSwitch")
+            .and_then(Value::as_bool),
+        settings
+            .pointer("/factory/killSwitchRevision")
+            .and_then(Value::as_u64),
+    )
 }
 
 fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
@@ -1640,6 +1671,20 @@ mod tests {
         assert_eq!(factory_project_id(&other), None);
         let nameless = raw("factory.item.updated", serde_json::json!({}));
         assert_eq!(factory_project_id(&nameless), None);
+    }
+
+    #[test]
+    fn factory_stop_marker_tracks_kill_switch_and_revision() {
+        let off = serde_json::json!({"factory": {"killSwitch": false, "killSwitchRevision": 0}});
+        let on = serde_json::json!({"factory": {"killSwitch": true, "killSwitchRevision": 1}});
+        let unrelated = serde_json::json!({
+            "factory": {"killSwitch": false, "killSwitchRevision": 0},
+            "automations": {"enabled": true}
+        });
+        assert_eq!(factory_stop_marker(&off), (Some(false), Some(0)));
+        assert_eq!(factory_stop_marker(&unrelated), factory_stop_marker(&off));
+        assert_ne!(factory_stop_marker(&on), factory_stop_marker(&off));
+        assert_eq!(factory_stop_marker(&serde_json::json!({})), (None, None));
     }
 
     #[test]

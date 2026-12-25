@@ -870,6 +870,7 @@ pub enum BackendMsg {
     },
     AutomationsChanged,
     FactoryChanged(String),
+    FactoryStopChanged,
     ConnectorsChanged,
     WorkflowChanged {
         bot_id: Option<String>,
@@ -12480,6 +12481,7 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::FactoryChanged { project_id } => {
             Some(BackendMsg::FactoryChanged(project_id))
         }
+        RealtimeNotice::FactoryStopChanged => Some(BackendMsg::FactoryStopChanged),
         RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
         RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {
             Some(BackendMsg::WorkflowChanged { bot_id, run_id })

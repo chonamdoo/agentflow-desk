@@ -1356,8 +1356,29 @@ pub(crate) fn is_project_vision_save_in_flight(
     vision_saving || active_project_id.is_some_and(|pid| in_flight_vision_saves.contains(pid))
 }
 
-fn takes_server_vision(from_event: bool, shown: &str, saved: &str, incoming: &str) -> bool {
-    !from_event || (shown == saved && incoming != saved)
+fn takes_server_vision(preserve_vision: bool, shown: &str, saved: &str, incoming: &str) -> bool {
+    !preserve_vision || (shown == saved && incoming != saved)
+}
+
+fn should_apply_vision_response(
+    preserve_vision: bool,
+    vision_saving: bool,
+    captured_save_gen: u64,
+    current_save_gen: u64,
+    shown: &str,
+    saved: &str,
+    incoming: &str,
+) -> bool {
+    !vision_saving
+        && captured_save_gen == current_save_gen
+        && takes_server_vision(preserve_vision, shown, saved, incoming)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadKind {
+    Full,
+    PreserveVision,
+    Event,
 }
 
 pub(crate) fn can_start_vision_save(
@@ -1693,6 +1714,7 @@ pub struct FactoryIncidentsPane {
     admit_mutation_generation: u64,
     spot_check_generation: u64,
     loading: bool,
+    event_loading: bool,
     reload_again: bool,
     busy: bool,
     vision_saving: bool,
@@ -1786,6 +1808,7 @@ impl FactoryIncidentsPane {
             admit_mutation_generation: 0,
             spot_check_generation: 0,
             loading: false,
+            event_loading: false,
             reload_again: false,
             busy: false,
             vision_saving: false,
@@ -2433,10 +2456,10 @@ impl FactoryIncidentsPane {
         if self.active_project_id.as_deref() != Some(project_id) {
             return;
         }
-        if self.loading {
+        if self.loading || self.event_loading {
             self.reload_again = true;
         } else {
-            self.load(true, cx);
+            self.load(ReloadKind::Event, cx);
         }
     }
 
@@ -2453,20 +2476,55 @@ impl FactoryIncidentsPane {
         )
     }
 
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.load(false, cx);
+    #[cfg(feature = "test-support")]
+    pub(crate) fn factory_item_stage(&self, work_key: &str) -> Option<String> {
+        let state = self.factory_state.as_ref()?;
+        state
+            .items
+            .iter()
+            .chain(&state.held)
+            .find(|row| row.work_key == work_key)
+            .map(|row| row.stage.clone())
     }
 
-    fn load(&mut self, from_event: bool, cx: &mut Context<Self>) {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn factory_loop_state(&self) -> Option<String> {
+        self.factory_state
+            .as_ref()?
+            .loop_state
+            .as_ref()
+            .map(|record| record.state.clone())
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load(ReloadKind::Full, cx);
+    }
+
+    pub fn reload_preserving_vision(&mut self, cx: &mut Context<Self>) {
+        self.load(ReloadKind::PreserveVision, cx);
+    }
+
+    fn load(&mut self, kind: ReloadKind, cx: &mut Context<Self>) {
+        let from_event = kind == ReloadKind::Event;
+        let preserve_vision = kind != ReloadKind::Full;
         self.read_generation = self.read_generation.wrapping_add(1);
         let generation = self.read_generation;
+        self.reload_again = false;
         let Some(client) = self.client.clone() else {
             self.loading = false;
+            self.event_loading = false;
             return;
         };
         let pid = self.active_project_id.clone();
-        self.loading = true;
-        self.error_message = None;
+        let vision_save_gen = self.vision_save_generation;
+        if from_event {
+            self.loading = false;
+            self.event_loading = true;
+        } else {
+            self.loading = true;
+            self.event_loading = false;
+            self.error_message = None;
+        }
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let incidents = client.get_incidents_store().await;
@@ -2488,6 +2546,7 @@ impl FactoryIncidentsPane {
                         return;
                     }
                     pane.loading = false;
+                    pane.event_loading = false;
                     match incidents {
                         Ok(store) => {
                             let merged = store.merged_records();
@@ -2501,7 +2560,11 @@ impl FactoryIncidentsPane {
                             pane.incidents_store = Some(store);
                             pane.refresh_draft_detail(cx);
                         }
-                        Err(err) => pane.record_error(&err.to_string(), cx),
+                        Err(err) => {
+                            if !from_event {
+                                pane.record_error(&err.to_string(), cx);
+                            }
+                        }
                     }
                     if let Some((factory_res, sc_res, vision_res)) = project_bundle {
                         match factory_res {
@@ -2526,21 +2589,28 @@ impl FactoryIncidentsPane {
                                     }
                                 }
                             }
-                            Ok(_) => pane.factory_state = None,
+                            Ok(_) => {
+                                if !from_event {
+                                    pane.factory_state = None;
+                                }
+                            }
                             Err(err) => {
-                                pane.factory_state = None;
-                                pane.record_error(&err.to_string(), cx);
+                                if !from_event {
+                                    pane.factory_state = None;
+                                    pane.record_error(&err.to_string(), cx);
+                                }
                             }
                         }
                         if let Ok(sc) = sc_res {
                             pane.scorecard = Some(sc);
                         }
-                        if !pane.vision_saving
-                            && let Ok(vis) = vision_res
-                        {
+                        if let Ok(vis) = vision_res {
                             let text = ProjectVisionResponse::vision_text(&vis);
-                            if takes_server_vision(
-                                from_event,
+                            if should_apply_vision_response(
+                                preserve_vision,
+                                pane.vision_saving,
+                                vision_save_gen,
+                                pane.vision_save_generation,
                                 pane.vision_editor.text(),
                                 &pane.vision_raw,
                                 &text,
@@ -2551,7 +2621,7 @@ impl FactoryIncidentsPane {
                         }
                     }
                     if std::mem::take(&mut pane.reload_again) {
-                        pane.load(true, cx);
+                        pane.load(ReloadKind::Event, cx);
                     }
                     cx.notify();
                 });
@@ -6562,11 +6632,47 @@ impl gpui::Element for FiFieldHook {
 mod tests {
     #[test]
     fn an_event_reload_keeps_unsaved_vision_text() {
-        use super::takes_server_vision;
+        use super::{should_apply_vision_response, takes_server_vision};
         assert!(takes_server_vision(false, "초안", "저장본", "새 저장본"));
         assert!(takes_server_vision(true, "저장본", "저장본", "새 저장본"));
         assert!(!takes_server_vision(true, "초안", "저장본", "새 저장본"));
         assert!(!takes_server_vision(true, "저장본", "저장본", "저장본"));
+        assert!(should_apply_vision_response(
+            true,
+            false,
+            2,
+            2,
+            "저장본",
+            "저장본",
+            "새 저장본"
+        ));
+        assert!(!should_apply_vision_response(
+            true,
+            true,
+            2,
+            2,
+            "저장본",
+            "저장본",
+            "새 저장본"
+        ));
+        assert!(!should_apply_vision_response(
+            true,
+            false,
+            2,
+            3,
+            "새 저장본",
+            "새 저장본",
+            "이전 저장본"
+        ));
+        assert!(!should_apply_vision_response(
+            false,
+            false,
+            2,
+            3,
+            "새 저장본",
+            "새 저장본",
+            "이전 저장본"
+        ));
     }
 
     #[test]

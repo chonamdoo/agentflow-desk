@@ -9648,6 +9648,8 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 if let Some(sid) = self.active_session_id.clone() {
@@ -9697,7 +9699,7 @@ impl DeskApp {
                     }
                     CenterMode::FactoryIncidents => {
                         self.factory_incidents_pane.update(cx, |pane, cx| {
-                            pane.reload(cx);
+                            pane.reload_preserving_vision(cx);
                         });
                     }
                     CenterMode::Settings => {
@@ -9877,6 +9879,10 @@ impl DeskApp {
                         pane.reload_for_change(&project_id, cx);
                     });
                 }
+            }
+            BackendMsg::FactoryStopChanged => {
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
             }
             BackendMsg::AutomationsChanged => {
                 if self.center_mode == CenterMode::Automations {

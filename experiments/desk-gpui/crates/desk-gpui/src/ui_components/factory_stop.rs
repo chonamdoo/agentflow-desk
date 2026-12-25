@@ -54,6 +54,7 @@ struct StopSession {
     connection: Option<u64>,
     sequence: u64,
     state: StopState,
+    refresh_again: bool,
 }
 
 impl StopSession {
@@ -61,6 +62,7 @@ impl StopSession {
         self.connection = connection;
         self.sequence += 1;
         self.state = StopState::Unknown;
+        self.refresh_again = false;
     }
 
     fn begin(&mut self, connection: u64, command: FactoryCommand) -> Option<FactoryRequest> {
@@ -68,6 +70,7 @@ impl StopSession {
             return None;
         }
         self.sequence += 1;
+        self.refresh_again = false;
         self.state = match command {
             FactoryCommand::Read => StopState::Reading,
             FactoryCommand::Stop => StopState::Stopping,
@@ -78,6 +81,18 @@ impl StopSession {
             sequence: self.sequence,
             command,
         })
+    }
+
+    fn request_refresh(&mut self) -> Option<u64> {
+        if self.state == StopState::Reading {
+            self.refresh_again = true;
+            return None;
+        }
+        self.connection
+    }
+
+    fn take_pending_refresh(&mut self, command: FactoryCommand) -> bool {
+        command == FactoryCommand::Read && std::mem::take(&mut self.refresh_again)
     }
 
     fn finish(&mut self, request: FactoryRequest, response: Option<KillSwitchResponse>) -> bool {
@@ -122,7 +137,7 @@ impl FactoryStopControl {
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if let Some(connection) = self.session.connection {
+        if let Some(connection) = self.session.request_refresh() {
             self.issue(connection, FactoryCommand::Read, cx);
         }
     }
@@ -149,6 +164,9 @@ impl FactoryStopControl {
         cx: &mut Context<Self>,
     ) {
         if self.session.finish(request, response) {
+            if self.session.take_pending_refresh(request.command) {
+                self.refresh(cx);
+            }
             cx.notify();
         }
     }
@@ -318,5 +336,37 @@ mod tests {
             })
         ));
         assert_eq!(session.state, super::StopState::Off);
+    }
+
+    #[test]
+    fn factory_stop_queues_one_refresh_when_change_arrives_during_read() {
+        let mut session = super::StopSession::default();
+        session.reset(Some(1));
+        let read = session.begin(1, super::FactoryCommand::Read).unwrap();
+        assert_eq!(session.request_refresh(), None);
+        assert!(session.finish(
+            read,
+            Some(super::KillSwitchResponse {
+                ok: true,
+                kill_switch: false,
+                revision: 0,
+            })
+        ));
+        assert!(session.take_pending_refresh(read.command));
+        assert!(!session.take_pending_refresh(read.command));
+
+        let read2 = session.begin(1, super::FactoryCommand::Read).unwrap();
+        assert_eq!(session.request_refresh(), None);
+        let stop = session.begin(1, super::FactoryCommand::Stop).unwrap();
+        assert!(!session.finish(read2, None));
+        assert!(session.finish(
+            stop,
+            Some(super::KillSwitchResponse {
+                ok: true,
+                kill_switch: true,
+                revision: 1,
+            })
+        ));
+        assert!(!session.take_pending_refresh(stop.command));
     }
 }

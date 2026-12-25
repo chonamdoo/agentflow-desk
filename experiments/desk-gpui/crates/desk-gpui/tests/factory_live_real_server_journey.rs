@@ -19,6 +19,7 @@ use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
+use crate::ui_components::factory_stop::StopState;
 use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
 
 const HOST_TOKEN: &str = "factory-live-journey-token-0123456789abcdef";
@@ -235,13 +236,14 @@ fn pump(mut from: TcpStream, mut to: TcpStream, mut seen: impl FnMut(&[u8])) {
     let _ = to.shutdown(Shutdown::Both);
 }
 
-fn admit(address: &str, project: &str, work_key: &str) {
-    ok(
+fn admit(address: &str, project: &str, work_key: &str) -> String {
+    let reply = ok(
         address,
         "POST",
         &format!("/api/projects/{project}/factory/admit"),
         json!({"workKey": work_key, "stage": "queued"}),
     );
+    reply["id"].as_str().expect("item id").to_string()
 }
 
 struct Screen<'a> {
@@ -265,6 +267,54 @@ impl Screen<'_> {
                 .map_err(|err| err.to_string())?
                 .map(|keys| keys.into_iter().collect::<BTreeSet<_>>());
             Ok(seen.as_ref() == Some(&wanted))
+        })
+        .await;
+        draw_window(self.window, self.cx)?;
+        found.map_err(|err| format!("{err}: {seen:?}"))
+    }
+
+    async fn shows_item_stage(&mut self, work_key: &str, expected: &str) -> Result<(), String> {
+        let app = self.app.clone();
+        let key = work_key.to_string();
+        let mut seen = None;
+        let found = wait_for(self.cx, "the item stage on the factory screen", WAIT, |cx| {
+            seen = app
+                .read_with(cx, |app, cx| {
+                    app.factory_incidents_pane.read(cx).factory_item_stage(&key)
+                })
+                .map_err(|err| err.to_string())?;
+            Ok(seen.as_deref() == Some(expected))
+        })
+        .await;
+        draw_window(self.window, self.cx)?;
+        found.map_err(|err| format!("{err}: {seen:?}"))
+    }
+
+    async fn shows_loop_state(&mut self, expected: &str) -> Result<(), String> {
+        let app = self.app.clone();
+        let mut seen = None;
+        let found = wait_for(self.cx, "the loop state on the factory screen", WAIT, |cx| {
+            seen = app
+                .read_with(cx, |app, cx| {
+                    app.factory_incidents_pane.read(cx).factory_loop_state()
+                })
+                .map_err(|err| err.to_string())?;
+            Ok(seen.as_deref() == Some(expected))
+        })
+        .await;
+        draw_window(self.window, self.cx)?;
+        found.map_err(|err| format!("{err}: {seen:?}"))
+    }
+
+    async fn shows_stop_state(&mut self, expected: StopState) -> Result<(), String> {
+        let app = self.app.clone();
+        let mut seen = None;
+        let found = wait_for(self.cx, "the global stop state", WAIT, |cx| {
+            seen = Some(
+                app.read_with(cx, |app, cx| app.factory_stop.read(cx).state())
+                    .map_err(|err| err.to_string())?,
+            );
+            Ok(seen == Some(expected))
         })
         .await;
         draw_window(self.window, self.cx)?;
@@ -309,7 +359,7 @@ async fn run_journey(screen: &mut Screen<'_>, server: &str, line: &Line) -> Resu
     screen.shows(&[]).await?;
     let mut outcomes = Vec::new();
 
-    admit(server, "alpha", "first");
+    let first_id = admit(server, "alpha", "first");
     outcomes.push((
         "new work without opening the screen again",
         screen.shows(&["first"]).await,
@@ -360,6 +410,51 @@ async fn run_journey(screen: &mut Screen<'_>, server: &str, line: &Line) -> Resu
     outcomes.push((
         "work missed while the connection was down",
         screen.shows(&caught_up).await,
+    ));
+
+    ok(
+        server,
+        "POST",
+        &format!("/api/projects/alpha/factory/items/{first_id}/dismiss"),
+        json!({"reason": "journey check"}),
+    );
+    outcomes.push((
+        "item stage change without reloading the screen",
+        screen.shows_item_stage("first", "rejected").await,
+    ));
+
+    ok(
+        server,
+        "POST",
+        "/api/projects/alpha/kill-switch",
+        json!({"active": true}),
+    );
+    let stopped_loop = screen.shows_loop_state("stopped").await;
+    ok(server, "POST", "/api/projects/alpha/factory/resume", json!({}));
+    outcomes.push((
+        "project stop and resume without reloading the screen",
+        stopped_loop.and(screen.shows_loop_state("idle").await),
+    ));
+
+    let stop_ready = screen.shows_stop_state(StopState::Off).await;
+    let global_stop = match stop_ready {
+        Ok(()) => {
+            let stopped = ok(server, "POST", "/api/factory/kill-switch", json!({"active": true}));
+            let rev = stopped["revision"].as_u64().expect("global stop revision");
+            let on = screen.shows_stop_state(StopState::On(rev)).await;
+            ok(
+                server,
+                "POST",
+                "/api/factory/kill-switch",
+                json!({"active": false, "expectedRevision": rev}),
+            );
+            on.and(screen.shows_stop_state(StopState::Off).await)
+        }
+        Err(err) => Err(err),
+    };
+    outcomes.push((
+        "global stop and resume without reloading the screen",
+        global_stop,
     ));
 
     let mut lost = 0;
