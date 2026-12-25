@@ -840,9 +840,11 @@ async fn account_change_is_not_reported_as_idle_compaction() {
     )
     .await;
     let kept_row = desk.reported_and_done(&kept, 2).await;
+    let refilled = desk.say(&kept, "tokens-120000 long-again", 3).await;
+    assert!(refilled.contains("--resume"), "{refilled}");
     let warm = desk.compaction(&kept).await["idle"].clone();
     assert_eq!(warm["blockedReason"], "cache_alive", "{warm}");
-    let resumed = desk.say(&kept, "tokens-20000 same-login", 3).await;
+    let resumed = desk.say(&kept, "tokens-20000 same-login", 4).await;
     assert!(resumed.contains("--resume"), "{resumed}");
     let failed = desk.say_with_host_login(&switched, "fail-now", 2).await;
     assert!(!failed.contains("--resume"), "{failed}");
