@@ -77,6 +77,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
+import kotlinx.collections.immutable.persistentListOf
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -143,10 +144,23 @@ fun ProjectSessionScreen(
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
+    showsCompletionChecks: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val session = state.session
+    val completionChecks = completionChecksWithUsage(
+        state.sessionId,
+        if (showsCompletionChecks) state.completionChecks else persistentListOf(),
+        state.reloadCount,
+    )
+    val transcript = remember(state.messages, completionChecks, state.automaticReturns, showsCompletionChecks) {
+        sessionTranscriptRows(
+            state.messages,
+            completionChecks,
+            if (showsCompletionChecks) state.automaticReturns else emptyList(),
+        )
+    }
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
         (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
@@ -338,7 +352,9 @@ fun ProjectSessionScreen(
                     }
                 }
             }
-            items(state.messages.size, key = { state.messages[it].messageId }) { index ->
+            items(transcript.size, key = { transcript[it].key }) { row ->
+                CompletionCheckTranscriptRow(transcript[row])
+                val index = transcript[row].messageIndex ?: return@items
                 val userQuestion = state.messages[index].userQuestion
                 if (userQuestion != null) {
                     val requestId = userQuestion.requestId

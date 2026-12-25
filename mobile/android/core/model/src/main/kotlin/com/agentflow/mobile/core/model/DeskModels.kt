@@ -551,6 +551,7 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val completionChecksAvailable: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
 ) {
     val isApprovalFeedAuthoritative: Boolean
@@ -1053,6 +1054,8 @@ data class ProjectSessionDetail(
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
+    val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
+    val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
 )
 

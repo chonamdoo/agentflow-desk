@@ -28,6 +28,7 @@ import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.data.mapper.CompletionCheckMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
@@ -213,6 +214,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    completionChecksAvailable = CompletionCheckMapper.isAvailable(snapBody.capabilities),
                     providers = mapProviderDirectory(snapBody.providers),
                 ),
             )

@@ -332,10 +332,17 @@ data class SessionThreadDto(
 )
 
 @Serializable
+data class SessionTurnDto(
+    val id: String = "",
+    val kind: String? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
 )
 
 @Serializable
@@ -977,7 +984,11 @@ data class UsageTotalsDto(
 )
 
 @Serializable
-data class SessionUsageDto(val sessionId: String, val contextUsage: SessionContextDto? = null)
+data class SessionUsageDto(
+    val sessionId: String,
+    val contextUsage: SessionContextDto? = null,
+    val completionChecks: JsonElement? = null,
+)
 
 @Serializable
 data class ComposerSlashCommandDto(

@@ -1056,14 +1056,18 @@ object DeskMappers {
                 ),
             )
         val seenIds = mutableSetOf<String>()
+        val messageIdsByIndex = mutableMapOf<Int, String>()
+        val automaticTurnIds = CompletionCheckMapper.automaticTurnIds(sortedItems, dto.turns, session.sessionId)
         val messages = sortedItems
             .mapIndexedNotNull { index, item ->
+                if (CompletionCheckMapper.isAutomaticMessage(item, automaticTurnIds)) return@mapIndexedNotNull null
                 mapSessionItem(item)?.let { mapped ->
                     val uniqueId = if (seenIds.add(mapped.messageId)) {
                         mapped.messageId
                     } else {
                         "${mapped.messageId}#$index"
                     }
+                    messageIdsByIndex[index] = uniqueId
                     if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
                 }
             }
@@ -1104,6 +1108,8 @@ object DeskMappers {
             session = session,
             messages = messages,
             subagents = validatedSubagents,
+            completionChecks = CompletionCheckMapper.map(sortedItems, messageIdsByIndex, session.sessionId),
+            automaticReturns = CompletionCheckMapper.automaticReturns(sortedItems, messageIdsByIndex, automaticTurnIds, session.sessionId),
             reportedTodo = reportedTodo,
         )
     }

@@ -5,9 +5,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ApproveRecallMemoryInput
 import com.agentflow.mobile.core.model.AttachedQuoteDraft
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.ConversationRecallContract
@@ -177,6 +179,9 @@ data class ProjectSessionUiState(
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
+    val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
+    val reloadCount: Int = 0,
     val reportedTodo: ReportedTodoList? = null,
 ) {
     val canSubmitChoice: Boolean
@@ -653,6 +658,7 @@ class ProjectSessionViewModel internal constructor(
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
             visibleSessionId = sessionId
+            mutableState.value = mutableState.value.copy(reloadCount = mutableState.value.reloadCount + 1)
             ensureRealtime(sessionId)
             loadInternal(
                 sessionId = sessionId,
@@ -877,6 +883,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sid = current.sessionId
         if (sid.isBlank()) return
+        mutableState.value = current.copy(reloadCount = current.reloadCount + 1)
         loadInternal(sid, suppressFailureUi = false)
         loadWorkItemsInternal(sid, preserveError = false)
         val projectId = current.session?.projectId?.trim().orEmpty()
@@ -3108,6 +3115,8 @@ class ProjectSessionViewModel internal constructor(
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
+            completionChecks = detail.completionChecks,
+            automaticReturns = detail.automaticReturns,
             isLoading = false,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
