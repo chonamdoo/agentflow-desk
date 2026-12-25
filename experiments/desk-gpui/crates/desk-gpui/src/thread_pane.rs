@@ -2525,6 +2525,7 @@ impl ThreadPane {
             .flex_wrap()
             .items_center()
             .gap(px(space::S2U))
+            .max_w_full()
             .flex_shrink_0();
         if open_count > 0 && !is_archived {
             actions_row = actions_row.child(
