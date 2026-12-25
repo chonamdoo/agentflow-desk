@@ -657,7 +657,7 @@ export function ConnectorCards({
                       variant="ghost"
                       onClick={() => setEditingProvider(null)}
                     >
-                      Cancel
+                      {t("ambient.cancel")}
                     </Button>
                     <Button
                       type="button"

@@ -724,7 +724,7 @@ function IssueStartDialog({
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Cancel
+            {t("ambient.cancel")}
           </Button>
           <Button
             data-testid="issue-start-confirm"

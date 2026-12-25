@@ -7,7 +7,6 @@
 import { t } from "@/lib/i18n";
 
 export const APP_TITLE = "AgentFlow";
-export const WAITING_TITLE = "⏳ Waiting on you · AgentFlow";
 export const TITLE_FLASH_MS = 1500;
 
 export function waitingTitle(): string {

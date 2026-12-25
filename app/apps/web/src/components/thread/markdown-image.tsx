@@ -64,17 +64,17 @@ export function MarkdownImage({ srcSet: _srcSet, sizes: _sizes, ...props }: Imag
         {alt ? `${alt} · ` : ""}
         {remote ? (
           <>
-            {state === "failed" ? "Couldn't load image from " : "Image from "}
+            {t(state === "failed" ? "markdownImage.failedFrom" : "markdownImage.from")}{" "}
             <span className="font-medium text-foreground">{remote.host}</span>
           </>
         ) : (
-          "Image not shown"
+          t("markdownImage.notShown")
         )}
       </span>
       {remote && (
         <button
           type="button"
-          aria-label={`Load image from ${remote.host}`}
+          aria-label={t("markdownImage.loadFrom", { host: remote.host })}
           disabled={state === "loading"}
           className="shrink-0 rounded px-1.5 py-0.5 font-medium text-primary hover:bg-primary/10 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60"
           onClick={() => void load(remote.url)}
