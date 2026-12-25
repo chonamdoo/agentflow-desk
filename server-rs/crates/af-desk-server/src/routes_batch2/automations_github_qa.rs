@@ -3294,29 +3294,23 @@ async fn handle_qa(
                 let af_run = query.get("afRun").filter(|s| !s.is_empty()).cloned();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
-                    let mut list = db.list_qa_requests()?;
-                    list.retain(|item| {
+                    db.list_qa_requests_matching(|item| {
                         let row_pid = item.get("projectId").and_then(Value::as_str);
                         row_pid.is_some()
                             && scope.allows_requested(project_id.as_deref(), row_pid, &aliases)
-                    });
-                    Ok(list)
+                            && af_run.as_deref().is_none_or(|run| {
+                                item.get("afRun").and_then(Value::as_str) == Some(run)
+                            })
+                    })
                 })
                 .await;
                 Some(match res {
-                    Ok(mut list) => {
-                        if let Some(run) = af_run.as_deref() {
-                            list.retain(|item| {
-                                item.get("afRun").and_then(Value::as_str) == Some(run)
-                            });
-                        }
-                        json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "requests": list }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        )
-                    }
+                    Ok(list) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "requests": list }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
                     Err(err) => db_error_response(err, &b1),
                 })
             }

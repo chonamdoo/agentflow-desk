@@ -1569,7 +1569,7 @@ impl DeskDb {
             });
         }
 
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let mut clauses = vec![
                 "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
                 "s.deleted_at IS NULL".to_string(),
@@ -1599,8 +1599,9 @@ impl DeskDb {
             };
 
             let sql = format!(
-                "SELECT i.rowid, i.session_id, i.id, isrc.text, i.data, i.thread_id, i.kind,
-                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id, s.project_id
+                "SELECT i.rowid, i.session_id, i.id, isrc.text,
+                        CASE WHEN isrc.text IS NULL THEN i.data END,
+                        i.thread_id, i.kind, s.root_thread_id, s.project_id
                  FROM items i
                  JOIN sessions s ON s.id = i.session_id
                  LEFT JOIN item_search isrc
@@ -1609,6 +1610,11 @@ impl DeskDb {
                  ORDER BY i.rowid DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
+            let mut meta_stmt = conn.prepare_cached(
+                "SELECT json_extract(i.data, '$.toolKind'), i.created_at
+                 FROM items i
+                 WHERE i.rowid = ?1",
+            )?;
             let mut hits = Vec::new();
             let mut owners = HashMap::new();
             let mut last_seen_id: Option<i64> = None;
@@ -1619,35 +1625,24 @@ impl DeskDb {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })?;
             for row in rows {
-                let (
-                    rowid,
-                    sid,
-                    iid,
-                    indexed_text,
-                    raw_data,
-                    tid,
-                    kind,
-                    tool_kind,
-                    created_at,
-                    root,
-                    project_id,
-                ) = row?;
+                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, root, project_id) = row?;
                 if !project_visible(project_id.as_deref()) {
                     continue;
                 }
                 let text = match indexed_text {
                     Some(t) => t,
-                    None => extract_item_search_text_from_raw(&kind, &raw_data),
+                    None => extract_item_search_text_from_raw(
+                        &kind,
+                        raw_data.as_deref().unwrap_or_default(),
+                    ),
                 };
                 if !matcher.matches(&text) {
                     continue;
@@ -1656,6 +1651,8 @@ impl DeskDb {
                     has_more = true;
                     break;
                 }
+                let (tool_kind, created_at): (Option<String>, String) =
+                    meta_stmt.query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 last_seen_id = Some(rowid);
                 let snippet = build_search_snippet(&text, &q, 160);
                 let anchor_item_id = if root.as_deref() == Some(&tid) {

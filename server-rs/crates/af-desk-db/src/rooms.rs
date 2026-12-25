@@ -19,8 +19,8 @@ use crate::bot_policy::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{
-    append_event_on_conn, list_qa_requests_for_room_on_conn, new_uuid, now_millis,
-    sha256_lower_hex, with_write_tx,
+    append_event_on_conn, count_qa_requests_for_room_on_conn, list_qa_requests_for_room_on_conn,
+    new_uuid, now_millis, sha256_lower_hex, with_write_tx,
 };
 
 /// Maximum hops allowed in a bounded multi-bot pipeline chain.
@@ -836,7 +836,19 @@ pub(crate) fn serialize_room_summary(
     row: &RoomRow,
     include_details: bool,
 ) -> Result<Value, DbError> {
-    let members = load_room_members(conn, &row.room_id)?;
+    serialize_room_summary_with_members(conn, row, None, include_details)
+}
+
+fn serialize_room_summary_with_members(
+    conn: &Connection,
+    row: &RoomRow,
+    preloaded_members: Option<Vec<String>>,
+    include_details: bool,
+) -> Result<Value, DbError> {
+    let members = match preloaded_members {
+        Some(members) => members,
+        None => load_room_members(conn, &row.room_id)?,
+    };
     let handoffs = load_room_handoffs(conn, row.active_chain_id.as_deref())?;
     let chain_state =
         load_chain_state(conn, row.active_chain_id.as_deref(), row.chain_token_budget)?;
@@ -849,8 +861,16 @@ pub(crate) fn serialize_room_summary(
     let starter_prompt = load_room_meta(conn, &row.room_id, "starter_prompt")?;
     let halt_reason = load_effective_halt_reason(conn, row)?;
     let in_room_handoff = row.mode == "pipeline" && (row.hops > 0 || !handoffs.is_empty());
-    let qa_requests = list_qa_requests_for_room_on_conn(conn, &row.room_id)?;
-    let qa_count = qa_requests.len();
+    let (qa_requests, qa_count) = if include_details {
+        let requests = list_qa_requests_for_room_on_conn(conn, &row.room_id)?;
+        let count = requests.len();
+        (Some(requests), count)
+    } else {
+        (
+            None,
+            count_qa_requests_for_room_on_conn(conn, &row.room_id)?,
+        )
+    };
     let queued_messages = crate::room_summary::load_room_queue_on_conn(conn, &row.room_id)?;
     let (total_messages, pass_count) =
         crate::room_summary::count_room_messages_and_passes(conn, &row.room_id)?;
@@ -907,7 +927,9 @@ pub(crate) fn serialize_room_summary(
         map.insert("messages".to_string(), Value::Array(messages));
         map.insert("handoffs".to_string(), Value::Array(handoffs));
         map.insert("ownerCards".to_string(), Value::Array(owner_cards));
-        map.insert("qaRequests".to_string(), Value::Array(qa_requests));
+        if let Some(requests) = qa_requests {
+            map.insert("qaRequests".to_string(), Value::Array(requests));
+        }
     }
     Ok(obj)
 }
@@ -1892,26 +1914,29 @@ impl DeskDb {
                         continue;
                     }
                 }
-                let mut serialized = serialize_room_summary(conn, &row, false)?;
-                if let Some(data_dir) = self.data_dir() {
-                    attach_room_workspace_fields(&mut serialized, data_dir);
-                }
-                if let Some(bid) = bot_filter.as_deref() {
-                    let is_coord =
-                        serialized.get("coordinatorBotId").and_then(Value::as_str) == Some(bid);
-                    let is_member = serialized
-                        .get("members")
-                        .and_then(Value::as_array)
-                        .is_some_and(|m| m.iter().any(|x| x.as_str() == Some(bid)));
-                    if !is_coord && !is_member {
-                        continue;
+                let preloaded_members = if let Some(bid) = bot_filter.as_deref() {
+                    if row.coordinator_bot_id.as_deref() == Some(bid) {
+                        None
+                    } else {
+                        let members = load_room_members(conn, &row.room_id)?;
+                        if !members.iter().any(|x| x == bid) {
+                            continue;
+                        }
+                        Some(members)
                     }
-                }
+                } else {
+                    None
+                };
                 if row.state == "ARCHIVED" {
                     if archived_count >= ARCHIVED_SNAPSHOT_MAX_COUNT {
                         continue;
                     }
                     archived_count += 1;
+                }
+                let mut serialized =
+                    serialize_room_summary_with_members(conn, &row, preloaded_members, false)?;
+                if let Some(data_dir) = self.data_dir() {
+                    attach_room_workspace_fields(&mut serialized, data_dir);
                 }
                 out.push(serialized);
             }
@@ -6198,5 +6223,208 @@ mod tests {
             .send_p4_room_message("halted", &json!({ "resume": true }))
             .expect("resume halted room");
         assert_ne!(resumed["activeChainId"], summary_chain.as_str());
+    }
+
+    #[test]
+    fn list_p4_rooms_filtered_preserves_summary_json_and_counts() {
+        let db = test_db();
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-a",
+            "members": ["bot-a", "bot-b"],
+            "coordinatorBotId": "bot-a"
+        }))
+        .expect("create room-a");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-b",
+            "members": ["bot-b", "bot-c"],
+            "coordinatorBotId": "bot-c"
+        }))
+        .expect("create room-b");
+
+        let now = now_millis();
+        db.with_conn(|conn| {
+            insert_room_message_tx(
+                conn,
+                "room-a",
+                None,
+                "bot",
+                "bot-a",
+                "passed turn",
+                now,
+                &RoomMessageMeta {
+                    status: Some("passed".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-a",
+                None,
+                "bot",
+                "bot-a",
+                "body mentions \"passed\" only",
+                now,
+                &RoomMessageMeta {
+                    status: Some("done".to_string()),
+                    reply_target: Some(json!({ "label": "passed" })),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-a",
+                None,
+                "bot",
+                "bot-b",
+                "plain done",
+                now,
+                &RoomMessageMeta {
+                    status: Some("done".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            conn.execute(
+                "INSERT INTO p4_room_messages (
+                    msg_id, room_id, chain_id, origin_class, author_ref, taint,
+                    body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order
+                 ) VALUES (?1, 'room-a', NULL, 'bot', 'bot-a', 0, ?2, ?3, 'sha', ?4, ?5, ?6)",
+                params![
+                    "rmsg-broken",
+                    "msg:rmsg-broken",
+                    "broken json",
+                    r#"{"status":"passed""#,
+                    now,
+                    10i64,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO p4_room_messages (
+                    msg_id, room_id, chain_id, origin_class, author_ref, taint,
+                    body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order
+                 ) VALUES (?1, 'room-a', NULL, 'bot', 'bot-a', 0, ?2, ?3, 'sha', ?4, ?5, ?6)",
+                params![
+                    "rmsg-bad-type",
+                    "msg:rmsg-bad-type",
+                    "wrong hop type",
+                    r#"{"status":"passed","hop":"bad"}"#,
+                    now,
+                    11i64,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO p4_room_messages (
+                    msg_id, room_id, chain_id, origin_class, author_ref, taint,
+                    body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order
+                 ) VALUES (?1, 'room-a', NULL, 'owner', 'owner', 0, ?2, ?3, 'sha', NULL, ?4, ?5)",
+                params![
+                    "rmsg-null-env",
+                    "msg:rmsg-null-env",
+                    "owner said \"passed\"",
+                    now,
+                    12i64,
+                ],
+            )?;
+
+            insert_room_message_tx(
+                conn,
+                "room-b",
+                None,
+                "bot",
+                "bot-c",
+                "pass 1",
+                now,
+                &RoomMessageMeta {
+                    status: Some("passed".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-b",
+                None,
+                "bot",
+                "bot-b",
+                "pass 2",
+                now,
+                &RoomMessageMeta {
+                    status: Some("passed".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            insert_room_message_tx(
+                conn,
+                "room-b",
+                None,
+                "bot",
+                "bot-c",
+                "done with \"passed\" text",
+                now,
+                &RoomMessageMeta {
+                    status: Some("done".to_string()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed room messages");
+
+        for (req_id, room_id) in [
+            ("qa-a-1", Some("room-a")),
+            ("qa-a-2", Some("room-a")),
+            ("qa-b-1", Some("room-b")),
+            ("qa-none", None),
+        ] {
+            let mut input = json!({
+                "requestId": req_id,
+                "projectId": "proj-1",
+                "afRun": "run-1",
+                "commitSha": "abc1234",
+                "requiredPlatforms": ["android"],
+            });
+            if let Some(rid) = room_id {
+                input["roomId"] = json!(rid);
+            }
+            db.create_qa_request(&input).expect("create qa request");
+        }
+
+        let all = db.list_p4_rooms_filtered(None, false).expect("list all");
+        assert_eq!(all.len(), 2);
+        let all_a = all
+            .iter()
+            .find(|r| r["roomId"] == "room-a")
+            .expect("room-a");
+        let all_b = all
+            .iter()
+            .find(|r| r["roomId"] == "room-b")
+            .expect("room-b");
+        assert_eq!(all_a["passCount"], 1);
+        assert_eq!(all_a["qaCount"], 2);
+        assert_eq!(all_a["isEmpty"], false);
+        assert_eq!(all_b["passCount"], 2);
+        assert_eq!(all_b["qaCount"], 1);
+        assert_eq!(all_b["isEmpty"], false);
+
+        let by_a = db
+            .list_p4_rooms_filtered(Some("bot-a"), false)
+            .expect("list bot-a");
+        assert_eq!(by_a, vec![all_a.clone()]);
+
+        let by_b = db
+            .list_p4_rooms_filtered(Some("bot-b"), false)
+            .expect("list bot-b");
+        assert_eq!(by_b, all);
+
+        let by_c = db
+            .list_p4_rooms_filtered(Some("bot-c"), false)
+            .expect("list bot-c");
+        assert_eq!(by_c, vec![all_b.clone()]);
+
+        let detail_a = db.get_p4_room("room-a").expect("detail room-a");
+        assert_eq!(detail_a["qaCount"], 2);
+        assert_eq!(
+            detail_a["qaRequests"].as_array().expect("qaRequests").len(),
+            2
+        );
+        assert_eq!(detail_a["passCount"], 1);
     }
 }
