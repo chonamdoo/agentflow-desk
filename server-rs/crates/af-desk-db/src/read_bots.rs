@@ -2880,6 +2880,7 @@ impl DeskDb {
                         servers_val,
                         "project",
                         bot_id,
+                        false,
                         &mut seen_ids,
                         &mut out,
                     );
@@ -3017,6 +3018,7 @@ impl DeskDb {
                             &Value::Array(user_only),
                             "user",
                             bot_id,
+                            true,
                             &mut seen_ids,
                             &mut out,
                         );
@@ -3033,6 +3035,7 @@ impl DeskDb {
                             &Value::Object(remaining),
                             "user",
                             bot_id,
+                            true,
                             &mut seen_ids,
                             &mut out,
                         );
@@ -3114,6 +3117,7 @@ fn collect_mcp_entries_from_json(
     servers_val: &Value,
     default_scope: &str,
     bot_id: Option<&str>,
+    reference_only: bool,
     seen_ids: &mut HashSet<String>,
     out: &mut Vec<Value>,
 ) {
@@ -3197,7 +3201,7 @@ fn collect_mcp_entries_from_json(
             .and_then(Value::as_str)
             .unwrap_or(default_scope);
         let auth_kind = classify_mcp_auth_kind(&entry, &json!({}), &json!([]));
-        out.push(json!({
+        let mut item = json!({
             "id": id,
             "name": name,
             "kind": "mcp",
@@ -3206,7 +3210,11 @@ fn collect_mcp_entries_from_json(
             "status": status,
             "scope": scope,
             "authKind": auth_kind,
-        }));
+        });
+        if reference_only && let Some(map) = item.as_object_mut() {
+            map.insert("referenceOnly".to_string(), Value::Bool(true));
+        }
+        out.push(item);
     }
 }
 

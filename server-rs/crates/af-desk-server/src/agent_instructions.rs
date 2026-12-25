@@ -3686,6 +3686,7 @@ fn normalize_mcp_entry_spec(raw: &Value) -> Option<Value> {
         _ => return None,
     };
     let mut out = obj.clone();
+    out.remove("referenceOnly");
     out.insert("type".to_string(), Value::String(kind.to_string()));
     if kind == "stdio" {
         let cmd = out.get("command").and_then(Value::as_str)?.trim();
@@ -3838,6 +3839,7 @@ fn discover_loaded_mcp_entries(
                     "spec": spec,
                     "file": item.get("file").and_then(Value::as_str).unwrap_or(&file_str),
                     "projectId": if scope == "user" { Value::Null } else { json!(entry_pid) },
+                    "referenceOnly": true,
                 }));
             }
         }
@@ -3848,6 +3850,7 @@ fn discover_loaded_mcp_entries(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             if !remaining.is_empty() && !norm_provider.is_empty() {
+                let first = out.len();
                 push_mcp_map_entries(
                     &remaining,
                     norm_provider,
@@ -3857,6 +3860,9 @@ fn discover_loaded_mcp_entries(
                     &mut seen,
                     &mut out,
                 );
+                for entry in &mut out[first..] {
+                    entry["referenceOnly"] = Value::Bool(true);
+                }
             }
         }
     }
