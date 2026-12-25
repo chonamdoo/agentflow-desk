@@ -10,6 +10,7 @@ import {
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { duration } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { type HookRun, hooksRan } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
 
@@ -38,7 +39,7 @@ function exitText(run: HookRun): string | undefined {
 
 function Output({ run }: { run: HookRun }) {
   return (
-    <div className="mt-[var(--s1u)] mb-[var(--s2u)] ml-[var(--s6u)] space-y-[var(--s1u)] rounded-lg border border-border bg-surface p-2.5 font-mono text-[11.5px] wrap-anywhere text-muted-foreground">
+    <div className="mt-[var(--s1u)] mb-[var(--s2u)] ml-[var(--s6u)] space-y-[var(--s1u)] rounded-lg border border-border bg-surface p-2.5 font-mono text-[length:var(--t-2xs)] wrap-anywhere text-muted-foreground">
       {run.source && (
         <p className="truncate text-3xs" title={run.source}>
           {run.source}
@@ -62,6 +63,7 @@ function Output({ run }: { run: HookRun }) {
  * of its own) uses the warning colour and shows its reason inline.
  */
 export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean }) {
+  const { lang } = useI18n();
   const [open, setOpen] = useState(false);
   const running = run.outcome === "running";
   const reason = warn ? firstLine(run.output) : undefined;
@@ -129,7 +131,7 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
         <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-[var(--s2u)]">
           {run.durationMs !== undefined && !running && (
             <span className="text-3xs text-muted-foreground/60 tabular-nums">
-              {duration(run.durationMs)}
+              {duration(run.durationMs, lang)}
             </span>
           )}
           <ChevronRight
@@ -147,6 +149,7 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
 
 /** Hook runs that succeeded one after another: one "3 hooks ran" row that opens into theirs. */
 export function HookBatchRow({ runs }: { runs: HookRun[] }) {
+  const { lang } = useI18n();
   const [open, setOpen] = useState(false);
   const ms = runs.reduce((sum, r) => sum + (r.durationMs ?? 0), 0);
   const events = [...new Set(runs.map((r) => r.event))].join(", ");
@@ -166,7 +169,9 @@ export function HookBatchRow({ runs }: { runs: HookRun[] }) {
         <span className="min-w-0 truncate text-2xs text-muted-foreground/70">{events}</span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-[var(--s2u)]">
           {ms > 0 && (
-            <span className="text-3xs text-muted-foreground/60 tabular-nums">{duration(ms)}</span>
+            <span className="text-3xs text-muted-foreground/60 tabular-nums">
+              {duration(ms, lang)}
+            </span>
           )}
           <ChevronRight
             className={cn(

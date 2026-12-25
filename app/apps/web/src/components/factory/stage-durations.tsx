@@ -63,7 +63,7 @@ export function ItemStageDurationsSection({
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <SectionLabel>Stage durations</SectionLabel>
         <span className="font-mono text-3xs text-fg3 tabular-nums">
-          Total {duration(resolvedTotal)}
+          Total {duration(resolvedTotal, "en")}
         </span>
       </div>
       <div className="card space-y-2 p-3">
@@ -85,7 +85,7 @@ export function ItemStageDurationsSection({
                   {entry.active && <span className="text-3xs font-normal text-fg3">current</span>}
                 </span>
                 <span className="shrink-0 font-mono text-fg2 tabular-nums">
-                  {duration(entry.durationMs)}
+                  {duration(entry.durationMs, "en")}
                 </span>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--s2)]">
@@ -158,13 +158,13 @@ export function ScorecardStageDurationsSection({
                   {entry.itemCount}
                 </TableCell>
                 <TableCell className="py-1.5 text-right font-mono tabular-nums">
-                  {duration(entry.medianDurationMs)}
+                  {duration(entry.medianDurationMs, "en")}
                 </TableCell>
                 <TableCell className="py-1.5 text-right font-mono tabular-nums text-muted-foreground">
-                  {duration(entry.avgDurationMs)}
+                  {duration(entry.avgDurationMs, "en")}
                 </TableCell>
                 <TableCell className="py-1.5 text-right font-mono tabular-nums text-muted-foreground">
-                  {duration(entry.maxDurationMs)}
+                  {duration(entry.maxDurationMs, "en")}
                 </TableCell>
               </TableRow>
             );

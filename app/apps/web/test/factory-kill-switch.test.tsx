@@ -139,18 +139,22 @@ describe("the kill switch's two ways to stop (#286)", () => {
 
 it("releases only the revision shown when the global confirmation opened", async () => {
   const client = createMockClient();
-  const change = vi.spyOn(client.factory, "setGlobalKillSwitch").mockRejectedValue(new Error("The stop setting changed"));
+  const change = vi
+    .spyOn(client.factory, "setGlobalKillSwitch")
+    .mockRejectedValue(new Error("The stop setting changed"));
   let current = { killSwitch: true, killSwitchRevision: 11 };
   vi.spyOn(client.factory, "getGlobalKillSwitch").mockImplementation(async () => current);
-  const { queryClient } = renderWithClient(<GeneralSettings />, client);
+  const { queryClient } = renderWithClient(<GeneralSettings />, client, { withRouter: true });
   fireEvent.click(await screen.findByRole("button", { name: "Release global kill switch" }));
   const release = await screen.findByRole("button", { name: "Release" });
   current = { killSwitch: true, killSwitchRevision: 12 };
   await act(() => queryClient.invalidateQueries({ queryKey: factoryKeys.globalSwitch }));
   fireEvent.click(release);
-  await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Check the global stop setting", {
-    description: "The stop setting changed",
-  }));
+  await waitFor(() =>
+    expect(toast.error).toHaveBeenCalledWith("Check the global stop setting", {
+      description: "The stop setting changed",
+    }),
+  );
   expect(change.mock.calls).toEqual([[{ active: false, expectedRevision: 11 }]]);
 });
 
@@ -160,20 +164,29 @@ it("shows and releases an acknowledged desktop stop when the general snapshot ca
   const commands: unknown[] = [];
   let reads = 0;
   let snapshots = 0;
-  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-    if (url.endsWith("/api/snapshot")) {
-      snapshots++;
-      return Response.json({ settings: { factory: { killSwitch: false } } });
-    }
-    if (!url.endsWith("/api/factory/kill-switch")) return new Response(null, { status: 404 });
-    if (init?.method === "GET") {
-      reads++;
-      return reads === 1 ? delayedRead.promise : Response.json({ ok: true, killSwitch: false, revision: 0 });
-    }
-    commands.push(JSON.parse(String(init?.body)));
-    return Response.json({ ok: true, killSwitch: commands.length === 1, revision: commands.length });
-  }));
-  const { queryClient } = renderWithClient(<GeneralSettings />, client);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/snapshot")) {
+        snapshots++;
+        return Response.json({ settings: { factory: { killSwitch: false } } });
+      }
+      if (!url.endsWith("/api/factory/kill-switch")) return new Response(null, { status: 404 });
+      if (init?.method === "GET") {
+        reads++;
+        return reads === 1
+          ? delayedRead.promise
+          : Response.json({ ok: true, killSwitch: false, revision: 0 });
+      }
+      commands.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        ok: true,
+        killSwitch: commands.length === 1,
+        revision: commands.length,
+      });
+    }),
+  );
+  const { queryClient } = renderWithClient(<GeneralSettings />, client, { withRouter: true });
   await waitFor(() => {
     expect(snapshots).toBeGreaterThan(0);
     expect(reads).toBe(1);
@@ -191,24 +204,31 @@ it("shows and releases an acknowledged desktop stop when the general snapshot ca
   fireEvent.click(await screen.findByRole("button", { name: "Release" }));
   await screen.findByText(t("settings.general.killSwitchOffHelp"));
   expect(screen.queryByRole("button", { name: "Stop every factory" })).not.toBeNull();
-  expect(commands).toEqual([{ active: true, on: true }, { active: false, expectedRevision: 1 }]);
+  expect(commands).toEqual([
+    { active: true, on: true },
+    { active: false, expectedRevision: 1 },
+  ]);
 });
 
 it("uses the legacy switch, not loop resume, to release a legacy project or global stop", async () => {
   let globalStop = true;
   const client = createHttpClient("http://desk");
   const writes: unknown[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-    const path = new URL(url).pathname;
-    if (init?.method === "GET") {
-      if (path === "/api/settings") return Response.json({ factory: { killSwitch: globalStop, killSwitchRevision: 9 } });
-      return new Response(null, { status: 404 });
-    }
-    writes.push([path, JSON.parse(String(init?.body))]);
-    if (path === "/api/factory/kill-switch") globalStop = false;
-    return Response.json({ on: false, stoppedSessions: [] });
-  }));
-  renderWithClient(<GeneralSettings />, client);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (init?.method === "GET") {
+        if (path === "/api/settings")
+          return Response.json({ factory: { killSwitch: globalStop, killSwitchRevision: 9 } });
+        return new Response(null, { status: 404 });
+      }
+      writes.push([path, JSON.parse(String(init?.body))]);
+      if (path === "/api/factory/kill-switch") globalStop = false;
+      return Response.json({ on: false, stoppedSessions: [] });
+    }),
+  );
+  renderWithClient(<GeneralSettings />, client, { withRouter: true });
   fireEvent.click(await screen.findByRole("button", { name: "Release global kill switch" }));
   fireEvent.click(await screen.findByRole("button", { name: "Release" }));
   await screen.findByText(t("settings.general.killSwitchOffHelp"));
@@ -222,15 +242,23 @@ it("uses the legacy switch, not loop resume, to release a legacy project or glob
 it("resumes only the named desktop project and rejects mismatched acknowledgements", async () => {
   const factory = createHttpClient("http://desk").factory;
   const writes: unknown[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-    if (init?.method === "GET" && url.endsWith("/api/factory/kill-switch")) {
-      return Response.json({ ok: true, killSwitch: true, revision: 18 });
-    }
-    writes.push([new URL(url).pathname, JSON.parse(String(init?.body))]);
-    return Response.json({ projectId: writes.length === 1 ? "alpha" : "beta", state: "running", updatedAt: at });
-  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "GET" && url.endsWith("/api/factory/kill-switch")) {
+        return Response.json({ ok: true, killSwitch: true, revision: 18 });
+      }
+      writes.push([new URL(url).pathname, JSON.parse(String(init?.body))]);
+      return Response.json({
+        projectId: writes.length === 1 ? "alpha" : "beta",
+        state: "running",
+        updatedAt: at,
+      });
+    }),
+  );
   await expect(factory.killSwitch({ projectId: "alpha" }, false)).resolves.toMatchObject({
-    projectId: "alpha", state: "running",
+    projectId: "alpha",
+    state: "running",
   });
   await expect(factory.killSwitch({ projectId: "alpha" }, false)).rejects.toThrow();
   expect(writes).toEqual(Array(2).fill(["/api/projects/alpha/factory/resume", {}]));
@@ -239,13 +267,22 @@ it("resumes only the named desktop project and rejects mismatched acknowledgemen
 it("does not downgrade unreadable desktop reads or retry a rejected revision as a legacy release", async () => {
   const factory = createHttpClient("http://desk").factory;
   const calls: unknown[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-    calls.push([init?.method, new URL(url).pathname, init?.body && JSON.parse(String(init.body))]);
-    if (init?.method === "GET") return Response.json({ ok: true, killSwitch: true });
-    return Response.json({ error: "factory_revision_conflict" }, { status: 409 });
-  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push([
+        init?.method,
+        new URL(url).pathname,
+        init?.body && JSON.parse(String(init.body)),
+      ]);
+      if (init?.method === "GET") return Response.json({ ok: true, killSwitch: true });
+      return Response.json({ error: "factory_revision_conflict" }, { status: 409 });
+    }),
+  );
   await expect(factory.getGlobalKillSwitch()).rejects.toThrow();
-  await expect(factory.setGlobalKillSwitch({ active: false, expectedRevision: 7 })).rejects.toMatchObject({ status: 409 });
+  await expect(
+    factory.setGlobalKillSwitch({ active: false, expectedRevision: 7 }),
+  ).rejects.toMatchObject({ status: 409 });
   expect(calls).toEqual([
     ["GET", "/api/factory/kill-switch", undefined],
     ["POST", "/api/factory/kill-switch", { active: false, expectedRevision: 7 }],

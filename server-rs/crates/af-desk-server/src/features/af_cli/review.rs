@@ -20,8 +20,9 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::capability::FeatureSupport;
+use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{parse_query_map, run_db};
+use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -218,6 +219,23 @@ async fn handle_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(String::as_str)
         .unwrap_or("");
     let refresh = matches!(q.get("refresh").map(String::as_str), Some("1" | "true"));
+    let b1 = ctx.as_batch1();
+    let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+    if scope.is_restricted() {
+        let aliases = match run_db(ctx.db, Registry::aliases).await {
+            Ok(aliases) => aliases,
+            Err(err) => return db_error_response(err, &b1),
+        };
+        if !scope.allows(Some(raw_project_id), &aliases) {
+            return json_error_opts(
+                StatusCode::NOT_FOUND,
+                "project_not_found",
+                &format!("No project {raw_project_id}"),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    }
     let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
@@ -1143,12 +1161,18 @@ pub fn merge_start_preflight_into_payload(payload: &mut Value, preflight: Option
 }
 
 fn read_kit_from_disk(project_root: &Path) -> Option<Value> {
-    let kit_path = project_root
-        .join(".git")
-        .join("agent-flow")
-        .join("kit")
-        .join("kit.json");
+    read_kit_from_git_dir(&project_root.join(".git"))
+}
+
+fn read_kit_from_git_dir(git_dir: &Path) -> Option<Value> {
+    let kit_path = git_dir.join("agent-flow").join("kit").join("kit.json");
     let raw = fs::read_to_string(kit_path).ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
     val.is_object().then_some(val)
+}
+
+pub(super) fn kit_has_capability(git_dir: &Path, capability: &str) -> bool {
+    extract_kit_capabilities(read_kit_from_git_dir(git_dir).as_ref())
+        .iter()
+        .any(|item| item == capability)
 }

@@ -1,0 +1,73 @@
+PM 작업 세션 모델  상태 687088  전이 3295812  반례 0  순환 0
+  도달 두 작업이 모두 완료
+  도달 앞 작업이 끝나 뒤 작업이 시작
+  도달 앞 작업을 기다리는 대기
+  도달 자리가 없어 대기
+  도달 결과를 내고 확인을 기다림
+  도달 턴이 끝난 뒤 질문에 답함
+  도달 답이 다음 턴으로 전달
+  도달 한 작업은 멈추고 다른 작업은 진행
+  도달 멈춘 작업을 이어서 진행
+  도달 재시작 뒤 대기 작업이 남음
+  도달 재시작으로 끊긴 턴
+  도달 재시작 전에 저장된 답이 뒤에 반영
+  도달 승인한 발송 한 번
+  도달 발송 결과를 모름
+  도달 정지로 승인이 풀림
+  도달 정지 뒤 사람이 다시 이어서 시작
+  도달 기능을 끈 뒤 새 시작 없음
+도달 가능성: 17 / 17
+  StartBeforeApproval -> W1_no_start_before_approval
+  PmApprovesPlan -> W1_no_start_before_approval
+  SelfReportCompletes -> W2_only_a_person_completes
+  SubmitCompletes -> W2_only_a_person_completes
+  TurnEndCompletes -> W2_only_a_person_completes
+  AgentAnswersOwnRequest -> W2_only_a_person_completes
+  IgnoreDependency -> W3_dependency_first
+  DependencyOnSubmit -> W3_dependency_first
+  StartDuringStop -> W4_no_start_while_stopped
+  CreateAfterStop -> W4_no_start_while_stopped
+  DeliverDuringStop -> W4_no_start_while_stopped
+  MessageDuringStop -> W4_no_start_while_stopped
+  StaleApprovalStarts -> W5_stale_approval_starts_nothing
+  StaleApprovalDelivers -> W5_stale_approval_starts_nothing
+  StartIgnoresCapacity -> W6_capacity
+  DeliverIgnoresCapacity -> W6_capacity
+  StartWhilePaused -> W7_paused_task_gets_no_turn
+  DeliverWhilePaused -> W7_paused_task_gets_no_turn
+  PauseStopsOthers -> W8_other_tasks_keep_going
+  FailureWithdrawsOthers -> W8_other_tasks_keep_going
+  RefusalKeepsDependents -> W25_refused_start_releases_waiting_tasks
+  SecondSessionAfterRestart -> W9_one_session_per_task
+  WithdrawWaitingOnRestart -> W10_waiting_task_is_kept
+  WithdrawWhenFull -> W10_waiting_task_is_kept
+  RestartResumesTurn -> W11_restart_starts_nothing
+  SendWithoutAnswer -> W12_send_needs_its_own_approval
+  ApprovalReused -> W12_send_needs_its_own_approval
+  ResendAfterUnknown -> W13_send_at_most_once
+  AnswerClosesOnlyInbox -> W14_request_closes_in_both_places
+  SupersedeLeavesInbox -> W14_request_closes_in_both_places
+  AnswerNotDelivered -> W16_answer_reaches_the_task
+  OffStarts -> W15_off_starts_nothing
+  OffDelivers -> W15_off_starts_nothing
+  ForeignParentAccepted -> W17_parent_in_same_project
+변이 검출: 34 / 34
+시작 근거 모델  상태 1408  전이 3138  반례 0  순환 0
+  도달 무인 시작이 막힌 프로바이더도 승인한 계획은 시작
+  도달 승인 없는 시작은 프로바이더가 허용할 때만
+  도달 정지로 풀린 승인을 다시 승인해 시작
+  도달 고친 계획을 다시 승인해 시작
+  도달 시작 결과를 모르고 재시작
+  도달 근거를 읽지 못하는 코어는 시작 전에 거절
+도달 가능성: 6 / 6
+  UnapprovedCountsAsPerson -> W18_person_start_needs_approval
+  OldEpochCountsAsPerson -> W19_person_start_needs_current_stop_epoch
+  StopAfterClaimIgnored -> W19_person_start_needs_current_stop_epoch
+  RevisedPlanKeepsApproval -> W20_person_start_needs_current_plan
+  ApprovalStartsTwice -> W21_one_start_per_approval
+  MarkerInsteadOfAuthority -> W22_worker_never_acts_as_person
+  ApprovedStaysUnattended -> W23_approved_start_is_not_refused
+  UnattendedIgnoresProvider -> W24_unattended_start_needs_provider_support
+  OldCoreGetsAuthority -> W24_unattended_start_needs_provider_support
+변이 검출: 9 / 9
+결과: 기대대로

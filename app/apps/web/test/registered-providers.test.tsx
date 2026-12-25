@@ -1,0 +1,236 @@
+import type { McpCatalogEntry, SnapshotProviderDescriptor } from "@codeden/contracts";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
+import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
+import { SetupChecklist } from "@/components/setup/checklist";
+import { createHttpClient } from "@/lib/api/http-client";
+import { createMockClient } from "@/lib/api/mock";
+import { useProviderChoices } from "@/lib/provider-choices";
+import { parseSetupStatus } from "@/lib/setup-compat";
+import { useLocaleStore } from "@/stores/locale";
+import { renderWithClient } from "./utils";
+
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  useNavigate: () => vi.fn(),
+}));
+
+const REGISTRY = [
+  { id: "brand-new-cli", displayName: "Brand New CLI", loginCommand: "login", readOnly: true },
+  { id: "claude", displayName: "Claude", loginCommand: "login", readOnly: true },
+  { id: "codex", displayName: "Codex", loginCommand: "login", readOnly: true },
+  { id: "agy", displayName: "Antigravity", loginCommand: "login", readOnly: false },
+  { id: "local-llm", displayName: "Local LLM", loginCommand: "", readOnly: false },
+];
+const IDS = REGISTRY.map(({ id }) => id);
+
+const DESCRIPTORS: SnapshotProviderDescriptor[] = REGISTRY.map(
+  ({ id, displayName, loginCommand, readOnly }) => ({
+    id,
+    displayName,
+    loginCommand,
+    capabilities: { readOnly },
+  }),
+);
+
+const setupStatus = () =>
+  parseSetupStatus({
+    checkedAt: "2026-12-23T00:00:00.000Z",
+    setupCompleted: true,
+    ready: true,
+    warnings: [{ id: "brand-new-cli", message: "sign-in expires soon" }],
+    checks: ["gh", ...[...IDS].reverse()].map((id) => ({
+      id,
+      label: `${id} check`,
+      state: "ok",
+      installed: true,
+      message: "ready",
+    })),
+  });
+
+async function registryClient() {
+  const base = createMockClient();
+  const snapshot = await base.getSnapshot();
+  const status = setupStatus();
+  return {
+    ...base,
+    getSetupStatus: async () => status,
+    getSnapshot: async () => ({ ...snapshot, providers: DESCRIPTORS }),
+  };
+}
+
+const MCP_ENTRY: McpCatalogEntry = {
+  id: "docs-local",
+  name: "docs-local",
+  titleKo: "문서 검색 MCP",
+  summaryKo: "로컬 문서를 조회하는 MCP 서버",
+  publisher: "AgentFlow",
+  trustTier: "verified_official",
+  category: "docs_knowledge",
+  transport: "stdio",
+  hostCompat: "both",
+  riskTier: "read_only",
+  defaultActionClasses: ["read_local"],
+  pinnedPackage: { registry: "npm", name: "@agentflow/docs-mcp", exactVersion: "1.2.3" },
+  commandTemplate: { command: "node", args: ["docs-mcp.js"] },
+  requiredSecrets: [],
+  configFields: [],
+  expectedToolsPreview: ["search_docs"],
+  tags: ["docs"],
+};
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  useLocaleStore.getState().setLanguage("en");
+});
+
+function FirstChoice() {
+  return <p>first: {useProviderChoices({}).first}</p>;
+}
+
+describe("screens follow the server's provider list", () => {
+  async function lateRegistry() {
+    const client = await registryClient();
+    const snapshot = await client.getSnapshot();
+    let arrive = () => {};
+    const arrived = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    return {
+      client: {
+        ...client,
+        getSnapshot: async () => {
+          await arrived;
+          return {
+            ...snapshot,
+            providers: DESCRIPTORS.filter((p) => ["brand-new-cli", "local-llm"].includes(p.id)),
+          };
+        },
+      },
+      arrive: async () => {
+        arrive();
+        expect(await screen.findByText("first: brand-new-cli")).toBeTruthy();
+      },
+    };
+  }
+
+  it("installs for the provider the owner reviewed when the list arrives later", async () => {
+    const { client, arrive } = await lateRegistry();
+    const install = vi.fn(client.mcpMarketplace.install);
+    const preview = vi.fn(client.mcpMarketplace.preview);
+    renderWithClient(
+      <>
+        <FirstChoice />
+        <McpInstallDrawer entry={MCP_ENTRY} onClose={() => {}} onInstalled={() => {}} />
+      </>,
+      { ...client, mcpMarketplace: { ...client.mcpMarketplace, preview, install } },
+    );
+    fireEvent.click(await screen.findByTestId("mcp-install-preview-btn"));
+    fireEvent.click(await screen.findByTestId("mcp-owner-confirm-checkbox"));
+    await arrive();
+    fireEvent.click(screen.getByTestId("mcp-install-confirm-btn"));
+    await waitFor(() => expect(install).toHaveBeenCalled());
+    expect(preview.mock.calls[0]?.[0].targetProviders).toEqual(["claude"]);
+    expect(install.mock.calls[0]?.[0].targetProviders).toEqual(["claude"]);
+  });
+
+  it("saves to the provider whose diff was reviewed when the list arrives later", async () => {
+    const { client, arrive } = await lateRegistry();
+    const diffMcp = vi.fn(async () => ({
+      absolutePath: "agent-config-mcp.json",
+      exists: true,
+      patch: "@@ -1 +1 @@\n-old\n+new\n",
+      additions: 1,
+      deletions: 1,
+      changed: true,
+    }));
+    const upsertMcp = vi.fn(client.agentConfig.upsertMcp);
+    renderWithClient(
+      <>
+        <FirstChoice />
+        <McpServerDialog
+          open
+          onOpenChange={() => {}}
+          projectId={null}
+          editing={null}
+          onSaved={() => {}}
+        />
+      </>,
+      { ...client, agentConfig: { ...client.agentConfig, diffMcp, upsertMcp } },
+    );
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "docs" } });
+    fireEvent.change(screen.getByLabelText("Command"), { target: { value: "node" } });
+    fireEvent.click(screen.getByRole("button", { name: "Review & save" }));
+    await waitFor(() => expect(diffMcp).toHaveBeenCalled());
+    await arrive();
+    fireEvent.click(await screen.findByRole("button", { name: "Save to file" }));
+    await waitFor(() => expect(upsertMcp).toHaveBeenCalled());
+    expect(diffMcp).toHaveBeenCalledWith(expect.objectContaining({ provider: "claude" }));
+    expect(upsertMcp).toHaveBeenCalledWith(expect.objectContaining({ provider: "claude" }));
+  });
+
+  it.each(IDS)("takes only the sign-in command the server sent for %s", async (id) => {
+    const reply = { tool: id, command: `${id} login`, args: ["login"] };
+    const fetchMock = vi.fn(async () => Response.json(reply));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createHttpClient("http://desk");
+    await expect(client.loginCommand(id)).resolves.toMatchObject(reply);
+    reply.tool = "rm";
+    await expect(client.loginCommand(id)).rejects.toThrow(`not "${id}"`);
+    reply.tool = id;
+    reply.command = "";
+    await expect(client.loginCommand(id)).rejects.toThrow("has no sign-in command");
+  });
+
+  it("matches the server's setup tool list while loading and keeps unseen providers visible", async () => {
+    const client = await registryClient();
+    const resolved = parseSetupStatus({
+      checkedAt: "2026-12-23T00:00:00.000Z",
+      setupCompleted: false,
+      ready: true,
+      warnings: [],
+      checks: [
+        ...IDS.map((id) => ({
+          id,
+          label: `${id} check`,
+          state: "missing",
+          installed: false,
+          message: "missing",
+        })),
+        {
+          id: "opencode",
+          label: "OpenCode",
+          state: "missing",
+          installed: false,
+          message: "missing",
+        },
+        { id: "gh", label: "GitHub CLI", state: "ok", installed: true, message: "ready" },
+        { id: "git", label: "git", state: "ok", installed: true, message: "ready" },
+        { id: "node", label: "Node.js", state: "ok", installed: true, message: "ready" },
+      ],
+    });
+    let finish = () => {};
+    const pending = new Promise<typeof resolved>((resolve) => {
+      finish = () => resolve(resolved);
+    });
+    renderWithClient(<SetupChecklist />, { ...client, getSetupStatus: () => pending });
+
+    const list = await screen.findByTestId("setup-checklist");
+    await waitFor(() => expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull());
+    const pendingIds = Array.from(list.querySelectorAll("[data-check]")).map((el) =>
+      el.getAttribute("data-check"),
+    );
+    expect(pendingIds).toEqual([...IDS, "gh", "git", "node"]);
+    expect(list.querySelector('[data-check="git"]')?.textContent).toContain("git");
+    expect(list.querySelector('[data-check="node"]')?.textContent).toContain("Node.js");
+    expect(list.querySelector('[data-check="browser"]')).toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
+
+    finish();
+    await waitFor(() => expect(list.querySelector('[data-check="opencode"]')).not.toBeNull());
+    expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
+  });
+});

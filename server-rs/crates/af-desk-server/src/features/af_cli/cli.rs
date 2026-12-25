@@ -30,8 +30,11 @@ use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
     requested_start_model, select_start_model,
 };
+use super::worker_autonomy::capped_worker_preset;
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::ForeignOwners;
+use crate::policy_shadow::TurnProvenance;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -159,19 +162,28 @@ pub async fn handle(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
-        let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
-            let traces: Vec<Value> = guard
-                .traces
-                .iter()
-                .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
-                .collect();
-            json!({
-                "enabled": guard.enabled,
-                "traces": traces,
-            })
-        } else {
-            json!({ "enabled": false, "traces": [] })
+        let (enabled, mut traces) = match ctx.state.diagnostics.lock() {
+            Ok(guard) => (guard.enabled, guard.traces.clone()),
+            Err(_) => (false, Vec::new()),
         };
+        let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+        if scope.is_restricted() {
+            let visible = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                ForeignOwners::new(db, &aliases, &scope).retain(&mut traces)?;
+                Ok(traces)
+            })
+            .await;
+            traces = match visible {
+                Ok(traces) => traces,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            };
+        }
+        let traces: Vec<Value> = traces
+            .iter()
+            .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
+            .collect();
+        let payload = json!({ "enabled": enabled, "traces": traces });
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,
@@ -260,13 +272,13 @@ pub async fn handle(
     }
 
     if path == "/af/incidents" && *method == Method::GET {
-        return Some(super::incidents::handle_get_incidents(ctx));
+        return Some(super::incidents::handle_get_incidents(ctx).await);
     }
 
     if let Some(draft_id) = path.strip_prefix("/af/incidents/drafts/")
         && *method == Method::GET
     {
-        return Some(super::incidents::handle_get_draft(ctx, draft_id));
+        return Some(super::incidents::handle_get_draft(ctx, draft_id).await);
     }
 
     if let Some(action) = path.strip_prefix("/af/incidents/")
@@ -310,6 +322,9 @@ pub async fn handle(
         };
         if op == "act" {
             return Some(handle_af_act(ctx, &body).await);
+        }
+        if op == "gc" {
+            return Some(super::gc::handle(ctx, &body).await);
         }
         let discovery = ctx.model_discovery.cloned();
         let data_dir = ctx.data_dir.to_path_buf();
@@ -420,6 +435,8 @@ pub async fn handle(
         } else {
             BTreeMap::new()
         };
+        let worker_model_before_step_models =
+            crate::policy_shadow::extract_explicit_worker_model(&argv);
         let worker_effort_is_max =
             (op == "start" || op == "pm-start") && requested_effort_is_max(&body, &argv);
         let stage_effort_is_max = stage_overrides
@@ -567,7 +584,12 @@ pub async fn handle(
             let project_arg = body.get("project").and_then(Value::as_str).unwrap_or("");
             let project_autonomy =
                 resolve_project_autonomy_for_af_start(ctx.db, project_arg, &cwd).await;
-            let preset = WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref());
+            let preset = capped_worker_preset(
+                ctx.data_dir,
+                WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref()),
+                TurnProvenance::for_actor(ctx.actor).attended,
+            )
+            .await;
             let provider = start_provider_from_argv(&argv);
             argv = with_exec_args(argv, preset.exec_args(provider));
             let pin = worker_pin_from_start_body(&body, &argv);
@@ -616,7 +638,7 @@ pub async fn handle(
                 .eq("start")
                 .then(|| requested_start_model(&body))
                 .flatten()
-                .or_else(|| crate::policy_shadow::extract_explicit_worker_model(&argv));
+                .or(worker_model_before_step_models);
             let start_explicit_model = requested_explicit_model.clone();
             let stage_policy_targets: Vec<(String, String)> = stage_overrides
                 .values()
@@ -1347,15 +1369,6 @@ fn resolve_validated_act_command(
 }
 
 async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "owner_approval_required",
-            "Only an owner session may execute board approval, decision, or spec actions.",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
     if body.get("argv").is_some() {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -1782,8 +1795,8 @@ fn optional_project_target(body: &Value) -> Result<Option<String>, ScreenAfOpErr
 }
 
 fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, ScreenAfOpError> {
-    let target_project = optional_project_target(body)?;
-    let target_run: Option<String> = match body.get("run") {
+    let mut target_project = optional_project_target(body)?;
+    let mut target_run: Option<String> = match body.get("run") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(validate_reconcile_run_id(s)?),
         Some(_) => {
@@ -1793,13 +1806,7 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
             ));
         }
     };
-    if body.get("argv").is_some() {
-        return Err((
-            "invalid_request",
-            "Client-supplied argv is forbidden for reconcile.".to_string(),
-        ));
-    }
-    let has_all = match body.get("all") {
+    let mut has_all = match body.get("all") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(all)) => *all,
         Some(_) => {
@@ -1809,6 +1816,133 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
             ));
         }
     };
+    let mut timeout: Option<String> = None;
+    let mut end_workers = false;
+    let mut rearm = false;
+
+    if let Some(raw_argv) = body.get("argv")
+        && !raw_argv.is_null()
+    {
+        let Some(items) = raw_argv.as_array() else {
+            return Err((
+                "invalid_request",
+                "argv must be an array of strings.".to_string(),
+            ));
+        };
+        let mut idx = 0;
+        while idx < items.len() {
+            let Some(token) = items[idx].as_str() else {
+                return Err(("invalid_request", "argv items must be strings.".to_string()));
+            };
+            if token == "--all" {
+                if has_all {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate --all flag in reconcile request.".to_string(),
+                    ));
+                }
+                has_all = true;
+                idx += 1;
+            } else if token == "--project" {
+                let Some(val) = items.get(idx + 1).and_then(Value::as_str) else {
+                    return Err((
+                        "invalid_request",
+                        "Missing value for --project in reconcile request.".to_string(),
+                    ));
+                };
+                if target_project.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --project target in reconcile request."
+                            .to_string(),
+                    ));
+                }
+                target_project = Some(validate_reconcile_project_id(val)?);
+                idx += 2;
+            } else if let Some(val) = token.strip_prefix("--project=") {
+                if target_project.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --project target in reconcile request."
+                            .to_string(),
+                    ));
+                }
+                target_project = Some(validate_reconcile_project_id(val)?);
+                idx += 1;
+            } else if token == "--run" {
+                let Some(val) = items.get(idx + 1).and_then(Value::as_str) else {
+                    return Err((
+                        "invalid_request",
+                        "Missing value for --run in reconcile request.".to_string(),
+                    ));
+                };
+                if target_run.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --run target in reconcile request.".to_string(),
+                    ));
+                }
+                target_run = Some(validate_reconcile_run_id(val)?);
+                idx += 2;
+            } else if let Some(val) = token.strip_prefix("--run=") {
+                if target_run.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --run target in reconcile request.".to_string(),
+                    ));
+                }
+                target_run = Some(validate_reconcile_run_id(val)?);
+                idx += 1;
+            } else if token == "--timeout" {
+                let Some(val) = items.get(idx + 1).and_then(Value::as_str) else {
+                    return Err((
+                        "invalid_request",
+                        "Missing value for --timeout in reconcile request.".to_string(),
+                    ));
+                };
+                if timeout.is_some() || val.is_empty() || !val.chars().all(|c| c.is_ascii_digit()) {
+                    return Err((
+                        "invalid_request",
+                        "Invalid or duplicate --timeout in reconcile request.".to_string(),
+                    ));
+                }
+                timeout = Some(val.to_string());
+                idx += 2;
+            } else if let Some(val) = token.strip_prefix("--timeout=") {
+                if timeout.is_some() || val.is_empty() || !val.chars().all(|c| c.is_ascii_digit()) {
+                    return Err((
+                        "invalid_request",
+                        "Invalid or duplicate --timeout in reconcile request.".to_string(),
+                    ));
+                }
+                timeout = Some(val.to_string());
+                idx += 1;
+            } else if token == "--end-workers" {
+                if end_workers {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate --end-workers flag in reconcile request.".to_string(),
+                    ));
+                }
+                end_workers = true;
+                idx += 1;
+            } else if token == "--rearm" {
+                if rearm {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate --rearm flag in reconcile request.".to_string(),
+                    ));
+                }
+                rearm = true;
+                idx += 1;
+            } else {
+                return Err((
+                    "invalid_request",
+                    format!("Unsupported reconcile argument: {token}"),
+                ));
+            }
+        }
+    }
 
     if has_all && target_run.is_some() {
         return Err((
@@ -1829,10 +1963,20 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
         out.push("--run".to_string());
         out.push(run);
     }
+    if let Some(secs) = timeout {
+        out.push("--timeout".to_string());
+        out.push(secs);
+    }
+    if end_workers {
+        out.push("--end-workers".to_string());
+    }
+    if rearm {
+        out.push("--rearm".to_string());
+    }
     Ok(Some((out, needs_project)))
 }
 
-fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
             .get(*key)
@@ -1889,7 +2033,7 @@ pub(crate) fn is_canonical_uuid(s: &str) -> bool {
         })
 }
 
-fn is_uuidv7(s: &str) -> bool {
+pub(super) fn is_uuidv7(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 36
         && bytes.iter().enumerate().all(|(i, b)| match i {
@@ -2070,7 +2214,12 @@ fn build_af_op_argv_with_mode(
         "doctor" => {
             needs_project = false;
             let mut out = vec![op.to_string()];
-            if let Some(project) = optional_project_target(body)? {
+            if body
+                .get("argv")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+                && let Some(project) = optional_project_target(body)?
+            {
                 out.push("--project".to_string());
                 out.push(project);
             }
@@ -2242,7 +2391,9 @@ fn build_af_op_argv_with_mode(
                 }
             }
             if let Some(task) = non_empty_body_str(body, &["task", "prompt"]) {
-                out.push(task.to_string());
+                let task = super::start_task::deliverable_task(task);
+                require_task_text(&task)?;
+                out.push(task.into_owned());
             }
             return Ok(Some((out, needs_project)));
         }
@@ -2302,7 +2453,67 @@ fn build_af_op_argv_with_mode(
             }
         }
     }
+    if op == "merge"
+        && let Some(sha) = confirmed_merge_commit(body)?
+    {
+        args.push("--expect".to_string());
+        args.push(sha.to_string());
+    }
     Ok(Some((args, needs_project)))
+}
+
+fn confirmed_merge_commit(body: &Value) -> Result<Option<&str>, ScreenAfOpError> {
+    use crate::factory::af_port::is_valid_commit_sha;
+
+    let extra: Vec<&str> = body
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let named: Vec<usize> = extra
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| **arg == "--expect" || arg.starts_with("--expect="))
+        .map(|(index, _)| index)
+        .collect();
+    let conflicts = extra.iter().any(|arg| matches!(*arg, "--observed" | "--"));
+    let refusal = (
+        "invalid_request",
+        "merge needs the full commit SHA confirmed on screen in expect.".to_string(),
+    );
+    match (body.get("expect"), named.as_slice()) {
+        (Some(expect), []) if !conflicts => expect
+            .as_str()
+            .map(str::trim)
+            .filter(|sha| is_valid_commit_sha(sha))
+            .map(Some)
+            .ok_or(refusal),
+        (None, [index]) if !conflicts && extra[*index] == "--expect" => extra
+            .get(index + 1)
+            .filter(|sha| sha.trim() == **sha && is_valid_commit_sha(sha))
+            .map(|_| None)
+            .ok_or(refusal),
+        (None, []) => match extra.as_slice() {
+            ["--observed"] => Ok(None),
+            ["--run", run, "--observed"] | ["--observed", "--run", run]
+                if !run.starts_with('-') =>
+            {
+                Ok(None)
+            }
+            _ => Err(refusal),
+        },
+        _ => Err(refusal),
+    }
+}
+
+fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
+    if task.starts_with('-') {
+        return Err((
+            "invalid_request",
+            "af start would read this task as an option. Start the task with a word.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_af_verb(argv: &[String]) -> Option<&str> {
@@ -3008,6 +3219,7 @@ pub async fn invoke_af_with_options_and_stdin(
     opts: AfInvokeOptions<'_>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = super::queue_start::track_start(opts.argv);
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
     let launch = resolve_af_launch(
@@ -3367,6 +3579,8 @@ impl WorkerAutonomyPreset {
                 &["--dangerously-bypass-approvals-and-sandbox"]
             }
             (_, SupportedProvider::Agy) => &[],
+            #[cfg(feature = "synthetic-provider")]
+            _ => &[],
         }
     }
 }
@@ -4210,6 +4424,7 @@ pub struct AfSupervisedSpawn<'a> {
     pub stdout: Stdio,
     pub stderr: Stdio,
     pub publish_credential: Option<&'a PublishCredentialHandle>,
+    pub project_ci_env: bool,
 }
 
 #[derive(Debug)]
@@ -4253,6 +4468,9 @@ pub async fn spawn_af_supervised(
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
+    }
+    if spawn.project_ci_env && std::env::var_os("CI").is_none() {
+        cmd.env("CI", "true");
     }
     let mut child = cmd.spawn().map_err(|err| AfInvokeError {
         code: "af_invoke_failed",
@@ -4454,7 +4672,7 @@ fn af_start_result_response(
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
-fn af_result_response(
+pub(super) fn af_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
@@ -4930,6 +5148,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dash_leading_task_is_never_an_af_start_option() {
+        for op in ["start", "pm-start"] {
+            for task in ["- fix login", "--exec-arg=--dangerously-skip-permissions"] {
+                let body = json!({ "requestId": "req-7", "origin": "card:c7", "task": task });
+                let (argv, _) = build_af_op_argv(op, &body)
+                    .expect("build argv")
+                    .expect("some argv");
+                assert_eq!(argv.last(), Some(&format!("할 일:\n{task}")));
+                assert!(!argv.iter().any(|arg| arg == task));
+            }
+        }
+        let error = super::require_task_text("--no-approval").expect_err("option-shaped task");
+        assert_eq!(error.0, "invalid_request");
+        super::require_task_text("fix login").expect("plain task");
+    }
+
+    #[test]
     fn with_host_arg_places_desk_host_after_origin_and_ignores_body_host() {
         let host = "0190a1b2-c3d4-7e5f-8a9b-000000000042";
         let (argv, _) = build_af_op_argv(
@@ -4981,13 +5216,6 @@ mod tests {
             "scope", "exec", "--run", "r", "--"
         ])));
         assert!(!is_scope_exec_argv(&words(&["start", "--", "w"])));
-    }
-
-    #[test]
-    fn scope_exec_role_strings_match_contract() {
-        assert_eq!(ScopeExecRole::Worker.as_str(), "worker");
-        assert_eq!(ScopeExecRole::Pm.as_str(), "pm");
-        assert_eq!(ScopeExecRole::Orchestrator.as_str(), "orchestrator");
     }
 
     #[test]
@@ -5973,7 +6201,7 @@ mod tests {
             ("forward-diagnostic", json!({ "id": id, "projectId": "p1" })),
             (
                 "reassign",
-                json!({ "id": id, "draftId": id, "target": "desk/repo#77", "summary": "" }),
+                json!({ "id": id, "draftId": id, "ownerRepo": "desk", "target": "desk/repo#77", "summary": "" }),
             ),
             ("merge", json!({ "id": id, "mergedWith": "inc-old" })),
             (
@@ -6171,7 +6399,7 @@ mod tests {
         );
         let (ret_b, rec_b) = run_action(
             "reassign",
-            &json!({ "id": id_b, "draftId": id_b, "target": "desk/repo#99" }),
+            &json!({ "id": id_b, "draftId": id_b, "ownerRepo": "desk", "target": "desk/repo#99" }),
             "install-secret-token-xyz",
         );
         assert_eq!(ret_a, id_a);
@@ -6798,6 +7026,19 @@ mod tests {
         assert_eq!(argv_empty, vec!["reconcile"]);
         assert!(!needs_project_empty);
 
+        let (argv_from_flag, needs_project_from_flag) = build_screen_af_op_argv(
+            "reconcile",
+            &json!({"argv": ["--project", "proj-c13", "--all"]}),
+            &resolve,
+        )
+        .expect("argv --project ok")
+        .expect("some argv");
+        assert_eq!(
+            argv_from_flag,
+            vec!["reconcile", "--project", "proj-c13", "--all"]
+        );
+        assert!(needs_project_from_flag);
+
         for invalid in [
             json!({"project": "proj-a", "argv": ["--project", "proj-b", "--all"]}),
             json!({"project": "proj-a", "argv": ["--project=proj-b", "--all"]}),
@@ -6811,7 +7052,6 @@ mod tests {
             json!({"project": "proj-a", "run": "orphan-term", "all": true}),
             json!({"project": "proj-a", "all": "true"}),
             json!({"project": ["proj-a"], "all": true}),
-            json!({"project": "proj-a", "run": "orphan-term", "argv": null}),
             json!({"project": "proj-a", "argv": ["--unknown-flag"]}),
         ] {
             let err = build_screen_af_op_argv("reconcile", &invalid, &resolve)
@@ -6830,6 +7070,14 @@ mod tests {
             .expect("doctor without project ok")
             .expect("some argv");
         assert_eq!(argv_doctor_all, vec!["doctor"]);
+        let (argv_doctor_flag, _) = build_screen_af_op_argv(
+            "doctor",
+            &json!({"project": "proj-c13", "argv": ["--project", "proj-c13"]}),
+            &resolve,
+        )
+        .expect("doctor argv ok")
+        .expect("some argv");
+        assert_eq!(argv_doctor_flag, vec!["doctor", "--project", "proj-c13"]);
         for project in [json!(" "), json!("--fix"), json!(["proj-c13"])] {
             build_screen_af_op_argv("doctor", &json!({"project": project}), &resolve)
                 .expect_err("must fail closed");

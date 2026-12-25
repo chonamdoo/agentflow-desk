@@ -1,3 +1,4 @@
+import type { Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
@@ -21,7 +22,31 @@ export function useRefreshModels() {
       providerIds.map(async (id) => {
         try {
           const result = await client.refreshModels(id);
-          return result.status === "failed" ? { id, reason: result.error } : null;
+          if (result.status === "failed") return { id, reason: result.error };
+          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+            s
+              ? {
+                  ...s,
+                  runner: {
+                    ...s.runner,
+                    providers: s.runner.providers.map((p) =>
+                      p.id === id
+                        ? {
+                            ...p,
+                            models: result.models,
+                            capabilities: {
+                              ...p.capabilities,
+                              discoveryStatus: result.status,
+                              discoveryError: null,
+                            },
+                          }
+                        : p,
+                    ),
+                  },
+                }
+              : s,
+          );
+          return null;
         } catch (error) {
           return { id, reason: (error as Error).message };
         }

@@ -210,6 +210,114 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
     expect(saved?.model).toBe("gpt-6.3");
   });
 
+  it("offers a newly registered provider by its display name and saves its id", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      providers: [
+        { id: "claude", displayName: "Claude", aliases: ["claude-code"] },
+        { id: "codex", displayName: "Codex", aliases: [] },
+        { id: "agy", displayName: "Antigravity", aliases: ["antigravity"] },
+        {
+          id: "new-cli",
+          displayName: "New CLI",
+          aliases: ["new-cli-alias"],
+          loginCommand: "new-cli login",
+          loginDeferredToSession: false,
+        },
+        {
+          id: "deferred-cli",
+          displayName: "Deferred CLI",
+          loginCommand: null,
+          loginDeferredToSession: true,
+        },
+        {
+          id: "local-cli",
+          displayName: "Local CLI",
+          loginCommand: null,
+          loginDeferredToSession: false,
+        },
+      ],
+    });
+    await client.upsertProviderBinding("b-unlisted", {
+      harness: "never-heard-of",
+      model: "default",
+      authMode: "none",
+    });
+    const upsertSpy = vi.spyOn(client, "upsertProviderBinding");
+
+    renderWithClient(<BotRoutingPanel botId="bot-new-provider" />, client);
+    const panel = await openRoutingPanel("en");
+    const select = within(panel).getByTestId("binding-harness-select") as HTMLSelectElement;
+    const options = () =>
+      Array.from(select.options).map((option) => [option.value, option.textContent]);
+
+    await waitFor(() =>
+      expect(options()).toEqual([
+        ["claude-code", "Claude"],
+        ["codex", "Codex"],
+        ["agy", "Antigravity"],
+        ["ollama", "ollama"],
+        ["lmstudio", "lmstudio"],
+        ["acp", "acp"],
+        ["openai-compat", "openai-compat"],
+        ["http-media", "http-media"],
+        ["new-cli", "New CLI"],
+        ["deferred-cli", "Deferred CLI"],
+        ["local-cli", "Local CLI"],
+      ]),
+    );
+    const list = within(panel).getByTestId("bot-bindings-list");
+    expect(within(list).getByText("Claude · claude-sonnet-4-6")).toBeTruthy();
+    expect(within(list).getByText("never-heard-of · default")).toBeTruthy();
+
+    fireEvent.change(within(panel).getByTestId("binding-id-input"), {
+      target: { value: "b-new" },
+    });
+    fireEvent.change(select, { target: { value: "new-cli" } });
+    fireEvent.change(within(panel).getByTestId("binding-model-input"), {
+      target: { value: "default" },
+    });
+    fireEvent.submit(within(panel).getByTestId("binding-model-input").closest("form") as Element);
+    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(1));
+    expect(upsertSpy.mock.calls[0]?.[1]).toMatchObject({
+      harness: "new-cli",
+      authMode: "host_cli_login",
+    });
+
+    const signIn = within(panel).getByTestId("binding-auth-mode-select") as HTMLSelectElement;
+    for (const [harness, authMode] of [
+      ["local-cli", "none"],
+      ["codex", "host_cli_login"],
+      ["local-cli", "none"],
+      ["deferred-cli", "host_cli_login"],
+    ] as const) {
+      fireEvent.change(select, { target: { value: harness } });
+      expect(signIn.value, harness).toBe(authMode);
+    }
+
+    fireEvent.change(within(panel).getByTestId("binding-id-input"), {
+      target: { value: "b-local" },
+    });
+    fireEvent.change(select, { target: { value: "local-cli" } });
+    fireEvent.submit(within(panel).getByTestId("binding-model-input").closest("form") as Element);
+    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(2));
+    expect(upsertSpy.mock.calls[1]?.[1]).toMatchObject({ harness: "local-cli", authMode: "none" });
+
+    fireEvent.click(within(panel).getByTestId("route-step-add-btn"));
+    const stepBinding = within(panel).getByTestId("route-step-binding-0") as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(stepBinding.options, (option) => option.textContent)).toEqual(
+        expect.arrayContaining([
+          "b-new (New CLI)",
+          "b-local (Local CLI)",
+          "b-unlisted (never-heard-of)",
+        ]),
+      ),
+    );
+  });
+
   it("applies quick role presets cleanly with empty bindings and keeps existing testids intact", async () => {
     act(() => useLocaleStore.getState().setLanguage("ko"));
     const client = createMockClient();

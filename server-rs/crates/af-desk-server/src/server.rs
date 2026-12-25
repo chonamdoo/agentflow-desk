@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, InboxItemRecord};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, StreamExt};
 use http::header::{
@@ -52,6 +52,8 @@ use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
+use crate::features::af_cli::periodic_reconcile::PeriodicReconcile;
+use crate::features::af_cli::pr_observer::{PrObserver, spawn_pr_observer};
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
 };
@@ -82,6 +84,7 @@ use crate::qa_browser::QaBrowserManager;
 use crate::routes_batch1::{AfAttachReadView, Batch1Context, try_handle_batch1};
 use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
+use crate::routes_batch3::work_tasks::stop_before_project_removal;
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3_with_headers};
 use crate::routes_batch4::{
     Batch4HttpContext, Batch4HttpOutcome, Batch4WsParams, NativeWsFuture, ReadyzContext,
@@ -172,6 +175,7 @@ pub struct ServerState {
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub af_projector: Option<Arc<AfProjector>>,
+    pr_notices: watch::Sender<Vec<InboxItemRecord>>,
     pub(crate) af_cli_probe: Arc<AfCliCapabilityProbe>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
@@ -186,6 +190,12 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
+        if let Some(manager) = &self.qa_browser {
+            manager.set_test_binary(bin).await;
+        }
+    }
+
     pub fn ui_host(&self) -> &str {
         &self.auth.ui_host
     }
@@ -202,6 +212,7 @@ impl ServerState {
         Arc::new(AfAttachRead::new(
             self.af_attach.clone(),
             self.data_dir.clone(),
+            self.pr_notices.subscribe(),
         ))
     }
 
@@ -270,7 +281,19 @@ impl ServerState {
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
         state.init_factory_supervisor(None);
+        state.spawn_periodic_reconcile();
         Ok(state)
+    }
+
+    fn spawn_periodic_reconcile(&self) {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        if self.config.headless_host || self.config.legacy_upstream.is_some() {
+            return;
+        }
+        PeriodicReconcile::new(dir.clone(), self.publish_credential.clone())
+            .spawn(self.shutdown_tx.subscribe());
     }
 
     #[cfg(feature = "skills-sync")]
@@ -399,6 +422,7 @@ impl ServerState {
             self.shutdown_tx.subscribe(),
             attach_cfg,
             self.db.clone(),
+            Some(self.batch3_state.orchestration().clone()),
         );
         supervisor.spawn_loop();
         if let Some(db) = self.db.clone() {
@@ -407,6 +431,7 @@ impl ServerState {
                 dir.clone(),
                 db,
                 Arc::clone(&self.batch4_state),
+                self.pr_notices.subscribe(),
                 self.shutdown_tx.subscribe(),
             );
         }
@@ -459,6 +484,13 @@ impl ServerState {
                         config.migrations_dir.as_deref(),
                     )?;
                 }
+                if matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
+                    && config.legacy_upstream.is_none()
+                    && let Err(err) =
+                        af_desk_db::ProjectionWriter::for_data_dir(dir).recover_interrupted_write()
+                {
+                    eprintln!("Projection database recovery warning: {err}");
+                }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
                     && db_path.is_file()
@@ -489,9 +521,16 @@ impl ServerState {
                 }
                 let migrations_dir = config.migrations_dir.clone();
                 let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                opened.set_protected_login_dirs(
+                    crate::policy_shadow::collect_protected_login_dirs_with_home,
+                );
                 if config.legacy_upstream.is_none() {
                     opened.start_personal_drafts();
-                    opened.recover_pm_swarm_slices_on_restart()?;
+                    if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(dir)) {
+                        opened.recover_pm_work_tasks_on_restart()?;
+                    } else {
+                        opened.recover_pm_swarm_slices_on_restart()?;
+                    }
                     if config.host_mode == HostMode::Normal {
                         crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
                     }
@@ -713,6 +752,7 @@ impl ServerState {
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
             room_devices: Arc::downgrade(&batch2_state),
+            server_token: Some(auth.token.clone()),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
                     realtime: Arc::clone(&batch4_state),
@@ -841,6 +881,19 @@ impl ServerState {
                     dir.clone(),
                     Some(shutdown_tx.subscribe()),
                 );
+            }
+            if let Some(dir) = &data_dir {
+                let env = crate::completion_checks::CheckEnv {
+                    db: Arc::clone(notify_db),
+                    state: Arc::clone(&batch3_state),
+                    realtime: Arc::clone(&batch4_state),
+                    data_dir: dir.clone(),
+                };
+                if config.host_mode == HostMode::Normal {
+                    crate::completion_checks::reconcile_on_boot(&env).await;
+                } else {
+                    crate::completion_checks::spawn_boot_reconcile_when_normal(env);
+                }
             }
         }
         if config.legacy_upstream.is_none()
@@ -989,6 +1042,19 @@ impl ServerState {
                     );
                 }
             }
+            if config.legacy_upstream.is_none()
+                && let Some(work_db) = &db
+            {
+                crate::orchestration::pm_work::spawn_work_supervisor(
+                    crate::orchestration::pm_work::WorkSupervisor {
+                        db: Arc::clone(work_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                        shutdown: shutdown_tx.subscribe(),
+                    },
+                );
+            }
             if config.host_mode == HostMode::Normal
                 && let Some(fleet_db) = &db
             {
@@ -998,6 +1064,20 @@ impl ServerState {
                     batch3_state.orchestration(),
                     crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
                         db: Arc::clone(fleet_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    shutdown_tx.subscribe(),
+                );
+            }
+            if startup_plan.allows(StartupStep::SpawnLimitResumeLoop)
+                && let Some(resume_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnLimitResumeLoop);
+                crate::limit_resume::spawn_limit_resume_loop(
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(resume_db),
                         state: Arc::clone(&batch3_state),
                         realtime: Arc::clone(&batch4_state),
                         data_dir: dir.clone(),
@@ -1097,6 +1177,7 @@ impl ServerState {
             skills_sync,
             af_attach: None,
             af_projector,
+            pr_notices: watch::Sender::new(Vec::new()),
             af_cli_probe,
             factory_supervisor: None,
             power_gate,
@@ -1117,7 +1198,21 @@ impl ServerState {
         if let Some(projector) = &state.af_projector {
             projector.start();
         }
+        if let (Some(projector), Some(dir)) = (&state.af_projector, &state.data_dir) {
+            spawn_pr_observer(
+                PrObserver::new(
+                    dir.clone(),
+                    GhCli::new(),
+                    state.publish_credential.clone(),
+                    state.pr_notices.clone(),
+                ),
+                Arc::clone(projector),
+                state.host_state.mode_handle(),
+                state.shutdown_tx.subscribe(),
+            );
+        }
         state.af_cli_probe.spawn_refresh();
+        crate::workflow_runtime::telegram_receive::spawn_telegram_receive(state);
         Ok(())
     }
 
@@ -1526,8 +1621,23 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_telegram_receive_interval(&self, interval: Option<Duration>) {
+        *self
+            .state
+            .batch3_state
+            .test_telegram_receive_interval
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = interval;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn notify_workflow_runtime(&self) {
         self.state.batch3_state.workflow_notify.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_limit_resume_loop(&self) {
+        self.state.batch3_state.limit_resume_notify.notify_one();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1606,6 +1716,18 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub async fn hold_test_session_lock(
+        &self,
+        session_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.state
+            .batch3_state
+            .session_lock(session_id)
+            .lock_owned()
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_session_auto_retry_delays(&self, delays: Option<Vec<Duration>>) {
         *self
             .state
@@ -1626,6 +1748,14 @@ impl RunningServer {
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = env;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_completion_checks_enabled(&self, enabled: bool) {
+        self.state
+            .batch3_state
+            .completion_checks
+            .set_capability_enabled(enabled);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1742,9 +1872,7 @@ impl RunningServer {
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
-        if let Some(manager) = &self.state.qa_browser {
-            manager.set_test_binary(bin).await;
-        }
+        self.state.set_test_qa_browser_bin(bin).await;
     }
 
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
@@ -2074,6 +2202,27 @@ pub async fn spawn_server_with_isolated_discovery(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_isolated_server_with_attach_config(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+    af_attach_config: AfAttachConfig,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, true)),
+            af_attach_config: Some(af_attach_config),
+            disable_af_projector: true,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
 pub async fn spawn_server_without_af_projector(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2353,6 +2502,7 @@ where
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
     }
+    state.batch3_state.completion_checks.shutdown().await;
     if let Some(factory) = &state.factory_supervisor {
         factory.shutdown().await;
     }
@@ -2368,6 +2518,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.batch3_state.work_tasks().stopped().await;
     state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
@@ -3690,6 +3841,11 @@ async fn handle_http_request(
             &[],
             auth_parts.proxy_only,
         )
+        && !crate::mobile_project_guard::is_project_scoped(
+            &parts,
+            &auth_parts.actor,
+            &state.batch2_state,
+        )
         && (parts.headers.contains_key(CONTENT_LENGTH) || body.is_end_stream())
     {
         let (drained_body, finished) =
@@ -3921,6 +4077,32 @@ async fn handle_http_request(
                 None => None,
             }
         };
+        let ws_project_scope = if let Some(session_id) = mobile_ticket.as_deref() {
+            let Some(verified) = state.batch2_state.verified_mobile_session_by_id(session_id)
+            else {
+                return Ok(ws_rejected_response(
+                    empty_status_response(StatusCode::UNAUTHORIZED),
+                    is_head,
+                ));
+            };
+            crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ))
+        } else {
+            match crate::mobile_project_guard::mobile_session_scope(
+                &auth_parts.actor,
+                bearer_token(&parts),
+                |token| state.batch2_state.verify_cds_token(token),
+            ) {
+                Ok(scope) => scope,
+                Err(_) => {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                }
+            }
+        };
         if !auth_parts.proxy_only
             && state.db.is_some()
             && let Some(resp) = capability::gate(
@@ -3947,6 +4129,7 @@ async fn handle_http_request(
                         )
                     })
                     .flatten(),
+                project_scope: ws_project_scope,
                 subagent_control: (auth_parts.decoded_path == "/ws")
                     .then(|| {
                         build_ws_subagent_control(
@@ -4054,8 +4237,15 @@ async fn dispatch_and_apply_lifecycle(
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let resp =
-        crate::auth::enforce_cors_credentials_guard(dispatch_authenticated(args, state).await?);
+    let dispatched = if crate::phone_send::is_send_execute(&args.parts.method, &args.decoded_path) {
+        let state = Arc::clone(state);
+        tokio::spawn(async move { dispatch_authenticated(args, &state).await })
+            .await
+            .map_err(std::io::Error::other)??
+    } else {
+        dispatch_authenticated(args, state).await?
+    };
+    let resp = crate::auth::enforce_cors_credentials_guard(dispatched);
     let status_is_ok = resp.status() == StatusCode::OK;
     let resume_succeeded = is_resume_call && status_is_ok;
     let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
@@ -4119,6 +4309,13 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
         .with_af_cli_capabilities(state.af_cli_probe.cached_summary())
+        .with_completion_checks_state(
+            if state.batch3_state.completion_checks.is_capability_enabled() {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
+        )
         .with_direct_api(state.direct_api.probe_snapshot(
             state.db.as_deref(),
             state.data_dir.as_deref(),
@@ -4170,6 +4367,66 @@ async fn dispatch_authenticated(
     args: OwnedDispatchArgs,
     state: &Arc<ServerState>,
 ) -> Result<Response<BoxBody>, std::io::Error> {
+    if args.proxy_only {
+        return Box::pin(dispatch_in_request_scope(args, state)).await;
+    }
+    let authorized =
+        crate::mobile_project_guard::authorize(crate::mobile_project_guard::GuardedRequest {
+            parts: &args.parts,
+            path: &args.decoded_path,
+            body: &args.body_bytes,
+            actor: &args.actor,
+            handler_bearer: bearer_token(&args.parts),
+            db: state.db.as_ref(),
+            b2: &state.batch2_state,
+            data_dir: state.data_dir.as_deref(),
+            starts_held: is_boot_hold_blocked(
+                state,
+                &args.parts.method,
+                &args.decoded_path,
+                &args.body_bytes,
+                args.proxy_only,
+            ),
+            csp_host: args.csp_host.as_deref(),
+            skip_csp: args.skip_csp,
+        })
+        .await;
+    match authorized {
+        Ok(authorized) => {
+            let missing = authorized
+                .missing_answer(args.csp_host.as_deref(), args.skip_csp)
+                .map(|answer| attach_cookie(answer, args.set_cookie.clone()));
+            let response = crate::mobile_project_guard::with_request_scope(
+                authorized.scope.clone(),
+                Box::pin(dispatch_in_request_scope(args, state)),
+            )
+            .await?;
+            let is_refused =
+                response.status().is_client_error() || response.status().is_server_error();
+            if let Some(missing) = missing.filter(|_| is_refused) {
+                return Ok(finalize_local_response(missing, false));
+            }
+            if !authorized.strip_foreign_items {
+                return Ok(response);
+            }
+            crate::mobile_project_guard::strip_foreign_items(
+                state.db.as_ref(),
+                authorized.scope,
+                response,
+            )
+            .await
+        }
+        Err(denial) => Ok(finalize_local_response(
+            attach_cookie(*denial, args.set_cookie),
+            args.parts.method == Method::HEAD,
+        )),
+    }
+}
+
+async fn dispatch_in_request_scope(
+    args: OwnedDispatchArgs,
+    state: &Arc<ServerState>,
+) -> Result<Response<BoxBody>, std::io::Error> {
     let OwnedDispatchArgs {
         parts,
         body_bytes,
@@ -4202,6 +4459,14 @@ async fn dispatch_authenticated(
 
     if !proxy_only
         && state.db.is_some()
+        && parts.method == Method::POST
+        && decoded_path == "/api/af/gc"
+    {
+        state.af_cli_probe.refresh().await;
+    }
+
+    if !proxy_only
+        && state.db.is_some()
         && let Some(resp) = capability::gate(
             &parts.method,
             &decoded_path,
@@ -4210,9 +4475,13 @@ async fn dispatch_authenticated(
             skip_csp,
         )
     {
-        let resp = if capability::match_route(&parts.method, &decoded_path)
-            .is_some_and(|row| row.capability == capability::Capability::PersonalDeviceQuery)
-        {
+        let resp = if capability::match_route(&parts.method, &decoded_path).is_some_and(|row| {
+            matches!(
+                row.capability,
+                capability::Capability::PersonalDeviceQuery
+                    | capability::Capability::SessionsCompletionChecks
+            )
+        }) {
             crate::routes_batch3::connectors_runtime::with_no_store(resp)
         } else {
             resp
@@ -4291,6 +4560,7 @@ async fn dispatch_authenticated(
             &decoded_path,
             QaContext {
                 manager,
+                db: state.db.as_ref(),
                 raw_query: parts.uri.query(),
                 body: &body_bytes,
                 csp_host: csp_host_ref,
@@ -4474,6 +4744,7 @@ async fn dispatch_authenticated(
             capability_probe: capability_probe(state),
             recall_scope: batch1_recall_scope,
             subagent_control: batch1_subagent_control,
+            work_tasks: Some(Arc::clone(state.batch3_state.work_tasks())),
         };
         if let Some(resp) = try_handle_batch1(
             &parts.method,
@@ -4524,6 +4795,33 @@ async fn dispatch_authenticated(
                 .and_then(|val| val.to_str().ok()),
             body: &body_bytes,
         };
+        let batch3_ctx = Batch3Context {
+            model_discovery: &state.model_discovery,
+            db,
+            b2: &state.batch2_state,
+            state: &state.batch3_state,
+            realtime: &state.batch4_state,
+            data_dir,
+            host_state: &state.host_state,
+            ingress_mode: &ingress_mode,
+            actor: &actor,
+            install_token: &state.auth.token,
+            version: &state.config.version,
+            port: state.auth.port,
+            csp_host: csp_host_ref,
+            skip_csp,
+            bearer_token,
+            raw_query: parts.uri.query(),
+            body: &body_bytes,
+        };
+        if let Some(resp) =
+            stop_before_project_removal(&parts.method, &decoded_path, &batch3_ctx).await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                false,
+            ));
+        }
         if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {
             if matches!(
                 parts.method,
@@ -4544,25 +4842,6 @@ async fn dispatch_authenticated(
                 parts.method == Method::HEAD,
             ));
         }
-        let batch3_ctx = Batch3Context {
-            model_discovery: &state.model_discovery,
-            db,
-            b2: &state.batch2_state,
-            state: &state.batch3_state,
-            realtime: &state.batch4_state,
-            data_dir,
-            host_state: &state.host_state,
-            ingress_mode: &ingress_mode,
-            actor: &actor,
-            install_token: &state.auth.token,
-            version: &state.config.version,
-            port: state.auth.port,
-            csp_host: csp_host_ref,
-            skip_csp,
-            bearer_token,
-            raw_query: parts.uri.query(),
-            body: &body_bytes,
-        };
         let request_grant = parts
             .extensions
             .get::<crate::personal_access::PersonalAssistGrant>()

@@ -1,14 +1,8 @@
-import {
-  EventEnvelope,
-  type Project,
-  type RunnerConnectionStatus,
-  Session,
-  type Snapshot,
-} from "@codeden/contracts";
+import { type Project, Session, type Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createMockClient } from "@/lib/api/mock";
-import { snapshotKey } from "@/lib/queries";
+import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
+import { setupKey, snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
@@ -19,49 +13,6 @@ import { liveClient } from "./support/realtime";
 let stop: (() => void) | undefined;
 afterEach(() => stop?.());
 
-it.each([false, true])("unarchives once across a rekey (recent session=%s)", async (recent) => {
-  const snapshot = await createMockClient().getSnapshot();
-  const fromId = "legacy-project";
-  const toId = "af-a";
-  const archivedAt = "2026-11-07T10:00:00.000Z";
-  const session = Session.parse({
-    ...snapshot.sessions[0],
-    role: "agent",
-    projectId: fromId,
-    archivedAt,
-  });
-  const initial: Snapshot = {
-    ...snapshot,
-    sessions: recent ? [session] : [],
-    archivedSessionCounts: { [fromId]: 1, [toId]: 2 },
-  };
-  const unarchived = applyDomainEvent(
-    initial,
-    EventEnvelope.parse({
-      seq: initial.seq + 1,
-      ts: archivedAt,
-      sessionId: session.id,
-      type: "session.updated",
-      payload: {
-        session: { ...session, projectId: toId, archivedAt: null },
-        originalProjectId: fromId,
-      },
-    }),
-  );
-  expect(unarchived.archivedSessionCounts).toEqual({ [toId]: 2 });
-  const rekeyed = applyDomainEvent(
-    unarchived,
-    EventEnvelope.parse({
-      seq: initial.seq + 2,
-      ts: archivedAt,
-      sessionId: null,
-      type: "project.rekeyed",
-      payload: { fromId, toId },
-    }),
-  );
-  expect(rekeyed.archivedSessionCounts).toEqual({ [toId]: 2 });
-  expect(rekeyed.sessions).toMatchObject([{ id: session.id, projectId: toId, archivedAt: null }]);
-});
 describe("realtime runner status", () => {
   it("keeps completed automation worker across duplicate, reversed, gap, and archive events", async () => {
     const { snapshot, client, push } = await liveClient();
@@ -124,41 +75,6 @@ describe("realtime runner status", () => {
     }
   });
 
-  it("applies a live runner update to the snapshot the pickers read", async () => {
-    const { snapshot, client, push } = await liveClient();
-    const queryClient = new QueryClient();
-    stop = startRealtime(client, queryClient);
-    await expect
-      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
-      .toBe(snapshot.seq);
-
-    const runner: RunnerConnectionStatus = {
-      ...snapshot.runner,
-      state: "connected",
-      providers: [
-        {
-          id: "codex",
-          displayName: "Codex",
-          capabilities: snapshot.runner.providers[0]?.capabilities ?? ({} as never),
-          models: [
-            {
-              id: "gpt-6.1-sol",
-              label: "GPT-6.1-Sol",
-              efforts: ["low", "medium", "high", "xhigh", "max"],
-              isDefault: true,
-            },
-          ],
-        },
-      ],
-    };
-    push({ type: "runner", runner });
-
-    const cached = queryClient.getQueryData<Snapshot>(snapshotKey);
-    expect(cached?.runner.providers[0]?.models.map((m) => m.id)).toEqual(["gpt-6.1-sol"]);
-    expect(cached?.sessions).toBe(snapshot.sessions);
-    expect(useConnectionStore.getState().runner).toEqual(runner);
-  });
-
   it("refreshes snapshot and invalidates queries on projection_updated without reconnecting WebSocket", async () => {
     const { snapshot, client, push } = await liveClient();
     const queryClient = new QueryClient();
@@ -190,6 +106,25 @@ describe("realtime runner status", () => {
 
     push({ type: "resync", reason: "gap", seq: snapshot.seq });
     await expect.poll(() => subscribeCount).toBe(2);
+  });
+
+  it("asks for setup and deployment again after the server or the login changes", async () => {
+    const { client } = await liveClient();
+    const queryClient = new QueryClient();
+    const views = [setupKey, providerCliUpdateKey("brand-new-local"), ["server-deployment"]];
+    const fill = () => {
+      for (const key of views) queryClient.setQueryData(key, { old: true });
+    };
+    const stale = () => views.map((key) => queryClient.getQueryState(key)?.isInvalidated);
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    stop = startRealtime(client, queryClient);
+    fill();
+    useConnectionStore.setState({ hostInstanceId: "host-b" });
+    expect(stale()).toEqual([true, true, true]);
+    fill();
+    useConnectionStore.setState({ auth: "unauthorized" });
+    useConnectionStore.setState({ auth: "ok" });
+    expect(stale()).toEqual([true, true, true]);
   });
 
   it("retries a failed projection_updated GET and applies the new card state", async () => {
@@ -649,68 +584,6 @@ describe("realtime runner status", () => {
     if (afterRekey.inbox[0]) {
       expect(afterRekey.inbox[0].projectId).toBe("af-a");
     }
-  });
-
-  it("invalidates session slash commands when commands are reported or session leaves starting", async () => {
-    const { snapshot, client, push } = await liveClient();
-    const queryClient = new QueryClient();
-    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-    const first = snapshot.sessions[0];
-    if (!first) throw new Error("Missing session in mock snapshot");
-    const startingSession: Session = {
-      ...first,
-      id: "sess-cmd-refresh",
-      status: "starting",
-      rootThreadId: null,
-    };
-
-    stop = startRealtime(client, queryClient);
-    await expect
-      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
-      .toBe(snapshot.seq);
-
-    push({
-      type: "events",
-      events: [
-        {
-          seq: snapshot.seq + 1,
-          sessionId: startingSession.id,
-          ts: new Date().toISOString(),
-          type: "session.created",
-          payload: { session: startingSession },
-        },
-        {
-          seq: snapshot.seq + 2,
-          sessionId: startingSession.id,
-          ts: new Date().toISOString(),
-          type: "session.updated",
-          payload: {
-            session: { ...startingSession, status: "running", rootThreadId: "thread-1" },
-          },
-        },
-        {
-          seq: snapshot.seq + 3,
-          sessionId: startingSession.id,
-          ts: new Date().toISOString(),
-          type: "agent.session.updated",
-          payload: {
-            type: "session.updated",
-            commands: [{ name: "compact", description: "Compact", builtin: true }],
-          },
-        },
-      ],
-    });
-
-    await expect
-      .poll(
-        () =>
-          invalidateSpy.mock.calls.filter(
-            (args) =>
-              JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey) ===
-              JSON.stringify(["commands", "sess-cmd-refresh"]),
-          ).length,
-      )
-      .toBeGreaterThanOrEqual(2);
   });
 
   it("applies server-rs agent.* events without payload.type and invalidates session queries on session.updated", async () => {

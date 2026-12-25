@@ -6,6 +6,18 @@ import {
   DeviceDiscoveryRequestSchema,
   type DeviceDiscoveryResponse,
   DeviceDiscoveryResponseSchema,
+  type DeviceInsertRequest,
+  DeviceInsertRequestSchema,
+  type DeviceInsertResponse,
+  DeviceInsertResponseSchema,
+  type DevicePermissionRequest,
+  DevicePermissionRequestSchema,
+  type DevicePermissionResponse,
+  DevicePermissionResponseSchema,
+  type DeviceQueryRequest,
+  DeviceQueryRequestSchema,
+  type DeviceQueryResponse,
+  DeviceQueryResponseSchema,
   type NetworkAddress,
   NetworkStatus,
   passwordProblem,
@@ -40,7 +52,13 @@ export interface NetworkApi {
   ): Promise<SetNetworkPasswordResponse>;
   signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<RevokeDeviceResponse>;
   signOutAll(options?: { includesCurrent?: boolean }): Promise<RevokeAllDevicesResponse>;
-  discoverDeviceQueries(input: DeviceDiscoveryRequest): Promise<DeviceDiscoveryResponse>;
+  discoverDeviceQueries(
+    input: DeviceDiscoveryRequest,
+    signal?: AbortSignal,
+  ): Promise<DeviceDiscoveryResponse>;
+  setDeviceQueryPermission(input: DevicePermissionRequest): Promise<DevicePermissionResponse>;
+  askDevice(input: DeviceQueryRequest, signal?: AbortSignal): Promise<DeviceQueryResponse>;
+  insertDeviceAnswer(input: DeviceInsertRequest): Promise<DeviceInsertResponse>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
@@ -123,11 +141,32 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
   const parseTailscale = (v: unknown) => TailscaleStatus.parse(v);
   return {
     status: () => http.get("/network", parse),
-    discoverDeviceQueries: (input) =>
+    discoverDeviceQueries: (input, signal) =>
       http.post(
         "/personal-connections/device/discovery",
         DeviceDiscoveryRequestSchema.parse(input),
         DeviceDiscoveryResponseSchema.parse,
+        signal ? { signal } : {},
+      ),
+    setDeviceQueryPermission: (input) =>
+      http.call(
+        "PUT",
+        "/personal-connections/device-permission",
+        DevicePermissionRequestSchema.parse(input),
+        (v) => DevicePermissionResponseSchema.parse(v),
+      ),
+    askDevice: (input, signal) =>
+      http.post(
+        "/personal-connections/device/query",
+        DeviceQueryRequestSchema.parse(input),
+        (v) => DeviceQueryResponseSchema.parse(v),
+        signal ? { signal } : {},
+      ),
+    insertDeviceAnswer: (input) =>
+      http.post(
+        "/personal-connections/device/insert",
+        DeviceInsertRequestSchema.parse(input),
+        (v) => DeviceInsertResponseSchema.parse(v),
       ),
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
@@ -281,6 +320,23 @@ export function mockNetworkApi(): NetworkApi {
         presenceExpiresInMs: 0,
       });
     },
+    async setDeviceQueryPermission(input) {
+      const parsed = DevicePermissionRequestSchema.parse(input);
+      return DevicePermissionResponseSchema.parse({
+        allowed: parsed.allow,
+        deviceId: parsed.deviceId,
+        queryKind: parsed.queryKind,
+        permissionVersion: 1,
+      });
+    },
+    async askDevice(input) {
+      DeviceQueryRequestSchema.parse(input);
+      throw new ApiRequestError(503, "source_unavailable", "Selected device is offline");
+    },
+    async insertDeviceAnswer(input) {
+      DeviceInsertRequestSchema.parse(input);
+      throw new ApiRequestError(409, "permission_changed", "No answer to insert");
+    },
     async setEnabled(enabled) {
       if (enabled && !status.passwordSet) {
         throw new ApiRequestError(400, "password_required", "Set a password first.");
@@ -367,7 +423,7 @@ export function mockNetworkApi(): NetworkApi {
         const scope = input?.scope ?? "mobile:standard";
         const code = `afp_mock_pair_${pairSeq}`;
         const pairId = `pair-${pairSeq}`;
-        const expiresAt = new Date(Date.now() + 120_000).toISOString();
+        const expiresAt = new Date(Date.now() + 300_000).toISOString();
         const params = new URLSearchParams({
           url: baseUrl,
           code,
@@ -386,6 +442,7 @@ export function mockNetworkApi(): NetworkApi {
           scope,
           host,
           expiresAt,
+          ...(scope === "qa:node" ? { nodeId: `qa-node-${pairSeq}` } : {}),
         };
       },
     },

@@ -28,7 +28,9 @@ case "$*" in
   *--output-format\ stream-json*|*--output-format\ json*) ;;
   *) exit 0 ;;
 esac
-flat=$(printf '%s' "$*" | tr '\n' ' ')
+input=$(cat)
+if [ -z "$input" ]; then echo 'fake cli: empty input' >&2; exit 97; fi
+flat=$(printf '%s %s' "$*" "$input" | tr '\n' ' ')
 printf 'CALL:%s\n' "$flat" >> "__ROOT__/calls.log"
 count=$(wc -l < "__ROOT__/calls.log" | tr -d ' ')
 session="cl-idle-$count"
@@ -298,14 +300,14 @@ impl Desk {
         .await;
     }
 
-    async fn say_with_host_login(&self, sid: &str, text: &str, turns: usize) -> String {
+    async fn say_with_login(&self, login: &str, sid: &str, text: &str, turns: usize) -> String {
         self.ok(
             Method::POST,
             &format!("/api/sessions/{sid}/messages"),
             Some(json!({
                 "text": format!("NOW:{text}"),
                 "modelSelection": {
-                    "accountId": "host:claude",
+                    "accountId": login,
                     "provider": "claude",
                     "model": "claude-sonnet-4-6"
                 }
@@ -349,10 +351,10 @@ impl Desk {
         self.calls().last().expect("provider call").clone()
     }
 
-    async fn reported_and_done(&self, sid: &str) -> Value {
+    async fn reported_and_done(&self, sid: &str, turns: usize) -> Value {
         let reported = self.compaction(sid).await["idle"].clone();
         let calls = self.calls().len();
-        let next = self.say(sid, "tokens-20000 next", 2).await;
+        let next = self.say(sid, "tokens-20000 next", turns).await;
         assert_eq!(self.calls().len(), calls + 1, "the next turn must run");
         assert!(!next.contains("--resume"), "{next}");
         let done = self.compaction(sid).await;
@@ -813,9 +815,10 @@ async fn account_change_is_not_reported_as_idle_compaction() {
         .await;
     let marked = desk.new_session().await;
     let switched = desk.new_session().await;
+    let kept = desk.new_session().await;
     let over_threshold = desk.new_session().await;
     desk.add_account("acc-first").await;
-    for sid in [&marked, &switched, &over_threshold] {
+    for sid in [&marked, &switched, &kept, &over_threshold] {
         desk.say(sid, "tokens-120000 long", 1).await;
         desk.age(sid, 61 * MINUTE_MS);
         let idle = desk.compaction(sid).await["idle"].clone();
@@ -828,21 +831,63 @@ async fn account_change_is_not_reported_as_idle_compaction() {
             [format!("session_account_reseed:{marked}")],
         )
         .expect("account reseed mark");
-    let marked_row = desk.reported_and_done(&marked).await;
+    let marked_row = desk.reported_and_done(&marked, 2).await;
     desk.add_account("acc-second").await;
-    desk.ok(Method::DELETE, "/api/provider-accounts/acc-first", None)
+    desk.ok(
+        Method::POST,
+        "/api/provider-accounts/reorder",
+        Some(json!({ "orderedIds": ["acc-second", "acc-first"] })),
+    )
+    .await;
+    let kept_row = desk.reported_and_done(&kept, 2).await;
+    let refilled = desk.say(&kept, "tokens-120000 long-again", 3).await;
+    assert!(refilled.contains("--resume"), "{refilled}");
+    let warm = desk.compaction(&kept).await["idle"].clone();
+    assert_eq!(warm["blockedReason"], "cache_alive", "{warm}");
+    let resumed = desk.say(&kept, "tokens-20000 same-login", 4).await;
+    assert!(resumed.contains("--resume"), "{resumed}");
+    desk.ok(
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-own",
+            "providerKind": "claude",
+            "label": "acc-own",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir"
+        })),
+    )
+    .await;
+    let failed = desk
+        .say_with_login("acc-own", &switched, "fail-now", 2)
         .await;
-    let switched_row = desk.reported_and_done(&switched).await;
+    assert!(!failed.contains("--resume"), "{failed}");
+    desk.age(&switched, 61 * MINUTE_MS);
+    let switched_row = desk.reported_and_done(&switched, 3).await;
     desk.set_compaction(json!({ "autoCompactThresholdPercent": 55 }))
         .await;
-    let over_threshold_row = desk.reported_and_done(&over_threshold).await;
+    let over_threshold_row = desk.reported_and_done(&over_threshold, 2).await;
     assert_eq!(
-        [marked_row, switched_row, over_threshold_row],
+        [marked_row, switched_row, kept_row, over_threshold_row],
         [
             json!([false, "account_changed", 0, 0]),
-            json!([false, "account_changed", 0, 0]),
+            json!([false, "no_resume_session", 0, 0]),
+            json!([true, null, 1, 1]),
             json!([false, "threshold_applies", 0, 1]),
         ]
+    );
+    desk.ok(Method::DELETE, "/api/provider-accounts/acc-first", None)
+        .await;
+    let deleted = desk.compaction(&kept).await["idle"].clone();
+    assert_ne!(deleted["blockedReason"], "account_changed", "{deleted}");
+    let path = format!("/api/sessions/{kept}/messages");
+    let (status, refused) = desk
+        .call(Method::POST, &path, Some(json!({ "text": "NOW:next" })))
+        .await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("account_unavailable")),
+        "{refused}"
     );
     desk.finish();
 }
@@ -853,12 +898,25 @@ async fn host_login_choice_is_not_reported_as_an_account_change() {
     desk.set_compaction(json!({ "idleCompactEnabled": true }))
         .await;
     let sid = desk.new_session().await;
-    desk.add_account("acc-active").await;
-    desk.say_with_host_login(&sid, "tokens-120000 long", 1)
+    desk.ok(
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-active",
+            "providerKind": "claude",
+            "label": "acc-active",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir"
+        })),
+    )
+    .await;
+    desk.say_with_login("host:claude", &sid, "tokens-120000 long", 1)
         .await;
     desk.age(&sid, 61 * MINUTE_MS);
     let reported = desk.compaction(&sid).await["idle"].clone();
-    let next = desk.say_with_host_login(&sid, "tokens-20000 next", 2).await;
+    let next = desk
+        .say_with_login("host:claude", &sid, "tokens-20000 next", 2)
+        .await;
     assert!(!next.contains("--resume"), "{next}");
     let done = desk.compaction(&sid).await["idle"]["idleCompactCount"].clone();
     assert_eq!(

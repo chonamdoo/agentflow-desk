@@ -59,6 +59,12 @@ export type LspServerAvailability = z.infer<typeof LspServerAvailabilitySchema>;
 export const DeviceQueryKindSchema = z.enum(["calendar_busy", "contact_selected"]);
 export type DeviceQueryKind = z.infer<typeof DeviceQueryKindSchema>;
 
+const deviceQueryTarget = {
+  deviceId: z.string().min(1),
+  botId: z.string().min(1),
+  conversationId: z.string().min(1),
+};
+
 export const DeviceDiscoveryRequestSchema = z.strictObject({
   deviceId: z.string().min(1),
   botId: z.string().min(1),
@@ -76,3 +82,106 @@ export const DeviceDiscoveryResponseSchema = z.object({
   presenceExpiresInMs: z.number().int().nonnegative(),
 });
 export type DeviceDiscoveryResponse = z.infer<typeof DeviceDiscoveryResponseSchema>;
+
+export const DevicePermissionRequestSchema = z.strictObject({
+  ...deviceQueryTarget,
+  queryKind: DeviceQueryKindSchema,
+  allow: z.boolean(),
+});
+export type DevicePermissionRequest = z.infer<typeof DevicePermissionRequestSchema>;
+
+export const DevicePermissionResponseSchema = z.object({
+  allowed: z.boolean(),
+  deviceId: z.string().min(1),
+  queryKind: DeviceQueryKindSchema,
+  permissionVersion: z.number().int().nonnegative(),
+});
+export type DevicePermissionResponse = z.infer<typeof DevicePermissionResponseSchema>;
+
+export const DeviceContactFieldSchema = z.enum(["displayName", "phone", "email", "organization"]);
+export type DeviceContactField = z.infer<typeof DeviceContactFieldSchema>;
+
+export const DEVICE_QUERY_MAX_TIMEOUT_MS = 30_000;
+
+const deviceQueryCall = {
+  ...deviceQueryTarget,
+  requestId: z.string().min(1),
+  timeoutMs: z.number().int().min(50).max(DEVICE_QUERY_MAX_TIMEOUT_MS),
+};
+
+export const DeviceQueryRequestSchema = z.discriminatedUnion("queryKind", [
+  z.strictObject({
+    ...deviceQueryCall,
+    queryKind: z.literal("calendar_busy"),
+    scope: z.strictObject({
+      timeZone: z.string().min(1),
+      start: z.iso.datetime({ offset: true }),
+      end: z.iso.datetime({ offset: true }),
+    }),
+  }),
+  z.strictObject({
+    ...deviceQueryCall,
+    queryKind: z.literal("contact_selected"),
+    scope: z.strictObject({ allowedFields: z.array(DeviceContactFieldSchema).min(1).max(4) }),
+  }),
+]);
+export type DeviceQueryRequest = z.infer<typeof DeviceQueryRequestSchema>;
+
+const deviceQueryAnswer = {
+  ...deviceQueryTarget,
+  status: z.literal("accepted"),
+  requestId: z.string().min(1),
+  permissionVersion: z.number().int().nonnegative(),
+  observedAt: z.iso.datetime({ offset: true }),
+};
+
+const deviceCalendarAnswer = z.object({
+  timeZone: z.string().min(1),
+  busy: z.array(
+    z.object({
+      start: z.iso.datetime({ offset: true }),
+      end: z.iso.datetime({ offset: true }),
+    }),
+  ),
+});
+
+const deviceContactAnswer = z.object({
+  contact: z.partialRecord(DeviceContactFieldSchema, z.string().min(1)),
+});
+
+export const DeviceQueryResponseSchema = z.discriminatedUnion("queryKind", [
+  z.object({
+    ...deviceQueryAnswer,
+    queryKind: z.literal("calendar_busy"),
+    result: deviceCalendarAnswer,
+  }),
+  z.object({
+    ...deviceQueryAnswer,
+    queryKind: z.literal("contact_selected"),
+    result: deviceContactAnswer,
+  }),
+]);
+export type DeviceQueryResponse = z.infer<typeof DeviceQueryResponseSchema>;
+
+const deviceInsertCall = {
+  ...deviceQueryTarget,
+  requestId: z.string().min(1),
+  permissionVersion: z.number().int().positive(),
+};
+
+export const DeviceInsertRequestSchema = z.discriminatedUnion("queryKind", [
+  z.strictObject({
+    ...deviceInsertCall,
+    queryKind: z.literal("calendar_busy"),
+    payload: deviceCalendarAnswer,
+  }),
+  z.strictObject({
+    ...deviceInsertCall,
+    queryKind: z.literal("contact_selected"),
+    payload: deviceContactAnswer,
+  }),
+]);
+export type DeviceInsertRequest = z.infer<typeof DeviceInsertRequestSchema>;
+
+export const DeviceInsertResponseSchema = z.object({ conversationId: z.string().min(1) });
+export type DeviceInsertResponse = z.infer<typeof DeviceInsertResponseSchema>;

@@ -8,6 +8,7 @@ import { BotGlyph } from "@/components/shell/bot-glyph";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { Logo } from "@/components/shell/logo";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { StopAllDialog } from "@/components/shell/stop-all-dialog";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -15,6 +16,7 @@ import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
+import { useConnectionStore } from "@/stores/connection";
 import { resolveSidebarWidth } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -23,7 +25,13 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  useUiStore.setState({ paletteOpen: false, shortcutsOpen: false, navOpen: false });
+  useUiStore.setState({
+    paletteOpen: false,
+    shortcutsOpen: false,
+    navOpen: false,
+    stopAllOpen: false,
+  });
+  useConnectionStore.setState({ viewOnly: false, viewOnlyPeriod: 0 });
 });
 
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
@@ -53,6 +61,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
 
   it("renders AmbientTopBar needs-you pill, opens palette, and enforces 2-step E-Stop release", async () => {
     const estopCalls: Array<{ active: boolean; reason?: string }> = [];
+    let stopped = false;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -62,15 +71,23 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
             reason?: string;
           };
           estopCalls.push(body);
+          stopped = body.active;
           return Response.json({ estop: body.active, estopEpoch: estopCalls.length });
         }
-        return Response.json({ estop: false, runDriverRunning: true, classBEnabled: false });
+        return Response.json({ estop: stopped, runDriverRunning: true, classBEnabled: false });
       }),
     );
 
-    renderWithClient(<AmbientTopBar enableLiveEstopStatus={false} />, createMockClient(), {
-      withRouter: true,
-    });
+    renderWithClient(
+      <>
+        <AmbientTopBar enableLiveEstopStatus={false} />
+        <StopAllDialog live={false} />
+      </>,
+      createMockClient(),
+      {
+        withRouter: true,
+      },
+    );
 
     expect(await screen.findByTestId("ambient-needs-you")).toBeTruthy();
 
@@ -91,13 +108,10 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     fireEvent.click(screen.getByTestId("ambient-actions"));
     fireEvent.click(await screen.findByTestId("ambient-estop-btn"));
     const releaseDialog = await screen.findByTestId("ambient-estop-dialog");
-    const step2 = within(releaseDialog).getByTestId("ambient-estop-step2") as HTMLButtonElement;
-    expect(step2.disabled).toBe(true);
+    expect(within(releaseDialog).queryByTestId("ambient-estop-step2")).toBeNull();
 
     fireEvent.click(within(releaseDialog).getByTestId("ambient-estop-step1"));
-    expect(step2.disabled).toBe(false);
-
-    fireEvent.click(step2);
+    fireEvent.click(within(releaseDialog).getByTestId("ambient-estop-step2"));
     await waitFor(() => expect(estopCalls).toHaveLength(2));
     expect(estopCalls[1]?.active).toBe(false);
     await waitFor(() => expect(screen.queryByTestId("ambient-estop-latched")).toBeNull());
@@ -114,6 +128,94 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(screen.getByText("Bots")).toBeTruthy();
     expect(screen.getByText("Connections & channels")).toBeTruthy();
     expect(screen.getByText("Global E-Stop")).toBeTruthy();
+  });
+
+  it("opens StopAllDialog from CommandPalette, keeps failures unlatched, and reflects already-stopped state", async () => {
+    const estopCalls: Array<{ active: boolean; reason?: string }> = [];
+    const stoppedAt = Date.parse("2026-12-25T02:00:00Z");
+    let stopped = false;
+    let failStatus: number | null = 403;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/api/bots/estop")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            active: boolean;
+            reason?: string;
+          };
+          estopCalls.push(body);
+          if (failStatus !== null) {
+            return Response.json(
+              { error: { code: "readonly_forbidden", message: "forbidden" } },
+              { status: failStatus },
+            );
+          }
+          stopped = body.active;
+          return Response.json({
+            ok: true,
+            estop: stopped,
+            active: stopped,
+            estopEpoch: estopCalls.length,
+            updatedAt: stoppedAt,
+            seq: estopCalls.length,
+          });
+        }
+        if (url.endsWith("/api/bots/status")) {
+          return Response.json({
+            ok: true,
+            estop: stopped,
+            updatedAt: stopped ? stoppedAt : 0,
+            botCount: 0,
+          });
+        }
+        return Response.json({ bots: [] });
+      }),
+    );
+
+    renderWithClient(
+      <>
+        <AmbientTopBar enableLiveEstopStatus={false} />
+        <CommandPalette />
+        <StopAllDialog live />
+      </>,
+      createMockClient(),
+      { withRouter: true },
+    );
+
+    act(() => {
+      useUiStore.setState({ paletteOpen: true });
+    });
+    fireEvent.click(await screen.findByTestId("palette-global-estop"));
+    expect(useUiStore.getState().paletteOpen).toBe(false);
+
+    const dialog = await screen.findByTestId("ambient-estop-dialog");
+    fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain(
+      "보기만 권한에서는 변경할 수 없습니다.",
+    );
+    expect(stopped).toBe(false);
+    expect(screen.queryByTestId("ambient-estop-latched")).toBeNull();
+
+    failStatus = null;
+    fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("ambient-estop-dialog")).toBeNull());
+    expect(stopped).toBe(true);
+    expect(await screen.findByTestId("ambient-estop-latched")).toBeTruthy();
+
+    act(() => {
+      useUiStore.setState({ paletteOpen: true });
+    });
+    fireEvent.click(await screen.findByTestId("palette-global-estop"));
+    const halted = await screen.findByTestId("ambient-estop-dialog");
+    expect(await within(halted).findByTestId("ambient-estop-step1")).toBeTruthy();
+    await waitFor(() => {
+      expect(halted.textContent).toContain("Global E-Stop is on");
+      expect(halted.textContent).toContain("Stopped ");
+    });
+    expect(estopCalls).toEqual([
+      { active: true, reason: "shell_ambient_estop_engage" },
+      { active: true, reason: "shell_ambient_estop_engage" },
+    ]);
   });
 
   it("renders HomePage read-only orchestrator badge and suggestion cards", async () => {
@@ -161,6 +263,19 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByText("PM daily summary")).toBeTruthy();
     expect(screen.getByText("Agent report · unverified")).toBeTruthy();
     expect(screen.getByText("notice")).toBeTruthy();
+    cleanup();
+
+    const budgetAlert: InboxItem = {
+      ...msg,
+      id: "budget:b-day:2026-12-23:exceeded@10",
+      title: "12월 23일 예산을 다 썼어요 · 전체 프로젝트 · $30.00 / $10.00",
+      body: "예산을 알려 드리기만 해요. 실행은 멈추지 않아요.",
+    };
+    renderWithClient(<InboxEntry item={budgetAlert} />, createMockClient(), { withRouter: true });
+    expect(await screen.findByText(budgetAlert.title)).toBeTruthy();
+    expect(screen.getByText("예산을 알려 드리기만 해요. 실행은 멈추지 않아요.")).toBeTruthy();
+    expect(screen.queryByText("Agent report · unverified")).toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
   });
 
   it("renders SearchPage empty state, dispatches short 2-char queries without length blocking, and renders elevated results list", async () => {
@@ -267,10 +382,11 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByTestId("statusbar-stop-empty")).toBeTruthy();
   });
 
-  it("renders flat ADR-0005 4-noun Sidebar (Home, Confirm, Projects, Bots) with Search & Settings footer and relocates global stop", async () => {
+  it("renders flat ADR-0005 Sidebar (Confirm, Projects, Bots) without a Home entry with Search & Settings footer and relocates global stop", async () => {
     renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
 
-    expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    expect(await screen.findByTestId("sidebar-inbox")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /^(Home|홈)$/ })).toBeNull();
     const mark = screen.getByTestId("app-sidebar").querySelector('[data-slot="brand-logo"]');
     expect(mark?.getAttribute("width")).toBe(String(shellMetrics.sidebar.logo));
     expect(mark?.getAttribute("height")).toBe(String(shellMetrics.sidebar.logo));

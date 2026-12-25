@@ -17,8 +17,9 @@ import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { useSession } from "@/lib/queries";
+import { useSession, useSessionLookup } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
+import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { BrowserPanel } from "./browser-panel";
@@ -84,6 +85,9 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
+  const noteClosed = useSideChatClosedNote();
+  const togglePanel = useToggleRightPanel();
+  const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
   const showChild = Boolean(child && child.sessionId === sessionId);
@@ -126,12 +130,12 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
 
   const validTab = tabs.some((item) => item.id === tab) ? tab : "diff";
   const active =
-    !hasWorkbench && showSideChat
-      ? "side-chat"
-      : tab === "thread" && showChild
-        ? "thread"
-        : tab === "side-chat" && showSideChat
-          ? "side-chat"
+    tab === "thread" && showChild
+      ? "thread"
+      : showSideChat && (!hasWorkbench || tab === "side-chat")
+        ? "side-chat"
+        : !hasWorkbench && showChild
+          ? "thread"
           : validTab;
 
   return (
@@ -176,7 +180,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
           variant="ghost"
           size="icon-sm"
           className="shrink-0 text-muted-foreground"
-          onClick={() => toggleRight(false, sessionId)}
+          onClick={() => togglePanel(false, sessionId)}
           aria-label="Close panel"
         >
           <X />
@@ -206,6 +210,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
             onClose={() => {
               closeSideChat();
               if (!hasWorkbench) toggleRight(false, sessionId);
+              noteClosed(sessionId, openedSideChat);
             }}
           />
         )}
