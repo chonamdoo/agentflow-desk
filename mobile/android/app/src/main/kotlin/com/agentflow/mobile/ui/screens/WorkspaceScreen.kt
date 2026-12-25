@@ -48,6 +48,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -99,6 +100,7 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    onCreateEmptyProject: (suspend (String, String?) -> Result<EmptyProjectOutcome>)? = null,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -110,12 +112,16 @@ internal fun WorkspaceScreen(
     var form by remember { mutableStateOf<ProjectForm?>(null) }
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var busyEmptyProject by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var emptyConflict by remember { mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null) }
+    var createdProject by remember(host.id) { mutableStateOf<Pair<String, String>?>(null) }
     var revision by remember { mutableStateOf(0) }
     var kept by remember(host.id, selected) { mutableStateOf<String?>(null) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
+        if (createdProject?.first != id) createdProject = null
         onSelectProject(id)
         tab = ProjectTab.OVERVIEW
         managing = false
@@ -125,11 +131,55 @@ internal fun WorkspaceScreen(
         target = session
         form = next
         error = null
+        emptyConflict = null
+    }
+    fun createEmptyProject(name: String) {
+        val create = onCreateEmptyProject ?: return
+        if (busy || !writable) return
+        busy = true
+        busyEmptyProject = true
+        error = null
+        emptyConflict = null
+        kept = null
+        coroutine.launch {
+            try {
+                create(name, null).onSuccess { outcome ->
+                    when (outcome) {
+                        is EmptyProjectOutcome.Created -> {
+                            val receipt = outcome.receipt
+                            createdProject = receipt.projectId to receipt.projectPath
+                            show(null)
+                            revision++
+                            onRefresh()
+                            query = ""
+                            filter = ProjectList.ALL
+                            open(receipt.projectId)
+                        }
+                        is EmptyProjectOutcome.AlreadyExists -> {
+                            emptyConflict = outcome
+                            error = outcome.message
+                            if (outcome.snapshotChecked) onRefresh()
+                        }
+                    }
+                }.onFailure { error = it.message }
+            } finally {
+                busy = false
+                busyEmptyProject = false
+            }
+        }
+    }
+    fun openExistingProject(id: String) {
+        show(null)
+        query = ""
+        filter = ProjectList.ALL
+        open(id)
     }
     fun apply(change: WorkspaceEdit) {
         if (busy || !writable) return
         busy = true
+        busyEmptyProject = false
         error = null
+        emptyConflict = null
         kept = null
         coroutine.launch {
             try {
@@ -143,7 +193,12 @@ internal fun WorkspaceScreen(
                     revision++
                     onRefresh()
                     when (change) {
-                        is WorkspaceEdit.Add -> { query = ""; filter = ProjectList.ALL; open(id) }
+                        is WorkspaceEdit.Add -> {
+                            createdProject = null
+                            query = ""
+                            filter = ProjectList.ALL
+                            open(id)
+                        }
                         is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
                         else -> Unit
                     }
@@ -241,6 +296,17 @@ internal fun WorkspaceScreen(
                                 onSearch = onSearch,
                                 onAllWork = onAllWork,
                             )
+                        }
+                        val createdPath = createdProject?.takeIf { it.first == selected }?.second
+                        if (createdPath != null) {
+                            item {
+                                NoticeBox(
+                                    title = "빈 프로젝트를 만들었어요",
+                                    body = createdPath,
+                                    icon = DsIcons.Folder,
+                                    modifier = Modifier.testTag("project-created-path-notice"),
+                                )
+                            }
                         }
                         if (project == null) {
                             item { SettingsRow("프로젝트를 확인할 수 없습니다", subtitle = "목록 새로 고침", onClick = onRefresh) }
@@ -387,6 +453,11 @@ internal fun WorkspaceScreen(
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
+                emptyProjectConflict = emptyConflict,
+                onOpenExistingProject = ::openExistingProject,
+                onEmptyNameChange = { emptyConflict = null },
+                busyEmptyProject = busyEmptyProject,
             )
         }
     }

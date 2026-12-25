@@ -1,20 +1,36 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.AfParityRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.ui.screens.ProjectEditor
 import com.agentflow.mobile.ui.screens.ProjectForm
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -65,5 +81,95 @@ class VisionRefusalServerTest : WiringServerCase() {
             }
         }
         await { compose.onAllNodesWithText("보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test
+    fun emptyProjectRefusalAndExistsAppearAgainstRealServer() {
+        File(root, "home/AgentFlow/dup").mkdirs()
+
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonly = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+        val readonlyRegistry = ActiveHostRegistry().apply {
+            update(readonly.host.baseUrl, readonlyToken, readonly.host.id, readonly.host.pairedAtEpochMs)
+        }
+        val readonlyHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(readonlyRegistry))
+        val readonlyRepo = AfParityRepositoryImpl(
+            InMemoryHostRepository(listOf(readonly.host), readonlyToken),
+            readonlyRegistry,
+            NetworkModule.provideBotParityApi(NetworkModule.provideRetrofit(readonlyHttp, json)),
+            SessionExpiry(),
+            json,
+        )
+        val readonlyErr = runBlocking { readonlyRepo.createEmptyProject(readonly.host, "note") }
+            .exceptionOrNull() as ParityFailureException
+        assertEquals("readonly_forbidden", readonlyErr.code)
+
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val owner = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val registry = ActiveHostRegistry().apply {
+            update(owner.host.baseUrl, token, owner.host.id, owner.host.pairedAtEpochMs)
+        }
+        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val afRepo = AfParityRepositoryImpl(
+            InMemoryHostRepository(listOf(owner.host), token),
+            registry,
+            NetworkModule.provideBotParityApi(NetworkModule.provideRetrofit(http, json)),
+            SessionExpiry(),
+            json,
+        )
+        var busy by mutableStateOf(false)
+        var error by mutableStateOf<String?>(null)
+        var conflict by mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null)
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            AgentFlowTheme {
+                ProjectEditor(
+                    form = ProjectForm.ADD,
+                    project = null,
+                    session = null,
+                    writable = true,
+                    busy = busy,
+                    error = error,
+                    onModels = { Result.success(emptyList()) },
+                    loadVision = { Result.success("") },
+                    onClose = {},
+                    submit = {},
+                    onCreateEmptyProject = { name ->
+                        busy = true
+                        error = null
+                        conflict = null
+                        scope.launch {
+                            try {
+                                afRepo.createEmptyProject(owner.host, name).onSuccess { outcome ->
+                                    if (outcome is EmptyProjectOutcome.AlreadyExists) {
+                                        conflict = outcome
+                                        error = outcome.message
+                                    }
+                                }.onFailure { error = it.message }
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                    emptyProjectConflict = conflict,
+                    onEmptyNameChange = { conflict = null },
+                    busyEmptyProject = busy,
+                )
+            }
+        }
+        compose.onNodeWithTag("empty-project-name-input").performScrollTo().performTextInput("..bad")
+        compose.onNodeWithTag("empty-project-submit").performScrollTo().performClick()
+        await { !busy && error != null }
+        assertTrue(error.orEmpty().contains("프로젝트 이름을 다시 정해 주세요"))
+        assertTrue(compose.onAllNodesWithText("프로젝트 이름을 다시 정해 주세요", substring = true).fetchSemanticsNodes().isNotEmpty())
+        compose.onNodeWithTag("empty-project-name-input").assertTextContains("..bad")
+
+        compose.onNodeWithTag("empty-project-name-input").performScrollTo().performTextReplacement("dup")
+        compose.onNodeWithTag("empty-project-submit").performScrollTo().performClick()
+        await { !busy && conflict != null }
+        assertTrue(conflict?.snapshotChecked == true)
+        assertTrue(conflict?.message.orEmpty().contains("같은 이름의 폴더가 이미 있어요"))
+        assertTrue(compose.onAllNodesWithText("같은 이름의 폴더가 이미 있어요", substring = true).fetchSemanticsNodes().isNotEmpty())
+        compose.onNodeWithTag("empty-project-name-input").assertTextContains("dup")
     }
 }

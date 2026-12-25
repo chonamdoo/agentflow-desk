@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -17,15 +19,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
 
 @Composable
@@ -41,6 +52,11 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
+    onCreateEmptyProject: ((name: String) -> Unit)? = null,
+    emptyProjectConflict: EmptyProjectOutcome.AlreadyExists? = null,
+    onOpenExistingProject: ((String) -> Unit)? = null,
+    onEmptyNameChange: (() -> Unit)? = null,
+    busyEmptyProject: Boolean = false,
 ) {
     val providers = LocalProviderDirectory.current
     val id = project?.projectId.orEmpty()
@@ -107,21 +123,93 @@ internal fun ProjectEditor(
                             Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
                         } else Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
                     }
+                    ProjectForm.ADD -> {
+                        val tokens = AgentFlowTokens.colors
+                        OutlinedTextField(
+                            value = input,
+                            onValueChange = {
+                                input = it
+                                onEmptyNameChange?.invoke()
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("empty-project-name-input"),
+                            enabled = !busy,
+                            singleLine = true,
+                            label = { Text("이름") },
+                            placeholder = { Text("예: 우리 동네 지도") },
+                        )
+                        if (!writable) {
+                            NoticeBox(
+                                title = "지금은 만들 수 없어요",
+                                body = "연결이 끊겼거나 읽기 전용이라 프로젝트를 추가할 수 없어요.",
+                            )
+                        }
+                        if (emptyProjectConflict != null) {
+                            NoticeBox(
+                                title = "이미 있는 프로젝트예요",
+                                body = emptyProjectConflict.message,
+                                tone = NoticeTone.WARN,
+                                icon = DsIcons.Folder,
+                            )
+                            val existingId = emptyProjectConflict.existingProjectId
+                            if (existingId != null && onOpenExistingProject != null) {
+                                SecondaryActionButton(
+                                    label = "이미 있는 프로젝트 열기",
+                                    onClick = { onOpenExistingProject(existingId) },
+                                    modifier = Modifier.fillMaxWidth().testTag("empty-project-open-existing"),
+                                    enabled = !busy,
+                                )
+                            }
+                        } else if (error != null) {
+                            NoticeBox(
+                                title = "프로젝트를 추가하지 못했어요",
+                                body = error,
+                                tone = NoticeTone.DANGER,
+                            )
+                        }
+                        if (onCreateEmptyProject != null) {
+                            PrimaryActionButton(
+                                label = if (busy && busyEmptyProject) "만드는 중" else "빈 프로젝트 만들기",
+                                onClick = { onCreateEmptyProject(input) },
+                                modifier = Modifier.fillMaxWidth().testTag("empty-project-submit"),
+                                enabled = writable && input.isNotBlank() && !busy,
+                            )
+                        }
+                        HorizontalDivider(color = tokens.line)
+                        SectionLabel("가진 것에서 시작")
+                        Text("이 컴퓨터의 폴더", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                        OutlinedTextField(
+                            value = path,
+                            onValueChange = { path = it },
+                            modifier = Modifier.fillMaxWidth().testTag("local-project-path-input"),
+                            enabled = !busy,
+                            singleLine = true,
+                            label = { Text("연결된 컴퓨터의 폴더 절대 경로") },
+                            placeholder = { Text("예: /Users/name/Developer/map") },
+                        )
+                        Text(
+                            "기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                        SecondaryActionButton(
+                            label = if (busy && !busyEmptyProject) "추가하는 중" else "이 컴퓨터의 폴더 추가",
+                            onClick = { submit(WorkspaceEdit.Add(input, path)) },
+                            modifier = Modifier.fillMaxWidth().testTag("local-project-submit"),
+                            enabled = writable && valid && !busy,
+                        )
+                    }
                     else -> {
                         OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
-                            label = { Text(if (form == ProjectForm.ADD || form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") })
-                        if (form == ProjectForm.ADD) {
-                            OutlinedTextField(path, { path = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
-                                label = { Text("연결된 컴퓨터의 폴더 절대 경로") })
-                            Text("기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.")
-                        }
+                            label = { Text(if (form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") })
                     }
                 }
-                error?.let { Text(it) }
+                if (form != ProjectForm.ADD) {
+                    error?.let { Text(it) }
+                }
             }
         },
         confirmButton = {
-            if (writable) TextButton(
+            if (writable && form != ProjectForm.ADD) TextButton(
                 enabled = valid && !busy,
                 onClick = {
                     submit(when (form) {

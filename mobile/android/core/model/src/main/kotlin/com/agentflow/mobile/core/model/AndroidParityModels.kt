@@ -406,6 +406,17 @@ data class ProjectAddReceipt(
     val verifiedInSnapshot: Boolean,
 )
 
+sealed interface EmptyProjectOutcome {
+    data class Created(val receipt: ProjectAddReceipt) : EmptyProjectOutcome
+    data class AlreadyExists(
+        val message: String,
+        val existingProjectId: String? = null,
+        val existingProjectName: String? = null,
+        val existingProjectPath: String? = null,
+        val snapshotChecked: Boolean = false,
+    ) : EmptyProjectOutcome
+}
+
 enum class ParityCapabilityState {
     AVAILABLE,
     UNAVAILABLE,
