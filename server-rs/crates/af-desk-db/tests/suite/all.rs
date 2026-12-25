@@ -78,6 +78,7 @@ mod self_improvement_redaction;
 mod session_work_key_conflicts;
 #[path = "../tool_guardrails_and_computer_scope.rs"]
 mod tool_guardrails_and_computer_scope;
+mod turn_results_db;
 #[path = "../usage_cache_metrics.rs"]
 mod usage_cache_metrics;
 #[path = "../usage_initiator_kind.rs"]

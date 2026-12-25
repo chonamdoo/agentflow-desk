@@ -111,6 +111,7 @@ const EXPECTED_IDS: &[&str] = &[
     "providers.multi_account_login",
     "skills.sync",
     "sessions.pm_work_tasks",
+    "sessions.results",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];

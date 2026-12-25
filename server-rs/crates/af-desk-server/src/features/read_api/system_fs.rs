@@ -180,12 +180,36 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let q = parse_query_map(ctx.raw_query);
         let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
+        let origin = q
+            .get("origin")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref value) = origin
+            && value != "turn"
+        {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "origin 값으로는 'turn'만 쓸 수 있어요.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let only_turn = origin.as_deref() == Some("turn");
         let res = run_db(ctx.db, move |db| {
             if !scope.is_restricted() {
-                return db.list_artifacts(session_id.as_deref(), project_id.as_deref());
+                return if only_turn {
+                    db.list_turn_artifacts(session_id.as_deref(), project_id.as_deref())
+                } else {
+                    db.list_artifacts(session_id.as_deref(), project_id.as_deref())
+                };
             }
             let aliases = Registry::aliases(db)?;
-            let mut list = db.list_artifacts(session_id.as_deref(), None)?;
+            let mut list = if only_turn {
+                db.list_turn_artifacts(session_id.as_deref(), None)?
+            } else {
+                db.list_artifacts(session_id.as_deref(), None)?
+            };
             list.retain(|art| {
                 let art_pid = art.project_id.as_deref();
                 let allowed = artifact_in_scope(db, &aliases, &scope, art).unwrap_or(false);
@@ -410,7 +434,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
         let accounts = db.list_provider_accounts()?;
         let aliases = artifact_scope.aliases_in(db)?;
         let mut artifacts = Vec::new();
-        for artifact in db.list_artifacts(None, None)? {
+        for artifact in db.list_image_engine_artifacts()? {
             if artifact_in_scope(db, &aliases, &artifact_scope, &artifact)? {
                 artifacts.push(artifact);
             }
