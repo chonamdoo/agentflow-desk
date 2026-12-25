@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
 const page0 = new URL("index.html", import.meta.url).href;
-const devices = ["Mac", "웹", "iPhone", "Android"];
+const spacingSource = readFileSync(new URL("measure.js", import.meta.url), "utf8");
+const widths = [["Mac", 1440], ["Mac", 1100], ["Mac", 900], ...[1440, 1024, 900, 768, 701, 700, 430, 390, 360, 320].map(w => ["웹", w]), ["모바일 웹", 1440], ["iPhone", 1440], ["iPhone", 360], ["Android", 1440], ["Android", 320]];
+const devices = ["Mac", "웹", "iPhone", "Android", "모바일 웹"];
 const measure = ()=>{const L=c=>{const v=c.map(x=>{x/=255;return x<=.03928?x/12.92:((x+.055)/1.055)**2.4});return .2126*v[0]+.7152*v[1]+.0722*v[2]};
 const P=s=>{let m=s.match(/color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?/);if(m)return[m[1]*255,m[2]*255,m[3]*255,m[4]==null?1:+m[4]];m=s.match(/[\d.]+/g).map(Number);return[m[0],m[1],m[2],m[3]==null?1:m[3]]};
 const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedStyle(x).backgroundColor);if(c[3]>0){st.push(c);if(c[3]>=1)break}}let r=[0,0,0];for(const c of st.reverse())r=r.map((v,i)=>v*(1-c[3])+c[i]*c[3]);return r};
@@ -140,6 +143,26 @@ const screens = async ([device, light]) => {
   return result.count;
 };
 
+const spacing = async ([device, width]) => {
+  const errors = [];
+  const page = await browser.newPage({ viewport: { width, height: 960 }, offline: true, reducedMotion: "reduce" });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(page0);
+  await page.evaluate(spacingSource);
+  await page.evaluate(() => document.fonts.ready);
+  const found = await page.evaluate(d => MEASURE_ALL(d), device);
+  const caught = await page.evaluate(d => {
+    reset(); S.dev = d; draw();
+    const button = document.querySelector(".f .b, .f .lk");
+    button.style.cssText = "padding:0;min-width:0;width:max-content";
+    return MEASURE(document.querySelector(".f"), "일부러 깨기", d).length;
+  }, device);
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(found.map(x => x.join(" | ")), [], `${device} ${width}`);
+  assert.ok(caught > 0, `${device} ${width} 여백 검사가 깨진 버튼을 못 찾음`);
+};
+
 const firstLoad = async device => {
   const errors = [];
   const page = await open(errors);
@@ -194,7 +217,7 @@ const suggestions = async () => {
   await page.focus("#msg");
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".gh").count(), 0);
-  for (const device of ["iPhone", "Android"]) {
+  for (const device of ["iPhone", "Android", "모바일 웹"]) {
     await page.reload();
     await show(device);
     const box = await page.locator(".ghk").boundingBox();
@@ -212,10 +235,12 @@ try {
     Promise.all(devices.map(scenarios)),
     Promise.all(themes.map(screens)),
     suggestions(),
+    ...widths.map(spacing),
     ...devices.map(firstLoad),
   ]);
   console.log(lines.join("\n"));
   console.log(`화면 상태 ${counts.reduce((a, b) => a + b, 0)}개 통과`);
+  console.log(`여백 실측 ${widths.length}개 폭 통과`);
   console.log("추천 문구 통과");
   console.log("막 연 화면 통과");
 } finally {
