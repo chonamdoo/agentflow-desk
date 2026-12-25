@@ -11,7 +11,7 @@ use crate::http_primitives::run_db;
 pub use crate::providers::drivers::{bind_api_key_env_for_spec, resolve_account_env_for_spec};
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotTurnContext, ResolvedPermission,
-    SupportedProvider,
+    SubscriptionGuard, SupportedProvider,
 };
 use crate::workspace_isolation::{BotCwdKind, classify_executed_cwd};
 
@@ -802,11 +802,15 @@ pub async fn resolve_account_runtime_env_with_generation(
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
+    let guards_subscription = SupportedProvider::from_id(&norm_provider).is_ok_and(|official| {
+        official.descriptor().account_env.subscription_guard
+            == SubscriptionGuard::StripEnvAndPreflight
+    });
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        if subscription_only || norm_provider == SupportedProvider::Claude.id() {
+        if subscription_only || guards_subscription {
             env_remove = provider_subscription_env_removals(&norm_provider, false);
         }
-        if norm_provider == SupportedProvider::Claude.id()
+        if guards_subscription
             && crate::providers::claude_auth::should_run_live_claude_preflight(
                 data_dir,
                 "default:claude",
@@ -917,9 +921,9 @@ pub async fn resolve_account_runtime_env_with_generation(
             &api_key,
             endpoint,
         )?;
-    } else if subscription_only || norm_provider == SupportedProvider::Claude.id() {
+    } else if subscription_only || guards_subscription {
         env_remove = provider_subscription_env_removals(&norm_provider, is_isolated_dir);
-        if norm_provider == SupportedProvider::Claude.id()
+        if guards_subscription
             && crate::providers::claude_auth::should_run_live_claude_preflight(data_dir, aid)
         {
             let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);

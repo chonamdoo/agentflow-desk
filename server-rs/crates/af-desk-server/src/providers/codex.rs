@@ -33,8 +33,8 @@ use crate::providers::{
     InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer,
     ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
     ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider,
+    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, fix_cmd,
@@ -243,6 +243,7 @@ impl ProviderAdapter for CodexAdapter {
                 "CODEX_API_KEY",
             ],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "OPENAI_API_KEY",
                 base_url_var: Some("OPENAI_BASE_URL"),

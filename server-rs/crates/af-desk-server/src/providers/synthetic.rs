@@ -17,8 +17,8 @@ use crate::providers::{
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
     ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
     QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    StreamDialect, StructuredProgressSupport, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
-    TurnTransport, VisualDecisionSupport,
+    StreamDialect, StructuredProgressSupport, SubscriptionGuard, TurnLauncher, TurnOutput,
+    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, locate_provider_binary,
@@ -85,6 +85,7 @@ impl ProviderAdapter for SyntheticAdapter {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             subscription_env_removals: &[],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "SYNTHETIC_API_KEY",
                 base_url_var: None,
@@ -242,6 +243,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             profile_dir: ProfileDirEnv::Custom(""),
             subscription_env_removals: &[],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "",
                 base_url_var: None,

@@ -28,8 +28,8 @@ use crate::providers::{
     InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
     ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
     ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider,
+    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
@@ -1116,6 +1116,7 @@ impl ProviderAdapter for ClaudeAdapter {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
             isolated_only_subscription_removals: &["CLAUDE_CODE_OAUTH_TOKEN"],
+            subscription_guard: SubscriptionGuard::StripEnvAndPreflight,
             api_key: ApiKeyEnv {
                 api_key_var: "ANTHROPIC_API_KEY",
                 base_url_var: Some("ANTHROPIC_BASE_URL"),

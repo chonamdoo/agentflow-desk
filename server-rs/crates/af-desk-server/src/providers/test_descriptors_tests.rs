@@ -17,6 +17,7 @@ pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor 
         profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
         subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
         isolated_only_subscription_removals: &["SYNTHETIC_ISOLATED_TOKEN"],
+        subscription_guard: SubscriptionGuard::Off,
         api_key: ApiKeyEnv {
             api_key_var: "SYNTHETIC_API_KEY",
             base_url_var: Some("SYNTHETIC_BASE_URL"),
@@ -37,6 +38,7 @@ pub static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         profile_dir: ProfileDirEnv::Custom(""),
         subscription_env_removals: &[],
         isolated_only_subscription_removals: &[],
+        subscription_guard: SubscriptionGuard::Off,
         api_key: ApiKeyEnv {
             api_key_var: "",
             base_url_var: None,

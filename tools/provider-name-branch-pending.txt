@@ -80,7 +80,6 @@ server-rs/crates/af-desk-db/src/write_usage.rs 8
 server-rs/crates/af-desk-server/src/account_failover.rs 2
 server-rs/crates/af-desk-server/src/agent_instructions.rs 26
 server-rs/crates/af-desk-server/src/bin/desk-doctor.rs 3
-server-rs/crates/af-desk-server/src/bot_chat_runner.rs 4
 server-rs/crates/af-desk-server/src/bot_chat_runner/visual_decision.rs 4
 server-rs/crates/af-desk-server/src/features/af_cli/attach.rs 3
 server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs 4

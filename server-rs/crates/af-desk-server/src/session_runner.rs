@@ -12381,6 +12381,70 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn account_runtime_env_keeps_each_provider_subscription_rule() {
+        use crate::providers::{SubscriptionGuard, SupportedProvider, registered_descriptors};
+
+        for descriptor in registered_descriptors() {
+            if descriptor.account_env.subscription_guard != SubscriptionGuard::default() {
+                assert_eq!(
+                    descriptor.id, "claude",
+                    "{} has no login preflight",
+                    descriptor.id
+                );
+            }
+        }
+
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("af-subscription-rule-{}", std::process::id()));
+        for (provider, strips_unasked, strips_when_asked) in [
+            ("claude", true, true),
+            ("codex", false, true),
+            ("agy", false, true),
+            ("never-registered", false, false),
+        ] {
+            let account = format!("acc-rule-{provider}");
+            db.create_provider_account(&json!({
+                "id": account,
+                "providerKind": provider,
+                "label": provider,
+                "authMode": "subscription_cli",
+                "profileIsolation": "host_default",
+                "enabled": true
+            }))
+            .expect("create account");
+            let removals = SupportedProvider::from_id(provider)
+                .map(|known| known.descriptor().account_env.subscription_removals(false))
+                .unwrap_or_default();
+            assert_eq!(removals.is_empty(), !strips_when_asked, "{provider}");
+            for account_id in [None, Some(account.as_str())] {
+                for (subscription_only, strips) in
+                    [(false, strips_unasked), (true, strips_when_asked)]
+                {
+                    let resolved = crate::bot_shared::resolve_account_runtime_env(
+                        &db,
+                        &data_dir,
+                        provider,
+                        account_id,
+                        None,
+                        subscription_only,
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{provider} {account_id:?}"));
+                    let expected = if strips { removals.clone() } else { Vec::new() };
+                    assert_eq!(
+                        resolved.env_remove, expected,
+                        "{provider} {account_id:?} {subscription_only}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn resolve_workflow_step_invocation_follows_step_then_workflow_then_fallback() {
         let settings = json!({

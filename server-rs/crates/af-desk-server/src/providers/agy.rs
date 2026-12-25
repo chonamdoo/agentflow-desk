@@ -51,8 +51,8 @@ use crate::providers::{
     IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelPolicy,
     ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
     ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
-    StartupTimeout, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
-    TurnTransport, VisualDecisionSupport,
+    StartupTimeout, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest,
+    TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
@@ -145,6 +145,7 @@ impl ProviderAdapter for AgyAdapter {
                 "GOOGLE_CLOUD_LOCATION",
             ],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "GEMINI_API_KEY",
                 base_url_var: None,
