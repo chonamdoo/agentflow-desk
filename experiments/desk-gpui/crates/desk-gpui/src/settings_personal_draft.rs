@@ -177,7 +177,7 @@ impl OpenDraft {
     }
 }
 
-fn new_request_id() -> Option<String> {
+pub(crate) fn new_request_id() -> Option<String> {
     let mut bytes = [0_u8; 16];
     SystemRandom::new().fill(&mut bytes).ok()?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

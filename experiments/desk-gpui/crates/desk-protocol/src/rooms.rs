@@ -1444,6 +1444,8 @@ pub struct UpdateRoomRequest {
     pub max_hops: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<i64>,
 }
 
 #[derive(Deserialize)]

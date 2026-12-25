@@ -397,15 +397,34 @@ impl BotsPane {
                     .as_ref()
                     .and_then(|d| d.preview_sha256.clone());
                 let dash_state = self.dashboard_panel.dashboard.as_ref().map(|d| d.state);
-                if let Some(sha) = preview_sha.clone() {
+                let dash_loading = matches!(
+                    self.dashboard_panel.state,
+                    crate::parity_panels::ParityLoadState::Loading
+                );
+                if let Some(sha) = preview_sha.clone()
+                    && !dash_loading
+                {
                     dash_btns = dash_btns.child(page_button("dash-confirm", "확정", p).on_click(
                         cx.listener(move |this, _, _, cx| {
+                            if matches!(
+                                this.dashboard_panel.state,
+                                crate::parity_panels::ParityLoadState::Loading
+                            ) {
+                                return;
+                            }
                             if let (Some(bot), Some(cb)) = (
                                 this.selected_bot_id().map(str::to_owned),
                                 this.on_dashboard_action.as_ref(),
                             ) {
+                                let req_id = this.dashboard_panel.ensure_confirm_request_id(&sha);
                                 let serial = this.dashboard_panel.begin_load(bot.clone());
-                                cb(bot, "confirm".to_string(), Some(sha.clone()), serial);
+                                cb(
+                                    bot,
+                                    "confirm".to_string(),
+                                    Some(sha.clone()),
+                                    Some(req_id),
+                                    serial,
+                                );
                                 cx.notify();
                             }
                         }),
@@ -419,7 +438,7 @@ impl BotsPane {
                                 this.on_dashboard_action.as_ref(),
                             ) {
                                 let serial = this.dashboard_panel.begin_load(bot.clone());
-                                cb(bot, "restore".to_string(), None, serial);
+                                cb(bot, "restore".to_string(), None, None, serial);
                                 cx.notify();
                             }
                         }),
@@ -479,7 +498,13 @@ impl BotsPane {
                                                     let serial = this
                                                         .dashboard_panel
                                                         .begin_load(bot.clone());
-                                                    cb(bot, action_key.to_string(), None, serial);
+                                                    cb(
+                                                        bot,
+                                                        action_key.to_string(),
+                                                        None,
+                                                        None,
+                                                        serial,
+                                                    );
                                                 }
                                                 cx.notify();
                                             })),

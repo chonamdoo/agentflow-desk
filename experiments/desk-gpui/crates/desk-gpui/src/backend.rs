@@ -34,26 +34,26 @@ use desk_protocol::{
     OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
-    QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
+    QaPlatform, QaRequest, QueuedMessageRecord, RateLimitsResponse, RealtimeClient, RealtimeHandle,
+    RealtimeNotice, RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
-    SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
-    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    SessionSnapshot, SessionStatus, SessionToolApprovalRecord, SessionTranscriptExport,
+    SessionWorkItem, SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument,
+    SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse, SlashCommand,
+    StartSessionOutcome, StartSessionRequest, StartSideChatRequest, TailscalePairRequest,
+    TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields,
+    ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse, UpdateNotesResponse,
+    UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse,
+    UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
+    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -126,6 +126,9 @@ pub struct ThreadLoadedPayload {
     pub provider: String,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
+    pub item_turn_ids: HashMap<String, String>,
+    pub session_autonomy: Option<String>,
+    pub session_plan_mode: Option<bool>,
     pub raw_item_count: usize,
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
@@ -261,6 +264,15 @@ pub(crate) fn resolve_side_chat_child_target(existing_child_id: Option<String>) 
     existing_child_id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentStopUiOutcome {
+    Unknown,
+    Stale,
+    NotControllable,
+    RetryableUnavailable,
+    Failed,
 }
 
 pub enum BackendMsg {
@@ -482,7 +494,45 @@ pub enum BackendMsg {
         session_id: String,
         error_code: Option<String>,
     },
-    SubagentStopFailed(Arc<desk_protocol::SubagentStopPlan>),
+    SubagentStopFailed {
+        plan: Arc<desk_protocol::SubagentStopPlan>,
+        outcome: SubagentStopUiOutcome,
+    },
+    ToolApprovalsLoaded {
+        session_id: String,
+        result: Result<Vec<SessionToolApprovalRecord>, String>,
+    },
+    AllToolApprovalsLoaded {
+        result: Result<Vec<SessionToolApprovalRecord>, String>,
+    },
+    ToolApprovalDecided {
+        session_id: String,
+        approval_id: String,
+        result: Result<SessionToolApprovalRecord, String>,
+    },
+    SessionToolApprovalChanged {
+        session_id: String,
+    },
+    SessionQueueLoaded {
+        session_id: String,
+        result: Result<Vec<QueuedMessageRecord>, String>,
+    },
+    SessionQueueActionResult {
+        session_id: String,
+        result: Result<Vec<QueuedMessageRecord>, String>,
+    },
+    SessionQueueChanged {
+        session_id: String,
+        reason: Option<String>,
+    },
+    PmMessageSent {
+        project_id: String,
+        result: Result<(), String>,
+    },
+    SessionOptionsPatched {
+        session_id: String,
+        result: Result<desk_protocol::Session, String>,
+    },
     ThreadLoaded {
         session_id: String,
         generation: u64,
@@ -1237,7 +1287,7 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
-                | Self::SubagentStopFailed(_)
+                | Self::SubagentStopFailed { .. }
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
@@ -2379,6 +2429,8 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         text: Some(submit.text),
         attachments: submit.attachments,
         create_worktree: None,
+        autonomy: None,
+        plan_mode: None,
     }
 }
 
@@ -3093,14 +3145,21 @@ impl BackendController {
                         Some((id, sanitize_user_prompt(&u.input.text)))
                     });
                     let mut item_thread_ids = HashMap::new();
+                    let mut item_turn_ids = HashMap::new();
                     for rec in &snap.items {
-                        if let Some(id) = rec.item.id()
-                            && !rec.thread_id.is_empty()
-                        {
-                            item_thread_ids.insert(id.to_string(), rec.thread_id.clone());
-                            item_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
+                        if let Some(id) = rec.item.id() {
+                            if !rec.thread_id.is_empty() {
+                                item_thread_ids.insert(id.to_string(), rec.thread_id.clone());
+                                item_thread_ids
+                                    .insert(format!("hooks-{id}"), rec.thread_id.clone());
+                            }
+                            if !rec.turn_id.is_empty() {
+                                item_turn_ids.insert(id.to_string(), rec.turn_id.clone());
+                            }
                         }
                     }
+                    let session_autonomy = snap.session.autonomy.clone();
+                    let session_plan_mode = snap.session.plan_mode;
                     let provider = snap.session.provider.clone();
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
                         .items
@@ -3124,6 +3183,9 @@ impl BackendController {
                         provider,
                         items: views,
                         item_thread_ids,
+                        item_turn_ids,
+                        session_autonomy,
+                        session_plan_mode,
                         raw_item_count,
                         work_items,
                         seq,
@@ -3213,9 +3275,24 @@ impl BackendController {
         }
         let tx = self.scoped_tx(connection);
         self.runtime.spawn(async move {
-            if tx.current() && client.stop_subagent(&plan).await.is_err() {
-                let _ = tx.send(BackendMsg::SubagentStopFailed(plan)).await;
+            if !tx.current() {
+                return;
             }
+            let outcome = match client.stop_subagent(&plan).await {
+                Ok(desk_protocol::SubagentStopOutcome::Requested) => return,
+                Ok(desk_protocol::SubagentStopOutcome::Unknown) => SubagentStopUiOutcome::Unknown,
+                Err(err) if err.is_runner_unavailable() => {
+                    SubagentStopUiOutcome::RetryableUnavailable
+                }
+                Err(err) if err.is_subagent_stale() => SubagentStopUiOutcome::Stale,
+                Err(err) if err.is_subagent_not_controllable() => {
+                    SubagentStopUiOutcome::NotControllable
+                }
+                Err(_) => SubagentStopUiOutcome::Failed,
+            };
+            let _ = tx
+                .send(BackendMsg::SubagentStopFailed { plan, outcome })
+                .await;
         });
         true
     }
@@ -3364,12 +3441,234 @@ impl BackendController {
         });
     }
 
+    pub fn load_session_tool_approvals(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .list_session_tool_approvals(&session_id, Some("pending"))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ToolApprovalsLoaded { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn load_pending_tool_approvals(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .list_tool_approvals(None, Some("pending"))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::AllToolApprovalsLoaded { result }).await;
+        });
+    }
+
+    pub fn decide_session_tool_approval(
+        &self,
+        session_id: String,
+        approval_id: String,
+        decision: String,
+        action_hash: String,
+        reason: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::ToolApprovalDecided {
+                session_id,
+                approval_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .decide_session_tool_approval(
+                    &session_id,
+                    &approval_id,
+                    &decision,
+                    &action_hash,
+                    reason.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ToolApprovalDecided {
+                    session_id: session_id.clone(),
+                    approval_id,
+                    result,
+                })
+                .await;
+            if let Ok(items) = client
+                .list_session_tool_approvals(&session_id, Some("pending"))
+                .await
+            {
+                let _ = tx
+                    .send(BackendMsg::ToolApprovalsLoaded {
+                        session_id,
+                        result: Ok(items),
+                    })
+                    .await;
+            }
+            if let Ok(items) = client.list_tool_approvals(None, Some("pending")).await {
+                let _ = tx
+                    .send(BackendMsg::AllToolApprovalsLoaded { result: Ok(items) })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_session_queue(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .list_session_queue(&session_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionQueueLoaded { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn edit_session_queue_message(&self, session_id: String, message_id: String, text: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .edit_session_queue_message(&session_id, &message_id, &text)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn delete_session_queue_message(&self, session_id: String, message_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .delete_session_queue_message(&session_id, &message_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn send_now_session_queue_message(&self, session_id: String, message_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .send_now_session_queue_message(&session_id, &message_id)
+                .await
+                .map(|resp| resp.messages)
+                .map_err(|e| e.to_string());
+            let ok = result.is_ok();
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult {
+                    session_id: session_id.clone(),
+                    result,
+                })
+                .await;
+            if ok {
+                let _ = tx
+                    .send(BackendMsg::SessionTranscriptChanged(session_id))
+                    .await;
+            }
+        });
+    }
+
+    pub fn send_pm_message(&self, project_id: String, text: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::PmMessageSent {
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .send_pm_message(&project_id, &text)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::PmMessageSent { project_id, result })
+                .await;
+        });
+    }
+
+    pub fn update_session_options(
+        &self,
+        session_id: String,
+        autonomy: Option<String>,
+        plan_mode: Option<bool>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionOptionsPatched {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let req = UpdateSessionRequest {
+            autonomy,
+            plan_mode,
+            ..Default::default()
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .update_session(&session_id, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionOptionsPatched { session_id, result })
+                .await;
+        });
+    }
+
     pub fn start_side_chat(
         &self,
         session_id: String,
         question: Option<String>,
         attachments: Vec<desk_protocol::MessageAttachment>,
         existing_child_id: Option<String>,
+        turn_id: Option<String>,
     ) {
         let had_attachments = !attachments.is_empty();
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
@@ -3385,10 +3684,7 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let (child_id, result) = if !had_attachments {
-                let req = StartSideChatRequest {
-                    question,
-                    turn_id: None,
-                };
+                let req = StartSideChatRequest { question, turn_id };
                 match client.start_side_chat(&session_id, &req).await {
                     Ok(res) => {
                         refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
@@ -3402,7 +3698,7 @@ impl BackendController {
                     None => {
                         let req = StartSideChatRequest {
                             question: None,
-                            turn_id: None,
+                            turn_id,
                         };
                         client
                             .start_side_chat(&session_id, &req)
@@ -7661,6 +7957,7 @@ impl BackendController {
         bot_id: String,
         action: String,
         preview_sha256: Option<String>,
+        request_id: Option<String>,
         serial: u64,
     ) {
         let (client, tx) = self.scoped_client();
@@ -7671,7 +7968,7 @@ impl BackendController {
                         "confirm" => {
                             let sha = preview_sha256.unwrap_or_default();
                             client
-                                .confirm_bot_dashboard(&bot_id, &sha, None, None)
+                                .confirm_bot_dashboard(&bot_id, &sha, request_id.as_deref(), None)
                                 .await
                         }
                         "delete" => client.delete_bot_dashboard(&bot_id).await,
@@ -12345,6 +12642,12 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::SessionTranscriptChanged { session_id } => {
             Some(BackendMsg::SessionTranscriptChanged(session_id))
         }
+        RealtimeNotice::SessionToolApprovalUpdated { session_id, .. } => {
+            Some(BackendMsg::SessionToolApprovalChanged { session_id })
+        }
+        RealtimeNotice::SessionQueueUpdated {
+            session_id, reason, ..
+        } => Some(BackendMsg::SessionQueueChanged { session_id, reason }),
         RealtimeNotice::SessionTurnProgress {
             session_id,
             turn_id,
@@ -13135,21 +13438,48 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         group.sort_by_key(|r| r.position);
     }
 
+    let mut queued_turn_ids: HashSet<&str> = HashSet::new();
     for turn in &snap.turns {
-        if turn.session_id != snap.session.id {
+        if turn.session_id == snap.session.id && turn.status == TurnStatus::Queued {
+            queued_turn_ids.insert(turn.id.as_str());
+        }
+    }
+
+    for turn in &snap.turns {
+        if turn.session_id != snap.session.id || turn.status == TurnStatus::Queued {
             continue;
         }
         if let Some(mut records) = items_by_turn.remove(turn.id.as_str()) {
-            records.retain(|rec| rec.thread_id == turn.thread_id);
+            records.retain(|rec| {
+                rec.thread_id == turn.thread_id
+                    && !is_hidden_queued_owner_message(rec, &queued_turn_ids)
+            });
             collect_item_views(&records, Some(turn), &mut dated_user_days, &mut out);
         }
     }
 
-    let mut remaining: Vec<&desk_protocol::ItemRecord> =
-        items_by_turn.into_values().flatten().collect();
+    let mut remaining: Vec<&desk_protocol::ItemRecord> = items_by_turn
+        .into_values()
+        .flatten()
+        .filter(|rec| !is_hidden_queued_owner_message(rec, &queued_turn_ids))
+        .collect();
     remaining.sort_by_key(|r| r.position);
     collect_item_views(&remaining, None, &mut dated_user_days, &mut out);
     out
+}
+
+fn is_hidden_queued_owner_message(
+    rec: &desk_protocol::ItemRecord,
+    queued_turn_ids: &HashSet<&str>,
+) -> bool {
+    let Item::UserMessage(u) = &rec.item else {
+        return false;
+    };
+    let is_owner = u.input.origin.as_deref() == Some("owner");
+    if !is_owner {
+        return false;
+    }
+    queued_turn_ids.contains(rec.turn_id.as_str()) || u.status == ItemStatus::Cancelled
 }
 
 fn collect_item_views(
@@ -19626,5 +19956,84 @@ Idle: 2
         };
         assert!(msg.is_from_previous_quota_connection(3));
         assert!(!msg.is_from_previous_quota_connection(2));
+    }
+
+    #[test]
+    fn build_thread_items_filters_queued_and_cancelled_owner_user_messages() {
+        let snap: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 5,
+            "session": {
+                "id": "s1",
+                "provider": "fake",
+                "status": "running"
+            },
+            "turns": [
+                { "id": "t-done", "threadId": "th1", "sessionId": "s1", "status": "completed" },
+                { "id": "t-q", "threadId": "th1", "sessionId": "s1", "status": "queued" }
+            ],
+            "items": [
+                {
+                    "id": "i-ok",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 1,
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "item": {
+                        "id": "i-ok",
+                        "type": "user_message",
+                        "status": "completed",
+                        "input": { "text": "visible owner", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-queued",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-q",
+                    "position": 2,
+                    "createdAt": "2026-12-01T00:01:00Z",
+                    "item": {
+                        "id": "i-queued",
+                        "type": "user_message",
+                        "status": "in_progress",
+                        "input": { "text": "hidden queued", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-cancelled",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 3,
+                    "createdAt": "2026-12-01T00:02:00Z",
+                    "item": {
+                        "id": "i-cancelled",
+                        "type": "user_message",
+                        "status": "cancelled",
+                        "input": { "text": "hidden cancelled", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-non-owner-cancelled",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 4,
+                    "createdAt": "2026-12-01T00:03:00Z",
+                    "item": {
+                        "id": "i-non-owner-cancelled",
+                        "type": "user_message",
+                        "status": "cancelled",
+                        "input": { "text": "visible non-owner", "attachments": [], "origin": "system" }
+                    }
+                }
+            ]
+        }))
+        .expect("parse queued snapshot");
+
+        let views = build_thread_items(&snap);
+        let bodies: Vec<&str> = views.iter().map(|v| v.body.as_str()).collect();
+        assert_eq!(bodies, vec!["visible owner", "visible non-owner"]);
     }
 }

@@ -16,7 +16,7 @@ use desk_protocol::ops_studios::{
 use desk_protocol::{
     DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLessonRecord,
     FactoryLoopRecord, FactoryProjectState, FactoryScorecard, FactoryWorkerStatus,
-    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
+    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse, parse_vision_conflict,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -567,6 +567,7 @@ fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictK
         "factory_revision_required"
         | "factory_revision_conflict"
         | "factory_item_rev_mismatch"
+        | "vision_conflict"
         | "conflict"
         | "revision_conflict" => (
             FactoryErrorKind::General,
@@ -1668,6 +1669,7 @@ pub struct FactoryIncidentsPane {
     factory_state: Option<FactoryProjectState>,
     scorecard: Option<FactoryScorecard>,
     vision_raw: String,
+    vision_rev: Option<String>,
     incidents_store: Option<IncidentsStoreResponse>,
     selected_incident_id: Option<String>,
     selected_draft_detail: Option<Value>,
@@ -1760,6 +1762,7 @@ impl FactoryIncidentsPane {
             factory_state: None,
             scorecard: None,
             vision_raw: String::new(),
+            vision_rev: None,
             incidents_store: None,
             selected_incident_id: None,
             selected_draft_detail: None,
@@ -1917,6 +1920,7 @@ impl FactoryIncidentsPane {
     ) {
         if self.active_project_id != project_id {
             self.vision_raw.clear();
+            self.vision_rev = None;
             self.vision_editor.clear();
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
@@ -1961,6 +1965,7 @@ impl FactoryIncidentsPane {
         }
         if project_changed {
             self.vision_raw.clear();
+            self.vision_rev = None;
             self.vision_editor.clear();
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
@@ -2506,6 +2511,7 @@ impl FactoryIncidentsPane {
                         {
                             let text = ProjectVisionResponse::vision_text(&vis);
                             pane.vision_raw = text.clone();
+                            pane.vision_rev = vis.rev.clone();
                             pane.vision_editor.reset(&text);
                         }
                     }
@@ -2980,6 +2986,9 @@ impl FactoryIncidentsPane {
     }
 
     fn item_dismiss(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -2988,6 +2997,7 @@ impl FactoryIncidentsPane {
         };
         self.busy = true;
         self.error_message = None;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -3006,6 +3016,171 @@ impl FactoryIncidentsPane {
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn item_set_type(&mut self, item_id: String, work_type: &'static str, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            return;
+        };
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .set_factory_item_type(&pid, &item_id, work_type, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.status_message = Some("작업 유형을 바꿨어요.".to_string());
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn item_follow_up_file(&mut self, item_id: String, index: usize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            return;
+        };
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .file_factory_follow_up(&pid, &item_id, index)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.status_message =
+                                Some("후속 작업을 이슈로 등록했어요.".to_string());
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn item_follow_up_dismiss(&mut self, item_id: String, index: usize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            return;
+        };
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .dismiss_factory_follow_up(&pid, &item_id, index)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.status_message = Some("후속 작업을 무시했어요.".to_string());
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn item_spot_check_file_issue(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            return;
+        };
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let notice_id = item_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .file_factory_spot_check_issue(&pid, &item_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(resp) => {
+                            if let Some(err) = resp.issue_error.filter(|s| !s.trim().is_empty()) {
+                                pane.spot_check_notice = Some((notice_id, Err(err)));
+                            } else {
+                                pane.spot_check_notice =
+                                    Some((notice_id, Ok("스팟체크 문제를 이슈로 등록했어요.")));
+                            }
+                            pane.reload(cx);
+                        }
+                        Err(err) => {
+                            pane.spot_check_notice = Some((notice_id, Err(err)));
+                        }
                     }
                     cx.notify();
                 });
@@ -3172,6 +3347,7 @@ impl FactoryIncidentsPane {
         let submitted_pid = pid.clone();
         let submitted_text = self.vision_text().to_string();
         let req_text = submitted_text.clone();
+        let expected_rev = self.vision_rev.clone();
         self.in_flight_vision_saves.insert(submitted_pid.clone());
         self.vision_saving = true;
         self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
@@ -3181,9 +3357,8 @@ impl FactoryIncidentsPane {
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .update_project_vision(&pid, &req_text)
-                .await
-                .map_err(|e| e.to_string());
+                .update_project_vision_with_rev(&pid, &req_text, expected_rev.as_deref())
+                .await;
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -3196,7 +3371,8 @@ impl FactoryIncidentsPane {
                     }
                     pane.vision_saving = false;
                     match res {
-                        Ok(_) => {
+                        Ok(saved) => {
+                            pane.vision_rev = saved.rev.clone();
                             let current_text = pane.vision_text().to_string();
                             if let Some(msg) = reconcile_vision_save_success(
                                 pane.vision_save_generation,
@@ -3213,7 +3389,16 @@ impl FactoryIncidentsPane {
                         }
                         Err(err) => {
                             if pane.active_project_id.as_deref() == Some(submitted_pid.as_str()) {
-                                pane.record_error(&err, cx);
+                                if let Some(latest) = parse_vision_conflict(&err) {
+                                    pane.vision_rev = latest.rev.clone();
+                                    pane.vision_raw = latest.vision_text();
+                                    pane.record_error(
+                                        "다른 곳에서 비전 문서가 먼저 바뀌었어요. 작성 중인 초안은 유지했습니다. 최신 내용을 새로고침해 확인한 뒤 다시 저장해 주세요.",
+                                        cx,
+                                    );
+                                } else {
+                                    pane.record_error(&err.to_string(), cx);
+                                }
                             }
                         }
                     }
@@ -4801,6 +4986,42 @@ impl FactoryIncidentsPane {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let can_set_type =
+                    !is_sample && matches!(item.stage.as_str(), "candidate" | "backlog" | "queued");
+                let current_work_type = item
+                    .item
+                    .get("type")
+                    .or_else(|| item.item.get("work_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let follow_ups: Vec<(usize, String, Option<i64>, bool)> = item
+                    .item
+                    .get("followUps")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .map(|(f_ix, f)| {
+                                let title = f
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let issue_num = f
+                                    .get("issue")
+                                    .and_then(|v| v.get("number"))
+                                    .and_then(Value::as_i64);
+                                let dropped = f.get("dropped").is_some_and(|v| !v.is_null());
+                                (f_ix, title, issue_num, dropped)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let spot_check_can_file_issue = is_sample
+                    && item.item.get("spotCheck").is_some_and(|sc| {
+                        sc.get("verdict").and_then(Value::as_str) == Some("problem")
+                            && sc.get("issue").is_none_or(Value::is_null)
+                    });
                 let id_retry = item.id.clone();
                 let id_rebuild = item.id.clone();
                 let id_dismiss = item.id.clone();
@@ -5096,6 +5317,27 @@ impl FactoryIncidentsPane {
                                             })),
                                         )
                                     })
+                                    .when(spot_check_can_file_issue, |d| {
+                                        let id_file = item.id.clone();
+                                        d.child(
+                                            render_secondary_button(
+                                                ("fi-spot-file-issue", ix),
+                                                "이슈 등록",
+                                                palette,
+                                            )
+                                            .px(px(space::S2U))
+                                            .py(px(space::legacy::PX4_5))
+                                            .rounded(px(radius::SM))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.item_spot_check_file_issue(
+                                                        id_file.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    })
                                     .when(!is_sample, |actions| {
                                         actions.child(
                                             div()
@@ -5118,6 +5360,139 @@ impl FactoryIncidentsPane {
                                         )
                                     }),
                             )
+                            .when(can_set_type, |d| {
+                                let mut row = div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child("작업 유형"),
+                                    );
+                                for (t_ix, (wt, label)) in [
+                                    ("bug", "버그"),
+                                    ("feature", "기능"),
+                                    ("chore", "정리"),
+                                    ("docs", "문서"),
+                                    ("refactor", "리팩터"),
+                                    ("security", "보안"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let active = current_work_type == wt;
+                                    let id_type = item.id.clone();
+                                    let btn = if active {
+                                        render_primary_button(
+                                            ("fi-set-type", ix * 10 + t_ix),
+                                            label,
+                                            palette,
+                                            !self.busy,
+                                        )
+                                    } else {
+                                        render_secondary_button(
+                                            ("fi-set-type", ix * 10 + t_ix),
+                                            label,
+                                            palette,
+                                        )
+                                    };
+                                    row = row.child(
+                                        btn.px(px(space::S2U))
+                                            .py(px(space::S1U))
+                                            .rounded(px(radius::SM))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !active {
+                                                    this.item_set_type(id_type.clone(), wt, cx);
+                                                }
+                                            })),
+                                    );
+                                }
+                                d.child(row)
+                            })
+                            .when(!follow_ups.is_empty(), |d| {
+                                let mut list = div().w_full().flex().flex_col().gap(px(space::S1U));
+                                for (f_ix, title, issue_num, dropped) in follow_ups {
+                                    let id_file = item.id.clone();
+                                    let id_drop = item.id.clone();
+                                    let mut frow = div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(space::S2U))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg2))
+                                                .child(title),
+                                        );
+                                    if let Some(num) = issue_num {
+                                        frow = frow.child(status_pill(
+                                            palette,
+                                            "",
+                                            format!("이슈 #{num}"),
+                                            StatusTone::Done,
+                                        ));
+                                    } else if dropped {
+                                        frow = frow.child(status_pill(
+                                            palette,
+                                            "",
+                                            "무시됨".to_string(),
+                                            StatusTone::Idle,
+                                        ));
+                                    } else {
+                                        frow = frow.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(space::S1_5U))
+                                                .child(
+                                                    render_secondary_button(
+                                                        ("fi-fu-file", ix * 100 + f_ix),
+                                                        "이슈 등록",
+                                                        palette,
+                                                    )
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S1U))
+                                                    .rounded(px(radius::SM))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.item_follow_up_file(
+                                                            id_file.clone(),
+                                                            f_ix,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                                .child(
+                                                    render_secondary_button(
+                                                        ("fi-fu-dismiss", ix * 100 + f_ix),
+                                                        "무시",
+                                                        palette,
+                                                    )
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S1U))
+                                                    .rounded(px(radius::SM))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.item_follow_up_dismiss(
+                                                            id_drop.clone(),
+                                                            f_ix,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                ),
+                                        );
+                                    }
+                                    list = list.child(frow);
+                                }
+                                d.child(list)
+                            })
                             .when(editing, |d| {
                                 d.child(self.render_input_box(
                                     "fi-spot-note",

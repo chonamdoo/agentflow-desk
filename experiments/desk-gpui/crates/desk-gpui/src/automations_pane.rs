@@ -24,8 +24,8 @@ use tokio::runtime::Runtime;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, opacity,
+    panel_border, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
@@ -1260,10 +1260,14 @@ impl AutomationsPane {
         next_enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         self.busy = true;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -1288,12 +1292,16 @@ impl AutomationsPane {
     }
 
     fn run_now(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let pid = self.active_project_id.clone();
         self.busy = true;
         self.error_message = None;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = match pid.as_deref() {
@@ -1355,10 +1363,14 @@ impl AutomationsPane {
     }
 
     fn duplicate_item(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         self.busy = true;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -1386,10 +1398,14 @@ impl AutomationsPane {
     }
 
     pub(crate) fn delete_item(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         self.busy = true;
+        cx.notify();
         let deleted_id = id.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
@@ -1426,10 +1442,14 @@ impl AutomationsPane {
     }
 
     fn cancel_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         self.busy = true;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -1457,6 +1477,9 @@ impl AutomationsPane {
     }
 
     fn toggle_project_setting(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1464,6 +1487,7 @@ impl AutomationsPane {
             return;
         };
         self.busy = true;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -1495,6 +1519,9 @@ impl AutomationsPane {
     }
 
     fn load_export_json(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             let fallback = serde_json::to_string_pretty(&json!({
                 "automations": self.automations
@@ -1505,6 +1532,7 @@ impl AutomationsPane {
             return;
         };
         self.busy = true;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -1533,6 +1561,9 @@ impl AutomationsPane {
     }
 
     fn execute_import_json(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let parsed = match parse_import_automations_payload(self.import_composer.text()) {
             Ok(v) => v,
             Err(err) => {
@@ -1551,6 +1582,7 @@ impl AutomationsPane {
         let expected_count = parsed.len();
         self.busy = true;
         self.error_message = None;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -1949,10 +1981,12 @@ impl AutomationsPane {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_project_setting(!enabled, cx);
-                                }))
+                                .when(!self.busy, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_project_setting(!enabled, cx);
+                                    }))
+                                })
+                                .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                 .child(if enabled {
                                     "프로젝트 끄기"
                                 } else {
@@ -2444,10 +2478,14 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_now(id_run.clone(), cx);
-                                    }))
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.run_now(id_run.clone(), cx);
+                                            },
+                                        ))
+                                    })
+                                    .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                     .child("지금 실행"),
                             )
                             .child(
@@ -2463,10 +2501,18 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_enabled(id_toggle.clone(), next_enabled, cx);
-                                    }))
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.toggle_enabled(
+                                                    id_toggle.clone(),
+                                                    next_enabled,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    })
+                                    .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                     .child(if auto.enabled { "끄기" } else { "켜기" }),
                             )
                             .child(
@@ -2501,10 +2547,14 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.duplicate_item(id_dup.clone(), cx);
-                                    }))
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.duplicate_item(id_dup.clone(), cx);
+                                            },
+                                        ))
+                                    })
+                                    .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                     .child("복제"),
                             )
                             .child(
@@ -2519,10 +2569,14 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::XS2))
                                     .text_color(danger_fg)
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_item(id_del.clone(), cx);
-                                    }))
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.delete_item(id_del.clone(), cx);
+                                            },
+                                        ))
+                                    })
+                                    .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                     .child("삭제"),
                             ),
                     ),
@@ -2785,10 +2839,14 @@ impl AutomationsPane {
                                         .text_size(px(type_scale::XS2))
                                         .text_color(danger_fg)
                                         .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cancel_run(run_id_cancel.clone(), cx);
-                                        }))
+                                        .when(!self.busy, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.cancel_run(run_id_cancel.clone(), cx);
+                                                },
+                                            ))
+                                        })
+                                        .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                         .child("실행 취소"),
                                 )
                             }),
@@ -2844,10 +2902,14 @@ impl AutomationsPane {
                                             .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.fg))
                                             .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.load_export_json(cx);
-                                            }))
+                                            .when(!self.busy, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        this.load_export_json(cx);
+                                                    },
+                                                ))
+                                            })
+                                            .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                             .child("JSON 생성"),
                                     )
                                     .child(
@@ -2953,10 +3015,14 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.execute_import_json(cx);
-                                    }))
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.execute_import_json(cx);
+                                            },
+                                        ))
+                                    })
+                                    .when(self.busy, |d| d.opacity(opacity::DISABLED))
                                     .child("가져오기 실행"),
                             ),
                     ),

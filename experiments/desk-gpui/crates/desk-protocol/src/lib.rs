@@ -65,6 +65,7 @@ pub mod setup;
 pub mod starter_issues;
 pub mod state;
 pub mod subagents;
+pub mod tool_approvals;
 pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;
@@ -164,7 +165,7 @@ pub use bots::{
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
     SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
-    SessionTranscriptExport,
+    SessionTranscriptExport, SubagentStopOutcome,
 };
 pub use computer::{
     ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent,
@@ -271,14 +272,14 @@ pub use ops_studios::{
     AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    FactoryScorecardStageDuration, FactoryStartThrottle, FactoryThrottleReason,
-    FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
-    GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
-    GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
-    IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
-    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
-    UpsertGithubIssueRequest,
+    FactoryScorecardStageDuration, FactorySpotCheckIssueResponse, FactoryStartThrottle,
+    FactoryThrottleReason, FactoryWorkerStatus, GitCommitRequest, GitCommitResponse,
+    GitPushRequest, GitPushResponse, GithubConnectionStatus, GithubIssueRecord,
+    GithubIssuesResponse, GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord,
+    IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse,
+    ProjectAutomationSettings, ProjectVisionResponse, RunAutomationOutcome,
+    ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
+    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest, parse_vision_conflict,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
@@ -407,16 +408,22 @@ pub use subagents::{
     SubagentReturnBreadcrumb, SubagentStopContext, SubagentStopDenial, SubagentStopPlan,
     clamp_child_autonomy,
 };
+pub use tool_approvals::{
+    SessionToolApprovalRecord, ToolApprovalDecisionRequest, ToolApprovalDecisionResponse,
+    ToolApprovalRiskLevel, ToolApprovalsListResponse,
+};
 pub use tool_search::{
     MODEL_TOOL_LIMIT, ToolLimitCheck, ToolSearchEntry, ToolSearchIndex, ToolSearchMatch,
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
 };
 pub use transcript::{
-    AssistantMessageFields, ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields,
-    ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot, SessionWorkItem,
-    SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
-    ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
-    UserMessageFields, UserQuestionItemFields, WhenBusy,
+    AssistantMessageFields, DeleteQueuedMessageResponse, EditQueuedMessageResponse,
+    ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields, QueuedMessageRecord,
+    QueuedMessagesResponse, ReasoningItemFields, SendMessageResponse, SendMessageStatus,
+    SendNowQueuedMessageResponse, SessionSnapshot, SessionWorkItem, SessionWorkItemsResponse,
+    SubagentItemFields, SubagentStats, TextItemFields, Thread, ToolCallItemFields, ToolKind,
+    ToolOutput, TranscriptUserInput, Turn, TurnStatus, UserMessageFields, UserQuestionItemFields,
+    WhenBusy,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,
