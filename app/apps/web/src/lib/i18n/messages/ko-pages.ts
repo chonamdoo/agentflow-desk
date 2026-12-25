@@ -435,6 +435,25 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.inbound.note": "외부에 메시지를 전송하지 않습니다.",
   "channels.inbound.history": "최근 수신 기록",
   "channels.inbound.empty": "수신한 이벤트가 없습니다.",
+  "channels.binding.title": "봇별 채널 · 계정 연결",
+  "channels.binding.connector": "커넥터",
+  "channels.binding.noConnector": "연결된 커넥터 없음",
+  "channels.binding.scope": "허용 범위",
+  "channels.binding.mode.readOnly": "읽기 전용",
+  "channels.binding.mode.draftOnly": "초안 작성 전용",
+  "channels.binding.mode.ownerChat": "대화와 답장",
+  "channels.binding.mode.sendWithApproval": "승인 후 외부 전송",
+  "channels.binding.ownerOnly": "나만 말을 걸 수 있게",
+  "channels.binding.connect": "연결",
+  "channels.binding.onlyMe": "나만 말을 걸 수 있음",
+  "channels.binding.others": "다른 사람도 말을 걸 수 있음",
+  "channels.binding.unknown": "확인 안 됨",
+  "channels.binding.empty": "이 봇에 연결된 채널이 없습니다.",
+  "channels.binding.error.directApi":
+    "직접 API를 쓰는 봇은 “나만 말을 걸 수 있게”를 끌 수 없습니다.",
+  "channels.binding.error.subscription":
+    "구독 로그인을 쓰는 봇은 “나만 말을 걸 수 있게”를 끌 수 없습니다.",
+  "channels.binding.error.save": "바인딩 저장에 실패했습니다.",
   "search.dialogTitle": "전체 대화 기록 검색",
   "search.dialogLabel": "대화 · 도구 · 명령 · 파일",
   "search.dialogPlaceholder": "전체 대화·도구·명령·파일 검색…",
@@ -683,19 +702,28 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.tab.skills": "스킬",
   "agents.tab.subagents": "서브에이전트",
   "agents.tab.mcp": "MCP 서버",
-  "af.attach.noScope":
-    "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요.",
-  "af.attach.unsupported": "자동 연결을 지원하지 않는 프로바이더입니다.",
-  "af.attach.needsPerson": "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.",
+  "af.attach.noScope": "격리 설정 없이 시작한 작업이라 AI가 이어서 하지 못해요.",
+  "af.attach.noScopeNext":
+    "다음에 할 일: 컴퓨터에서 af scope init을 실행한 뒤 작업을 새로 시작해 주세요.",
+  "af.attach.unsupported": "이 프로바이더는 작업을 자동으로 이어서 하지 못해요.",
+  "af.attach.unsupportedNext":
+    "다음에 할 일: 컴퓨터에서 직접 이어서 하거나 다른 프로바이더로 새로 시작해 주세요.",
+  "af.attach.needsPerson": "지금 권한으로는 AI가 혼자 이어서 하지 못해요.",
   "af.attach.needsPersonNext":
-    "다음에 할 일: 컴퓨터에서 이 작업을 직접 이어 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용됩니다.",
-  "af.attach.providerNotLocked": "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.",
-  "af.attach.backedOff": "빠른 종료가 반복되어 잠시 쉬는 중입니다",
+    "다음에 할 일: 컴퓨터에서 직접 이어서 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용돼요.",
+  "af.attach.providerNotLocked": "이 프로바이더의 실행 파일을 확인하지 못해 시작하지 못했어요.",
+  "af.attach.providerNotLockedNext":
+    "다음에 할 일: 컴퓨터에서 프로바이더가 설치돼 있는지 확인해 주세요.",
+  "af.attach.backedOff": "시작하자마자 꺼지는 일이 되풀이돼 잠시 쉬고 있어요",
+  "af.attach.backedOffNext":
+    "다음에 할 일: 기다리면 자동으로 다시 시도해요. 계속되면 컴퓨터에서 이 작업을 확인해 주세요.",
   "af.attach.exits": "{count}회",
-  "af.attach.retryAt": "재시도 예정: {time}",
-  "af.attach.stalled": "진전 없는 턴이 이어져 연결이 멈췄습니다",
+  "af.attach.retryAt": "{time}에 다시 시도",
+  "af.attach.stalled": "진행이 없어서 멈췄어요",
+  "af.attach.stalledNext": "다음에 할 일: 컴퓨터에서 작업을 확인한 뒤 다시 붙이기를 눌러 주세요.",
   "af.attach.turns": "{count}턴",
   "af.attach.other": "붙이지 못함",
+  "af.attach.otherNext": "다음에 할 일: 컴퓨터에서 이 작업의 상태를 확인해 주세요.",
   "agents.mcp.savedOnly":
     "여기에 저장한 외부 MCP 서버는 참고용이에요. AgentFlow의 대화와 봇에는 자동으로 연결되지 않아요. 마켓플레이스에서 설치한 서버는 따로 관리해요.",
   "agents.mcp.empty": "추가한 서버가 여기에 보여요.",
@@ -1076,6 +1104,50 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.claudeSupportRetry": "다시 시도",
   "setup.claudeSupportInstallNow": "지금 설치",
   "bots.roomAudienceLabel": "공개: {members}",
+  "bots.answer.heading": "지금 답하는 모델",
+  "bots.answer.none": "답할 수 있는 모델 없음",
+  "bots.answer.defaultModel": "기본 모델",
+  "bots.answer.account": "계정 {accountId}",
+  "bots.answer.fromBotModel": "이 봇에 고른 모델입니다. 바인딩보다 먼저 씁니다.",
+  "bots.answer.fromBinding": "이 봇이 쓰는 바인딩({bindingId})의 모델입니다.",
+  "bots.answer.fromDefault": "봇 모델도 바인딩도 고르지 않아 기본값으로 답합니다.",
+  "bots.answer.use": "이 바인딩으로 답하기",
+  "bots.answer.useNamed": "{bindingId} 바인딩으로 답하기",
+  "bots.answer.inUse": "사용 중",
+  "bots.answer.attachTitle": "{bindingId} 바인딩으로 답할까요?",
+  "bots.answer.saveTitle": "{bindingId} 바인딩을 저장할까요?",
+  "bots.answer.changesIntro": "봇 {count}개의 답하는 모델이 바뀝니다.",
+  "bots.answer.noChange": "답하는 모델은 지금과 같습니다.",
+  "bots.answer.change": "{before} → {after}",
+  "bots.answer.cannotAnswerAfter": "바꾸면 이 봇은 답할 수 없습니다. {reason}",
+  "bots.answer.blocked.readOnly":
+    "읽기 전용으로 실행하지 못하는 프로바이더입니다. 다른 프로바이더를 고르세요.",
+  "bots.answer.blocked.modelNotAllowed":
+    "허용 목록에 없는 모델입니다. 프로바이더 설정에서 모델을 켜세요.",
+  "bots.answer.blocked.providerDisabled": "꺼 둔 프로바이더입니다. 프로바이더 설정에서 켜세요.",
+  "bots.answer.blocked.noChat":
+    "이 하네스에는 대화에 답하는 기능이 없습니다. 하네스를 바꿔 저장하거나 다른 바인딩을 쓰세요.",
+  "bots.answer.blocked.keyNeedsAccount":
+    "보관함 키만으로는 대화에 답할 수 없습니다. 인증 방식을 바꿔 저장하세요. host_cli_login은 서버 컴퓨터의 CLI 로그인을 씁니다.",
+  "bots.answer.blocked.accountMismatch":
+    "바인딩에 다른 프로바이더의 계정이 붙어 있습니다. 새 바인딩 ID로 저장하거나 다른 바인딩을 쓰세요.",
+  "bots.answer.blocked.accountUnavailable":
+    "계정이 꺼졌거나 보관됐거나 없습니다. 계정 설정에서 켜거나 다른 바인딩을 쓰세요.",
+  "bots.answer.blocked.selectionConflict":
+    "봇 모델과 직접 API 바인딩이 서로 다릅니다. 둘 중 하나로 맞추세요.",
+  "bots.answer.blocked.directApiOff": "이 서버에서는 직접 API로 답하는 기능이 꺼져 있습니다.",
+  "bots.answer.blocked.hostNotAllowed":
+    "직접 API의 주소가 허용 목록에 없습니다. 설정에서 호스트를 허용하세요.",
+  "bots.answer.blocked.botModelUnreadable":
+    "저장한 봇 모델 값이 깨져 있습니다. 바인딩에서 ‘이 바인딩으로 답하기’를 누르면 그 값을 지우고 답합니다.",
+  "bots.answer.blocked.other": "서버가 이 모델로 답할 수 없다고 알렸습니다(코드: {code}).",
+  "bots.answer.cannotAnswerNow": "지금은 답할 수 없습니다. {reason}",
+  "bots.answer.clearsBotModel": "이 봇에 고른 모델은 지워집니다.",
+  "bots.answer.voidsApprovals": "대기 중인 승인 요청은 무효가 됩니다.",
+  "bots.answer.confirmAnyway": "그래도 바꾸기",
+  "bots.answer.attached": "이제 {bindingId} 바인딩을 씁니다.",
+  "bots.answer.attachFailed": "이 봇의 바인딩을 바꾸지 못했습니다.",
+  "bots.answer.refused": "서버가 이 바인딩을 받지 않았습니다. {message}",
   "bots.helpers.title": "도우미",
   "bots.helpers.loading": "도우미 설정을 불러오는 중이에요.",
   "bots.helpers.loadFailed": "도우미 설정을 불러오지 못했어요.",
@@ -1124,6 +1196,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.bindingSaved": "바인딩 저장됨",
   "bots.routing.stepsHeading": "다단계 라우트",
   "bots.routing.noSteps": "설정된 다단계 라우트가 없습니다(기본 단일 턴 라우팅 사용).",
+  "bots.routing.stepsUnused": "아직 답변에 쓰이지 않아요.",
   "bots.routing.addStep": "단계 추가",
   "bots.routing.removeStep": "삭제",
   "bots.routing.stepKey": "단계 키",
@@ -1185,6 +1258,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.err.mcpUnsupported":
     "선택한 하네스는 이 단계에 필요한 mcp 기능을 지원하지 않습니다.",
   "bots.routing.err.bindingNotFound": "지정한 프로바이더 바인딩을 찾을 수 없습니다.",
+  "bots.routing.err.changedElsewhere":
+    "다른 곳에서 먼저 바꿨습니다. 새로 불러온 내용을 보고 다시 시도하세요.",
+  "bots.routing.err.ownerOnlyChat":
+    "이 프로바이더는 주인만 대화하는 채널에서만 쓸 수 있습니다. 이 봇의 채널 연결을 모두 주인 전용으로 바꾼 뒤 다시 시도하세요.",
   "bots.routing.err.botNotFound": "봇을 찾을 수 없습니다.",
   "bots.routing.err.keychainUnavailable": "이 컴퓨터에서 OS 키체인을 사용할 수 없습니다.",
   "bots.routing.err.dbUnavailable": "봇 저장소를 일시적으로 사용할 수 없습니다.",

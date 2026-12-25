@@ -45,8 +45,9 @@ const SESSION_FLAG_NAMES: [&str; 7] = [
     "work_items_compact_pending",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 4] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 5] = [
     "session_login",
+    "bot_turn_login",
     "home_bound_turn",
     "queued_turn_prov",
     "turn_sender",
@@ -759,6 +760,7 @@ mod tests {
             "home_bound_turn:s-gone:turn-1",
             "queued_turn_prov:s-gone:turn-1",
             "turn_sender:s-gone:turn-1",
+            "bot_turn_login:s-gone:turn-1",
             "completion_check_meta:chain-gone",
         ];
         let until_purge = ["codex_cum:s-gone:thread-1"];

@@ -1,7 +1,6 @@
 //! Test-only fourth provider. It proves that one registration row and one adapter are enough to
 //! reach a first answer, and it is compiled only with the `synthetic-provider` feature.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -167,8 +166,8 @@ fn launch_without_tools(provider: SupportedProvider, request: &TurnRequest<'_>) 
         spawn: ProcessSpec {
             input: Some(input),
             args,
-            env: BTreeMap::new(),
-            env_remove: Vec::new(),
+            env: request.account_env.env.clone(),
+            env_remove: request.account_env.env_remove.clone(),
             login_guard: LoginDirGuard::for_turn(provider, request.isolation, true),
             settings_at: None,
         },

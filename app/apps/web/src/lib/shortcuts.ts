@@ -50,8 +50,6 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "modelPicker", combo: "alt+m", label: "Choose model and effort", group: "Composer" },
 ];
 
-export const GLOBAL_HALT_COMBO = "ctrl+alt+mod+.";
-
 export interface NavigatorPlatformLike {
   userAgentData?: { platform?: string };
   platform?: string;
