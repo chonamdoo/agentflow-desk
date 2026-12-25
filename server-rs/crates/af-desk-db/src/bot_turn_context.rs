@@ -111,20 +111,21 @@ pub(crate) fn is_direct_api_harness(harness: &str) -> bool {
     )
 }
 
-fn is_supported_binding_harness(harness: &str) -> bool {
-    matches!(
-        harness,
-        "claude-code"
-            | "codex"
-            | "agy"
-            | "gemini"
-            | "grok"
-            | "ollama"
-            | "lmstudio"
-            | "acp"
-            | "openai-compat"
-            | "http-media"
-    )
+const NON_REGISTRY_BINDING_HARNESSES: &[&str] = &[
+    "gemini",
+    "grok",
+    "ollama",
+    "lmstudio",
+    "acp",
+    "openai-compat",
+    "http-media",
+];
+
+pub(crate) fn is_supported_binding_harness(harness: &str) -> bool {
+    af_protocol::providers::ProviderId::ALL
+        .iter()
+        .any(|provider| provider.registration().bot_binding_harness == harness)
+        || NON_REGISTRY_BINDING_HARNESSES.contains(&harness)
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {

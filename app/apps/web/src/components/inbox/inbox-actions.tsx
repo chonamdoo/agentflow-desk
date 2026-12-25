@@ -1,4 +1,9 @@
-import { githubPrId, type InboxItem, type Snapshot } from "@codeden/contracts";
+import {
+  githubPrId,
+  type InboxItem,
+  isKnownInboxItemKind,
+  type Snapshot,
+} from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -288,6 +293,6 @@ export function InboxActions({ item }: { item: InboxItem }) {
     case "message":
       return dismissButton;
     default:
-      return null;
+      return isKnownInboxItemKind(item.kind) ? null : dismissButton;
   }
 }

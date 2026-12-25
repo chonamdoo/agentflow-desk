@@ -649,6 +649,16 @@ describe("AgentFlow UI operations", () => {
       expectedParts: ["143", "lock wait timed out"],
     },
     {
+      label: "timeout 504 of a stopped af, which has no exit code",
+      status: 504,
+      body: { code: null, stdout: "", stderr: "Timed out", timedOut: true },
+      expectedCode: "af_timeout",
+      expectedExitCode: undefined,
+      expectedTimedOut: true,
+      expectedStderr: "Timed out",
+      expectedParts: ["Timed out"],
+    },
+    {
       label: "exit 0 missing confirmation line 502 with stderr",
       status: 502,
       body: {
@@ -725,6 +735,7 @@ describe("AgentFlow UI operations", () => {
         for (const part of expectedParts) {
           expect(apiErr.message).toContain(part);
         }
+        if (expectedExitCode === undefined) expect(apiErr.message).not.toContain("exit");
       }
     },
   );
@@ -785,7 +796,7 @@ describe("AgentFlow UI operations", () => {
     }
   });
 
-  it("accepts close exit 4 as a partial result but still fails other exits", async () => {
+  it("accepts close and merge exit 4 as a partial result but still fails other exits", async () => {
     const closeBody = { project, run };
     let reply = cliPending;
     vi.stubGlobal(
@@ -795,11 +806,18 @@ describe("AgentFlow UI operations", () => {
     const client = createHttpClient("http://desk");
 
     await expect(client.afOp("close", closeBody)).resolves.toMatchObject({ code: 4 });
+    await expect(client.afOp("merge", closeBody)).resolves.toMatchObject({ code: 4 });
 
     reply = { ...cliSuccess, code: 1, stderr: "reconcile failed\n" };
     await expect(client.afOp("close", closeBody)).rejects.toMatchObject({
       code: "af_failed",
       exitCode: 1,
+    });
+
+    reply = { ...cliSuccess, code: 2, stderr: "sha_mismatch\n" };
+    await expect(client.afOp("merge", closeBody)).rejects.toMatchObject({
+      code: "af_failed",
+      exitCode: 2,
     });
 
     reply = cliPending;

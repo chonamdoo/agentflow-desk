@@ -39,6 +39,9 @@ export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
   const { t } = useI18n();
 
   const capabilities = snapshot?.capabilities;
+  const availableModels = (snapshot?.runner.providers ?? []).flatMap((p) =>
+    p.models.map((m) => ({ id: m.id, label: m.label, provider: p.id })),
+  );
   const canVerifyBackup = isCapabilityAvailable(capabilities, "studios.backup_verify");
   const canRunBotCommand = isCapabilityAvailable(capabilities, "studios.bot_command");
 
@@ -208,6 +211,7 @@ export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
               }}
               allowRecheck={false}
               canRunBotCommand={canRunBotCommand}
+              availableModels={availableModels}
               onOpenBackup={() => setBackupOpen(true)}
               onOpenBotCommand={() => openCommandWith("")}
               onImportRecipe={() => setImportOpen(true)}

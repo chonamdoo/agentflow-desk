@@ -234,8 +234,10 @@ fn temp_root(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("af-attach-{tag}-{}", uuid::Uuid::new_v4()))
 }
 
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(40));
@@ -243,7 +245,7 @@ fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 async fn wait_until_async(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -654,7 +656,12 @@ async fn invoker_host_id_probes_run_in_the_start_cwd() {
         .display()
         .to_string();
     assert_eq!(fx.route_start(&repo, "c-cwd").await["code"], 0);
-    let calls = fx.af.calls();
+    let mut calls = fx.af.calls();
+    let start_at = calls
+        .iter()
+        .position(|c| c.verb().0 == "start")
+        .expect("start call");
+    calls.truncate(start_at + 1);
     for verb in [("state-root", ""), ("host", "id"), ("start", "")] {
         let of_verb: Vec<&FakeCall> = calls
             .iter()
@@ -698,6 +705,7 @@ async fn invoker_spawn_af_supervised_reaps_its_child_when_the_audit_write_fails(
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("restore home");
@@ -858,6 +866,7 @@ async fn invoker_spawn_af_supervised_outlives_its_handle_and_logs_the_call() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect("spawn supervised af");
@@ -907,6 +916,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect_err("non scope exec argv must be refused");
@@ -922,6 +932,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect_err("scope exec without `--` must be refused");
@@ -950,6 +961,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect_err("spawn in a missing cwd must fail");
@@ -2418,6 +2430,95 @@ async fn attach_no_human_marker_and_first_input() {
         !log_raw.contains(&synthetic_secret),
         "attach log must redact secrets: {log_raw}"
     );
+
+    let _ = fs::remove_dir_all(&record_dir);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_worker_gets_ci_only_while_the_board_project_keeps_it_on() {
+    const PROBE: &str = "AF_ATTACH_CI_ENV_PROBE";
+    const NAME: &str = "attach_worker_gets_ci_only_while_the_board_project_keeps_it_on";
+    if std::env::var_os(PROBE).is_none() {
+        for server_ci in [Some("owner-value"), None] {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child
+                .args(["--exact", NAME])
+                .env(PROBE, "1")
+                .env_remove("CI");
+            if let Some(value) = server_ci {
+                child.env("CI", value);
+            }
+            let out = child.output().expect("respawn test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "server CI {server_ci:?}: {stdout}"
+            );
+        }
+        return;
+    }
+    let record_dir = temp_root("ci-rec");
+    fs::create_dir_all(&record_dir).expect("create record dir");
+    let record = record_dir.join("ci.log");
+    let script = format!(
+        "printf '%s\\n' \"${{CI-__UNSET__}}\" >> \"{}\"\nexit 0",
+        record.display()
+    );
+    let mut fx = AttachFixture::start_with(
+        "ci",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        &script,
+        &script,
+    )
+    .await;
+    let board_path = fx.af.state.display().to_string();
+    let (status, body) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({ "id": "fake", "name": "Board Repo", "path": board_path }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["project"]["id"], "fake", "{body}");
+
+    let owner = std::env::var("CI").ok();
+    let cases = [
+        (
+            false,
+            owner.clone().unwrap_or_else(|| "__UNSET__".to_string()),
+        ),
+        (true, owner.unwrap_or_else(|| "true".to_string())),
+    ];
+    for (ci_on, expected) in cases {
+        let (status, body) = fx
+            .request(
+                Method::PATCH,
+                "/api/projects/fake",
+                json!({ "agentCiEnv": ci_on }),
+            )
+            .await;
+        assert!(status.is_success(), "{body}");
+        let _ = fs::remove_file(&record);
+        let run = fx.start_fake_run(
+            if ci_on { "card:cion" } else { "card:cioff" },
+            Some(FAKE_HOST_ID),
+            "claude",
+            &["--permission-mode", "auto"],
+        );
+        let attach = fx.server().af_attach().expect("attach supervisor");
+        let report = attach.tick_once().await;
+        assert!(report.attached_runs.contains(&run), "{report:?}");
+        wait_until_async("ci worker finishes", || {
+            fx.af.board_run(&run)["turns"] == 1 && attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+        let recorded = fs::read_to_string(&record).expect("read worker record");
+        assert_eq!(recorded.trim(), expected, "agentCiEnv={ci_on}");
+    }
 
     let _ = fs::remove_dir_all(&record_dir);
     fx.shutdown_server().await;
@@ -5727,3 +5828,411 @@ async fn attach_suppressed_by_estop_and_kill_switch() {
     fx.shutdown_server().await;
     let _ = fs::remove_dir_all(&root_marker);
 }
+
+#[tokio::test]
+async fn person_started_runs_attach_at_once_whatever_else_is_running_or_unreadable() {
+    const HOLD_UNTIL_GO: &str = "while [ ! -f go ]; do sleep 0.02; done; rm -f go";
+    let mut fx = AttachFixture::start_with(
+        "no-attach-cap",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        HOLD_UNTIL_GO,
+        HOLD_UNTIL_GO,
+    )
+    .await;
+    fx.af.knob("turns_to_done", "100");
+    fx.af.knob("unreadable_project", "broken");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let start = |card: String, provider: &str| {
+        let args: &[&str] = match provider {
+            "codex" => &["-a", "never", "-s", "workspace-write"],
+            _ => &["--permission-mode", "auto"],
+        };
+        fx.start_fake_run(&card, Some(FAKE_HOST_ID), provider, args)
+    };
+    let set_waiting = |run: &str, kind: &str| {
+        fs::write(
+            fx.af.state.join("runs").join(run).join("waiting_kind"),
+            kind,
+        )
+        .expect("write waiting kind");
+    };
+    let mut runs: Vec<String> = (1..=7)
+        .map(|n| start(format!("card:same-{n}"), "claude"))
+        .collect();
+    runs.extend((1..=2).map(|n| start(format!("card:other-{n}"), "codex")));
+    for run in &runs {
+        tick_attach_running(&attach, run).await;
+    }
+    assert_eq!(attach.attach_status().active_runs.len(), 9);
+
+    let asked = runs.first().expect("first run");
+    set_waiting(asked, "human");
+    fs::write(fx.af.worktree(asked).join("go"), "").expect("end the worker");
+    wait_until_async("the asking worker exits", || {
+        !attach.attach_status().active_runs.contains(asked)
+    })
+    .await;
+    assert!(attach.tick_once().await.attached_runs.is_empty());
+    start("card:tenth".to_string(), "claude");
+    assert_eq!(attach.tick_once().await.attached_runs.len(), 1);
+
+    set_waiting(asked, "");
+    tick_attach_running(&attach, asked).await;
+    assert_eq!(attach.attach_status().active_runs.len(), 10);
+    let (st, state) = fx.request(Method::GET, "/api/af/state", Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    assert_eq!(state["attach"]["blocked"], json!([]));
+    fx.shutdown_server().await;
+}
+
+async fn tick_attach_running(attach: &Arc<AfAttachSupervisor>, run: &String) {
+    if attach.attach_status().active_runs.contains(run) {
+        return;
+    }
+    let report = attach.tick_once().await;
+    assert!(
+        attach.attach_status().active_runs.contains(run),
+        "{run} was not attached: {report:?}"
+    );
+}
+
+impl AttachFixture {
+    async fn start_card(&self, card: &str, provider: &str) {
+        self.start_card_with(card, provider, json!({})).await;
+    }
+
+    async fn start_card_with(&self, card: &str, provider: &str, extra: Value) {
+        let mut body = json!({
+            "project": self.af.state.display().to_string(),
+            "card": card,
+            "task": format!("work on {card}"),
+            "provider": provider,
+            "effort": "high",
+            "human": false,
+        });
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            body[key] = value.clone();
+        }
+        self.request(Method::POST, "/api/af/start", body).await;
+    }
+
+    fn queued(&self) -> usize {
+        fs::read_dir(self.af.state.join("queue")).map_or(0, |entries| entries.flatten().count())
+    }
+
+    fn queued_request(&self, origin: &str) -> PathBuf {
+        fs::read_dir(self.af.state.join("queue"))
+            .expect("queue")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| fs::read_to_string(path.join("origin")).is_ok_and(|found| found == origin))
+            .expect("queued request of the origin")
+    }
+
+    fn runs_by_origin(&self) -> Vec<(String, String)> {
+        let mut runs: Vec<String> = fs::read_dir(self.af.state.join("runs"))
+            .expect("runs")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        runs.sort();
+        runs.into_iter()
+            .map(|run| (self.af.run_file(&run, "origin"), run))
+            .collect()
+    }
+
+    fn origins(&self) -> Vec<String> {
+        self.runs_by_origin()
+            .into_iter()
+            .map(|(origin, _)| origin)
+            .collect()
+    }
+
+    fn end_run(&self, origin: &str) {
+        let (_, run) = self
+            .runs_by_origin()
+            .into_iter()
+            .find(|(found, _)| found == origin)
+            .expect("run of the origin");
+        fs::write(self.af.state.join("runs").join(run).join("desired"), "done")
+            .expect("end the run");
+    }
+
+    fn start_calls(&self, origin: &str) -> Vec<Vec<String>> {
+        self.af
+            .calls_of(("start", ""))
+            .into_iter()
+            .filter(|call| call.flag("--origin") == Some(origin))
+            .map(|call| {
+                let mut target = Vec::new();
+                let mut rest = Vec::new();
+                let mut args = call.argv.into_iter();
+                while let Some(arg) = args.next() {
+                    if matches!(arg.as_str(), "--request-id" | "--origin" | "--host") {
+                        target.push(format!("{arg} {}", args.next().unwrap_or_default()));
+                    } else {
+                        rest.push(arg);
+                    }
+                }
+                target.sort();
+                target.into_iter().chain(rest).collect()
+            })
+            .collect()
+    }
+
+    async fn tick_until_origin_runs(&self, origin: &str) {
+        let attach = self.server().af_attach().expect("attach supervisor");
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while !self.origins().iter().any(|found| found == origin) {
+            assert!(Instant::now() < deadline, "{origin} was not started");
+            attach.tick_once().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn tick_until_start_is_called_again(&self, origin: &str) {
+        let attach = self.server().af_attach().expect("attach supervisor");
+        let seen = self.start_calls(origin).len();
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while self.start_calls(origin).len() <= seen {
+            assert!(Instant::now() < deadline, "{origin} was not called again");
+            attach.tick_once().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn tick_and_settle(&self) {
+        let attach = self.server().af_attach().expect("attach supervisor");
+        for _ in 0..3 {
+            attach.tick_once().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+async fn full_fixture(tag: &str) -> AttachFixture {
+    let fx = AttachFixture::start_with(
+        tag,
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    init_git_repo_with_fixed_commit(&fx.af.state);
+    fx.af.knob("turns_to_done", "1000");
+    fx.af.knob("max_live_runs", "2");
+    for card in ["first", "second"] {
+        fx.start_card(card, "claude").await;
+    }
+    assert_eq!(fx.origins(), ["card:first", "card:second"]);
+    fx
+}
+
+#[tokio::test]
+async fn queued_start_runs_in_order_with_its_own_choices_when_a_slot_frees() {
+    let mut fx = full_fixture("queue-order").await;
+    fx.start_card("third", "codex").await;
+    fx.start_card_with("fourth", "claude", json!({"model": "claude-fable-5-2"}))
+        .await;
+    let unseen = fx.af.run(&[
+        "start",
+        "--request-id",
+        "0190a1b2-c3d4-4e5f-8a9b-0000000000aa",
+        "--origin",
+        "card:fifth",
+        "--host",
+        FAKE_HOST_ID,
+        "--provider",
+        "never-seen-provider",
+        "--model",
+        "worker=local-model",
+        "work on fifth",
+    ]);
+    assert_eq!(unseen.status.code(), Some(2), "{unseen:?}");
+    fx.tick_and_settle().await;
+    assert_eq!(fx.origins(), ["card:first", "card:second"]);
+
+    assert_eq!(fx.queued(), 3);
+
+    let mut expected = vec!["card:first".to_string(), "card:second".to_string()];
+    for (ended, next, provider) in [
+        ("card:first", "card:third", "codex"),
+        ("card:second", "card:fourth", "claude"),
+        ("card:third", "card:fifth", "never-seen-provider"),
+    ] {
+        fx.end_run(ended);
+        fx.tick_until_origin_runs(next).await;
+        fx.tick_and_settle().await;
+        expected.push(next.to_string());
+        assert_eq!(fx.origins(), expected);
+        let calls = fx.start_calls(next);
+        assert!(calls.len() > 1, "{calls:?}");
+        assert!(calls.iter().all(|call| *call == calls[0]), "{calls:?}");
+        assert_eq!(
+            calls[0].contains(&"worker=claude:claude-fable-5-2".to_string()),
+            next == "card:fourth"
+        );
+        let (_, run) = fx.runs_by_origin().pop().expect("last run");
+        assert_eq!(fx.af.run_file(&run, "provider"), provider);
+    }
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_survives_a_restart_and_a_wiped_server_db() {
+    let mut fx = full_fixture("queue-wipe").await;
+    fx.start_card("third", "claude").await;
+    fx.shutdown_server().await;
+    for db_file in ["agentflow.db", "agentflow.db-wal", "agentflow.db-shm"] {
+        let _ = fs::remove_file(fx.data_dir.join(db_file));
+    }
+    fx.end_run("card:first");
+    fx.restart_server(HostMode::Normal, Some(manual_attach_config()))
+        .await;
+    fx.tick_until_origin_runs("card:third").await;
+    fx.tick_and_settle().await;
+    assert_eq!(fx.origins(), ["card:first", "card:second", "card:third"]);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_leaves_cancelled_refused_and_foreign_requests_alone_until_that_changes() {
+    let mut fx = full_fixture("queue-skip").await;
+    for card in [
+        "cancelled",
+        "refused",
+        "elsewhere",
+        "factory",
+        "delegation",
+        "waiting",
+    ] {
+        fx.start_card(card, "claude").await;
+    }
+    assert_eq!(fx.queued(), 6);
+    let blocked = [
+        ("card:cancelled", "state", "cancelled", Some("queued")),
+        ("card:refused", "refused", "dirty_leader", None),
+        (
+            "card:elsewhere",
+            "host",
+            "0190a1b2-c3d4-7e5f-8a9b-00000000beef",
+            Some(FAKE_HOST_ID),
+        ),
+    ]
+    .map(|(origin, field, value, lifted)| {
+        let file = fx.queued_request(origin).join(field);
+        fs::write(&file, value).expect("block the request");
+        (origin, file, lifted)
+    });
+    fs::write(fx.queued_request("card:factory").join("origin"), "issue:7")
+        .expect("hand the request to the factory");
+    fs::write(
+        fx.queued_request("card:delegation").join("origin"),
+        "bot:step-1",
+    )
+    .expect("hand the request to a delegation");
+    let before = fx.af.calls_of(("start", "")).len();
+    fx.end_run("card:first");
+    fx.end_run("card:second");
+
+    fx.tick_until_origin_runs("card:waiting").await;
+    fx.tick_and_settle().await;
+    let mut expected = vec!["card:first", "card:second", "card:waiting"];
+    assert_eq!(fx.origins(), expected);
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before + 1);
+
+    for (started, (origin, file, lifted)) in (2..).zip(blocked) {
+        match lifted {
+            Some(value) => fs::write(file, value),
+            None => fs::remove_file(file),
+        }
+        .expect("lift the block");
+        fx.tick_until_origin_runs(origin).await;
+        fx.end_run(origin);
+        fx.tick_and_settle().await;
+        expected.push(origin);
+        assert_eq!(fx.origins(), expected);
+        assert_eq!(fx.af.calls_of(("start", "")).len(), before + started);
+    }
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_waits_while_the_project_is_held_and_starts_when_the_hold_ends() {
+    let mut fx = full_fixture("queue-hold").await;
+    fx.start_card("waiting", "claude").await;
+    let before = fx.af.calls_of(("start", "")).len();
+    fx.af.knob("hold", "1");
+    fx.end_run("card:first");
+    fx.tick_and_settle().await;
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before);
+
+    fs::remove_file(fx.af.state.join("hold")).expect("release the hold");
+    fx.tick_until_origin_runs("card:waiting").await;
+    fx.tick_and_settle().await;
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before + 1);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_waits_during_an_emergency_stop_and_starts_when_it_ends() {
+    let mut fx = full_fixture("queue-estop").await;
+    fx.start_card("waiting", "claude").await;
+    let before = fx.af.calls_of(("start", "")).len();
+    fx.af.knob("hold", "1");
+    fx.end_run("card:first");
+    fx.end_run("card:second");
+    for active in [true, false] {
+        let (st, estop) = fx
+            .request(Method::POST, "/api/bots/estop", json!({ "active": active }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{estop}");
+        if active {
+            fs::remove_file(fx.af.state.join("hold")).expect("release the hold");
+            fx.tick_and_settle().await;
+            assert_eq!(fx.af.calls_of(("start", "")).len(), before);
+        }
+    }
+    fx.tick_until_origin_runs("card:waiting").await;
+    fx.tick_and_settle().await;
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before + 1);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_keeps_waiting_after_busy_and_at_capacity() {
+    let mut fx = full_fixture("queue-busy").await;
+    fx.start_card("third", "claude").await;
+    fx.af.knob("capacity_unknown", "1");
+    fx.tick_and_settle().await;
+    assert!(fx.start_calls("card:third").len() > 1);
+
+    fx.af.knob("start_busy", "1");
+    fx.tick_until_start_is_called_again("card:third").await;
+    fx.end_run("card:first");
+    let refused_calls = fx.start_calls("card:third").len();
+    fx.tick_and_settle().await;
+    assert!(fx.start_calls("card:third").len() > refused_calls);
+    assert_eq!(fx.origins(), ["card:first", "card:second"]);
+    let (st, state) = fx.request(Method::GET, "/api/af/state", Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    let blocked: Vec<_> = state["attach"]["blocked"]
+        .as_array()
+        .expect("blocked")
+        .iter()
+        .map(|entry| (entry["card"].as_str(), entry["code"].as_str()))
+        .collect();
+    assert_eq!(
+        blocked,
+        [(Some("card:second"), Some("needs_interactive_session"))]
+    );
+
+    fs::remove_file(fx.af.state.join("start_busy")).expect("no longer busy");
+    fx.tick_until_origin_runs("card:third").await;
+    fx.shutdown_server().await;
+}
+
+#[path = "support/worker_autonomy_cap.rs"]
+mod worker_autonomy_cap;

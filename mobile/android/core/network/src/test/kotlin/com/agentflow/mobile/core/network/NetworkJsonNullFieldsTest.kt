@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.RoomMessageDto
 import com.agentflow.mobile.core.network.dto.RoomReplyTargetDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import kotlinx.serialization.json.jsonObject
@@ -180,5 +181,90 @@ class NetworkJsonNullFieldsTest {
         """.trimIndent()
         val parsed = DeskRealtimeEventParser.parseFrame(realtimeRaw).single() as DeskRealtimeEvent.RoomMessageReceived
         assertEquals(4800L, parsed.message.durationMs)
+    }
+
+    @Test
+    fun snapshotResponseDecodesProvidersWithNewDescriptorFieldsAndUnknownProvider() {
+        val payload = """
+            {
+              "seq": 42,
+              "serverVersion": "0.2.0",
+              "generatedAt": "2026-12-22T00:00:00Z",
+              "capabilities": {
+                "schema": 1,
+                "items": {
+                  "providers.agy_read_only": { "state": "unavailable", "reason": "disabled" }
+                }
+              },
+              "providers": [
+                {
+                  "id": "claude",
+                  "displayName": "Claude",
+                  "aliases": ["claude-code"],
+                  "enabled": true,
+                  "limitScope": "account_and_model",
+                  "usageMode": "per_turn_delta",
+                  "usageTokens": {
+                    "inputIncludesCacheWrites": false,
+                    "reasoningOutsideOutput": false
+                  },
+                  "minUsageIntervalSecs": 60,
+                  "capabilities": {
+                    "interactiveQuestion": true,
+                    "subagentStop": true,
+                    "historyHide": false,
+                    "hooks": true,
+                    "skillSwitches": true,
+                    "visualDecision": "every_model"
+                  },
+                  "futureDescriptorFlag": true
+                },
+                {
+                  "id": "never-seen-provider",
+                  "displayName": "Never Seen",
+                  "aliases": [],
+                  "enabled": true,
+                  "limitScope": "account",
+                  "usageMode": "per_turn_delta",
+                  "usageTokens": {
+                    "inputIncludesCacheWrites": false,
+                    "reasoningOutsideOutput": false
+                  },
+                  "minUsageIntervalSecs": 60,
+                  "capabilities": {
+                    "interactiveQuestion": false,
+                    "subagentStop": false,
+                    "historyHide": false,
+                    "hooks": false,
+                    "skillSwitches": false,
+                    "visualDecision": "unsupported"
+                  }
+                }
+              ],
+              "runner": {
+                "state": "connected",
+                "providers": [
+                  {
+                    "id": "never-seen-provider",
+                    "models": [
+                      {
+                        "id": "m-1",
+                        "label": "M1",
+                        "contextWindow": 1000000,
+                        "family": "custom",
+                        "visualDecision": false,
+                        "futureModelTrait": "ignored"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val snapshot = json.decodeFromString(SnapshotResponseDto.serializer(), payload)
+        assertEquals(42L, snapshot.seq)
+        assertEquals("0.2.0", snapshot.serverVersion)
+        assertEquals(1, snapshot.capabilities?.schema)
     }
 }

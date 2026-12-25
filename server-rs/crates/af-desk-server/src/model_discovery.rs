@@ -949,9 +949,14 @@ impl ModelDiscoveryCache {
         entry
             .models
             .iter()
-            .find(|m| m["id"].as_str() == Some(model_id))
-            .and_then(|m| non_empty_str(m.get("resolvedId")))
-            .map(ToString::to_string)
+            .find(|m| {
+                m["resolvedId"].as_str() == Some(model_id) || m["id"].as_str() == Some(model_id)
+            })
+            .map(|m| {
+                non_empty_str(m.get("resolvedId"))
+                    .unwrap_or(model_id)
+                    .to_string()
+            })
     }
 
     pub(crate) fn cached_model_efforts(
@@ -989,6 +994,9 @@ impl ModelDiscoveryCache {
     }
 
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
+    ///
+    /// Each model carries the context window, family and visual decision support the server knows,
+    /// so clients never derive them from a model name.
     pub fn snapshot_providers(&self, data_dir: &Path, accounts: &[Value]) -> Vec<Value> {
         let disabled = read_disabled_providers(data_dir);
         let (home_dir, env_path) = self.effective_env(data_dir);
@@ -1011,7 +1019,8 @@ impl ModelDiscoveryCache {
             let (models, status, error, fetched_at) = match (cached, current_fp) {
                 (Some(entry), Some(fp)) if entry.fingerprint == fp => {
                     if entry.status == "live" {
-                        (entry.models, "live", None, entry.fetched_at)
+                        let models = with_model_traits(provider, entry.models);
+                        (models, "live", None, entry.fetched_at)
                     } else {
                         (Vec::new(), "failed", entry.error, entry.fetched_at)
                     }
@@ -1032,6 +1041,7 @@ impl ModelDiscoveryCache {
                     "fork": false,
                     "images": false,
                     "planMode": false,
+                    "compact": true,
                     "readOnly": crate::providers::read_only_supported(Some(data_dir), provider),
                     "reasoningEffort": desc.models.reasoning_effort,
                     "oneShot": desc.capabilities.text_only_one_shot,
@@ -1048,6 +1058,43 @@ impl ModelDiscoveryCache {
         }
         out
     }
+}
+
+fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
+    for model in &mut models {
+        let Some(entry) = model.as_object_mut() else {
+            continue;
+        };
+        let id_name = non_empty_str(entry.get("id")).map(ToString::to_string);
+        let resolved_name = non_empty_str(entry.get("resolvedId")).map(ToString::to_string);
+        let id_traits = id_name.as_deref().map(af_protocol::providers::model_traits);
+        let resolved_traits = resolved_name
+            .as_deref()
+            .map(af_protocol::providers::model_traits);
+        let context_window = id_traits
+            .and_then(|t| t.context_window)
+            .or_else(|| resolved_traits.and_then(|t| t.context_window));
+        let family = resolved_traits
+            .and_then(|t| t.family)
+            .or_else(|| id_traits.and_then(|t| t.family));
+        let visual_decision = resolved_name
+            .as_deref()
+            .is_some_and(|name| provider.supports_visual_decision(name))
+            || id_name
+                .as_deref()
+                .is_some_and(|name| provider.supports_visual_decision(name));
+        if entry.get("contextWindow").is_none_or(Value::is_null) {
+            entry.remove("contextWindow");
+            if let Some(tokens) = context_window {
+                entry.insert("contextWindow".to_string(), json!(tokens));
+            }
+        }
+        if let Some(family) = family {
+            entry.insert("family".to_string(), json!(family));
+        }
+        entry.insert("visualDecision".to_string(), json!(visual_decision));
+    }
+    models
 }
 
 fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels> {
@@ -1737,6 +1784,9 @@ mod tests {
         assert_eq!(codex_live["capabilities"]["discoveryStatus"], "live");
         assert_eq!(codex_live["models"].as_array().expect("models").len(), 2);
         assert_eq!(codex_live["models"][1]["id"], "gpt-live-2");
+        assert_eq!(codex_live["models"][1]["family"], "gpt");
+        assert_eq!(codex_live["models"][1]["visualDecision"], true);
+        assert!(codex_live["models"][1].get("contextWindow").is_none());
 
         let agy_pending = snap.iter().find(|p| p["id"] == "agy").expect("agy pending");
         assert_eq!(agy_pending["capabilities"]["discoveryStatus"], "pending");
@@ -2009,10 +2059,10 @@ mod tests {
                     status: "live".to_string(),
                     error: None,
                     fetched_at: Some(chrono::Utc::now().to_rfc3339()),
-                    models: vec![json!({
-                        "id": "opus",
-                        "resolvedId": "claude-opus-4-6"
-                    })],
+                    models: vec![
+                        json!({ "id": "opus", "resolvedId": "claude-opus-4-6" }),
+                        json!({ "id": "claude-sonnet-4-6" }),
+                    ],
                 },
             )]),
         };
@@ -2037,6 +2087,24 @@ mod tests {
             Some("claude-opus-4-6".to_string())
         );
 
+        for (requested, expected) in [
+            ("claude-opus-4-6", Some("claude-opus-4-6")),
+            ("claude-sonnet-4-6", Some("claude-sonnet-4-6")),
+            ("claude-unknown-9", None),
+        ] {
+            assert_eq!(
+                cache
+                    .cached_resolved_model_id(
+                        &data_dir,
+                        crate::providers::SupportedProvider::Claude,
+                        requested
+                    )
+                    .as_deref(),
+                expected,
+                "{requested}"
+            );
+        }
+
         fs::write(&claude_bin, "#!/bin/sh\necho changed-binary-length\n").unwrap();
         assert_eq!(
             cache.cached_resolved_model_id(
@@ -2047,6 +2115,89 @@ mod tests {
             None
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_traits_are_sent_when_known_and_omitted_when_unknown_for_every_provider() {
+        use crate::providers::{SupportedProvider, VisualDecisionSupport};
+
+        for provider in SupportedProvider::ALL {
+            let models = super::with_model_traits(
+                provider,
+                vec![
+                    json!({ "id": "alias", "resolvedId": "claude-opus-4-6" }),
+                    json!({ "id": "gemini-4-neon", "contextWindow": 7 }),
+                    json!({ "id": "never-seen", "contextWindow": null }),
+                ],
+            );
+            assert_eq!(models[0]["contextWindow"], 200_000, "{}", provider.id());
+            assert_eq!(models[0]["family"], "claude");
+            assert_eq!(models[1]["contextWindow"], 7);
+            assert_eq!(models[1]["family"], "gemini");
+            assert!(models[2].get("contextWindow").is_none());
+            assert!(models[2].get("family").is_none());
+            let visual: Vec<bool> = models
+                .iter()
+                .map(|model| model["visualDecision"].as_bool().expect("visualDecision"))
+                .collect();
+            let expected = match provider.descriptor().models.visual_decision {
+                VisualDecisionSupport::EveryModel => vec![true, true, true],
+                VisualDecisionSupport::ListedModels => vec![false, true, false],
+                VisualDecisionSupport::Unsupported => vec![false, false, false],
+            };
+            assert_eq!(visual, expected, "{}", provider.id());
+        }
+    }
+
+    #[test]
+    fn context_window_matches_execution_when_id_and_resolved_id_disagree_on_1m() {
+        use crate::providers::SupportedProvider;
+
+        let models = super::with_model_traits(
+            SupportedProvider::Claude,
+            vec![
+                json!({ "id": "claude-opus-4-6[1m]", "resolvedId": "claude-opus-4-6" }),
+                json!({ "id": "opus[1m]", "resolvedId": "claude-opus-4-6" }),
+                json!({ "id": "default[1m]", "resolvedId": "claude-opus-4-6" }),
+                json!({ "id": "default", "resolvedId": "claude-opus-4-6[1m]" }),
+                json!({ "id": "claude-opus-4-6", "resolvedId": "claude-opus-4-6" }),
+            ],
+        );
+
+        for (index, exec_model, expected_tokens) in [
+            (0, "claude-opus-4-6[1m]", 1_000_000_i64),
+            (1, "opus[1m]", 1_000_000_i64),
+            (2, "default[1m]", 1_000_000_i64),
+            (4, "claude-opus-4-6", 200_000_i64),
+        ] {
+            let ui_window = models[index]["contextWindow"]
+                .as_i64()
+                .expect("ui contextWindow");
+            let db_window =
+                af_desk_db::resolve_known_model_context_window("claude", Some(exec_model))
+                    .expect("db contextWindow");
+            let runtime_window =
+                crate::bot_chat_runner::model_context_window_for_id(Some(exec_model));
+            assert_eq!(ui_window, expected_tokens, "index {index}");
+            assert_eq!(ui_window, db_window, "index {index}");
+            assert_eq!(ui_window, runtime_window, "index {index}");
+            assert_eq!(models[index]["family"], "claude", "index {index}");
+        }
+
+        assert_eq!(
+            af_desk_db::resolve_known_model_context_window("claude", Some("default")),
+            None
+        );
+        let default_resolved = models[3]["resolvedId"].as_str().expect("resolvedId");
+        let default_ui_window = models[3]["contextWindow"]
+            .as_i64()
+            .expect("default ui contextWindow");
+        assert_eq!(default_ui_window, 1_000_000_i64);
+        assert_eq!(
+            af_desk_db::resolve_known_model_context_window("claude", Some(default_resolved)),
+            Some(default_ui_window)
+        );
+        assert_eq!(models[3]["family"], "claude");
     }
 
     #[test]

@@ -60,7 +60,7 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
     setPendingSeq(seq);
     setError(null);
     try {
-      const data = await client.discoverDeviceQueries({
+      const data = await client.network.discoverDeviceQueries({
         deviceId: activeDeviceId,
         botId: botId.trim(),
         conversationId: conversationId.trim(),

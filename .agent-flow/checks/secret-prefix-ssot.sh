@@ -12,13 +12,21 @@ if [ ! -d "server-rs/crates" ]; then
   exit 0
 fi
 
-find server-rs/crates -type f -name '*.rs' \
+prefix_pat='"(sk-|sk-ant-|sk-proj-|sk-live-|sk-test-|sk_live_|sk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abepr]-|xoxe[.]xox[abepr]-|AKIA|ASIA|akia|asia|AIza|aiza|npm_|pypi-|-----BEGIN( [A-Z0-9 ]*PRIVATE KEY-----)? ?)"'
+symbols='SECRET_TOKEN_PREFIXES|SECRET_KEY_NAMES|is_mcp_sensitive_key'
+
+candidates="$(find server-rs/crates -type f -name '*.rs' \
   ! -path 'server-rs/crates/af-redact/*' \
   ! -path 'server-rs/crates/*/tests/*' \
   ! -path 'server-rs/crates/*/benches/*' \
   ! -path 'server-rs/crates/*/examples/*' \
-  | LC_ALL=C sort \
-  | awk -v rule="$rule_id" '
+  -exec awk -v pat="$prefix_pat|$symbols" '
+    FILENAME != hit && $0 ~ pat { hit = FILENAME; print hit }
+  ' {} +)"
+
+printf '%s\n' "$candidates" \
+  | sort \
+  | awk -v rule="$rule_id" -v prefix_pat="$prefix_pat" -v symbols="$symbols" '
 function json_escape(s) {
   gsub(/\\/, "\\\\", s)
   gsub(/"/, "\\\"", s)
@@ -198,15 +206,14 @@ function emit_violation(path, line_no, message,    ep, er, em) {
 }
 
 BEGIN {
-  prefix_pat = "\"(sk-|sk-ant-|sk-proj-|sk-live-|sk-test-|sk_live_|sk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abepr]-|xoxe\\.xox[abepr]-|AKIA|ASIA|akia|asia|AIza|aiza|npm_|pypi-|-----BEGIN( [A-Z0-9 ]*PRIVATE KEY-----)? ?)\""
-  table_pat = "(^|[^A-Za-z0-9_])(SECRET_TOKEN_PREFIXES|SECRET_KEY_NAMES|is_mcp_sensitive_key)([^A-Za-z0-9_]|$)"
+  table_pat = "(^|[^A-Za-z0-9_])(" symbols ")([^A-Za-z0-9_]|$)"
   cfg_test_re = "^#\\[[[:space:]]*cfg[[:space:]]*\\([[:space:]]*test[[:space:]]*\\)[[:space:]]*\\]"
   mod_decl_re = "^(pub([[:space:]]*\\([^)]*\\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*([[:space:]]*\\{|[[:space:]]*;|$)"
   count = 0
   printf "{\"schemaVersion\":\"af-arch-check/1\",\"violations\":["
 }
 
-{
+$0 != "" {
   path = $0
   sub(/^\.\//, "", path)
   pending_cfg_mod = 0

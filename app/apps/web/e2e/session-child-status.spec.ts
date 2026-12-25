@@ -56,8 +56,8 @@ process.exit(137);
 }
 
 for (const { end, label } of [
-  { end: "stop", label: "Cancelled" },
-  { end: "crash", label: "Failed" },
+  { end: "stop", label: "취소됨" },
+  { end: "crash", label: "실패" },
 ] as const) {
   test(`C51 a child ended by ${end} is not shown as finished`, async ({ page, context }) => {
     test.setTimeout(90_000);
@@ -120,7 +120,7 @@ for (const { end, label } of [
       const first = page.getByRole("button", { name: /^first-child/ });
       const second = page.getByRole("button", { name: /^second-child/ });
       await expect(page.getByText("1/4 done")).toBeVisible();
-      await expect(first).toContainText("Starting");
+      await expect(first).toContainText("시작하는 중");
       expect([alive("children.mjs"), childAlive("first-child")]).toEqual([true, true]);
 
       await context.setOffline(true);
@@ -131,14 +131,14 @@ for (const { end, label } of [
       await context.setOffline(false);
       await expect(page.getByText("2/4 done")).toBeVisible({ timeout: 20_000 });
       await expect(first).toContainText("first result");
-      await expect(second).toContainText("Starting");
+      await expect(second).toContainText("시작하는 중");
 
       if (end === "stop") await page.getByRole("button", { name: "답변 멈추기" }).click();
       else writeFileSync(join(dir, "gate-crash"), "");
       await expect.poll(() => alive("children.mjs")).toBe(false);
       if (end === "stop") await expect.poll(() => childAlive("second-child")).toBe(false);
       await expect(second).toContainText(label);
-      await expect(second).not.toContainText("Finished");
+      await expect(second).not.toContainText("완료");
       await expect(first).toContainText("first result");
       await expect(page.getByText("2/4 done")).toBeVisible();
       await page.reload();

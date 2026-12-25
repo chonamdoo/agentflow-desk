@@ -156,14 +156,11 @@ export function QuestionCard({
                     )}
                   >
                     <span
-                      className={cn(
-                        "mt-0.5 flex size-4 shrink-0 items-center justify-center border transition-colors",
-                        q.multiSelect ? "rounded-[4px]" : "rounded-full",
-                        selected ? "border-chart-2 bg-chart-2 text-background" : "border-input",
-                      )}
-                    >
-                      {selected && <Check className="size-3" strokeWidth={3} />}
-                    </span>
+                      className="check-mark"
+                      data-kind={q.multiSelect ? "checkbox" : "radio"}
+                      data-checked={selected}
+                      aria-hidden="true"
+                    />
                     <span className="min-w-0 flex-1 wrap-break-word">
                       <span className="block text-[13px]">{o.label}</span>
                       {o.description && (

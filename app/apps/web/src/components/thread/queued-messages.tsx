@@ -16,7 +16,7 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useSnapshotData } from "@/lib/queries";
+import { useProjectArchived } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -63,13 +63,16 @@ function QueuedRow({
   session,
   message,
   index,
-  canSteer,
+  running,
+  canSendNow,
 }: {
   session: Session;
   message: QueuedMessage;
   index: number;
-  canSteer: boolean;
+  running: boolean;
+  canSendNow: boolean;
 }) {
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<string | null>(null);
@@ -122,7 +125,7 @@ function QueuedRow({
       return client.queue.sendNow(session.id, message.id);
     },
     onSuccess: () => {
-      toast("Sent to the running turn");
+      toast(lang === "ko" ? "지금 보냈습니다" : "Sent now");
       void refresh();
     },
     onError,
@@ -238,12 +241,12 @@ function QueuedRow({
       </div>
       {draft === null && (
         <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-          {canSteer && (
+          {canSendNow && (
             <Button
               size="icon-xs"
               variant="ghost"
               aria-label="Send now"
-              title="Send now, into the running turn"
+              title={t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")}
               disabled={busy}
               onClick={handleSendNow}
             >
@@ -281,13 +284,15 @@ function QueuedRow({
 function QueuedMessagesTray({
   session,
   messages,
-  canSteer,
+  running,
+  canSendNow,
 }: {
   session: Session;
   messages: readonly QueuedMessage[];
-  canSteer: boolean;
+  running: boolean;
+  canSendNow: boolean;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const now = useNow();
   const next = messages[0]?.createdAt;
   const waited = next ? now - Date.parse(next) : 0;
@@ -296,10 +301,14 @@ function QueuedMessagesTray({
     .map((m) => m.input.text.trim())
     .filter(Boolean)
     .join(" · ");
+  const hint = canSendNow
+    ? t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")
+    : "";
+  const note = preview || hint;
   const waitText = next
     ? lang === "ko"
-      ? `다음 대기 ${ageShort(next, now)}`
-      : `next waiting ${ageShort(next, now)}`
+      ? `다음 대기 ${ageShort(next, lang, now)}`
+      : `next waiting ${ageShort(next, lang, now)}`
     : "";
   const waitTitle = next
     ? lang === "ko"
@@ -318,9 +327,7 @@ function QueuedMessagesTray({
           <span className="shrink-0 font-medium text-[var(--fg,var(--foreground))]">
             {messages.length} queued
           </span>
-          <span className="min-w-0 flex-1 truncate">
-            {preview ? `· ${preview}` : "· sent one at a time when the current turn ends"}
-          </span>
+          <span className="min-w-0 flex-1 truncate">{note && `· ${note}`}</span>
           {next && waited >= 60_000 && (
             <span
               className={cn(
@@ -335,7 +342,14 @@ function QueuedMessagesTray({
         </div>
         <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
           {messages.map((m, i) => (
-            <QueuedRow key={m.id} session={session} message={m} index={i} canSteer={canSteer} />
+            <QueuedRow
+              key={m.id}
+              session={session}
+              message={m}
+              index={i}
+              running={running}
+              canSendNow={canSendNow}
+            />
           ))}
         </ul>
       </div>
@@ -345,11 +359,15 @@ function QueuedMessagesTray({
 
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const { data: messages = [] } = useQueuedMessages(session.id);
-  const providerCanSteer = useSnapshotData(
-    (s) => s.runner.providers.find((p) => p.id === session.provider)?.capabilities.steer ?? false,
-    false,
-  );
-  const canSteer = running && providerCanSteer;
+  const projectArchived = useProjectArchived(session.projectId);
+  const readOnly = projectArchived || Boolean(session.archivedAt);
   if (messages.length === 0) return null;
-  return <QueuedMessagesTray session={session} messages={messages} canSteer={canSteer} />;
+  return (
+    <QueuedMessagesTray
+      session={session}
+      messages={messages}
+      running={running}
+      canSendNow={running || !readOnly}
+    />
+  );
 }

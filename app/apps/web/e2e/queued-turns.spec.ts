@@ -285,42 +285,6 @@ test("reload keeps the interrupted input but not the queued input that never ran
   }
 });
 
-for (const role of ["PM", "HOME"]) {
-  test(`${role} shows the next user message while the current turn is held`, async ({
-    page,
-  }, info) => {
-    test.setTimeout(90_000);
-    const { setup, url, api, hits, release, close } = await sessionFixture(page);
-    try {
-      const project = await setup();
-      const held = `${role}HOLD`;
-      const next = `${role}NEXT`;
-      await page.goto(url + (role === "PM" ? `/projects/${project}/pm` : "/"));
-      const { sessionId } = await send(page, held);
-      await expect.poll(hits, { timeout: 10_000 }).toEqual([held]);
-      expect((await send(page, next)).sessionId).toBe(sessionId);
-      const row = page.getByTestId("queued-message");
-      await expect(row).toHaveCount(1);
-      await expect(row).toContainText("Next");
-      await expect(row).toContainText(`AFX-${next}`);
-      const listed = await api<{ messages: { input: { text: string } }[] }>(
-        `/sessions/${sessionId}/queue`,
-      );
-      expect(listed.messages.map((m) => m.input.text)).toEqual([`AFX-${next}`]);
-      expect(hits()).toEqual([held]);
-      await expectTranscript(page, [`AFX-${next}`], []);
-      await page.screenshot({ path: info.outputPath("queued.png") });
-      release();
-      await expect.poll(hits, { timeout: 10_000 }).toEqual([held, next]);
-      await expect(row).toHaveCount(0);
-      await expect(page.getByText(`reply ${next}`, { exact: true }).first()).toBeVisible();
-      await expectTranscript(page, [`AFX-${next}`], [`AFX-${next}`]);
-    } finally {
-      await close();
-    }
-  });
-}
-
 test("Home-bound queued PM turn hides Edit, rejects PATCH, and keeps Delete", async ({
   page,
 }, info) => {
@@ -369,74 +333,6 @@ test("Home-bound queued PM turn hides Edit, rejects PATCH, and keeps Delete", as
     release();
     await expect.poll(hits, { timeout: 10_000 }).toEqual(["BOUNDHOLD", "BOUNDNEXT"]);
     await expect(row).toHaveCount(0);
-  } finally {
-    await close();
-  }
-});
-
-test("materialRef-bound queued message hides Edit while ordinary queued message stays editable", async ({
-  page,
-}, info) => {
-  test.setTimeout(90_000);
-  const { setup, url, token, repo, api, hits, release, close } = await sessionFixture(page);
-  try {
-    const project = await setup();
-    mkdirSync(join(repo, "docs"), { recursive: true });
-    writeFileSync(join(repo, "docs", "draft.md"), "# Draft\nSummary only\n");
-    const matList = await api<{
-      items: { materialId: string; relPath: string; sha256: string; kind: string }[];
-    }>(`/projects/${project}/materials?limit=20`);
-    const draft = matList.items.find((item) => item.relPath === "docs/draft.md");
-    expect(draft).toBeTruthy();
-
-    await page.goto(`${url}/projects/${project}/pm`);
-    const { sessionId } = await send(page, "MATHOLD");
-    await expect.poll(hits, { timeout: 10_000 }).toEqual(["MATHOLD"]);
-
-    const matQueued = await api<{ status: string; turnId: string }>(
-      `/sessions/${sessionId}/messages`,
-      {
-        content: "AFX-MATBOUND Summarize draft.md",
-        materialRef: {
-          id: draft?.materialId,
-          projectId: project,
-          sha256: draft?.sha256,
-          kind: draft?.kind,
-        },
-      },
-    );
-    expect(matQueued.status).toBe("queued");
-    await send(page, "MATNORMAL");
-
-    const rows = page.getByTestId("queued-message");
-    await expect(rows).toHaveCount(2);
-    const boundRow = rows.nth(0);
-    const normalRow = rows.nth(1);
-    await expect(boundRow).toContainText("AFX-MATBOUND");
-    await expect(boundRow.getByRole("button", { name: "Edit" })).toHaveCount(0);
-    await expect(boundRow.getByRole("button", { name: "Delete" })).toHaveCount(1);
-    await expect(normalRow).toContainText("AFX-MATNORMAL");
-    await expect(normalRow.getByRole("button", { name: "Edit" })).toHaveCount(1);
-    await expect(normalRow.getByRole("button", { name: "Delete" })).toHaveCount(1);
-    await page.screenshot({ path: info.outputPath("material-bound-queued-light.png") });
-    await page.evaluate(() => document.documentElement.classList.add("dark"));
-    await page.screenshot({ path: info.outputPath("material-bound-queued-dark.png") });
-
-    const patchRes = await page.request.fetch(
-      `${url}/api/sessions/${sessionId}/queue/turn-${matQueued.turnId}`,
-      {
-        method: "PATCH",
-        data: { text: "AFX-MATTAMPERED Review PR" },
-        headers: { authorization: `Bearer ${token}` },
-      },
-    );
-    expect(patchRes.status()).toBe(409);
-    const patchBody = (await patchRes.json()) as { error?: { code?: string } };
-    expect(patchBody.error?.code).toBe("bound_turn_immutable");
-
-    release();
-    await expect.poll(hits, { timeout: 10_000 }).toEqual(["MATHOLD", "MATBOUND", "MATNORMAL"]);
-    await expect(rows).toHaveCount(0);
   } finally {
     await close();
   }

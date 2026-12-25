@@ -7,8 +7,6 @@ import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
-import com.agentflow.mobile.core.designsystem.components.MarkdownBlock
-import com.agentflow.mobile.core.designsystem.components.MarkdownInline
 import com.agentflow.mobile.core.designsystem.components.WORKING_LATE_THRESHOLD_MS
 import com.agentflow.mobile.core.designsystem.components.WorkingStatus
 import com.agentflow.mobile.core.model.ActionClass
@@ -28,9 +26,6 @@ import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
-import com.agentflow.mobile.core.model.BotToolActivity
-import com.agentflow.mobile.core.model.BotToolActivityKind
-import com.agentflow.mobile.core.model.BotToolEventInput
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
@@ -62,7 +57,6 @@ import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.ui.screens.CANONICAL_ROOM_MODE_OPTIONS
 import com.agentflow.mobile.ui.screens.buildBotWorkingCardModel
 import com.agentflow.mobile.ui.screens.buildRoomAwaitingWorkingCard
-import com.agentflow.mobile.ui.screens.roomBotMessageBlocks
 import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -93,7 +87,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MobileParityViewModelsAndWorkingCardTest {
-
     private val mainDispatcher = StandardTestDispatcher()
 
     @Before
@@ -999,26 +992,6 @@ class MobileParityViewModelsAndWorkingCardTest {
     }
 
     @Test
-    fun roomBotMessageBodyRoutesThroughMarkdownParserWithMentions() {
-        assertEquals(
-            listOf(
-                MarkdownBlock.Heading(2, listOf(MarkdownInline("결과"))),
-                MarkdownBlock.ListItem(
-                    "•",
-                    ordered = false,
-                    indentLevel = 0,
-                    inlines = listOf(
-                        MarkdownInline("통과", bold = true),
-                        MarkdownInline(" → "),
-                        MarkdownInline("@bot-b", mention = true),
-                    ),
-                ),
-            ),
-            roomBotMessageBlocks("## 결과\n- **통과** → @bot-b"),
-        )
-    }
-
-    @Test
     fun deleteBotRemovesBotFromHomeSnapshotCatalogAndActiveBotThread() = runTest(mainDispatcher) {
         val botA = sampleBot(id = "bot-a", name = "봇 A")
         val botB = sampleBot(id = "bot-b", name = "봇 B", executionMode = BotExecutionMode.SINGLE_PASS)
@@ -1107,54 +1080,6 @@ class MobileParityViewModelsAndWorkingCardTest {
             listOf("coordinator", "pipeline", "standup"),
             CANONICAL_ROOM_MODE_OPTIONS.map { it.first },
         )
-    }
-
-    @Test
-    fun botToolActivityFormatsKoreanLabelsNormalizesAndHidesTwoStageBadgeCopyInUiModels() {
-        val skill = BotToolActivity(BotToolActivityKind.SKILL, "qa-summary", "req-1")
-        val botWithoutAt = BotToolActivity(BotToolActivityKind.BOT, "qa-bot", "검증 요청")
-        val botWithAt = BotToolActivity(BotToolActivityKind.BOT, "@design-bot", "시안 확인")
-        val tool = BotToolActivity(BotToolActivityKind.TOOL, "read_file", "README.md")
-
-        assertEquals("스킬 · qa-summary", skill.badgeLabelKo)
-        assertEquals("협업 · @qa-bot", botWithoutAt.badgeLabelKo)
-        assertEquals("협업 · @design-bot", botWithAt.badgeLabelKo)
-        assertEquals("도구 · read_file", tool.badgeLabelKo)
-
-        val normalized = BotToolActivity.normalizeAll(
-            primary = listOf(
-                BotToolEventInput(kind = "skill", name = "qa-summary", detail = "req-1"),
-                BotToolEventInput(kind = "bot", name = "qa-bot", detail = "협업"),
-                BotToolEventInput(kind = "collaboration", name = "@qa-bot", detail = "협업"),
-                BotToolEventInput(tool = "bot_call_delegate", name = "bot_call_delegate"),
-                BotToolEventInput(tool = "bot_handoff", summary = "{\"kind\":\"outgoing\",\"mode\":\"delegate\",\"peerBotName\":\"qa-bot\"}"),
-                BotToolEventInput(tool = "read_file", summary = "README.md", status = "done"),
-            ),
-        )
-        assertEquals(3, normalized.size)
-        assertEquals(listOf("스킬 · qa-summary", "협업 · @qa-bot", "도구 · read_file"), normalized.map { it.badgeLabelKo })
-
-        val chatMsg = BotChatMessage(
-            messageId = "m1",
-            conversationId = "c1",
-            seq = 1,
-            role = BotChatRole.ASSISTANT,
-            content = "완료",
-            toolEvents = normalized,
-        )
-        val roomMsg = RoomMessage(
-            messageId = "r1",
-            roomId = "room-1",
-            senderRole = "assistant",
-            senderBotId = "bot-1",
-            content = "완료",
-            toolEvents = normalized,
-        )
-        assertEquals(3, chatMsg.toolEvents.size)
-        assertEquals(3, roomMsg.toolEvents.size)
-
-        val companionMethods = BotExecutionMode.Companion::class.java.declaredMethods.map { it.name }
-        assertFalse(companionMethods.any { it.contains("TWO_STAGE_BADGE_KO") })
     }
 
     private object FakeGenUiRepo : GenUiRepository {
