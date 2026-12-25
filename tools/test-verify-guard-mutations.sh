@@ -197,6 +197,12 @@ while (( $# > 0 )); do
 done
 mutant=$(cat "$(dirname "$0")/../active-mutant")
 echo "$mutant ${only##*/}" >> "$STUB_LOG_DIR/runner.log"
+rw_set=0
+[[ -n ${RUSTC_WRAPPER+x} ]] && rw_set=1
+printf 'WRAPPER_SET=%s WRAPPER=%s ALLOW_INC=%s IGNORE_IO=%s\n' \
+    "$rw_set" "${RUSTC_WRAPPER-__UNSET__}" \
+    "${SCCACHE_ALLOW_INCREMENTAL-__UNSET__}" \
+    "${SCCACHE_IGNORE_SERVER_IO_ERROR-__UNSET__}" >> "$STUB_LOG_DIR/runner-env.log"
 if [[ $mutant == base ]]; then
     exit 0
 fi
@@ -272,6 +278,7 @@ run_case help ./tools/verify-guard-mutations.sh --help
 assert_eq "$rc" "0" "help exit"
 assert_contains "$out" "--full" "help mentions --full"
 assert_contains "$out" "--fast" "help mentions --fast"
+assert_contains "$out" "run only each mutant's witness journey, skip remaining" "help describes --fast accurately"
 assert_contains "$out" "--fail-fast" "help mentions --fail-fast"
 assert_contains "$out" "AF_SCCACHE_OFF" "help mentions AF_SCCACHE_OFF"
 assert_contains "$out" "CARGO_BUILD_RUSTC_WRAPPER" "help mentions CARGO_BUILD_RUSTC_WRAPPER"
@@ -296,6 +303,15 @@ assert_contains "$out" "SCCACHE enabled" "sccache auto enabled"
 assert_contains "$case_dir/logs/cargo.log" "WRAPPER_SET=1 WRAPPER=sccache CARGO_WRAPPER_SET=0 CARGO_WRAPPER=__UNSET__ ALLOW_INC=1 IGNORE_IO=1" "sccache env set"
 assert_contains "$out" "DISTINCT MUTATIONS 0/14 survived, 0 unattributed" "fast all killed summary"
 assert_eq "$(wc -l < "$case_dir/logs/runner.log" | tr -d ' ')" "23" "fast runner call count"
+
+run_case sccache_no_leak ./tools/verify-guard-mutations.sh --fast
+assert_eq "$rc" "0" "sccache no leak exit"
+assert_contains "$out" "SCCACHE enabled" "sccache no leak enabled"
+assert_contains "$case_dir/logs/cargo.log" "WRAPPER_SET=1 WRAPPER=sccache CARGO_WRAPPER_SET=0 CARGO_WRAPPER=__UNSET__ ALLOW_INC=1 IGNORE_IO=1" "cargo receives scoped sccache env"
+assert_eq "$(wc -l < "$case_dir/logs/runner-env.log" | tr -d ' ')" "23" "runner env log count"
+assert_not_contains "$case_dir/logs/runner-env.log" "WRAPPER_SET=1" "runner does not inherit RUSTC_WRAPPER"
+assert_not_contains "$case_dir/logs/runner-env.log" "ALLOW_INC=1" "runner does not inherit SCCACHE_ALLOW_INCREMENTAL"
+assert_not_contains "$case_dir/logs/runner-env.log" "IGNORE_IO=1" "runner does not inherit SCCACHE_IGNORE_SERVER_IO_ERROR"
 
 run_case sccache_off env AF_SCCACHE_OFF=1 ./tools/verify-guard-mutations.sh --fast
 assert_eq "$rc" "0" "AF_SCCACHE_OFF exit"
@@ -367,4 +383,4 @@ assert_eq "$rc" "1" "full fail-fast exit"
 assert_contains "$err" "FAIL-FAST stopped at estop (SURVIVED)" "full fail-fast message"
 assert_eq "$(wc -l < "$case_dir/logs/runner.log" | tr -d ' ')" "18" "full fail-fast runs full suite for mutant 1 only"
 
-echo "SMOKE PASS: 18/18 cases"
+echo "SMOKE PASS: 19/19 cases"

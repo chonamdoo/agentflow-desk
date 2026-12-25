@@ -7,8 +7,8 @@ Usage: tools/verify-guard-mutations.sh [options]
 
 Options:
   --full       Run all journeys for every mutant and enforce the full matrix threshold (default).
-  --fast       Witness-first fast-fail: run each mutant's witness journey first, skip remaining
-               journeys when killed, and stop on the first SURVIVED or UNATTRIBUTED mutant.
+  --fast       Witness-first fast-fail: run only each mutant's witness journey, skip remaining
+               journeys, and stop on the first SURVIVED or UNATTRIBUTED mutant.
   --fail-fast  Stop immediately (exit 1) on the first SURVIVED or UNATTRIBUTED mutant.
   -h, --help   Show this help message and exit.
 
@@ -65,11 +65,9 @@ server=$CARGO_TARGET_DIR/debug/af-desk-server
 policy=server-rs/crates/af-policy/src/lib.rs
 src=server-rs/crates/af-desk-server/src
 
-auto_sccache=0
-auto_sccache_allow_inc=0
-auto_sccache_ignore_io=0
+SCCACHE_MANAGED=0
 configure_sccache() {
-    if [[ ${AF_SCCACHE_OFF:-0} == 1 || ${AFDESK_B_OFF:-0} == 1 || ${AF_B_OFF:-0} == 1 ]]; then
+    if [[ ${AF_SCCACHE_OFF:-0} == 1 ]]; then
         echo "SCCACHE disabled (opt-out)"
         return 0
     fi
@@ -81,30 +79,8 @@ configure_sccache() {
         echo "SCCACHE skipped (sccache not found in PATH)"
         return 0
     fi
-    export RUSTC_WRAPPER=sccache
-    auto_sccache=1
-    if [[ -z ${SCCACHE_ALLOW_INCREMENTAL+x} ]]; then
-        export SCCACHE_ALLOW_INCREMENTAL=1
-        auto_sccache_allow_inc=1
-    fi
-    if [[ -z ${SCCACHE_IGNORE_SERVER_IO_ERROR+x} ]]; then
-        export SCCACHE_IGNORE_SERVER_IO_ERROR=1
-        auto_sccache_ignore_io=1
-    fi
+    SCCACHE_MANAGED=1
     echo "SCCACHE enabled (RUSTC_WRAPPER=sccache)"
-}
-
-disable_auto_sccache() {
-    auto_sccache=0
-    unset RUSTC_WRAPPER
-    if (( auto_sccache_allow_inc == 1 )); then
-        unset SCCACHE_ALLOW_INCREMENTAL
-        auto_sccache_allow_inc=0
-    fi
-    if (( auto_sccache_ignore_io == 1 )); then
-        unset SCCACHE_IGNORE_SERVER_IO_ERROR
-        auto_sccache_ignore_io=0
-    fi
 }
 
 configure_sccache
@@ -163,6 +139,14 @@ mutate() {
 }
 
 run_cargo_build() {
+    if (( SCCACHE_MANAGED == 1 )); then
+        env \
+            RUSTC_WRAPPER=sccache \
+            "SCCACHE_ALLOW_INCREMENTAL=${SCCACHE_ALLOW_INCREMENTAL-1}" \
+            "SCCACHE_IGNORE_SERVER_IO_ERROR=${SCCACHE_IGNORE_SERVER_IO_ERROR-1}" \
+            cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server "$@" > "$tmp/build.log" 2>&1
+        return
+    fi
     cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server "$@" > "$tmp/build.log" 2>&1
 }
 
@@ -170,9 +154,9 @@ build() {
     if run_cargo_build "$@"; then
         return 0
     fi
-    if (( auto_sccache == 1 )) && grep -Eiq 'sccache|RUSTC_WRAPPER|server io error' "$tmp/build.log"; then
+    if (( SCCACHE_MANAGED == 1 )) && grep -Eiq 'sccache|RUSTC_WRAPPER|server io error' "$tmp/build.log"; then
         echo "WARN sccache build failed; retrying locally without RUSTC_WRAPPER" >&2
-        disable_auto_sccache
+        SCCACHE_MANAGED=0
         if run_cargo_build "$@"; then
             return 0
         fi
