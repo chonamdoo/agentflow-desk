@@ -950,12 +950,15 @@ fn parse_bot_browser_ws_event(event: &Value) -> Option<RealtimeNotice> {
     match event_type {
         "bot.browser.step" => serde_json::from_value::<BotBrowserStepEvent>(payload)
             .ok()
+            .filter(|ev| !ev.bot_id.trim().is_empty() && !ev.step_id.trim().is_empty())
             .map(RealtimeNotice::BotBrowserStep),
         "bot.browser.screenshot" => serde_json::from_value::<BotBrowserScreenshotEvent>(payload)
             .ok()
+            .filter(|ev| !ev.bot_id.trim().is_empty() && !ev.artifact_id.trim().is_empty())
             .map(RealtimeNotice::BotBrowserScreenshot),
         "bot.browser.wall" => serde_json::from_value::<BotBrowserWallEvent>(payload)
             .ok()
+            .filter(|ev| !ev.bot_id.trim().is_empty())
             .map(RealtimeNotice::BotBrowserWall),
         _ => None,
     }
@@ -1255,6 +1258,27 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 });
             }
         }
+        "bot.genui_block" => {
+            let synthetic = serde_json::json!({
+                "type": ty,
+                "payload": payload,
+            });
+            if let Some(genui) = crate::genui::parse_bot_genui_ws_event(&synthetic) {
+                notices.push(RealtimeNotice::BotGenUiBlock {
+                    bot_id: genui.bot_id,
+                    block_id: genui.block_id,
+                });
+            }
+        }
+        _ if ty.starts_with("bot.browser.") => {
+            let synthetic = serde_json::json!({
+                "type": ty,
+                "payload": payload,
+            });
+            if let Some(notice) = parse_bot_browser_ws_event(&synthetic) {
+                notices.push(notice);
+            }
+        }
         _ if ty.starts_with("bot.chat.")
             || ty.starts_with("bot.run.")
             || ty.starts_with("bot.page.")
@@ -1269,12 +1293,7 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 "type": ty,
                 "payload": payload,
             });
-            if let Some(genui) = crate::genui::parse_bot_genui_ws_event(&synthetic) {
-                notices.push(RealtimeNotice::BotGenUiBlock {
-                    bot_id: genui.bot_id,
-                    block_id: genui.block_id,
-                });
-            } else if let Some(stream) = parse_bot_chat_stream_ws_event(&synthetic) {
+            if let Some(stream) = parse_bot_chat_stream_ws_event(&synthetic) {
                 notices.push(stream);
             } else if let Some(progress) = parse_bot_chat_progress_ws_event(&synthetic) {
                 notices.push(progress);

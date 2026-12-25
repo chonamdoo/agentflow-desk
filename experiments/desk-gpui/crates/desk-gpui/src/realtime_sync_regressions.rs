@@ -103,7 +103,11 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
     ]
 }
 
-fn sample_session_meta(provider: &str, model: Option<&str>, effort: Option<&str>) -> SessionModelMeta {
+fn sample_session_meta(
+    provider: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> SessionModelMeta {
     SessionModelMeta {
         role: "pm".to_string(),
         provider: provider.to_string(),
@@ -126,11 +130,7 @@ fn deleting_active_project_last_conversation_enters_workspace_empty_without_ghos
         None
     );
     assert_eq!(
-        resolve_empty_project_session_fallback(
-            CenterMode::Project,
-            Some("proj-a"),
-            Some("proj-a"),
-        ),
+        resolve_empty_project_session_fallback(CenterMode::Project, Some("proj-a"), Some("proj-a"),),
         EmptyProjectSessionFallback::EnterWorkspaceEmpty
     );
 
@@ -146,19 +146,11 @@ fn deleting_active_project_last_conversation_enters_workspace_empty_without_ghos
 #[test]
 fn deleting_non_active_project_or_conversation_preserves_active_workspace() {
     assert_eq!(
-        resolve_empty_project_session_fallback(
-            CenterMode::Project,
-            Some("proj-a"),
-            Some("proj-b"),
-        ),
+        resolve_empty_project_session_fallback(CenterMode::Project, Some("proj-a"), Some("proj-b"),),
         EmptyProjectSessionFallback::ClearSessionOnly
     );
     assert_eq!(
-        resolve_empty_project_session_fallback(
-            CenterMode::Home,
-            Some("proj-a"),
-            Some("proj-a"),
-        ),
+        resolve_empty_project_session_fallback(CenterMode::Home, Some("proj-a"), Some("proj-a"),),
         EmptyProjectSessionFallback::ClearSessionOnly
     );
 
@@ -265,7 +257,10 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     );
     assert!(!stale_matched);
     assert_eq!(pending.get("sess-1").map(|(g, _)| *g), Some(2));
-    assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("claude"));
+    assert_eq!(
+        session_providers.get("sess-1").map(String::as_str),
+        Some("claude")
+    );
 
     let failed_matched = apply_session_model_patch_failed(
         &registry,
@@ -308,7 +303,10 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
         sessions_meta["sess-1"].account_id.as_deref(),
         Some("sub-codex-1")
     );
-    assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("codex"));
+    assert_eq!(
+        session_providers.get("sess-1").map(String::as_str),
+        Some("codex")
+    );
 }
 
 #[test]
@@ -326,7 +324,10 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
             "af.compositions.updated",
             json!({ "action": "saved", "projectId": "proj-a", "compositionId": "wf-1" }),
         ),
-        ("bots.estop.updated", json!({ "estop": true, "active": true })),
+        (
+            "bots.estop.updated",
+            json!({ "estop": true, "active": true }),
+        ),
         ("bot.created", json!({ "botId": "bot-2" })),
         ("bot.approval.created", json!({ "botId": "bot-2" })),
         (
@@ -377,7 +378,10 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
         mapped.get(2),
         Some(BackendMsg::AfCompositionsUpdated { connection: 1, project_id: Some(p) }) if p == "proj-a"
     ));
-    assert!(matches!(mapped.get(3), Some(BackendMsg::BotsEstopUpdated(Some(true)))));
+    assert!(matches!(
+        mapped.get(3),
+        Some(BackendMsg::BotsEstopUpdated(Some(true)))
+    ));
     assert!(matches!(
         mapped.get(4),
         Some(BackendMsg::BotsListChanged { bot_id: Some(b) }) if b == "bot-2"
@@ -603,5 +607,146 @@ fn maps_session_turn_progress_and_bot_chat_progress_to_backend_msgs() {
             && progress.phase == BotChatPhase::Pending
             && progress.is_final == Some(false)
             && !progress.phase.is_final()
+    ));
+}
+
+#[test]
+fn maps_server_bot_browser_and_genui_events_to_backend_msgs() {
+    let ts = "2026-12-22T00:00:00.000000+00:00";
+    let step_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.step".to_string(),
+        payload: json!({
+            "botId": "bot-a",
+            "runId": "run-1",
+            "stepId": "step-uuid-1",
+            "kind": "open",
+            "url": "https://example.com/login",
+            "origin": "https://example.com",
+            "title": "Sign in",
+            "status": "blocked_wall",
+            "summary": "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+            "artifactId": "shot-1",
+            "wallKind": "sign_in",
+            "at": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let step_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&step_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        step_msgs.as_slice(),
+        [BackendMsg::BotBrowserStep(ev)]
+            if ev.bot_id == "bot-a" && ev.wall_kind.as_deref() == Some("sign_in")
+    ));
+
+    let shot_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.screenshot".to_string(),
+        payload: json!({
+            "botId": "bot-a",
+            "runId": "run-1",
+            "artifactId": "shot-1",
+            "url": "https://example.com/login",
+            "origin": "https://example.com",
+            "width": 1280,
+            "height": 720,
+            "redacted": true,
+            "capturedAt": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let shot_notices = classify_realtime_event_notices(&shot_env);
+    assert_eq!(shot_notices.len(), 1);
+    assert!(map_realtime_notice_to_backend_msg(shot_notices[0].clone(), 1).is_none());
+
+    let wall_a_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.wall".to_string(),
+        payload: json!({
+            "botId": "bot-a",
+            "runId": "run-1",
+            "wallKind": "sign_in",
+            "url": "https://example.com/login",
+            "origin": "https://example.com",
+            "siteEtld1": "example.com",
+            "signal": "password_field",
+            "artifactId": "shot-1",
+            "message": "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+            "at": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let wall_b_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.wall".to_string(),
+        payload: json!({
+            "botId": "bot-b",
+            "runId": "run-2",
+            "wallKind": "captcha",
+            "url": "https://other.example/check",
+            "origin": "https://other.example",
+            "siteEtld1": "other.example",
+            "signal": "turnstile",
+            "message": "Human verification challenge detected; run paused in WAITING_HUMAN_WALL",
+            "at": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let wall_a_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&wall_a_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    let wall_b_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&wall_b_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        wall_a_msgs.as_slice(),
+        [BackendMsg::BotBrowserWall(ev)] if ev.bot_id == "bot-a" && ev.wall_kind == "sign_in"
+    ));
+    assert!(matches!(
+        wall_b_msgs.as_slice(),
+        [BackendMsg::BotBrowserWall(ev)] if ev.bot_id == "bot-b" && ev.wall_kind == "captcha"
+    ));
+
+    let genui_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.genui_block".to_string(),
+        payload: json!({
+            "blockId": "blk-tri-1",
+            "botId": "bot-b",
+            "runId": null,
+            "status": "open",
+            "content": {
+                "kind": "choice_list",
+                "title": "배포 방식 선택",
+                "triangulation": {
+                    "independence": "cross_provider",
+                    "outcome": "split",
+                    "votes": [
+                        { "source": "provider:claude" },
+                        { "source": "provider:future-provider-z" }
+                    ]
+                }
+            },
+            "updatedAt": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let genui_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&genui_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        genui_msgs.as_slice(),
+        [BackendMsg::BotGenUiBlockChanged(bot_id)] if bot_id == "bot-b"
     ));
 }

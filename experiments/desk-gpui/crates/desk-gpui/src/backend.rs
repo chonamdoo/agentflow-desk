@@ -953,6 +953,7 @@ pub enum BackendMsg {
         png_bytes: Option<Vec<u8>>,
     },
     BotBrowserWall(BotBrowserWallEvent),
+    BotBrowserWallResolved(String),
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -1325,6 +1326,7 @@ impl BackendMsg {
                 | Self::BotModelPreferencesLoaded { .. }
                 | Self::BotInstructionsSnapshotsLoaded { .. }
                 | Self::BotBrowserCapabilities { .. }
+                | Self::BotBrowserWallResolved(_)
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
@@ -8484,7 +8486,15 @@ impl BackendController {
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
             {
-                Ok(_) => {
+                Ok(resp) => {
+                    let resolved_bot_id = if resp.bot_id.trim().is_empty() {
+                        bot_id
+                    } else {
+                        resp.bot_id
+                    };
+                    let _ = tx
+                        .send(BackendMsg::BotBrowserWallResolved(resolved_bot_id))
+                        .await;
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
