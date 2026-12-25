@@ -68,9 +68,10 @@ if(t=='yes'){const q=[...layer().querySelectorAll('[data-a^="apg:"][data-a$=":1"
 if(t[0]=='='||t[0]=='#'||t=='close')break;
 const ch=X[g0]?PG(g0):[],via=Object.keys(X).find(k=>X[k].sh&&k!=g0&&ch.length&&X[k].b().includes(`data-a="${t}"`));
 if(via&&S.sheet!='n_'+via&&tap('sheet:n_'+via))continue;
+if(via&&!ph()&&S.pan&&!S.sheet&&tap('pan:'))continue;
 if(S.sheet&&S.sheet!='nav'&&S.sheet!='pan'){if(tap('close'))continue}
 if(S.sheet=='pan'&&(t.startsWith('pan:')||(via=='c_more'||g0=='c_more'))){if(via&&tap('sheet:n_'+via))continue;if(!S.open.all&&tap('open:all'))continue}
-if(!ph()&&t.startsWith('pan:')&&S.at=='chat'){if(S.pan&&tap('pan:'))continue;if(!S.ov&&tap('ov'))continue;if(!S.open.all&&tap('open:all'))continue}
+if(!ph()&&t.startsWith('pan:')&&S.at=='chat'){if(S.pan&&tap('pan:'))continue;if(!ovo()&&tap('ov'))continue;if(!S.open.all&&tap('open:all'))continue}
 let d=0;for(const k of ch.slice(0,-1).reverse()){if(k==S.at||k=='chat'&&!t.startsWith('pan:'))continue;if(tap('go:'+k)||TABS.includes(k)&&S.at!=k&&tap('tab:'+k)){d=1;break}}if(d)continue;
 if(ph()&&S.hs.includes(g0)&&!S.sheet&&tap('back'))continue;if(ph()&&S.pan&&!S.sheet&&t.startsWith('pan:')&&tap('sheet:pan'))continue;if(ph()){if(S.at=='chat'&&!S.sheet&&(t.startsWith('pan:')||(via=='c_more'||g0=='c_more')||(/^go:(bot1|b_)/.test(t)&&jj().k=='bot'||t=='go:room1'&&jj().k=='room'))&&tap('sheet:pan'))continue;
 if(S.sheet){log.push('밖을 누름');n++;S.sheet='';draw();if(nav++>2)break;if(TABS.includes(S.at)&&S.at!='chat')tap('tab:chat');continue}
