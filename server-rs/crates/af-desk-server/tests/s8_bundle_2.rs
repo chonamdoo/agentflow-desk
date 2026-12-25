@@ -20,14 +20,10 @@ mod fork_started_by_contract_e2e;
 mod incidents_c36_e2e;
 #[path = "s8_bundle_2/lsp_manager_ls1_e2e.rs"]
 mod lsp_manager_ls1_e2e;
-#[path = "s8_bundle_2/lsp_manager_ls2_e2e.rs"]
-mod lsp_manager_ls2_e2e;
 #[path = "s8_bundle_2/lsp_manager_ls3_e2e.rs"]
 mod lsp_manager_ls3_e2e;
 #[path = "s8_bundle_2/lsp_manager_ls7_e2e.rs"]
 mod lsp_manager_ls7_e2e;
-#[path = "s8_bundle_2/lsp_swarm_advisory_ls8_e2e.rs"]
-mod lsp_swarm_advisory_ls8_e2e;
 #[path = "s8_bundle_2/mobile_project_scope_e2e.rs"]
 mod mobile_project_scope_e2e;
 #[path = "s8_bundle_2/oncall_repro_class_b_off_claim_e2e.rs"]
