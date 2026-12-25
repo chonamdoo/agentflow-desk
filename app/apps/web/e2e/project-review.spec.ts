@@ -75,6 +75,11 @@ test("project settings → code review shows a disconnected project without mode
     .locator(".seg");
   await expect(permissionsSeg).toBeVisible();
   await expectSegsFitCard("project-settings");
+  const voicePatch = await page.request.patch(`${url}/api/settings`, {
+    headers,
+    data: { voice: { dictation: { engine: "openai" } } },
+  });
+  expect(voicePatch.ok(), await voicePatch.text()).toBe(true);
   await page.goto(`${url}/settings/notifications`);
   const dictationEngineSeg = page
     .locator("section.set-g", {
@@ -84,6 +89,35 @@ test("project settings → code review shows a disconnected project without mode
     .locator(".seg");
   await expect(dictationEngineSeg).toBeVisible();
   await expectSegsFitCard("notifications");
+  const passwordInputs = page.locator('input[type="password"]:visible');
+  await expect(passwordInputs.first()).toBeVisible();
+  const secretLayout = await passwordInputs.evaluateAll(async (inputs) => {
+    await document.fonts.ready;
+    await new Promise<void>((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done())),
+    );
+    return inputs.map((input) => {
+      const button = input.parentElement?.querySelector<HTMLElement>("button") ?? null;
+      let card = input.parentElement;
+      while (card && getComputedStyle(card).overflowX !== "hidden") card = card.parentElement;
+      const cardRight = card
+        ? card.getBoundingClientRect().left + card.clientLeft + card.clientWidth
+        : null;
+      return {
+        buttonRight: button ? button.getBoundingClientRect().right : null,
+        cardRight,
+      };
+    });
+  });
+  expect(secretLayout.length, "notifications: missing password input").toBeGreaterThan(0);
+  for (const [index, entry] of secretLayout.entries()) {
+    if (entry.buttonRight === null || entry.cardRight === null) {
+      throw new Error(`notifications: missing save button or card at index ${index}`);
+    }
+    expect(entry.buttonRight, `notifications: secret[${index}] save button`).toBeLessThanOrEqual(
+      entry.cardRight + 0.5,
+    );
+  }
   await page.goto(`${url + path}?tab=settings`);
   if (originalViewport) await page.setViewportSize(originalViewport);
   const calls: string[] = [];
