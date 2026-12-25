@@ -94,7 +94,7 @@ cargo check --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gp
 #2006 수락 시 최상위에서 `dev-check.py`를 외부 잠금 없이 한 번 호출한다. 마지막 린트는 해당 이슈 파일만 스테이징한 후 실행한다. Mac 사용자 여정의 실제 요청과 응답도 별도 기록한다.
 
 ```sh
-python3 tools/dev-check.py changed main
+python3 tools/dev-check.py changed-full main
 pnpm --dir app run e2e
 sh tools/gallery-gate.sh
 sh tools/lint-diff.sh --staged

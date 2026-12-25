@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from contextlib import ExitStack
@@ -19,6 +20,7 @@ from contextlib import ExitStack
 ROOT = Path(__file__).resolve().parents[1]
 TASKS = {
     "server": ("rust", "server-rs", ["cargo", "test", "--locked"]),
+    "server-check": ("rust", "server-rs", ["cargo", "check", "--locked", "--tests"]),
     "gpui": ("rust", "experiments/desk-gpui", ["cargo", "test", "--locked"]),
     "build": ("rust", None, ["cargo", "build"]),
     "android": ("client", "mobile/android", ["./gradlew", "--no-daemon", "--max-workers=4"]),
@@ -40,6 +42,30 @@ READS = {
              GPUI_OBSERVE_SCRIPT, GPUI_OBSERVE_PATCH),
     "server": ("",),
 }
+
+CHANGED_READS = {
+    "web": ("app", "design", "docs"),
+    "web-shared": ("app", "design", "docs"),
+    "ios": ("mobile/ios", "design",
+            "server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json"),
+    "android": ("mobile/android", "design", "docs"),
+    "gpui": ("experiments/desk-gpui", "design", "tests", "skills",
+             GPUI_OBSERVE_SCRIPT, GPUI_OBSERVE_PATCH),
+}
+
+SHARED_FULL_PREFIXES = ("design", "skills", "tests")
+MOD_DECL_RE = re.compile(
+    r'(?P<attrs>(?:^[ \t]*#\[[^\]]+\]\s*)*)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z0-9_]+)\s*;',
+    re.MULTILINE,
+)
+ATTR_RE = re.compile(r'#\[([^\]]+)\]')
+ATTR_PATH_RE = re.compile(r'path\s*=\s*"([^"]+)"')
+CFG_FEATURE_RE = re.compile(r'feature\s*=\s*"([^"]+)"')
+UNIT_TEST_RE = re.compile(r'^[ \t]*#\[(?:[A-Za-z0-9_]+::)*test(?:\s*\([^)]*\))?\]', re.MULTILINE)
+TEST_RESULT_RE = re.compile(r'^test result:\s+\S+\.\s+(\d+)\s+passed;', re.MULTILINE)
+TEST_OK_RE = re.compile(r'^test (\S+) \.\.\. ok(?:\s|$)', re.MULTILINE)
+OUTPUT_DRAIN_S = 5
+MERGE_COMMAND = "python3 tools/dev-check.py changed-full"
 
 CHANGED_ARGS = {"android": ["testDebugUnitTest", ":core:agui:test", ":core:model:test", ":domain:test"]}
 
@@ -290,6 +316,540 @@ def select(files):
             if any(covers(prefix, path) for prefix in prefixes for path in files)]
 
 
+def split_cfg_args(text):
+    parts, depth, start, in_str = [], 0, 0, False
+    for idx, ch in enumerate(text):
+        if ch == '"' and (idx == 0 or text[idx - 1] != "\\"):
+            in_str = not in_str
+        elif not in_str:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return None
+            elif ch == "," and depth == 0:
+                parts.append(text[start:idx].strip())
+                start = idx + 1
+    if depth != 0 or in_str:
+        return None
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def parse_cfg_features(expr):
+    expr = expr.strip()
+    if expr == "test":
+        return frozenset()
+    if expr == "unix":
+        return frozenset() if os.name == "posix" else None
+    match = CFG_FEATURE_RE.fullmatch(expr)
+    if match:
+        return frozenset((match.group(1),))
+    if expr.startswith("all(") and expr.endswith(")"):
+        args = split_cfg_args(expr[4:-1])
+        if args is None:
+            return None
+        feats = set()
+        for arg in args:
+            parsed = parse_cfg_features(arg)
+            if parsed is None:
+                return None
+            feats.update(parsed)
+        return frozenset(feats)
+    return None
+
+
+def combine_cfg_features(cfgs, base=()):
+    if base is None:
+        return None
+    feats = set(base)
+    for expr in cfgs:
+        parsed = parse_cfg_features(expr)
+        if parsed is None:
+            return None
+        feats.update(parsed)
+    return tuple(sorted(feats))
+
+
+def file_cfg_features(path, base=()):
+    if base is None or not path.is_file():
+        return None
+    text = path.read_text(errors="ignore")
+    exprs, pos = [], 0
+    while pos < len(text):
+        ws = re.match(r'(?:[ \t\r\n]|//[^\n]*)+', text[pos:])
+        if ws:
+            pos += ws.end()
+            continue
+        if text.startswith("#![", pos):
+            end = text.find("]", pos + 3)
+            if end < 0:
+                break
+            body = text[pos + 3:end].strip()
+            if body.startswith("cfg(") and body.endswith(")"):
+                exprs.append(body[4:-1])
+            pos = end + 1
+            continue
+        break
+    return combine_cfg_features(exprs, base)
+
+
+def mod_decls(src):
+    text = src.read_text(errors="ignore")
+    is_root = src.name in ("lib.rs", "main.rs", "mod.rs") or src.parent.name == "tests"
+    bases = [src.parent] if is_root else [src.with_suffix("")]
+    if src.parent.name == "tests" and src.name != "mod.rs":
+        bases.append(src.with_suffix(""))
+    found = []
+    for match in MOD_DECL_RE.finditer(text):
+        rel_path, cfgs = None, []
+        for raw in ATTR_RE.findall(match.group("attrs")):
+            body = raw.strip()
+            path_match = ATTR_PATH_RE.fullmatch(body)
+            if path_match:
+                rel_path = path_match.group(1)
+            elif body.startswith("cfg(") and body.endswith(")"):
+                cfgs.append(body[4:-1])
+        mod_name = match.group("name")
+        target = None
+        if rel_path is not None:
+            cand = Path(os.path.normpath(src.parent / rel_path))
+            if not cand.is_file() and src.name not in ("lib.rs", "main.rs", "mod.rs"):
+                alt = Path(os.path.normpath(src.with_suffix("") / rel_path))
+                if alt.is_file():
+                    cand = alt
+            if cand.is_file():
+                target = cand
+        else:
+            for base in bases:
+                for cand in (base / f"{mod_name}.rs", base / mod_name / "mod.rs"):
+                    if cand.is_file():
+                        target = cand
+                        break
+                if target is not None:
+                    break
+        if target is not None:
+            found.append((target, mod_name, tuple(cfgs)))
+    return found
+
+
+def has_rust_tests(src, active_feats=(), seen=None):
+    seen = set() if seen is None else seen
+    key = os.path.normpath(src)
+    if key in seen or not src.is_file():
+        return False
+    seen.add(key)
+    if UNIT_TEST_RE.search(src.read_text(errors="ignore")):
+        return True
+    for child, _, cfgs in mod_decls(src):
+        if active_feats is not None:
+            child_feats = file_cfg_features(child, combine_cfg_features(cfgs))
+            if child_feats is None or not set(child_feats).issubset(active_feats):
+                continue
+        if has_rust_tests(child, active_feats, seen):
+            return True
+    return False
+
+
+def parse_suite_mods(crate_dir, base_feats=()):
+    suite = crate_dir / "tests" / "suite" / "all.rs"
+    if not suite.is_file():
+        return {}
+    suite_feats = file_cfg_features(suite, base_feats)
+    mods = {}
+    for target, mod_name, cfgs in mod_decls(suite):
+        try:
+            rel = target.relative_to(crate_dir).as_posix()
+        except ValueError:
+            continue
+        feats = file_cfg_features(target, combine_cfg_features(cfgs, suite_feats))
+        if feats is None:
+            if has_rust_tests(target, None):
+                mods[rel] = (mod_name, None)
+        elif has_rust_tests(target, feats):
+            mods[rel] = (mod_name, feats)
+    return mods
+
+
+def parse_src_mods(crate_dir):
+    src_dir = crate_dir / "src"
+    if not src_dir.is_dir():
+        return {}
+    mounted = {}
+    src_files = sorted(src_dir.rglob("*.rs"))
+    for src_file in src_files:
+        parent_rel = src_file.relative_to(crate_dir).as_posix()
+        if parent_rel == "src/main.rs" or parent_rel.startswith("src/bin/"):
+            continue
+        for target, mod_name, cfgs in mod_decls(src_file):
+            try:
+                child_rel = target.relative_to(crate_dir).as_posix()
+            except ValueError:
+                continue
+            mounted[child_rel] = (parent_rel, mod_name, cfgs)
+
+    def resolve(rel, seen=None):
+        seen = set() if seen is None else seen
+        if rel in seen:
+            return (), ()
+        seen.add(rel)
+        file_feats = file_cfg_features(crate_dir / rel)
+        if rel in mounted:
+            parent_rel, mod_name, cfgs = mounted[rel]
+            parent_parts, parent_feats = resolve(parent_rel, seen)
+            feats = combine_cfg_features(cfgs, parent_feats)
+            if feats is None or file_feats is None:
+                return (*parent_parts, mod_name), None
+            return (*parent_parts, mod_name), tuple(sorted(set(feats) | set(file_feats)))
+        parts = Path(rel).relative_to("src").with_suffix("").parts
+        if parts and parts[-1] == "mod":
+            parts = parts[:-1]
+        if parts in (("lib",), ("main",)):
+            return (), file_feats
+        parent_feats = ()
+        for depth in range(len(parts) - 1, 0, -1):
+            prefix = "/".join(parts[:depth])
+            for cand in (f"src/{prefix}/mod.rs", f"src/{prefix}.rs"):
+                if (crate_dir / cand).is_file():
+                    _, parent_feats = resolve(cand, seen)
+                    break
+            else:
+                continue
+            break
+        else:
+            if (crate_dir / "src/lib.rs").is_file():
+                _, parent_feats = resolve("src/lib.rs", seen)
+        if parent_feats is None or file_feats is None:
+            return parts, None
+        return parts, tuple(sorted(set(parent_feats) | set(file_feats)))
+
+    resolved = {}
+    for src_file in src_files:
+        rel = src_file.relative_to(crate_dir).as_posix()
+        if rel not in ("src/lib.rs", "src/main.rs") and not rel.startswith("src/bin/"):
+            resolved[rel] = resolve(rel)
+    return resolved
+
+
+def local_path_deps(manifest, crate_dir, dir_to_name):
+    deps = set()
+    sections = [manifest.get(key, {}) for key in ("dependencies", "dev-dependencies", "build-dependencies")]
+    for table in manifest.get("target", {}).values():
+        sections.extend(table.get(key, {}) for key in ("dependencies", "dev-dependencies", "build-dependencies"))
+    for section in sections:
+        for entry in section.values():
+            if not isinstance(entry, dict) or "path" not in entry:
+                continue
+            target = os.path.normpath(crate_dir / entry["path"])
+            dep = dir_to_name.get(target)
+            if dep:
+                deps.add(dep)
+    return deps
+
+
+def server_workspace():
+    ws_root = ROOT / "server-rs"
+    ws_manifest = ws_root / "Cargo.toml"
+    if not ws_manifest.is_file():
+        return {}
+    members = tomllib.loads(ws_manifest.read_text()).get("workspace", {}).get("members", [])
+    dirs = []
+    for member in members:
+        matched = sorted(path for path in ws_root.glob(member) if (path / "Cargo.toml").is_file())
+        dirs.extend(matched or ([ws_root / member] if (ws_root / member / "Cargo.toml").is_file() else []))
+    manifests = {}
+    dir_to_name = {}
+    for crate_dir in dirs:
+        data = tomllib.loads((crate_dir / "Cargo.toml").read_text())
+        name = data.get("package", {}).get("name")
+        if not name:
+            continue
+        manifests[name] = (crate_dir, data)
+        dir_to_name[os.path.normpath(crate_dir)] = name
+    crates = {}
+    for name, (crate_dir, data) in manifests.items():
+        suite_target = None
+        suite_feats = ()
+        standalone = {}
+        for test in data.get("test", []):
+            target_name = test.get("name")
+            if not target_name:
+                continue
+            rel = Path(test.get("path") or f"tests/{target_name}.rs").as_posix()
+            req_feats = tuple(sorted(test.get("required-features", [])))
+            if rel == "tests/suite/all.rs":
+                suite_target = target_name
+                suite_feats = req_feats
+            else:
+                standalone[rel] = (target_name, req_feats)
+        suite_mods = parse_suite_mods(crate_dir, suite_feats)
+        if (crate_dir / "tests").is_dir():
+            for path in sorted((crate_dir / "tests").glob("*.rs")):
+                rel = path.relative_to(crate_dir).as_posix()
+                if rel not in suite_mods and rel not in standalone:
+                    standalone[rel] = (path.stem, ())
+            for path in sorted((crate_dir / "tests").glob("*/main.rs")):
+                rel = path.relative_to(crate_dir).as_posix()
+                if rel not in standalone:
+                    standalone[rel] = (path.parent.name, ())
+        resolved_standalone = {}
+        for rel, (target_name, req_feats) in standalone.items():
+            path = crate_dir / rel
+            feats = file_cfg_features(path, req_feats)
+            if feats is None:
+                if has_rust_tests(path, None):
+                    resolved_standalone[rel] = (target_name, None)
+            elif has_rust_tests(path, feats):
+                resolved_standalone[rel] = (target_name, feats)
+        standalone = resolved_standalone
+        sub_owners = {}
+        roots = [
+            ("suite", mod_name, crate_dir / rel, req_feats)
+            for rel, (mod_name, req_feats) in suite_mods.items()
+        ] + [
+            ("standalone", target_name, crate_dir / rel, req_feats)
+            for rel, (target_name, req_feats) in standalone.items()
+        ]
+        for kind, owner_id, root_path, base_feats in roots:
+            stack = [(root_path, base_feats)]
+            seen = set()
+            while stack:
+                cur, cur_feats = stack.pop()
+                key = os.path.normpath(cur)
+                if key in seen or not cur.is_file():
+                    continue
+                seen.add(key)
+                for child, _, cfgs in mod_decls(cur):
+                    try:
+                        crel = child.relative_to(crate_dir).as_posix()
+                    except ValueError:
+                        continue
+                    if not crel.startswith("tests/") or crel.startswith(
+                        ("tests/common/", "tests/support/", "tests/fixtures/")
+                    ):
+                        continue
+                    child_feats = file_cfg_features(child, combine_cfg_features(cfgs, cur_feats))
+                    sub_owners.setdefault(crel, {}).setdefault((kind, owner_id), set()).add(child_feats)
+                    stack.append((child, child_feats))
+        for crel, owners in sub_owners.items():
+            if len(owners) != 1 or crel in standalone or crel in suite_mods:
+                continue
+            (kind, owner_id), feats_set = next(iter(owners.items()))
+            feats = next(iter(feats_set)) if len(feats_set) == 1 else None
+            if kind == "suite":
+                suite_mods[crel] = (owner_id, feats)
+            else:
+                standalone[crel] = (owner_id, feats)
+        for rel, target in list(standalone.items()):
+            if rel.endswith("/main.rs"):
+                for sub in sorted((crate_dir / rel).parent.rglob("*.rs")):
+                    standalone.setdefault(sub.relative_to(crate_dir).as_posix(), target)
+        deps = local_path_deps(data, crate_dir, dir_to_name) - {name}
+        crates[name] = {
+            "dir": crate_dir,
+            "rel": crate_dir.relative_to(ROOT).as_posix(),
+            "deps": deps,
+            "rev_deps": set(),
+            "has_lib": (crate_dir / "src" / "lib.rs").is_file(),
+            "suite_target": suite_target,
+            "suite_mods": suite_mods,
+            "src_mods": parse_src_mods(crate_dir),
+            "standalone": standalone,
+        }
+    for name, info in crates.items():
+        for dep in info["deps"]:
+            crates[dep]["rev_deps"].add(name)
+    return crates
+
+
+def reverse_dependents(crates, initial):
+    seen = set(initial)
+    queue = list(initial)
+    while queue:
+        current = queue.pop()
+        for parent in crates[current]["rev_deps"]:
+            if parent not in seen:
+                seen.add(parent)
+                queue.append(parent)
+    return seen
+
+
+def match_stem_tests(crates, candidates, stem):
+    suite_hits = []
+    standalone_hits = []
+    for name in sorted(candidates):
+        info = crates[name]
+        if info["suite_target"]:
+            for mod_name, req_feats in sorted(
+                {(mod, feats) for mod, feats in info["suite_mods"].values() if feats is not None}
+            ):
+                if mod_name == stem or mod_name.startswith(stem + "_"):
+                    suite_hits.append((name, mod_name, req_feats))
+        for target_name, req_feats in sorted(
+            {(target, feats) for target, feats in info["standalone"].values() if feats is not None}
+        ):
+            if target_name == stem or target_name.startswith(stem + "_"):
+                standalone_hits.append((name, target_name, req_feats))
+    return suite_hits, standalone_hits
+
+
+def select_server_steps(files):
+    server_files = [path for path in files if covers("server-rs", path)]
+    if not server_files:
+        return {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
+    crates = server_workspace()
+    by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
+    direct = set()
+    check_all = False
+    full_reasons = []
+    unmatched = []
+    lib_filters = {}
+    suite_filters = {}
+    standalone = set()
+    src_stems = []
+    for path in server_files:
+        owner = next(((rel, name) for rel, name in by_rel if path.startswith(rel + "/")), None)
+        if owner is None:
+            check_all = True
+            full_reasons.append(path)
+            continue
+        crate_rel, name = owner
+        info = crates[name]
+        rel = path[len(crate_rel) + 1:]
+        direct.add(name)
+        if rel in ("Cargo.toml", "build.rs", "tests/suite/all.rs") or rel.startswith("migrations/"):
+            full_reasons.append(path)
+            continue
+        if rel.startswith("tests/") and rel.endswith(".rs"):
+            if rel in info["suite_mods"] and info["suite_target"]:
+                mod_name, req_feats = info["suite_mods"][rel]
+                if req_feats is None:
+                    unmatched.append(path)
+                    full_reasons.append(path)
+                else:
+                    suite_filters.setdefault((name, req_feats), set()).add(mod_name + "::")
+            elif rel in info["standalone"]:
+                target_name, req_feats = info["standalone"][rel]
+                if req_feats is None:
+                    unmatched.append(path)
+                    full_reasons.append(path)
+                else:
+                    standalone.add((name, target_name, req_feats))
+            else:
+                unmatched.append(path)
+            continue
+        if rel.startswith("src/") and rel.endswith(".rs"):
+            if rel in info["src_mods"]:
+                parts, req_feats = info["src_mods"][rel]
+            else:
+                parts = Path(rel).relative_to("src").with_suffix("").parts
+                if parts and parts[-1] == "mod":
+                    parts = parts[:-1]
+                req_feats = ()
+            if not parts or parts in (("lib",), ("main",)):
+                full_reasons.append(path)
+                continue
+            if req_feats is None:
+                unmatched.append(path)
+                full_reasons.append(path)
+                continue
+            matched_unit = False
+            if parts[0] != "bin" and info["has_lib"]:
+                source = info["dir"] / rel
+                if has_rust_tests(source, req_feats):
+                    lib_filters.setdefault((name, req_feats), set()).add("::".join(parts) + "::")
+                    matched_unit = True
+            file_path = Path(rel)
+            stem = file_path.parent.name if file_path.name == "mod.rs" else file_path.stem
+            src_stems.append((path, name, stem, matched_unit))
+            continue
+        unmatched.append(path)
+    check_crates = set(crates) if check_all else reverse_dependents(crates, direct)
+    for path, name, stem, matched_unit in src_stems:
+        candidates = reverse_dependents(crates, {name})
+        suite_hits, standalone_hits = ([], []) if stem == "tests" else match_stem_tests(crates, candidates, stem)
+        for target_crate, mod_name, req_feats in suite_hits:
+            suite_filters.setdefault((target_crate, req_feats), set()).add(mod_name + "::")
+        for target_crate, target_name, req_feats in standalone_hits:
+            standalone.add((target_crate, target_name, req_feats))
+        if not (matched_unit or suite_hits or standalone_hits):
+            unmatched.append(path)
+    if check_all or not check_crates:
+        check_args = ["--workspace"]
+    else:
+        check_args = [item for name in sorted(check_crates) for item in ("-p", name)]
+    steps = [("server-check", check_args)]
+    for name, req_feats in sorted(lib_filters):
+        args = ["-p", name, "--lib"]
+        if req_feats:
+            args += ["--features", ",".join(req_feats)]
+        args += ["--", *sorted(lib_filters[(name, req_feats)])]
+        steps.append(("server", args))
+    for name, req_feats in sorted(suite_filters):
+        args = ["-p", name, "--test", crates[name]["suite_target"]]
+        if req_feats:
+            args += ["--features", ",".join(req_feats)]
+        args += ["--", *sorted(suite_filters[(name, req_feats)])]
+        steps.append(("server", args))
+    for name, target_name, req_feats in sorted(standalone):
+        args = ["-p", name, "--test", target_name]
+        if req_feats:
+            args += ["--features", ",".join(req_feats)]
+        steps.append(("server", args))
+    return {
+        "steps": steps,
+        "check_only": len(steps) == 1,
+        "unmatched": sorted(set(unmatched)),
+        "full_reasons": sorted(set(full_reasons)),
+    }
+
+
+def is_doc_file(path):
+    return path.endswith(".md") and not any(covers(prefix, path) for prefix in (".agent-flow", ".github"))
+
+
+def paired_tool_tests(files):
+    tools_dir = ROOT / "tools"
+    if not tools_dir.is_dir():
+        return []
+    found = set()
+    for path in files:
+        parts = Path(path).parts
+        if len(parts) != 2 or parts[0] != "tools":
+            continue
+        name = parts[1]
+        if name.startswith("test-"):
+            if (ROOT / path).is_file():
+                found.add(path)
+            continue
+        stem = Path(name).stem
+        for cand in sorted(tools_dir.glob(f"test-{stem}*")):
+            if cand.is_file() and (cand.stem == f"test-{stem}" or cand.name.startswith(f"test-{stem}-")):
+                found.add(cand.relative_to(ROOT).as_posix())
+    return sorted(found)
+
+
+def select_changed(files):
+    client_tasks = [task for task, prefixes in CHANGED_READS.items()
+                    if any(covers(prefix, path) for prefix in prefixes for path in files)]
+    server = select_server_steps(files)
+    steps = [(task, CHANGED_ARGS.get(task, [])) for task in client_tasks if task != "gpui"]
+    steps.extend(server["steps"])
+    if "gpui" in client_tasks:
+        steps.append(("gpui", CHANGED_ARGS.get("gpui", [])))
+    classified = tuple(prefix for prefixes in CHANGED_READS.values() for prefix in prefixes) + ("server-rs",)
+    full_reasons = set(server["full_reasons"])
+    for path in files:
+        if any(covers(prefix, path) for prefix in SHARED_FULL_PREFIXES):
+            full_reasons.add(path)
+        elif not any(covers(prefix, path) for prefix in classified) and not is_doc_file(path):
+            full_reasons.add(path)
+    return steps, {**server, "full_reasons": sorted(full_reasons), "tool_tests": paired_tool_tests(files)}
+
+
 def changed_files(base):
     code, merge_base = git("merge-base", base, "HEAD")
     if code:
@@ -465,7 +1025,7 @@ def selects_package(name, args, folder):
 
 
 def server_test_features(task, args):
-    if task != "server" or not selects_package("af-desk-server", args, TASKS[task][1]):
+    if task not in ("server", "server-check") or not selects_package("af-desk-server", args, TASKS[task][1]):
         return []
     return ["--features", "af-desk-server/test-support"]
 
@@ -521,7 +1081,7 @@ def gpui_observe_args(stack, env):
     return ["--features", "desk-gpui/gallery-observe", "--config", f"paths=[{json.dumps(str(dest))}]"]
 
 
-def fingerprint(task, args, tools=None):
+def fingerprint(task, args, tools=None, require_passed=False):
     if not cacheable(task, args):
         return None
     prefixes = READS[task]
@@ -554,6 +1114,8 @@ def fingerprint(task, args, tools=None):
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
     if observe is not None:
         material.append(observe)
+    if require_passed:
+        material.append("require_passed_per_filter")
     digest = hashlib.sha256(json.dumps(material).encode())
     for name in sorted(files):
         mode, oid = files[name]
@@ -619,8 +1181,8 @@ def claim(stack, folder, key, deadline):
             raise TimeoutError("same-check")
 
 
-def reserve(stack, folder, task, args, tools, deadline):
-    key = fingerprint(task, args, tools)
+def reserve(stack, folder, task, args, tools, deadline, require_passed=False):
+    key = fingerprint(task, args, tools, require_passed=require_passed)
     while key:
         held = ExitStack()
         try:
@@ -628,7 +1190,7 @@ def reserve(stack, folder, task, args, tools, deadline):
         except BaseException:
             held.close()
             raise
-        fresh = fingerprint(task, args, tools)
+        fresh = fingerprint(task, args, tools, require_passed=require_passed)
         if record is not None and fresh == key:
             stack.enter_context(held)
             return record, key
@@ -659,7 +1221,54 @@ def clear(record):
     record.truncate()
 
 
-def execute(command, cwd, env):
+def passed_test_count(output):
+    return sum(int(count) for count in TEST_RESULT_RE.findall(output))
+
+
+def test_filters(args):
+    if "--" not in args:
+        return []
+    tail = iter(args[args.index("--") + 1:])
+    filters = []
+    for arg in tail:
+        if arg in ("--test-threads", "--format", "--color", "--skip", "--logfile"):
+            next(tail, None)
+        elif not arg.startswith("-"):
+            filters.append(arg)
+    return filters
+
+
+def missing_passed_filters(output, args):
+    filters = test_filters(args)
+    if not filters:
+        return []
+    passed_names = TEST_OK_RE.findall(output)
+    return [
+        flt for flt in filters
+        if not any(name.startswith(flt) if flt.endswith("::") else flt in name for name in passed_names)
+    ]
+
+
+def relay_output(stream, chunks):
+    forwarding = True
+    try:
+        while chunk := stream.read1(65536):
+            chunks.append(chunk)
+            if not forwarding:
+                continue
+            try:
+                if hasattr(sys.stdout, "buffer"):
+                    sys.stdout.buffer.write(chunk)
+                else:
+                    sys.stdout.write(chunk.decode(errors="replace"))
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                forwarding = False
+    finally:
+        stream.close()
+
+
+def execute(command, cwd, env, capture_stdout=False):
     watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
     previous = {}
     pending = []
@@ -677,14 +1286,23 @@ def execute(command, cwd, env):
     try:
         for sig in watched:
             previous[sig] = signal.signal(sig, forward)
-        process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True, close_fds=True)
+        stdout = subprocess.PIPE if capture_stdout else None
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, start_new_session=True, close_fds=True)
         for sig in pending:
             forward(sig, None)
+        chunks = []
+        relay = None
+        if process.stdout is not None:
+            relay = threading.Thread(target=relay_output, args=(process.stdout, chunks), daemon=True)
+            relay.start()
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)
         code = process.returncode
+        if relay is not None:
+            relay.join(OUTPUT_DRAIN_S)
         rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
-        return (128 - code if code < 0 else code), rss, round(usage.ru_utime + usage.ru_stime, 3)
+        out = b"".join(chunks).decode(errors="replace") if capture_stdout else ""
+        return (128 - code if code < 0 else code), rss, round(usage.ru_utime + usage.ru_stime, 3), out
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -695,7 +1313,7 @@ def report(**fields):
           file=sys.stderr, flush=True)
 
 
-def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None):
+def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None, require_passed=False):
     if os.environ.get("AF_DESK_CHECK_ACTIVE"):
         raise ValueError("nested dev-check is not supported")
     lane, directory, command = TASKS[task]
@@ -707,7 +1325,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
         try:
-            record, key = reserve(stack, folder, task, args, tools, start + wait)
+            record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)
             if record and force:
                 clear(record)
             elif record and passed(record):
@@ -723,11 +1341,23 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         admitted = time.monotonic()
         if spent is not None:
             spent.append(admitted - start)
-        if record and fingerprint(task, args, tools) != key:
+        if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
             record = None
         extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else server_test_features(task, args)
-        code, rss, cpu = execute(command + extra + args, ROOT / directory if directory else None, env)
-        if record and code == 0 and fingerprint(task, args, tools) == key:
+        code, rss, cpu, out = execute(command + extra + args, ROOT / directory if directory else None, env,
+                                      capture_stdout=require_passed)
+        if require_passed and code == 0:
+            missing = missing_passed_filters(out, args)
+            if missing:
+                print(
+                    f"dev-check: server test step passed 0 tests for filters: {', '.join(missing)}",
+                    file=sys.stderr, flush=True,
+                )
+                code = 1
+            elif passed_test_count(out) == 0:
+                print("dev-check: server test step passed 0 tests", file=sys.stderr, flush=True)
+                code = 1
+        if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
             mark(record)
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
@@ -739,9 +1369,49 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
 
 def run_changed(args, wait, force):
     files = changed_files(args[0] if args else "origin/main")
+    steps, server = select_changed(files)
+    tasks = list(dict.fromkeys(task for task, _ in steps))
+    print(json.dumps({
+        "event": "af-dev-check-plan",
+        "timestamp": int(time.time()),
+        "mode": "changed",
+        "scope": "targeted",
+        "files": len(files),
+        "tasks": tasks,
+        "steps": [{"task": task, "args": step_args} for task, step_args in steps],
+        "skipped_full_server": True,
+        "check_only": server["check_only"],
+        "unmatched_server_files": server["unmatched"],
+        "full_test_needed": bool(server["full_reasons"]),
+        "full_test_reasons": server["full_reasons"],
+        "tool_tests": server["tool_tests"],
+        "merge_command": MERGE_COMMAND,
+    }), file=sys.stderr, flush=True)
+    if files and not steps and not all(is_doc_file(path) for path in files):
+        print(f"dev-check: no checks ran for changed files (확인한 것이 없음); run {MERGE_COMMAND}",
+              file=sys.stderr, flush=True)
+        return 1
+    spent = []
+    for task, step_args in steps:
+        extra = {"require_passed": True} if task == "server" else {}
+        code = run(task, step_args, max(0, wait - sum(spent)), False, force=force, spent=spent, **extra)
+        if code:
+            return code
+    return 0
+
+
+def run_changed_full(args, wait, force):
+    files = changed_files(args[0] if args else "origin/main")
     plan = select(files)
-    print(json.dumps({"event": "af-dev-check-plan", "timestamp": int(time.time()),
-                      "files": len(files), "tasks": plan}), file=sys.stderr, flush=True)
+    print(json.dumps({
+        "event": "af-dev-check-plan",
+        "timestamp": int(time.time()),
+        "mode": "changed-full",
+        "scope": "full",
+        "files": len(files),
+        "tasks": plan,
+        "skipped_full_server": False,
+    }), file=sys.stderr, flush=True)
     spent = []
     for task in plan:
         code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
@@ -751,11 +1421,12 @@ def run_changed(args, wait, force):
 
 
 def main():
+    commands = [*TASKS, "changed", "changed-full"]
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--wait", type=int, default=1800)
     parser.add_argument("--parallel", action="store_true")
     parser.add_argument("--force", action="store_true")
-    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join([*TASKS, "changed"]))
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join(commands))
     opts = parser.parse_args()
     if opts.command in (["sweep"], ["sweep", "--automatic"]):
         try:
@@ -764,18 +1435,19 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
-    if not opts.command or opts.command[0] not in [*TASKS, "changed"]:
-        parser.error("expected one of " + ", ".join([*TASKS, "changed"]))
+    if not opts.command or opts.command[0] not in commands:
+        parser.error("expected one of " + ", ".join(commands))
     task, *args = opts.command
     if opts.wait < 0:
         parser.error("--wait must not be negative")
-    if task == "changed":
+    if task in ("changed", "changed-full"):
         if opts.parallel or len(args) > 1:
-            parser.error("changed takes at most one base ref and runs full suites without --parallel")
+            parser.error(f"{task} takes at most one base ref and runs without --parallel")
         if args and args[0].startswith("-"):
-            parser.error("put options before changed; the base ref must not start with -")
+            parser.error(f"put options before {task}; the base ref must not start with -")
         try:
-            return run_changed(args, opts.wait, opts.force)
+            runner = run_changed if task == "changed" else run_changed_full
+            return runner(args, opts.wait, opts.force)
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
