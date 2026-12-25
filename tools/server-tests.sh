@@ -709,7 +709,7 @@ warm_group() {
   if ! jq -ej '[."rust-binaries"[]? | ."binary-path" | select(type == "string")] | unique | map(. + "\u0000") | add' \
       "$built" > "$paths" \
     || [ ! -s "$paths" ] \
-    || ! xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec -- "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
+    || ! xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
     echo "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2
     return 1
   fi
