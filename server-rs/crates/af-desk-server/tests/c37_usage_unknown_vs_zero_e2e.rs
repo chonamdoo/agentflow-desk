@@ -2523,22 +2523,111 @@ async fn usage_report_labels_match_provider_names_and_keep_stored_ids() {
     fx.finish().await;
 }
 
-fn write_reseed_cli(path: &Path, args_log: &Path, case_arms: &str) {
+fn reseed_provider_model(provider: SupportedProvider) -> (&'static str, i64, i64, i64) {
+    use af_desk_server::providers::{StreamDialect, TurnOutput};
+    match provider.descriptor().turn.output {
+        TurnOutput::Stream(StreamDialect::ClaudeStreamJson) => {
+            ("claude-sonnet-4-6", 120_000, 121_000, 20_000)
+        }
+        TurnOutput::Stream(StreamDialect::CodexJsonl) => ("gpt-5.4", 240_000, 242_000, 20_000),
+        TurnOutput::AcpEvents => ("gemini-2.5-pro", 600_000, 605_000, 20_000),
+    }
+}
+
+fn write_reseed_cli(
+    path: &Path,
+    args_log: &Path,
+    model: &str,
+    tokens: (i64, i64, i64, i64),
+    fail_turn_2: bool,
+) {
     let template = r#"#!/bin/sh
 afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 case "$*" in
-  *--output-format\ stream-json*|*--output-format\ json*)
+  *acp\ --stdio\ --process-per-session*)
+    while IFS= read -r line; do
+      id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" ;;
+        *'"method":"session/new"'*)
+          printf 'OPEN new\n' >> "__LOG_PATH__"
+          call_no=$(wc -l < "__LOG_PATH__" | tr -d ' ')
+          if [ "__FAIL_TURN_2__" = "1" ] && [ "$call_no" = "2" ]; then
+            printf '%s\n' 'simulated reseed turn failure' >&2
+            exit 1
+          fi
+          case "$call_no" in
+            1) tok="tok-2689-1" ;;
+            2) tok="tok-2689-2" ;;
+            *) tok="tok-2689-3" ;;
+          esac
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","modes":{"availableModes":[{"id":"default"}]},"models":{"currentModelId":"__MODEL__"}}}\n' "$id" "$tok" ;;
+        *'"method":"session/resume"'*|*'"method":"session/load"'*)
+          printf 'OPEN resume %s\n' "$sid" >> "__LOG_PATH__"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid" ;;
+        *'"method":"session/prompt"'*)
+          call_no=$(wc -l < "__LOG_PATH__" | tr -d ' ')
+          case "$call_no" in
+            1) in_tok="__T1__" ;;
+            2) in_tok="__T2__" ;;
+            3) in_tok="__T3__" ;;
+            *) in_tok="__T4__" ;;
+          esac
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn %s"}}}}\n' "$sid" "$call_no"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":%s,"outputTokens":200}}}\n' "$id" "$in_tok" ;;
+        *'"method":"session/close"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+          exit 0 ;;
+        *)
+          if [ -n "$id" ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+          fi ;;
+      esac
+    done
+    ;;
+  *--output-format\ stream-json*|*--output-format\ json*|*--no-tools*)
     flat_args=$(printf '%s' "$*" | tr '\n' ' ')
-    printf 'CALL:%s\n' "$flat_args" >> "__LOG_PATH__"
-    call_no=$(wc -l < "__LOG_PATH__" | tr -d ' ')
-    case "$call_no" in
-__CASE_ARMS__
-      *)
-        printf 'unexpected call_no=%s\n' "$call_no" >&2
-        exit 1
-        ;;
+    case "$flat_args" in
+      *"--resume "*) printf 'OPEN resume\n' >> "__LOG_PATH__" ;;
+      *) printf 'OPEN new\n' >> "__LOG_PATH__" ;;
     esac
+    call_no=$(wc -l < "__LOG_PATH__" | tr -d ' ')
+    if [ "__FAIL_TURN_2__" = "1" ] && [ "$call_no" = "2" ]; then
+      printf '%s\n' 'simulated reseed turn failure' >&2
+      exit 1
+    fi
+    case "$call_no" in
+      1) in_tok="__T1__"; tok="tok-2689-1" ;;
+      2) in_tok="__T2__"; tok="tok-2689-2" ;;
+      3) in_tok="__T3__"; tok="tok-2689-3" ;;
+      *) in_tok="__T4__"; tok="tok-2689-3" ;;
+    esac
+    printf '{"type":"assistant","message":{"id":"msg-2689-%s","model":"__MODEL__","usage":{"input_tokens":%s,"output_tokens":200}}}\n' "$call_no" "$in_tok"
+    printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"turn %s","usage":{"input_tokens":%s,"output_tokens":200}}\n' "$tok" "$call_no" "$in_tok"
+    ;;
+  *exec*)
+    flat_args=$(printf '%s' "$*" | tr '\n' ' ')
+    case "$flat_args" in
+      *"exec resume "*) printf 'OPEN resume\n' >> "__LOG_PATH__" ;;
+      *) printf 'OPEN new\n' >> "__LOG_PATH__" ;;
+    esac
+    call_no=$(wc -l < "__LOG_PATH__" | tr -d ' ')
+    if [ "__FAIL_TURN_2__" = "1" ] && [ "$call_no" = "2" ]; then
+      printf '%s\n' 'simulated reseed turn failure' >&2
+      exit 1
+    fi
+    case "$call_no" in
+      1) in_tok="__T1__"; tok="tok-2689-1" ;;
+      2) in_tok="__T2__"; tok="tok-2689-2" ;;
+      3) in_tok="__T3__"; tok="tok-2689-3" ;;
+      *) in_tok="__T4__"; tok="tok-2689-3" ;;
+    esac
+    printf '{"type":"thread.started","thread_id":"%s"}\n' "$tok"
+    printf '{"type":"item.completed","item":{"id":"item-2689-%s","type":"agent_message","text":"turn %s"}}\n' "$call_no" "$call_no"
+    printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":200}}\n' "$in_tok"
     ;;
   *)
     exit 0
@@ -2547,14 +2636,24 @@ esac
 "#;
     let script = template
         .replace("__LOG_PATH__", &args_log.display().to_string())
-        .replace("__CASE_ARMS__", case_arms);
+        .replace("__MODEL__", model)
+        .replace("__T1__", &tokens.0.to_string())
+        .replace("__T2__", &tokens.1.to_string())
+        .replace("__T3__", &tokens.2.to_string())
+        .replace("__T4__", &tokens.3.to_string())
+        .replace("__FAIL_TURN_2__", if fail_turn_2 { "1" } else { "0" });
     fs::write(path, script).expect("write issue 2689 fake cli");
     let mut perms = fs::metadata(path).expect("metadata").permissions();
     perms.set_mode(0o755);
     fs::set_permissions(path, perms).expect("chmod fake cli");
 }
 
-async fn create_reseed_session(fx: &ServerFixture, label: &str) -> String {
+async fn create_reseed_session(
+    fx: &ServerFixture,
+    label: &str,
+    provider: SupportedProvider,
+    model: &str,
+) -> String {
     let ws = fx.root.join(format!("ws-{label}"));
     fs::create_dir_all(&ws).expect("mkdir ws");
     let (st, proj) = fx
@@ -2573,15 +2672,15 @@ async fn create_reseed_session(fx: &ServerFixture, label: &str) -> String {
             "/api/sessions",
             Some(json!({
                 "projectId": pid,
-                "provider": "claude",
-                "model": "claude-sonnet-4-6",
+                "provider": provider.id(),
+                "model": model,
                 "role": "worker",
                 "autonomy": "full",
                 "cwd": ws.display().to_string()
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    assert_eq!(st, StatusCode::CREATED, "{}: {sess}", provider.id());
     sess["sessionId"]
         .as_str()
         .or_else(|| sess["session"]["id"].as_str())
@@ -2600,30 +2699,6 @@ fn read_reseed_calls(args_log: &Path) -> Vec<String> {
 #[tokio::test]
 async fn threshold_reseed_is_counted_once() {
     let fx = ServerFixture::start("issue-2689-reseed").await;
-    let fake_cli = fx.root.join("issue-2689-reseed-cli.sh");
-    let args_log = fx.root.join("issue-2689-reseed-args.log");
-    write_reseed_cli(
-        &fake_cli,
-        &args_log,
-        r#"      1)
-        printf '%s\n' '{"type":"assistant","message":{"id":"msg-2689-1","model":"claude-sonnet-4-6","usage":{"input_tokens":120000,"output_tokens":200}}}'
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-2689-1","result":"turn 1","usage":{"input_tokens":120000,"output_tokens":200}}'
-        ;;
-      2)
-        printf '%s\n' '{"type":"assistant","message":{"id":"msg-2689-2","model":"claude-sonnet-4-6","usage":{"input_tokens":121000,"output_tokens":200}}}'
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-2689-2","result":"turn 2","usage":{"input_tokens":121000,"output_tokens":200}}'
-        ;;
-      3)
-        printf '%s\n' '{"type":"assistant","message":{"id":"msg-2689-3","model":"claude-sonnet-4-6","usage":{"input_tokens":20000,"output_tokens":200}}}'
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-2689-3","result":"turn 3","usage":{"input_tokens":20000,"output_tokens":200}}'
-        ;;
-      4)
-        printf '%s\n' '{"type":"assistant","message":{"id":"msg-2689-4","model":"claude-sonnet-4-6","usage":{"input_tokens":20000,"output_tokens":200}}}'
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-2689-3","result":"turn 4","usage":{"input_tokens":20000,"output_tokens":200}}'
-        ;;"#,
-    );
-    fx.server.set_test_provider_bin(Some(fake_cli));
-
     let (st, _) = fx
         .req_json(
             Method::PATCH,
@@ -2633,24 +2708,33 @@ async fn threshold_reseed_is_counted_once() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    let sid = create_reseed_session(&fx, "reseed").await;
-    c58_send_turn(&fx, &sid, "turn 1", 1).await;
-    c58_send_turn(&fx, &sid, "turn 2", 2).await;
-    c58_send_turn(&fx, &sid, "turn 3", 3).await;
-    c58_send_turn(&fx, &sid, "turn 4", 4).await;
+    for provider in SupportedProvider::ALL {
+        let id = provider.id();
+        let (model, high1, high2, low) = reseed_provider_model(provider);
+        let fake_cli = fx.root.join(format!("issue-2689-reseed-{id}-cli.sh"));
+        let args_log = fx.root.join(format!("issue-2689-reseed-{id}-args.log"));
+        write_reseed_cli(&fake_cli, &args_log, model, (high1, high2, low, low), false);
+        fx.server.set_test_provider_bin(Some(fake_cli));
 
-    let calls = read_reseed_calls(&args_log);
-    assert_eq!(calls.len(), 4, "{calls:?}");
-    assert!(!calls[0].contains("--resume"), "{}", calls[0]);
-    assert!(!calls[1].contains("--resume"), "{}", calls[1]);
-    assert!(!calls[2].contains("--resume"), "{}", calls[2]);
-    assert!(calls[3].contains("--resume"), "{}", calls[3]);
+        let sid = create_reseed_session(&fx, &format!("reseed-{id}"), provider, model).await;
+        c58_send_turn(&fx, &sid, "turn 1", 1).await;
+        c58_send_turn(&fx, &sid, "turn 2", 2).await;
+        c58_send_turn(&fx, &sid, "turn 3", 3).await;
+        c58_send_turn(&fx, &sid, "turn 4", 4).await;
 
-    let compaction = c58_compaction(&fx, &sid).await;
-    assert_eq!(compaction["autoCompactCount"], 2, "{compaction}");
-    assert_eq!(compaction["deskCompactCount"], 2, "{compaction}");
-    assert_eq!(compaction["providerCompactCount"], 0, "{compaction}");
-    assert_eq!(compaction["countStatus"], "exact", "{compaction}");
+        let calls = read_reseed_calls(&args_log);
+        assert_eq!(calls.len(), 4, "{id}: {calls:?}");
+        assert_eq!(calls[0], "OPEN new", "{id}: {}", calls[0]);
+        assert_eq!(calls[1], "OPEN new", "{id}: {}", calls[1]);
+        assert_eq!(calls[2], "OPEN new", "{id}: {}", calls[2]);
+        assert!(calls[3].starts_with("OPEN resume"), "{id}: {}", calls[3]);
+
+        let compaction = c58_compaction(&fx, &sid).await;
+        assert_eq!(compaction["autoCompactCount"], 2, "{id}: {compaction}");
+        assert_eq!(compaction["deskCompactCount"], 2, "{id}: {compaction}");
+        assert_eq!(compaction["providerCompactCount"], 0, "{id}: {compaction}");
+        assert_eq!(compaction["countStatus"], "exact", "{id}: {compaction}");
+    }
 
     fx.finish().await;
 }
@@ -2658,26 +2742,6 @@ async fn threshold_reseed_is_counted_once() {
 #[tokio::test]
 async fn failed_turn_after_a_reseed_is_counted_once() {
     let fx = ServerFixture::start("issue-2689-failed-reseed").await;
-    let fake_cli = fx.root.join("issue-2689-failed-cli.sh");
-    let args_log = fx.root.join("issue-2689-failed-args.log");
-    write_reseed_cli(
-        &fake_cli,
-        &args_log,
-        r#"      1)
-        printf '%s\n' '{"type":"assistant","message":{"id":"msg-2689f-1","model":"claude-sonnet-4-6","usage":{"input_tokens":120000,"output_tokens":200}}}'
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-2689f-1","result":"turn 1","usage":{"input_tokens":120000,"output_tokens":200}}'
-        ;;
-      2)
-        printf '%s\n' 'simulated reseed turn failure' >&2
-        exit 1
-        ;;
-      3)
-        printf '%s\n' '{"type":"assistant","message":{"id":"msg-2689f-2","model":"claude-sonnet-4-6","usage":{"input_tokens":20000,"output_tokens":200}}}'
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-2689f-2","result":"turn 3","usage":{"input_tokens":20000,"output_tokens":200}}'
-        ;;"#,
-    );
-    fx.server.set_test_provider_bin(Some(fake_cli));
-
     let (st, _) = fx
         .req_json(
             Method::PATCH,
@@ -2687,56 +2751,65 @@ async fn failed_turn_after_a_reseed_is_counted_once() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    let sid = create_reseed_session(&fx, "failed").await;
-    c58_send_turn(&fx, &sid, "turn 1", 1).await;
+    for provider in SupportedProvider::ALL {
+        let id = provider.id();
+        let (model, high1, high2, low) = reseed_provider_model(provider);
+        let fake_cli = fx.root.join(format!("issue-2689-failed-{id}-cli.sh"));
+        let args_log = fx.root.join(format!("issue-2689-failed-{id}-args.log"));
+        write_reseed_cli(&fake_cli, &args_log, model, (high1, high2, low, low), true);
+        fx.server.set_test_provider_bin(Some(fake_cli));
 
-    let (st, msg2) = fx
-        .req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "turn 2 fails after reseed" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{msg2}");
-    let turn2_id = msg2["turnId"].as_str().expect("turn2 id").to_string();
-    let snap2 = fx.wait_session_idle(&sid, 2).await;
-    let turn2_status = snap2["turns"]
-        .as_array()
-        .expect("turns")
-        .iter()
-        .find(|t| t["id"].as_str() == Some(turn2_id.as_str()))
-        .and_then(|t| t["status"].as_str());
-    assert_eq!(turn2_status, Some("failed"), "{snap2}");
+        let sid = create_reseed_session(&fx, &format!("failed-{id}"), provider, model).await;
+        c58_send_turn(&fx, &sid, "turn 1", 1).await;
 
-    let (st, msg3) = fx
-        .req_json(
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "turn 3 succeeds fresh" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{msg3}");
-    let turn3_id = msg3["turnId"].as_str().expect("turn3 id").to_string();
-    let snap3 = fx.wait_session_idle(&sid, 3).await;
-    let turn3_status = snap3["turns"]
-        .as_array()
-        .expect("turns")
-        .iter()
-        .find(|t| t["id"].as_str() == Some(turn3_id.as_str()))
-        .and_then(|t| t["status"].as_str());
-    assert_eq!(turn3_status, Some("completed"), "{snap3}");
+        let (st, msg2) = fx
+            .req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "turn 2 fails after reseed" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{id}: {msg2}");
+        let turn2_id = msg2["turnId"].as_str().expect("turn2 id").to_string();
+        let snap2 = fx.wait_session_idle(&sid, 2).await;
+        let turn2_status = snap2["turns"]
+            .as_array()
+            .expect("turns")
+            .iter()
+            .find(|t| t["id"].as_str() == Some(turn2_id.as_str()))
+            .and_then(|t| t["status"].as_str());
+        assert_eq!(turn2_status, Some("failed"), "{id}: {snap2}");
 
-    let calls = read_reseed_calls(&args_log);
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert!(!calls[0].contains("--resume"), "{}", calls[0]);
-    assert!(!calls[1].contains("--resume"), "{}", calls[1]);
-    assert!(!calls[2].contains("--resume"), "{}", calls[2]);
+        let (st, msg3) = fx
+            .req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "turn 3 succeeds fresh" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{id}: {msg3}");
+        let turn3_id = msg3["turnId"].as_str().expect("turn3 id").to_string();
+        let snap3 = fx.wait_session_idle(&sid, 3).await;
+        let turn3_status = snap3["turns"]
+            .as_array()
+            .expect("turns")
+            .iter()
+            .find(|t| t["id"].as_str() == Some(turn3_id.as_str()))
+            .and_then(|t| t["status"].as_str());
+        assert_eq!(turn3_status, Some("completed"), "{id}: {snap3}");
 
-    let compaction = c58_compaction(&fx, &sid).await;
-    assert_eq!(compaction["autoCompactCount"], 1, "{compaction}");
-    assert_eq!(compaction["deskCompactCount"], 1, "{compaction}");
-    assert_eq!(compaction["providerCompactCount"], 0, "{compaction}");
-    assert_eq!(compaction["countStatus"], "exact", "{compaction}");
+        let calls = read_reseed_calls(&args_log);
+        assert_eq!(calls.len(), 3, "{id}: {calls:?}");
+        assert_eq!(calls[0], "OPEN new", "{id}: {}", calls[0]);
+        assert_eq!(calls[1], "OPEN new", "{id}: {}", calls[1]);
+        assert_eq!(calls[2], "OPEN new", "{id}: {}", calls[2]);
+
+        let compaction = c58_compaction(&fx, &sid).await;
+        assert_eq!(compaction["autoCompactCount"], 1, "{id}: {compaction}");
+        assert_eq!(compaction["deskCompactCount"], 1, "{id}: {compaction}");
+        assert_eq!(compaction["providerCompactCount"], 0, "{id}: {compaction}");
+        assert_eq!(compaction["countStatus"], "exact", "{id}: {compaction}");
+    }
 
     fx.finish().await;
 }

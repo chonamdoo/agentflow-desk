@@ -527,9 +527,16 @@ impl DeskDb {
         };
         self.with_conn(|conn| {
             let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
-            if counts.last_reason.as_deref() != Some(IDLE_COMPACTION_REASON)
-                || counts.last_context_tokens != Some(previous)
-            {
+            let reason_matches = match counts.last_reason.as_deref() {
+                Some(IDLE_COMPACTION_REASON | "threshold_exceeded") => {
+                    counts.last_context_tokens == Some(previous)
+                }
+                Some("manual_compact") => counts
+                    .last_context_tokens
+                    .is_none_or(|recorded| recorded == previous),
+                _ => false,
+            };
+            if !reason_matches {
                 return Ok(false);
             }
             Ok(!has_usage_since_last_compaction(

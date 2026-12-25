@@ -9749,7 +9749,7 @@ pub fn spawn_session_turn_with_provenance(
             1
         };
 
-        let (mut resume_decision, prev_last_context_tokens, mut pending_compaction) =
+        let (mut resume_decision, mut prev_last_context_tokens, mut pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
                 &data_dir,
@@ -9826,6 +9826,7 @@ pub fn spawn_session_turn_with_provenance(
                 reseed_reason: Some(SessionReseedReason::OneShotQuoteIsolation),
                 use_structured_handoff: true,
             };
+            prev_last_context_tokens = None;
         }
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
@@ -10604,6 +10605,7 @@ pub fn spawn_session_turn_with_provenance(
                     sync_db_events_and_notify(&db, &realtime).await;
                 }
                 stale_resume_cleared = true;
+                prev_last_context_tokens = None;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
                 let reseed_prepared = prepare_session_turn_context_for_permission(
@@ -11129,6 +11131,7 @@ pub fn spawn_session_turn_with_provenance(
                         let (sw_out, sw_orig) = apply_switched(*switched);
                         outcome = sw_out;
                         failover_origin = Some(sw_orig);
+                        prev_last_context_tokens = None;
                     }
                     SessionFailoverResult::TerminalLimit {
                         last_err,
@@ -11167,6 +11170,7 @@ pub fn spawn_session_turn_with_provenance(
                                 let (sw_out, sw_orig) = apply_switched(*switched);
                                 outcome = sw_out;
                                 model_downgrade_origin = Some(sw_orig);
+                                prev_last_context_tokens = None;
                             }
                             SessionModelDowngradeResult::TerminalLimit {
                                 last_err: dg_last_err,
