@@ -26,6 +26,7 @@ export function onTurnFinished(listener: TurnListener): () => void {
 }
 
 function finishedTurns(prev: TranscriptState, next: TranscriptState): TurnFinished[] {
+  if (prev.turns === next.turns) return [];
   const out: TurnFinished[] = [];
   for (const turn of Object.values(next.turns)) {
     if (turn.threadId !== next.rootThreadId || turn.status === "running") continue;
