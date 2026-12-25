@@ -533,6 +533,21 @@
       }
     ]
   },
+  "cargo:sval_nested@2.22.0": {
+    "repository": "https://github.com/sval-rs/sval",
+    "commit": "02395d2e20b5f703ca3ac35ae13efa5ad5248258",
+    "found_by": ".cargo_vcs_info.json commit (root files from sval@2.22.0 at the same commit)",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/sval-rs-sval-02395d2e20/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/sval-rs-sval-02395d2e20/LICENSE-MIT"
+      }
+    ]
+  },
   "cargo:taffy@0.9.0": {
     "repository": "https://github.com/DioxusLabs/taffy",
     "commit": "599b1b7d7410d97e13bafc4c01fbe6d7a9cf060a",
