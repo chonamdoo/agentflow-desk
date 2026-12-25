@@ -582,15 +582,6 @@ impl PushDispatcher {
         cfg: &ApnsConfig,
         token: &str,
         push: &PushMessage,
-    ) -> PushSendOutcome {
-        self.send_apns_with_sound(cfg, token, push, false).await
-    }
-
-    async fn send_apns_with_sound(
-        &self,
-        cfg: &ApnsConfig,
-        token: &str,
-        push: &PushMessage,
         silent: bool,
     ) -> PushSendOutcome {
         let Ok(bearer) = self.cache.apns_bearer(cfg).await else {
@@ -659,15 +650,6 @@ impl PushDispatcher {
     }
 
     pub async fn send_fcm(
-        &self,
-        cfg: &FcmConfig,
-        token: &str,
-        push: &PushMessage,
-    ) -> PushSendOutcome {
-        self.send_fcm_with_sound(cfg, token, push, false).await
-    }
-
-    async fn send_fcm_with_sound(
         &self,
         cfg: &FcmConfig,
         token: &str,
@@ -800,17 +782,11 @@ impl PushDispatcher {
             let silent = is_quiet_hours_now(entry.quiet_hours.as_ref(), now_ms);
             let outcome = match entry.platform.as_str() {
                 "apns" => match cfg.apns.as_ref() {
-                    Some(apns_cfg) => {
-                        self.send_apns_with_sound(apns_cfg, &entry.token, push, silent)
-                            .await
-                    }
+                    Some(apns_cfg) => self.send_apns(apns_cfg, &entry.token, push, silent).await,
                     None => continue,
                 },
                 "fcm" => match cfg.fcm.as_ref() {
-                    Some(fcm_cfg) => {
-                        self.send_fcm_with_sound(fcm_cfg, &entry.token, push, silent)
-                            .await
-                    }
+                    Some(fcm_cfg) => self.send_fcm(fcm_cfg, &entry.token, push, silent).await,
                     None => continue,
                 },
                 _ => continue,
