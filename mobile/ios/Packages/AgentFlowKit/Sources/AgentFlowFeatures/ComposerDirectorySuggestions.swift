@@ -169,9 +169,14 @@ struct ComposerDirectorySuggestions: View {
         }
     }
 
+    static func cacheScope(for source: ComposerUsageSource?) -> CacheScope? {
+        guard let source, source.workspace != nil else { return nil }
+        return CacheScope(profile: source.profile, generation: source.generation)
+    }
+
     var body: some View {
         let query = ComposerDirectoryQuery.active(in: text, choosingSkill: choosingSkill)
-        let sourceScope = source.map { CacheScope(profile: $0.profile, generation: $0.generation) }
+        let sourceScope = Self.cacheScope(for: source)
         let request = request(for: query)
         Group {
             if let query {

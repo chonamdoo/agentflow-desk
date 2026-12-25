@@ -4,6 +4,10 @@ import XCTest
 @testable import AgentFlowData
 @testable import AgentFlowFeatures
 
+private struct StubComposerUsageRepository: ComposerUsageRepository {
+    func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage? { nil }
+}
+
 final class ComposerDirectoryQueryTests: XCTestCase {
     private typealias Query = ComposerDirectoryQuery
 
@@ -77,6 +81,13 @@ final class ComposerDirectoryQueryTests: XCTestCase {
         XCTAssertNil(state.loaded)
         state.finish(["stale-a"], for: requestA)
         XCTAssertTrue(state.names.isEmpty)
+
+        let expiredSource = ComposerUsageSource(profile: hostA, repository: StubComposerUsageRepository(), workspace: nil, generation: 2)
+        let expiredScope = ComposerDirectorySuggestions.cacheScope(for: expiredSource)
+        XCTAssertNil(expiredScope)
+        state.syncScope(expiredScope)
+        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertNil(state.loaded)
 
         let requestRelogin = ComposerDirectorySuggestions.Request(
             target: .project("proj-1"),
