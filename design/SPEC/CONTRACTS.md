@@ -744,6 +744,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
+- **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
@@ -2342,7 +2343,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   3. **재기동 뒤 이어 하기.** 서버는 한도 재시도 예약을 DB에 저장하고, `normal`로 켜지면 되살린다. 보내기 직전에 `sessions.autoRetry`, 마지막 턴, 연속 실패 상한, 계정과 인증 세대, 정지 상태와 `estop_epoch`(`af`에 묶인 세션은 `estop_epoch` 비교 제외), `effective_policy`를 다시 확인하고, 최초 요청의 주체와 권한 범위를 넘지 않는다. 보낼 시각이 24시간 넘게 지난 예약은 보내지 않고 `expired`로 닫는다. `boot-hold`에서는 보내지 않는다.
   4. **한 번만 보냄.** 예약을 지우는 것과 새 턴 접수는 한 쓰기 트랜잭션이다. 사람의 메시지 접수, 중단, 전체 정지는 같은 트랜잭션에서 예약을 지운다. 접수 뒤 서버가 꺼진 턴은 다시 보내지 않는다. 다른 계정·프로바이더·모델로 보내지 않는다.
 - **직접 API 호출마다 판정과 고정 (`P1`, `P3`, `P20`, `#2418`).** 직접 API 턴 한 번이 여러 번의 HTTP 호출이면(최초 호출과 도구 결과를 보내는 모든 후속 호출 포함) 호출마다 시작 직전에 최신 입력(소유자, 고정 공식 HTTPS 호스트·리디렉션 0건·헤더 전용 인증, 계정 상태, `key_generation`, `binding_generation`, `estop_epoch`, E-stop 활성 여부)을 다시 읽어 `effective_policy`를 부르고, 허용 직후 실행 지점에서 봇 누적 정수 비용 예약을 수행한다(§26.6, §30.2 순서 9). 정지·프로바이더 끄기·런타임 표지·허용 목록·소유자 설정·예산이 바뀌어 거부가 되면 해당 호출의 HTTP 전송은 0건이며 턴을 그 거부 코드로 닫는다. 서버는 첫 호출에서 `binding_generation`·`runtime`·`model`·`account_id`·`key_generation`·`estop_epoch`·`rate_revision`을 그 턴과 예약 행에 고정하고, 후속 호출은 고정값 전부를 현재 값과 비교한다. 현재 선택이 설치형으로 바뀐 경우, 키 교체·폐기·동일 ID 재등록, 세대 증가, E-stop 발동 후 해제(`estop_epoch` 불일치)를 포함해 하나라도 다르면 새 선택이 정책을 통과해도 이어 가지 않고 도구 결과를 보내기 전에 턴을 `binding_changed`(409)로 닫고 사용자에게 다시 확인한다. 이미 전송한 호출의 확정 비용은 유지하고 결과 불명 호출은 `UNKNOWN_OUTCOME`으로 보존한다(§26.6).
-- **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
+- **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. Desk가 `af start`에 싣는 작업자 권한 인자는 프로젝트 권한(봇 위임은 봇 등급)과 `settings.autonomy.ownerCap` 중 작은 값으로 만든다. 사람이 직접 시작하지 않은 작업(PM, 봇 위임, 자동화)에는 `settings.autonomy.unattendedCap`도 함께 적용한다(§30.5). 결과가 `supervised` 이하이면 지금의 `supervised` 프로젝트와 똑같이 권한 인자 없이 시작하고, 시작을 거부하지 않는다. 설정을 읽지 못하면 권한 인자 없이 시작한다. 이미 시작한 작업의 인자는 바꾸지 않는다. 그 밖의 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
 
 인증된 호출자는 `POST /api/policy/evaluate`로 실행 전 결정을 조회한다. 필수 필드는 `provider`와 `surface`다. 선택 필드는 `model`, `accountId`, `autonomy`, `projectId`, `cwd`, `worktreePath`, `writeTarget`, `role`, `parentSessionId`, `planMode`, `automationId`다. 서버가 인증 정보에서 권한을 결정한다. 조회는 실행을 시작하거나 설정·원장을 쓰지 않는다.
 
@@ -2397,9 +2398,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 층 | 규칙 |
 |---|---|
 | 호출 인자 | 요청 권한과 실행 형태의 상한 중 작은 값 |
-| 소유자 | 소유자가 정한 상한(`settings.autonomy.ownerCap`, 기본 `full`) 이하 |
+| 소유자 | 소유자가 정한 상한(`settings.autonomy.ownerCap`, 기본 `full`) 이하. 코딩 작업(`af start`)의 작업자 권한 인자에도 적용한다(§30.1) |
 | 부모 | 부모 실행의 유효 권한 이하 |
-| 무인 | 사람이 지켜보지 않는 실행(일정, 자동화, 깨우기, PM 런타임, 웹훅)은 무인 상한(`settings.autonomy.unattendedCap`, 기본 `full`) 이하이고, 승인 질문은 거절로 닫는다 |
+| 무인 | 사람이 지켜보지 않는 실행(일정, 자동화, 깨우기, PM 런타임, 웹훅)은 무인 상한(`settings.autonomy.unattendedCap`, 기본 `full`) 이하이고, 승인 질문은 거절로 닫는다. 사람이 직접 시작하지 않은 코딩 작업(PM, 봇 위임, 자동화)의 작업자 권한 인자에도 이 상한을 적용한다(§30.1) |
 | 승격 출처 | 소유자 승인 기록이 없으면 물어보고 실행 이하 |
 | 블랙박스 | 블랙박스 노드는 작업 폴더 자동 편집 이하 |
 
@@ -4605,9 +4606,17 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 
 `§54.2`에 `checks` 항목만 `composition`을 받는 규칙과, `composition_changed`일 때 그 작업과 기다리는 작업을 끝내는 규칙을 옮겼다. 소유자가 2026-12-25에 승인했다.
 
+### 2026-12-23 · #2777 휴대폰에서 세션 커밋과 푸시하기
+
+`§7.6`에 `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`의 권한을 적었다. 표준 휴대폰(`mobile:standard`)은 기본 브랜치에도 추가 인증 없이 푸시한다. 허용된 프로젝트와 등록된 원격만 확인한다. 강제 푸시와 브랜치 삭제의 동작은 바꾸지 않았다. 소유자가 2026-12-23에 휴대폰의 병합과 푸시에 추가 인증을 받지 않기로 정했다.
+
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
 `§30.5`에 **리뷰 대화와 옆 대화** 항목을 더했다. 두 대화는 읽기 전용으로만 실행되는데, 권한을 올리는 요청은 받아들여 저장했다. 그래서 화면에 보이는 권한과 실제 권한이 달랐다. 이제 읽기 전용보다 높은 권한을 적은 요청을 `409 session_read_only`로 거절한다. 예전에 높은 권한으로 저장된 대화도 같다. 읽기 전용으로 바꾸는 요청, 제목 같은 다른 값만 바꾸는 요청은 전과 같다. 오류 코드는 되돌리기 거절이 이미 쓰는 것을 그대로 쓴다. 두 대화에서 권한을 적지 않고 포크하면 새 대화가 읽기 전용으로 시작한다. 권한을 직접 적은 포크와 보통 대화의 포크는 전과 같다. 권한과 자동 동작은 늘지 않는다. 소유자가 2026-12-23에 세 문장을 승인했다. 닿는 패키지: `af-desk-db`(`models.rs`, `write_sessions.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch3/sessions_inbox_orch.rs`).
+
+### 2026-12-23 · #2854 권한 상한을 코딩 작업에도 적용
+
+`§30.1`의 `af start` 항목과 `§30.5`의 소유자·무인 줄을 고쳤다. 소유자가 `settings.autonomy.ownerCap`이나 `settings.autonomy.unattendedCap`을 낮춰도 코딩 작업자는 프로젝트 권한이나 봇 등급 그대로 시작해서, 상한이 대화에만 걸리고 코딩 작업에는 걸리지 않았다. 이제 Desk가 `af start`에 싣는 작업자 권한 인자를 상한과 견줘 작은 값으로 만든다. 상한을 낮춘 적이 없으면 인자는 바뀌지 않는다. 시작을 새로 거부하지 않고, 이미 시작한 작업은 바꾸지 않는다. 소유자가 2026-12-23에 권한 상한을 코딩 작업에도 적용하기로 승인했고, 승인 범위는 `§30.1` 문장이다. 닿는 패키지: `af-desk-server`(`features/af_cli/worker_autonomy.rs`, `features/af_cli/cli.rs`, `features/af_cli/delegation.rs`, `orchestration/pm_runtime.rs`).
 
 ### 2026-12-23 · #2882 이름만으로 빈 프로젝트 만들기
 

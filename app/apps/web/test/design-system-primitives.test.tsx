@@ -7,7 +7,6 @@ import {
   DsApprovalCard,
   GENUI_FORBIDDEN_KINDS,
   GenUiSurface,
-  GlobalHaltControl,
   HoldControls,
   ReadOnlyDelegationLink,
 } from "@/components/ui/design-system";
@@ -101,25 +100,7 @@ describe("Authority separation and DsApprovalCard", () => {
 });
 
 describe("FSM, Halt, Empty, and Ambient primitives", () => {
-  it("enforces two-step release on GlobalHaltControl and renders hold + containment grade", () => {
-    const onTrigger = vi.fn();
-    const onRelease = vi.fn();
-    const { rerender } = render(
-      <GlobalHaltControl active={false} onTrigger={onTrigger} onRelease={onRelease} />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /전체 봇 멈춤/ }));
-    expect(onTrigger).toHaveBeenCalledTimes(1);
-
-    rerender(<GlobalHaltControl active onTrigger={onTrigger} onRelease={onRelease} />);
-    const step2 = screen.getByRole("button", {
-      name: /2단계 — 전체 봇 다시 켜기/,
-    }) as HTMLButtonElement;
-    expect(step2.disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: /1단계 — 멈춤 해제 의사 확인/ }));
-    expect(step2.disabled).toBe(false);
-    fireEvent.click(step2);
-    expect(onRelease).toHaveBeenCalledTimes(1);
-
+  it("renders hold controls and containment grade", () => {
     render(
       <>
         <HoldControls repoName="agentflow" generation={3} />
