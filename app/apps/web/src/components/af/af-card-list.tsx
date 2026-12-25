@@ -41,6 +41,7 @@ import {
   type TaskDetailTrigger,
   useAfTaskNavStore,
 } from "./af-task-navigation";
+import { explainStartRefusal } from "./af-workflow-codec";
 import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
@@ -598,14 +599,17 @@ export function AfCardList({
         }
         return result.code === 0;
       } catch (err) {
-        const description = err instanceof Error ? err.message : String(err);
+        const reason = err instanceof Error ? err.message : String(err);
+        const startReason =
+          op === "start" && err instanceof ApiRequestError ? explainStartRefusal(err.stdout) : null;
+        const description = startReason ?? reason;
         if (err instanceof ApiRequestError && err.status === 403) {
           setReadOnlyDenied(true);
         }
         if (op === "start") {
           if (err instanceof ApiRequestError) {
             setStartRefusal({
-              message: description,
+              message: reason,
               status: err.status,
               code: err.code,
               exitCode: err.exitCode,
@@ -614,10 +618,14 @@ export function AfCardList({
               diagnostic: err.diagnostic,
             });
           } else {
-            setStartRefusal({ message: description });
+            setStartRefusal({ message: reason });
           }
         }
-        toast.error("조작 실패", { description });
+        if (op === "merge" && err instanceof ApiRequestError && err.timedOut) {
+          toast.warning(t("project.mergeUnconfirmed"));
+        } else {
+          toast.error("조작 실패", { description });
+        }
         return false;
       } finally {
         setPending((current) => {
@@ -889,7 +897,7 @@ export function AfCardList({
             ) : cards.length > 0 ? (
               <div
                 data-testid="af-cards-search-empty"
-                className="flex flex-col items-center gap-2.5 px-4 py-10 text-center text-xs text-[var(--fg3)]"
+                className="flex flex-col items-center gap-2.5 px-4 py-[calc(var(--s7u)+var(--s2u))] text-center text-xs text-[var(--fg3)]"
               >
                 <Search className="size-4 text-[var(--fg4)]" aria-hidden="true" />
                 <p className="font-medium text-[var(--fg)]">일치하는 작업이 없습니다</p>

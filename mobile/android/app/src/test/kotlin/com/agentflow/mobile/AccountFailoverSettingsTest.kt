@@ -26,7 +26,7 @@ class AccountFailoverSettingsTest {
     fun accountRecoveryClassifierDistinguishesExpiredTransientAndMismatch() {
         val expired = ProviderAccountItem(
             id = "cl2",
-            provider = AccountFailoverProvider.CLAUDE,
+            provider = ProviderId("claude"),
             label = "계정 2",
             authMode = "subscription_cli",
             enabled = true,
@@ -35,6 +35,7 @@ class AccountFailoverSettingsTest {
             defaultDisplayNumber = 2,
             verificationState = "needs_login",
             failureClass = "cli_auth_expired",
+            providerName = "Claude",
         )
         assertEquals("노을", expired.displayLabel)
         assertEquals("Claude · 노을에 다시 로그인하세요", AccountRecoveryClassifier.classify(expired)?.title)
@@ -47,7 +48,7 @@ class AccountFailoverSettingsTest {
         assertTrue(transient.isVerified)
         assertEquals("연결을 다시 확인하고 있어요", AccountRecoveryClassifier.classify(transient)?.title)
 
-        val mismatch = expired.copy(id = "cx1", provider = AccountFailoverProvider.CODEX, failureClass = "account_org_mismatch")
+        val mismatch = expired.copy(id = "cx1", provider = ProviderId("codex"), failureClass = "account_org_mismatch")
         assertEquals("이 대화와 연결된 계정이 달라요", AccountRecoveryClassifier.classify(mismatch)?.title)
     }
 
@@ -58,7 +59,7 @@ class AccountFailoverSettingsTest {
             accounts = persistentListOf(
                 ProviderAccountItem(
                     id = "cx1",
-                    provider = AccountFailoverProvider.CODEX,
+                    provider = ProviderId("codex"),
                     label = "계정 1",
                     authMode = "subscription_cli",
                     enabled = true,
@@ -73,10 +74,11 @@ class AccountFailoverSettingsTest {
                     verificationState = "verified",
                     lastCheckedAt = "2026-12-20T05:00:00Z",
                 ),
-                ProviderAccountItem("cx2", AccountFailoverProvider.CODEX, "계정 2", "subscription_cli", true, 1, remainingPercent = 0, isLimited = true, defaultDisplayNumber = 2, displayAlias = "새벽", verificationState = "verified"),
-                ProviderAccountItem("cx3", AccountFailoverProvider.CODEX, "계정 3", "api_key", true, 2, remainingPercent = null, defaultDisplayNumber = 3, verificationState = "verified"),
+                ProviderAccountItem("cx2", ProviderId("codex"), "계정 2", "subscription_cli", true, 1, remainingPercent = 0, isLimited = true, defaultDisplayNumber = 2, displayAlias = "새벽", verificationState = "verified"),
+                ProviderAccountItem("cx3", ProviderId("codex"), "계정 3", "api_key", true, 2, remainingPercent = null, defaultDisplayNumber = 3, verificationState = "verified"),
             ),
             allowConversationAccountSwitch = false,
+            providers = testProviders,
         )
         val uiState = AccountFailoverUiState(
             slices = AccountFailoverProjection.buildSlices(snapshot),
@@ -127,6 +129,7 @@ class AccountFailoverSettingsTest {
             AgentFlowTheme {
                 LimitNoticeDialog(
                     notice = notice,
+                    providers = testProviders,
                     onOpenSettings = {},
                     onDismiss = {},
                 )
@@ -144,10 +147,11 @@ class AccountFailoverSettingsTest {
         val snapshot = AccountFailoverSnapshot(
             policies = persistentMapOf(),
             accounts = persistentListOf(
-                ProviderAccountItem("cx1", AccountFailoverProvider.CODEX, "계정 1", "subscription_cli", true, 0, remainingPercent = 65, defaultDisplayNumber = 1, verificationState = "verified"),
-                ProviderAccountItem("cx2", AccountFailoverProvider.CODEX, "계정 2", "subscription_cli", true, 1, remainingPercent = null, defaultDisplayNumber = 2, verificationState = "unverified"),
+                ProviderAccountItem("cx1", ProviderId("codex"), "계정 1", "subscription_cli", true, 0, remainingPercent = 65, defaultDisplayNumber = 1, verificationState = "verified"),
+                ProviderAccountItem("cx2", ProviderId("codex"), "계정 2", "subscription_cli", true, 1, remainingPercent = null, defaultDisplayNumber = 2, verificationState = "unverified"),
             ),
             allowConversationAccountSwitch = true,
+            providers = testProviders,
         )
         val uiState = AccountFailoverUiState(
             slices = AccountFailoverProjection.buildSlices(snapshot),
@@ -178,9 +182,10 @@ class AccountFailoverSettingsTest {
         val snapshot = AccountFailoverSnapshot(
             policies = persistentMapOf(),
             accounts = persistentListOf(
-                ProviderAccountItem("cx1", AccountFailoverProvider.CODEX, "계정 1", "subscription_cli", true, 0, remainingPercent = 65, defaultDisplayNumber = 1, verificationState = "verified"),
+                ProviderAccountItem("cx1", ProviderId("codex"), "계정 1", "subscription_cli", true, 0, remainingPercent = 65, defaultDisplayNumber = 1, verificationState = "verified"),
             ),
             allowConversationAccountSwitch = true,
+            providers = testProviders,
         )
         val uiState = AccountFailoverUiState(
             slices = AccountFailoverProjection.buildSlices(snapshot),

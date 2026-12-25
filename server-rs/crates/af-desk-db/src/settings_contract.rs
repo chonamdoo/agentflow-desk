@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use af_protocol::image_engines::ImageEngine;
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -12,7 +13,8 @@ use crate::settings::{
     normalize_ui_locale, read_settings_schema_version,
 };
 
-const ROLE_DEFAULT_KEYS: &[&str] = &["orchestrator", "pm", "agent", "reviewer", "proposer"];
+pub(crate) const ROLE_DEFAULT_KEYS: &[&str] =
+    &["orchestrator", "pm", "agent", "reviewer", "proposer"];
 const UTILITY_MODEL_JOB_KEYS: &[&str] = &[
     "followups",
     "readAloudSummary",
@@ -31,7 +33,7 @@ const AF_PROGRESS_KEYS: &[&str] = &[
 ];
 const DESKTOP_BOOL_KEYS: &[&str] = &["launchAtLogin", "closeToTray", "keepAwake", "nativeBrowser"];
 
-fn invalid_patch(message: impl Into<String>) -> DbError {
+pub(crate) fn invalid_patch(message: impl Into<String>) -> DbError {
     DbError::InvalidInput {
         code: "invalid_settings_patch",
         message: message.into(),
@@ -63,7 +65,7 @@ pub(crate) fn is_valid_provider_account_id(raw: &str) -> bool {
         })
 }
 
-fn is_valid_reasoning_effort(raw: &str) -> bool {
+pub(crate) fn is_valid_reasoning_effort(raw: &str) -> bool {
     matches!(raw, "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
 }
 
@@ -101,7 +103,7 @@ fn is_valid_read_aloud_content(raw: &str) -> bool {
 }
 
 fn is_valid_image_engine(raw: &str) -> bool {
-    matches!(raw, "auto" | "codex" | "gemini" | "openai" | "none")
+    matches!(raw, "auto" | "none") || ImageEngine::from_id(raw).is_some()
 }
 
 fn is_valid_image_quality(raw: &str) -> bool {
