@@ -184,7 +184,7 @@ describe("ProjectSourcePicker", () => {
         expect(navigate).not.toHaveBeenCalled();
         expect(screen.getByRole("status").textContent).toMatch(/waiting/i);
         if (scenario === "closed dialog") {
-          fireEvent.click(screen.getByRole("button", { name: "Close" }));
+          fireEvent.click(screen.getByRole("button", { name: /^(Close|닫기)$/ }));
         }
         await act(() => vi.advanceTimersByTimeAsync(5000));
         expect(

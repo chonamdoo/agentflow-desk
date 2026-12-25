@@ -319,4 +319,8 @@ export const enShell = {
   "diff.restoreFileRemoves": "Restoring deletes this file.",
   "diff.restoreFileConfirm": "Restore",
   "transcript.latest": "Latest",
+  "common.close": "Close",
+  "common.delete": "Delete",
+  "common.edit": "Edit",
+  "common.save": "Save",
 } as const;

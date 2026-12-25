@@ -303,6 +303,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     list(
       projectId: string,
       opts?: { limit?: number; q?: string },
+      callOpts?: { signal?: AbortSignal },
     ): Promise<ProjectMaterialsListResponse>;
     preview(
       projectId: string,

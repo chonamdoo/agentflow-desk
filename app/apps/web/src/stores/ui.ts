@@ -26,6 +26,8 @@ interface UiState {
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
   stopAllOpen: boolean;
+  accountPickerRequest: { sessionId: string; n: number } | null;
+  accountBlocked: Readonly<Record<string, { accountId: string | null; at: number }>>;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
   /** Where the composer on screen is (toasts are lifted clear of it), or null without one. */
@@ -39,6 +41,8 @@ interface UiState {
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setStopAllOpen: (open: boolean) => void;
+  requestAccountPicker: (sessionId: string) => void;
+  setAccountBlocked: (sessionId: string, accountId: string | null | undefined) => void;
   setNavOpen: (open: boolean) => void;
   setComposerBounds: (bounds: ComposerBounds | null) => void;
 }
@@ -79,6 +83,8 @@ export const useUiStore = create<UiState>()((set, get) => ({
   addProjectOpen: false,
   shortcutsOpen: false,
   stopAllOpen: false,
+  accountPickerRequest: null,
+  accountBlocked: {},
   navOpen: false,
   composerBounds: null,
   setPaletteOpen: (paletteOpen, returnFocusTarget) => {
@@ -102,6 +108,18 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setStopAllOpen: (stopAllOpen) => set({ stopAllOpen }),
+  requestAccountPicker: (sessionId) =>
+    set((s) => ({
+      accountPickerRequest: { sessionId, n: (s.accountPickerRequest?.n ?? 0) + 1 },
+    })),
+  setAccountBlocked: (sessionId, accountId) =>
+    set((s) => {
+      const { [sessionId]: _previous, ...rest } = s.accountBlocked;
+      return {
+        accountBlocked:
+          accountId === undefined ? rest : { ...rest, [sessionId]: { accountId, at: Date.now() } },
+      };
+    }),
   setNavOpen: (navOpen) => set({ navOpen }),
   setComposerBounds: (composerBounds) => {
     if (!sameBounds(get().composerBounds, composerBounds)) set({ composerBounds });

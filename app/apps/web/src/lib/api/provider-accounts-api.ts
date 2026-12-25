@@ -7,7 +7,6 @@ import {
   ProviderAccountsListResponse,
   ProviderAccountWithStatus,
   RateLimitsResponse,
-  type RateLimitWindow,
   type UpdateProviderAccountRequest,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
@@ -50,19 +49,6 @@ export interface ProviderFailoverSettingsState {
 export interface AccountFailoverPatchInput {
   readonly autoSwitchOnLimit?: boolean;
   readonly backupAccountIds?: readonly string[];
-}
-
-export interface PendingAccountFailoverPatch {
-  readonly seq: number;
-  readonly provider: AccountFailoverProvider;
-  readonly patch: AccountFailoverPatchInput;
-}
-
-export interface AccountFailoverSyncState {
-  readonly confirmed: AccountFailoverSettings;
-  readonly pending: readonly PendingAccountFailoverPatch[];
-  readonly effective: AccountFailoverSettings;
-  readonly nextSeq: number;
 }
 
 export interface AccountQuotaSummary {
@@ -641,88 +627,6 @@ function applyAccountFailoverPatch(
   };
 }
 
-function recomputeEffectiveAccountFailover(
-  confirmed: AccountFailoverSettings,
-  pending: readonly PendingAccountFailoverPatch[],
-): AccountFailoverSettings {
-  let state = confirmed;
-  for (const item of pending) {
-    state = applyAccountFailoverPatch(state, item.provider, item.patch);
-  }
-  return state;
-}
-
-export function createAccountFailoverSyncState(
-  confirmed: AccountFailoverSettings = defaultAccountFailoverSettings(),
-): AccountFailoverSyncState {
-  return {
-    confirmed,
-    pending: [],
-    effective: confirmed,
-    nextSeq: 1,
-  };
-}
-
-export function beginAccountFailoverPatch(
-  state: AccountFailoverSyncState,
-  provider: AccountFailoverProvider,
-  patch: AccountFailoverPatchInput,
-): { state: AccountFailoverSyncState; seq: number } {
-  const seq = state.nextSeq;
-  const pending = [...state.pending, { seq, provider, patch }];
-  return {
-    seq,
-    state: {
-      confirmed: state.confirmed,
-      pending,
-      effective: recomputeEffectiveAccountFailover(state.confirmed, pending),
-      nextSeq: seq + 1,
-    },
-  };
-}
-
-export function commitAccountFailoverPatch(
-  state: AccountFailoverSyncState,
-  seq: number,
-  serverConfirmed: AccountFailoverSettings,
-): AccountFailoverSyncState {
-  const pending = state.pending.filter((item) => item.seq !== seq);
-  return {
-    confirmed: serverConfirmed,
-    pending,
-    effective: recomputeEffectiveAccountFailover(serverConfirmed, pending),
-    nextSeq: state.nextSeq,
-  };
-}
-
-export function rollbackAccountFailoverPatch(
-  state: AccountFailoverSyncState,
-  seq: number,
-): AccountFailoverSyncState {
-  const pending = state.pending.filter((item) => item.seq !== seq);
-  return {
-    confirmed: state.confirmed,
-    pending,
-    effective: recomputeEffectiveAccountFailover(state.confirmed, pending),
-    nextSeq: state.nextSeq,
-  };
-}
-
-export function syncAccountFailoverFromServer(
-  state: AccountFailoverSyncState,
-  incoming: AccountFailoverSettings,
-): AccountFailoverSyncState {
-  if (state.pending.length > 0) {
-    return state;
-  }
-  return {
-    confirmed: incoming,
-    pending: [],
-    effective: incoming,
-    nextSeq: state.nextSeq,
-  };
-}
-
 function isWindowExpired(resetsAt: string | null, nowMs: number): boolean {
   if (!resetsAt) return false;
   const parsed = Date.parse(resetsAt);
@@ -836,47 +740,6 @@ export function accountQuotaSummary(
     earliestResetsAt: null,
     hasPairedLimitingSummary: false,
   };
-}
-
-export function isEligibleForAccountFailover(
-  item: ProviderAccountWithStatus,
-  provider: AccountFailoverProvider,
-  disabledProviders: readonly string[] = [],
-): boolean {
-  if (!item.account.enabled || item.account.archivedAt !== null) return false;
-  if (item.account.authMode !== "subscription_cli") return false;
-  if (normalizeAccountFailoverProvider(item.account.providerKind) !== provider) return false;
-  if (disabledProviders.some((id) => normalizeAccountFailoverProvider(id) === provider)) {
-    return false;
-  }
-  const auth = item.status.authState;
-  return (
-    auth !== "not_connected" && auth !== "needs_login" && auth !== "missing_key" && auth !== "error"
-  );
-}
-
-export function sortBackupCandidates(
-  candidates: readonly ProviderAccountWithStatus[],
-  _windows: readonly RateLimitWindow[],
-  isBOff: boolean,
-  nowMs = Date.now(),
-): ProviderAccountWithStatus[] {
-  const copy = [...candidates];
-  if (isBOff) {
-    return copy.sort(
-      (a, b) => a.account.priority - b.account.priority || a.account.id.localeCompare(b.account.id),
-    );
-  }
-  return copy.sort((a, b) => {
-    const qa = accountQuotaSummary(a, nowMs);
-    const qb = accountQuotaSummary(b, nowMs);
-    if (qa.isLimited !== qb.isLimited) return qa.isLimited ? 1 : -1;
-    const scoreA = qa.remainingPercent ?? -1;
-    const scoreB = qb.remainingPercent ?? -1;
-    if (scoreA !== scoreB) return scoreB - scoreA;
-    if (a.account.priority !== b.account.priority) return a.account.priority - b.account.priority;
-    return a.account.id.localeCompare(b.account.id);
-  });
 }
 
 export function createHttpProviderAccountsApi(
@@ -1149,23 +1012,16 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
   };
 }
 
-export function useProviderAccountsList(opts: { enabled?: boolean } = {}) {
+export function useProviderAccountsList(
+  opts: { enabled?: boolean; refetchOnMount?: "always"; refetchOnWindowFocus?: "always" } = {},
+) {
   const client = useClient();
   return useQuery({
     queryKey: providerAccountsKey,
     queryFn: () => client.providerAccounts.list(),
     enabled: opts.enabled ?? true,
-    staleTime: 30_000,
-    retry: false,
-  });
-}
-
-export function useProviderFailoverSettings(opts: { enabled?: boolean } = {}) {
-  const client = useClient();
-  return useQuery({
-    queryKey: failoverSettingsKey,
-    queryFn: () => client.providerAccounts.getFailoverSettings(),
-    enabled: opts.enabled ?? true,
+    refetchOnMount: opts.refetchOnMount,
+    refetchOnWindowFocus: opts.refetchOnWindowFocus,
     staleTime: 30_000,
     retry: false,
   });

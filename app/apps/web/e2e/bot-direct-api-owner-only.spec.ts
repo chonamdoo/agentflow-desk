@@ -118,6 +118,7 @@ test("saving an open channel binding for a bot on a direct API account is refuse
       displayName: "Direct API Bot",
       slug: "direct-api-bot",
       role: "engineer",
+      agentHarness: "codex",
       bindingId: "bind-direct-e2e",
       writeMode: "read_only",
     },

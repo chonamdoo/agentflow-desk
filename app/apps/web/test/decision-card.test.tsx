@@ -463,7 +463,7 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
     expect((await screen.findByTestId("comment-policy-card")).textContent).toContain(
       "주석 규칙 통과",
     );
-    const emptyTitle = await screen.findByText("No changes yet");
+    const emptyTitle = await screen.findByText(/^(No changes yet|아직 변경 사항이 없어요)$/);
     expect(emptyTitle.parentElement?.className).not.toContain("h-full");
     passView.unmount();
 
@@ -1387,7 +1387,7 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     const errBanner = await screen.findByTestId("comment-policy-error");
     expect(errBanner.getAttribute("role")).toBe("alert");
     expect(errBanner.textContent).toContain("해석하지 못했습니다");
-    const emptyTitle = await screen.findByText("No changes yet");
+    const emptyTitle = await screen.findByText(/^(No changes yet|아직 변경 사항이 없어요)$/);
     expect(emptyTitle.parentElement?.className).not.toContain("h-full");
   });
 
