@@ -1570,4 +1570,22 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
     expect(startSession).not.toHaveBeenCalled();
   });
+
+  it("reuses the starter issue list when changing draft autonomy options in the same scope", async () => {
+    const { client, list } = createIssueClient();
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId("starter-issue-card-918");
+    expect(list).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useNewSessionStore.getState().setChoice(GITHUB_PROJECT, { autonomy: "read_only" });
+    });
+    await screen.findByTestId("starter-issue-card-918");
+
+    act(() => {
+      useNewSessionStore.getState().setChoice(GITHUB_PROJECT, { autonomy: "auto" });
+    });
+    await screen.findByTestId("starter-issue-card-918");
+    expect(list).toHaveBeenCalledTimes(1);
+  });
 });
