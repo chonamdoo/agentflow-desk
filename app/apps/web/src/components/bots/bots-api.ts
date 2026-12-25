@@ -302,6 +302,7 @@ export interface BotDetailPayload {
   }>;
   readonly capabilities?: ReadonlyArray<{
     readonly capability: string;
+    readonly scopeJson?: string;
   }>;
   readonly routines?: ReadonlyArray<{
     readonly routineId: string;
@@ -626,6 +627,7 @@ export function mergeBotDetailIntoRosterItem(
     })),
     capabilities: (detail.capabilities ?? []).map((c) => ({
       capability: c.capability,
+      ...(typeof c.scopeJson === "string" ? { scopeJson: c.scopeJson } : {}),
       granted: true,
     })),
     routines: (detail.routines ?? []).map((r) => ({
@@ -963,8 +965,12 @@ export async function patchBot(
     writeMode?: BotWriteMode;
     state?: "active" | "paused";
     capabilities?: ReadonlyArray<{ readonly capability: string; readonly scopeJson?: string }>;
+    expectedCapabilities?: ReadonlyArray<{
+      readonly capability: string;
+      readonly scopeJson: string;
+    }> | null;
   },
-): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string }> {
+): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string; code?: string }> {
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
       method: "PATCH",
@@ -973,7 +979,12 @@ export async function patchBot(
       body: JSON.stringify(patch),
     });
     if (!res.ok) {
-      return { ok: false, error: await readApiErrorMessage(res, "Update bot failed") };
+      const parsedErr = await readApiErrorDetails(res, "Update bot failed");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        ...(parsedErr.code === "bot_capabilities_changed" ? { code: parsedErr.code } : {}),
+      };
     }
     const payload = (await res.json().catch(() => ({}))) as { bot?: BotApiSummaryRow };
     return { ok: true, bot: payload.bot };
