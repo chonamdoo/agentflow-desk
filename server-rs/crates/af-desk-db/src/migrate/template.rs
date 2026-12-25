@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Seek};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -58,16 +58,22 @@ fn template_statement(ctx: AuthContext<'_>) -> Authorization {
 }
 
 struct Image {
-    file: Mutex<fs::File>,
-    len: usize,
+    bytes: Box<[u8]>,
 }
 
 impl Image {
     fn source(&self) -> Result<Connection, DbError> {
+        self.deserialize(true)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn writable(&self) -> Result<Connection, DbError> {
+        self.deserialize(false)
+    }
+
+    fn deserialize(&self, read_only: bool) -> Result<Connection, DbError> {
         let mut conn = Connection::open_in_memory()?;
-        let mut file = self.file.lock().map_err(|_| DbError::Poisoned)?;
-        file.rewind()?;
-        conn.deserialize_read_exact("main", &mut *file, self.len, true)?;
+        conn.deserialize_read_exact("main", &*self.bytes, self.bytes.len(), read_only)?;
         Ok(conn)
     }
 }
@@ -108,12 +114,8 @@ fn build(migrations: Vec<Migration>) -> Result<Arc<Image>, DbError> {
         return Err(io::Error::other("could not initialize private migration template").into());
     }
     template.close().map_err(|(_, err)| err)?;
-    let file = fs::File::open(path)?;
-    let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    Ok(Arc::new(Image {
-        file: Mutex::new(file),
-        len,
-    }))
+    let bytes = fs::read(path)?.into_boxed_slice();
+    Ok(Arc::new(Image { bytes }))
 }
 
 type Cache = HashMap<(PathBuf, [u8; 32]), Arc<Image>>;
@@ -172,6 +174,17 @@ pub(super) fn open(
             drop(conn);
             Ok((Connection::open(path)?, false))
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn open_in_memory(migrations_dir: Option<&Path>) -> Result<(Connection, bool), DbError> {
+    let Ok(image) = image(migrations_dir) else {
+        return Ok((Connection::open_in_memory()?, false));
+    };
+    match image.writable() {
+        Ok(conn) => Ok((conn, true)),
+        Err(_) => Ok((Connection::open_in_memory()?, false)),
     }
 }
 
@@ -362,6 +375,59 @@ mod tests {
             )?)
         };
         assert_eq!(applied_at(0)?, applied_at(99)?);
+        Ok(())
+    }
+
+    #[test]
+    fn open_in_memory_matches_incremental_schema_and_isolates_connections() -> Result<(), DbError> {
+        let baseline = Connection::open_in_memory()?;
+        init_connection(&baseline, None, None)?;
+        let first = DeskDb::open_in_memory(None)?;
+        let second = DeskDb::open_in_memory(None)?;
+        first.with_conn(|conn| {
+            let schema =
+                |db: &Connection| -> rusqlite::Result<Vec<(String, i64, Option<String>)>> {
+                    db.prepare("SELECT name, rootpage, sql FROM sqlite_schema ORDER BY rowid")?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect()
+                };
+            assert_eq!(schema(conn)?, schema(&baseline)?);
+            for setting in [
+                "foreign_keys",
+                "auto_vacuum",
+                "journal_mode",
+                "locking_mode",
+                "schema_version",
+                "synchronous",
+            ] {
+                let value = |db: &Connection| {
+                    db.pragma_query_value(None, setting, |r| r.get::<_, rusqlite::types::Value>(0))
+                };
+                assert_eq!(value(conn)?, value(&baseline)?, "{setting}");
+            }
+            conn.execute_batch(
+                "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 't', '{}', '2026-01-01T00:00:00Z');",
+            )?;
+            Ok(())
+        })?;
+        second.with_conn(|conn| {
+            let count: i64 = conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
+            assert_eq!(count, 0);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_in_memory_falls_back_for_broken_migrations() -> Result<(), DbError> {
+        let root = PrivateDir::new()?;
+        let broken = root.0.join("broken");
+        fs::create_dir_all(broken.join("01"))?;
+        fs::write(broken.join("01/migration.sql"), "INVALID SQL")?;
+        let err = DeskDb::open_in_memory(Some(&broken)).err().unwrap();
+        let baseline = Connection::open_in_memory()?;
+        let expected = init_connection(&baseline, Some(&broken), None).unwrap_err();
+        assert_eq!(err.to_string(), expected.to_string());
         Ok(())
     }
 }
