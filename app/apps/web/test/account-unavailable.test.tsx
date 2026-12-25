@@ -264,7 +264,7 @@ it("keeps the help hidden past 30s once the blocked account is turned back on", 
     await act(async () => {
       await queryClient.invalidateQueries({ queryKey: providerAccountsKey });
     });
-    expect((await screen.findByRole("alert")).textContent).toContain(HELP);
+    expect((await screen.findByRole("alert")).textContent).toContain("지금 켜진 계정이 없어요");
   } finally {
     vi.useRealTimers();
   }
