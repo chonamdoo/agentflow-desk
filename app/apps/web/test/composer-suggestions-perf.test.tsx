@@ -82,6 +82,7 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("shows cached lists immediately and updates changed items after stale", async () => {
@@ -846,6 +847,18 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     const filesDeferred = deferred<MentionCandidate[]>();
     const narrowerFiles = deferred<MentionCandidate[]>();
     let mentionCall = 0;
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly notify: () => void) {}
+        observe(target: Element) {
+          observers.set(target, this.notify);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
 
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
       this: HTMLElement,
@@ -956,6 +969,9 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
 
     expect(readmeOption.getAttribute("aria-selected")).toBe("true");
     expect(readmeOption.getAttribute("data-index")).toBe("7");
+    const content = listbox.firstElementChild;
+    if (!content) throw new Error("no list content");
+    observers.get(content)?.();
     expect(listbox.scrollTop).toBeGreaterThanOrEqual(96);
 
     typeIntoComposer(box, "@readme");

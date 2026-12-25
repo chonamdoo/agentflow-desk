@@ -107,7 +107,7 @@ export function SuggestionMenu({
   const commandsHeading = commandGroupLabel ?? t("composer.commandsGroup");
   const skillsHeading = skillGroupLabel ?? t("composer.skillsGroup");
   const orderedItems = useMemo(() => orderSuggestions(items), [items]);
-  const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLDivElement>(active);
+  const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLDivElement>();
 
   return (
     <div className="candidate-menu absolute inset-x-0 bottom-full z-30 mb-[var(--s2u)] overflow-hidden rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--s1)] px-[var(--s1u)] pt-[var(--s1u)] animate-rise">
