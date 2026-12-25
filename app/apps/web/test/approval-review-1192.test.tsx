@@ -4,6 +4,7 @@ import {
   type SessionToolApprovalRecord,
   SessionToolApprovalRecordSchema,
   type Snapshot,
+  type UiServerMessage,
 } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
@@ -25,9 +26,11 @@ import * as apiMod from "@/lib/api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
+import { startRealtime } from "@/lib/realtime";
 import { sessionToolApprovalsKey, toApprovalRequestItem } from "@/lib/tool-approvals";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+import { liveClient } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
 function makeInboxApproval(overrides: Partial<InboxItem> = {}): InboxItem {
@@ -556,6 +559,65 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
         });
       });
     } finally {
+      fetchSpy.mockRestore();
+      isMockSpy.mockRestore();
+    }
+  });
+
+  it("shows an approval that arrives while the list is still loading for the first time", async () => {
+    const pending: SessionToolApprovalRecord = SessionToolApprovalRecordSchema.parse({
+      approvalId: "tapp-race-1",
+      sessionId: "sess-race",
+      turnId: "turn-race",
+      provider: "vendor-never-seen",
+      requestId: "req-race-1",
+      toolName: "Bash",
+      toolInput: { command: "git status --short" },
+      riskLevel: "high",
+      mobileApprovable: false,
+      actionHash: "c".repeat(64),
+      status: "pending",
+      decision: null,
+      decisionReason: null,
+      decidedBy: null,
+      createdAt: "2026-12-14T10:00:00Z",
+      expiresAt: "2026-12-14T10:02:00Z",
+      decidedAt: null,
+      consumedAt: null,
+    });
+    const isMockSpy = vi.spyOn(apiMod, "isMockMode", "get").mockReturnValue(false);
+    const firstList = Promise.withResolvers<Response>();
+    let listReads = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (!String(input).includes("/sess-race/")) return Response.json({ approvals: [] });
+      listReads += 1;
+      return listReads === 1 ? firstList.promise : Response.json({ approvals: [pending] });
+    });
+    const { client, push, snapshot } = await liveClient();
+    const { queryClient } = renderWithClient(
+      <SessionToolApprovalsList sessionId="sess-race" />,
+      client,
+    );
+    const stop = startRealtime(client, queryClient);
+    try {
+      await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeDefined());
+      expect(listReads).toBe(1);
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            ts: "2026-12-14T10:00:00Z",
+            type: "session.tool_approval.requested",
+            sessionId: "sess-race",
+            payload: pending,
+          },
+        ],
+      } as unknown as UiServerMessage);
+      firstList.resolve(Response.json({ approvals: [] }));
+      expect(await screen.findByTestId("approval-allow-once-btn")).toBeTruthy();
+    } finally {
+      stop();
       fetchSpy.mockRestore();
       isMockSpy.mockRestore();
     }

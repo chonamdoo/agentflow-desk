@@ -138,7 +138,12 @@ describe("events the server sends", () => {
         status: "PENDING",
       });
       expect(runs).toEqual([
-        { type: "workflow.run.created", workflowRunId: "wfr_1", botId: "bot-a" },
+        {
+          type: "workflow.run.created",
+          workflowRunId: "wfr_1",
+          workflowId: "wf",
+          botId: "bot-a",
+        },
       ]);
       invalidate.mockClear();
       emit(2, "providers.updated", {

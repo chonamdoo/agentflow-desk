@@ -308,3 +308,21 @@ export const UnpinBotSkillResponseSchema = z.object({
   ok: z.boolean().optional(),
   removed: z.boolean().optional(),
 });
+
+export const SkillScriptFileSchema = z.object({
+  relPath: nonEmptyTrimmedString,
+  sha256: z.string(),
+  bytes: z.number().int().nonnegative(),
+});
+
+export type SkillScriptFile = z.infer<typeof SkillScriptFileSchema>;
+
+export const SkillScriptDetailsSchema = z.object({
+  skillId: nonEmptyTrimmedString,
+  skillName: nonEmptyTrimmedString,
+  treeSha256: z.string(),
+  files: z.array(SkillScriptFileSchema),
+  keptUntil: z.string(),
+});
+
+export type SkillScriptDetails = z.infer<typeof SkillScriptDetailsSchema>;

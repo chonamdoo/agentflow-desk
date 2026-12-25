@@ -26,6 +26,7 @@ export function onTurnFinished(listener: TurnListener): () => void {
 }
 
 function finishedTurns(prev: TranscriptState, next: TranscriptState): TurnFinished[] {
+  if (prev.turns === next.turns) return [];
   const out: TurnFinished[] = [];
   for (const turn of Object.values(next.turns)) {
     if (turn.threadId !== next.rootThreadId || turn.status === "running") continue;
@@ -144,6 +145,7 @@ interface TranscriptsState {
   load: (snap: SessionSnapshot, opts?: { replace?: boolean }) => void;
   apply: (sessionId: string, event: AgentEvent, seq: number, ts: string) => void;
   applyTranscript: (msg: TranscriptMessage) => void;
+  removeSession: (sessionId: string) => void;
   clearSubagentControls: () => void;
   invalidateSubagentControl: (
     sessionId: string,
@@ -299,6 +301,23 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
     });
     for (const f of finishedTurns(existing, next)) for (const l of turnListeners) l(f);
   },
+  removeSession: (sessionId) =>
+    set((s) => {
+      if (!Object.hasOwn(s.byId, sessionId) && !Object.hasOwn(s.pinnedIds, sessionId)) return s;
+      const nextById = { ...s.byId };
+      delete nextById[sessionId];
+      const nextPinned = { ...s.pinnedIds };
+      delete nextPinned[sessionId];
+      const nextStop = { ...s.subagentStopStatus };
+      delete nextStop[sessionId];
+      return {
+        byId: nextById,
+        lruOrder: s.lruOrder.filter((id) => id !== sessionId),
+        pinnedIds: nextPinned,
+        subagentStopStatus: nextStop,
+        activeSessionId: s.activeSessionId === sessionId ? null : s.activeSessionId,
+      };
+    }),
   clearSubagentControls: () =>
     set((s) => {
       let byIdChanged = false;

@@ -484,3 +484,35 @@ origin = "ADR-0035-PR5"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/execution-sites-require-policy/positive"
 negative = ".agent-flow/checks/fixtures/execution-sites-require-policy/negative"
+
+[[rules]]
+id = "server-test-binary-cap"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "af-desk-server/tests 통합 테스트 바이너리 수(tests/*.rs, tests/*/main.rs, Cargo.toml [[test]])가 상한(.agent-flow/checks/server-test-binary-cap.txt)을 넘지 못하도록 제한한다"
+scope_globs = ["server-rs/crates/af-desk-server/tests/**/*.rs", "server-rs/crates/af-desk-server/Cargo.toml", ".agent-flow/checks/server-test-binary-cap.txt"]
+command = [".agent-flow/checks/server-test-binary-cap.sh"]
+timeout_sec = 30
+origin = "ADR-0001-no-over-testing"
+remove_when = "AI 작성 PR의 새 이슈별 시험 바이너리 시도가 세 달 연속 0건 (ADR-0002 §2.3)"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/server-test-binary-cap/positive"
+negative = ".agent-flow/checks/fixtures/server-test-binary-cap/negative"
+
+[[rules]]
+id = "no-test-source-antipattern"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "테스트 파일에 소스 include_str! grep(fixtures/testdata/golden 제외), 상수 자기비교 assert_eq!(CONST, \"...\"), 양수 totalVarRefs 개수 스냅샷을 새로 추가하지 않는다"
+scope_globs = ["server-rs/crates/*/tests/**/*.rs", "experiments/desk-gpui/crates/*/tests/**/*.rs", "app/apps/web/**/*.ts", "app/apps/web/**/*.tsx"]
+command = [".agent-flow/checks/no-test-source-antipattern.sh"]
+timeout_sec = 30
+origin = "ADR-0001-no-over-testing"
+remove_when = "AI 작성 PR의 소스 grep·상수 자기비교 시험이 세 달 연속 0건 (ADR-0002 §2.3); legacy 목록은 마지막 지문이 사라지면 삭제"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/no-test-source-antipattern/positive"
+negative = ".agent-flow/checks/fixtures/no-test-source-antipattern/negative"

@@ -183,6 +183,8 @@ mod history_paging;
 mod host_boot_hold_and_adopt;
 #[path = "../host_cli.rs"]
 mod host_cli;
+#[path = "../idle_compaction_e2e.rs"]
+mod idle_compaction_e2e;
 #[path = "../incidents_c36_e2e.rs"]
 mod incidents_c36_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]
@@ -373,6 +375,8 @@ mod security_fs_cors_repairing;
 mod session_chat_runner;
 #[path = "../session_delete_e2e.rs"]
 mod session_delete_e2e;
+#[path = "../session_git_permissions_e2e.rs"]
+mod session_git_permissions_e2e;
 #[path = "../session_role_policy_e2e.rs"]
 mod session_role_policy_e2e;
 #[path = "../session_tool_approval_e2e.rs"]

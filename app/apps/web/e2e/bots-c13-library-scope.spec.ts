@@ -1,8 +1,35 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { type E2eServer, startE2eServer } from "./support/server";
 import { openSidebarActions } from "./support/sidebar-actions";
+
+async function api<T>(
+  server: E2eServer,
+  page: Page,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${server.token}` },
+    data: body,
+  });
+  expect(res.status(), `${method} ${path}: ${await res.text()}`).toBeLessThan(300);
+  return (await res.json()) as T;
+}
+
+function withDb(home: string, body: (db: DatabaseSync) => void): void {
+  const db = new DatabaseSync(join(home, "agentflow.db"), { timeout: 5_000 });
+  try {
+    body(db);
+  } finally {
+    db.close();
+  }
+}
 
 async function assertUnlocked(page: Page) {
   const snapStatus = await page.evaluate(async () => {
@@ -207,6 +234,97 @@ test("C13-DEFECT-2 (#979 / #1333): real-server bot libraryEntries isolation acro
     }
 
     await ctx.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test("switching bots in the sidebar and back shows the newest conversation without reloading the page data", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const server = await startE2eServer({ env: withClaudeDiscovery });
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(server.launchUrl);
+    await api(server, page, "POST", "/setup/complete", {});
+    await api(server, page, "PATCH", "/settings", { appearance: { language: "ko" } });
+    for (const [botId, name] of [
+      ["switch-a", "Alpha Switch"],
+      ["switch-b", "Beta Switch"],
+    ] as const) {
+      await api(server, page, "POST", "/bots", {
+        botId,
+        slug: botId,
+        displayName: name,
+        role: "switch check",
+        agentHarness: "claude",
+        model: discoveredModel,
+      });
+    }
+    const t0 = Date.now() - 10_000;
+    withDb(server.home, (db) => {
+      for (const [botId, convId, msgId, text] of [
+        ["switch-a", "conv-a-1", "m-a-1", "Alpha first conversation"],
+        ["switch-b", "conv-b-1", "m-b-1", "Beta first conversation"],
+      ] as const) {
+        db.prepare(
+          "INSERT OR IGNORE INTO bot_conversations (conversation_id, bot_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        ).run(convId, botId, t0, t0);
+        db.prepare(
+          "INSERT OR IGNORE INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at) VALUES (?, ?, ?, 1, 'assistant', ?, ?)",
+        ).run(msgId, convId, botId, text, t0);
+        db.prepare(
+          "INSERT OR IGNORE INTO bot_page (message_id, bot_id, conversation_id) VALUES (?, ?, ?)",
+        ).run(msgId, botId, convId);
+      }
+    });
+
+    await page.goto(`${server.url}/bots/switch-a`);
+    await expect(page.getByText("Alpha first conversation")).toBeVisible({ timeout: 30_000 });
+
+    const hydrationPaths: string[] = [];
+    const alphaMessageUrls: string[] = [];
+    page.on("request", (req) => {
+      const parsed = new URL(req.url());
+      if (
+        parsed.pathname === "/api/bots/status" ||
+        parsed.pathname === "/api/bots" ||
+        parsed.pathname === "/api/bots/rooms" ||
+        parsed.pathname === "/api/bots/library"
+      ) {
+        hydrationPaths.push(parsed.pathname);
+      }
+      if (parsed.pathname === "/api/bots/switch-a/messages") {
+        alphaMessageUrls.push(`${parsed.pathname}${parsed.search}`);
+      }
+    });
+
+    const sidebar = page.getByTestId("sidebar-bots-section");
+    await sidebar.getByRole("link", { name: /Beta Switch/ }).click();
+    await expect(page.getByText("Beta first conversation")).toBeVisible({ timeout: 30_000 });
+
+    const t1 = Date.now();
+    withDb(server.home, (db) => {
+      db.prepare(
+        "INSERT OR IGNORE INTO bot_conversations (conversation_id, bot_id, created_at, updated_at) VALUES ('conv-a-2', 'switch-a', ?, ?)",
+      ).run(t1, t1);
+      db.prepare(
+        "INSERT OR IGNORE INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at) VALUES ('m-a-2', 'conv-a-2', 'switch-a', 1, 'assistant', 'Alpha second conversation', ?)",
+      ).run(t1);
+      db.prepare(
+        "INSERT OR IGNORE INTO bot_page (message_id, bot_id, conversation_id) VALUES ('m-a-2', 'switch-a', 'conv-a-2')",
+      ).run();
+    });
+
+    await sidebar.getByRole("link", { name: /Alpha Switch/ }).click();
+    await expect(page.getByText("Alpha second conversation")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Alpha first conversation")).toHaveCount(0);
+    expect(hydrationPaths).toEqual([]);
+    expect(alphaMessageUrls.length).toBeGreaterThanOrEqual(1);
+    for (const rawUrl of alphaMessageUrls) {
+      expect(new URL(rawUrl, "http://localhost").searchParams.get("conversationId")).toBeNull();
+    }
   } finally {
     await server.stop();
   }

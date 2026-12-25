@@ -4,9 +4,14 @@
  * unread count stays in both. When flashing stops the usual title comes back.
  */
 
+import { t } from "@/lib/i18n";
+
 export const APP_TITLE = "Nara";
-export const WAITING_TITLE = "⏳ Waiting on you · Nara";
 export const TITLE_FLASH_MS = 1500;
+
+export function waitingTitle(): string {
+  return t("attention.waitingTitle");
+}
 
 /** "(3) CodeDen", or the bare title with nothing open. */
 export function countedTitle(count: number, title: string = APP_TITLE): string {
@@ -39,7 +44,7 @@ export function createTitleFlasher(opts: TitleFlasherOptions = {}): TitleFlasher
   let count = 0;
 
   const render = () => {
-    doc.title = countedTitle(count, showWaiting ? WAITING_TITLE : APP_TITLE);
+    doc.title = countedTitle(count, showWaiting ? waitingTitle() : APP_TITLE);
   };
 
   const stop = () => {

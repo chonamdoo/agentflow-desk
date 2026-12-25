@@ -302,6 +302,7 @@ export interface BotDetailPayload {
   }>;
   readonly capabilities?: ReadonlyArray<{
     readonly capability: string;
+    readonly scopeJson?: string;
   }>;
   readonly routines?: ReadonlyArray<{
     readonly routineId: string;
@@ -478,6 +479,34 @@ export function normalizeBotWriteMode(value: unknown): BotWriteMode {
   return value === "workspace_write" ? "workspace_write" : "read_only";
 }
 
+export function normalizeBotComputerState(
+  computerState: string | null | undefined,
+  takeoverState?: string | null,
+): "idle" | "bot_control" | "wall_wait" | "human_control" {
+  const primary = typeof computerState === "string" ? computerState.trim() : "";
+  const takeover = typeof takeoverState === "string" ? takeoverState.trim() : "";
+  if (
+    primary === "human_control" ||
+    primary === "user_takeover" ||
+    takeover === "user_takeover" ||
+    takeover === "human_control"
+  ) {
+    return "human_control";
+  }
+  if (
+    primary === "wall_wait" ||
+    primary === "waiting_approval" ||
+    takeover === "waiting_approval" ||
+    takeover === "wall_wait"
+  ) {
+    return "wall_wait";
+  }
+  if (primary === "bot_control" || takeover === "bot_control") {
+    return "bot_control";
+  }
+  return "idle";
+}
+
 export function isArchivedBotState(state: string | null | undefined): boolean {
   return typeof state === "string" && state.trim().toLowerCase() === "archived";
 }
@@ -546,10 +575,6 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
   };
 }
 
-export function mapApiBotsToRosterItems(rows: readonly BotApiSummaryRow[]): BotRosterItem[] {
-  return filterActiveApiBots(rows).map(mapApiBotToRosterItem);
-}
-
 export function mergeBotDetailIntoRosterItem(
   base: BotRosterItem,
   detail: BotDetailPayload,
@@ -598,7 +623,10 @@ export function mergeBotDetailIntoRosterItem(
       : {}),
     ...(detail.instructionsMd !== undefined ? { instructionsMd: detail.instructionsMd } : {}),
     currentRunId: detail.currentRunId ?? null,
-    computerState: detail.computerState ?? base.computerState,
+    computerState:
+      detail.computerState !== undefined
+        ? normalizeBotComputerState(detail.computerState)
+        : base.computerState,
     ephemeralSessions: (detail.ephemeralSessions ?? []).map((sess) => ({
       sessionId: sess.botId,
       title: sess.displayName,
@@ -626,6 +654,7 @@ export function mergeBotDetailIntoRosterItem(
     })),
     capabilities: (detail.capabilities ?? []).map((c) => ({
       capability: c.capability,
+      ...(typeof c.scopeJson === "string" ? { scopeJson: c.scopeJson } : {}),
       granted: true,
     })),
     routines: (detail.routines ?? []).map((r) => ({
@@ -963,8 +992,12 @@ export async function patchBot(
     writeMode?: BotWriteMode;
     state?: "active" | "paused";
     capabilities?: ReadonlyArray<{ readonly capability: string; readonly scopeJson?: string }>;
+    expectedCapabilities?: ReadonlyArray<{
+      readonly capability: string;
+      readonly scopeJson: string;
+    }> | null;
   },
-): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string }> {
+): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string; code?: string }> {
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
       method: "PATCH",
@@ -973,7 +1006,12 @@ export async function patchBot(
       body: JSON.stringify(patch),
     });
     if (!res.ok) {
-      return { ok: false, error: await readApiErrorMessage(res, "Update bot failed") };
+      const parsedErr = await readApiErrorDetails(res, "Update bot failed");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        ...(parsedErr.code === "bot_capabilities_changed" ? { code: parsedErr.code } : {}),
+      };
     }
     const payload = (await res.json().catch(() => ({}))) as { bot?: BotApiSummaryRow };
     return { ok: true, bot: payload.bot };
@@ -1801,9 +1839,30 @@ export function subscribeBotComputerStream(params: {
   const handleStatus = (evt: Event) => {
     const messageEvent = evt as MessageEvent<string>;
     try {
-      const parsed = JSON.parse(messageEvent.data) as ComputerStreamStatusEvent;
-      if (parsed && parsed.type === "status") {
-        params.onStatus(parsed);
+      const parsed = JSON.parse(messageEvent.data) as Partial<
+        Omit<ComputerStreamStatusEvent, "computerState" | "at">
+      > & {
+        type?: unknown;
+        botId?: unknown;
+        at?: unknown;
+        computerState?: string | null;
+        takeoverState?: string | null;
+      };
+      if (parsed && parsed.type === "status" && typeof parsed.botId === "string") {
+        const takeoverState =
+          typeof parsed.takeoverState === "string" ? parsed.takeoverState : null;
+        params.onStatus({
+          type: "status",
+          botId: parsed.botId,
+          at: typeof parsed.at === "number" ? parsed.at : Date.now(),
+          computerState: normalizeBotComputerState(parsed.computerState, takeoverState),
+          arbiterOwner: typeof parsed.arbiterOwner === "string" ? parsed.arbiterOwner : null,
+          takeoverState,
+          estop: Boolean(parsed.estop),
+          ...(typeof parsed.blockedReason === "string"
+            ? { blockedReason: parsed.blockedReason }
+            : {}),
+        });
       }
     } catch {
       return;
@@ -1813,10 +1872,15 @@ export function subscribeBotComputerStream(params: {
   const handleFrame = (evt: Event) => {
     const messageEvent = evt as MessageEvent<string>;
     try {
-      const parsed = JSON.parse(messageEvent.data) as ComputerStreamFrameEvent;
+      const parsed = JSON.parse(messageEvent.data) as Omit<
+        ComputerStreamFrameEvent,
+        "computerState"
+      > & { computerState?: string | null };
       if (parsed && parsed.type === "frame") {
+        const normalizedState = normalizeBotComputerState(parsed.computerState);
+        const redacted = Boolean(parsed.redacted) || normalizedState === "human_control";
         const blob =
-          !parsed.redacted && parsed.dataBase64
+          !redacted && parsed.dataBase64
             ? decodeBase64ToBlob(parsed.dataBase64, parsed.mimeType)
             : null;
         params.onFrame(
@@ -1828,7 +1892,7 @@ export function subscribeBotComputerStream(params: {
             mimeType: parsed.mimeType,
             width: parsed.width,
             height: parsed.height,
-            redacted: parsed.redacted,
+            redacted,
           },
           blob,
         );

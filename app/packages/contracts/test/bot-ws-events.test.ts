@@ -6,9 +6,11 @@ import {
   EventEnvelope,
   isBotEnvelope,
   RawEventEnvelope,
+  RoomProgressEnvelope,
   Timestamp,
   UiServerMessage,
 } from "../src/index";
+import { sampleSession } from "./fixtures";
 
 const VALID_SHA256 = "a".repeat(64);
 const VALID_SEAL_SHA256 = "b".repeat(64);
@@ -164,6 +166,75 @@ const VALID_PAYLOADS = {
     artifactId: null,
     message: "보안 확인이 필요해 브라우저 작업을 멈췄습니다.",
     at: NOW_ISO,
+  },
+  "bot.dashboard.previewed": {
+    botId: "bot-research-1",
+    previewSha256: VALID_SHA256,
+    confirmed: false,
+  },
+  "bot.dashboard.confirmed": {
+    botId: "bot-research-1",
+    confirmedVersion: 1,
+    layoutSha256: VALID_SHA256,
+    requestId: "req-1",
+    codingComplete: false,
+  },
+  "bot.dashboard.deleted": {
+    botId: "bot-research-1",
+    deletedAt: 1764057600000,
+  },
+  "bot.dashboard.restored": {
+    botId: "bot-research-1",
+    restoredAt: 1764057600000,
+  },
+  "bot.dashboard.revoked": {
+    botId: "bot-research-1",
+    revokedAt: 1764057600000,
+  },
+  "bot.skill.pinned": {
+    botId: "bot-research-1",
+    skillId: "skill-1",
+    gitCommit: "1".repeat(40),
+    treeSha256: VALID_SHA256,
+  },
+  "bot.skill.unpinned": {
+    botId: "bot-research-1",
+    skillId: "skill-1",
+  },
+  "bot.skill.installed": {
+    botId: "bot-research-1",
+    skillId: "skill-1",
+    version: "1.0.0",
+    treeSha256: VALID_SHA256,
+  },
+  "bot.skill.activated": {
+    runId: "run-1",
+    botId: "bot-research-1",
+    skillId: "skill-1",
+    seq: 1,
+    treeSha256: VALID_SHA256,
+    scriptsApproved: false,
+    scriptApprovalId: null,
+  },
+  "bot.routine.created": {
+    botId: "bot-research-1",
+    routineId: "rt-1",
+  },
+  "bot.routine.updated": {
+    botId: "bot-research-1",
+    routineId: "rt-1",
+    paused: true,
+  },
+  "bot.routine.deleted": {
+    botId: "bot-research-1",
+    routineId: "rt-1",
+  },
+  "bot.routine.wake_claimed": {
+    botId: "bot-research-1",
+    routineId: "rt-1",
+    scheduleVersion: 2,
+    slotMs: 1764057600000,
+    runId: "run-1",
   },
 } as const;
 
@@ -482,5 +553,112 @@ describe("Bot Platform realtime WS event contracts", () => {
       expect(failed.payload.type).toBe("turn.failed");
       expect(failed.payload.error.message).toBe("boom");
     }
+  });
+
+  it("parses session.deleted, session.archived, agent.turn.cancelled, room.* and ephemeral room.progress", () => {
+    const deleted = EventEnvelope.parse({
+      seq: 301,
+      sessionId: null,
+      type: "session.deleted",
+      payload: { sessionId: "sess-del", projectId: "proj-1" },
+      ts: NOW_ISO,
+    });
+    expect(deleted.type).toBe("session.deleted");
+    if (deleted.type === "session.deleted") {
+      expect(deleted.payload.sessionId).toBe("sess-del");
+      expect(deleted.payload.projectId).toBe("proj-1");
+    }
+
+    const archived = EventEnvelope.parse({
+      seq: 301,
+      sessionId: "sess-arch",
+      type: "session.archived",
+      payload: {
+        sessionId: "sess-arch",
+        projectId: "proj-1",
+        session: { ...sampleSession, id: "sess-arch", status: "stopped", archivedAt: NOW_ISO },
+      },
+      ts: NOW_ISO,
+    });
+    expect(archived.type).toBe("session.archived");
+    if (archived.type === "session.archived") {
+      expect(archived.payload.sessionId).toBe("sess-arch");
+      expect(archived.payload.session.archivedAt).toBe(NOW_ISO);
+    }
+
+    const cancelled = EventEnvelope.parse({
+      seq: 302,
+      sessionId: "sess-arch",
+      type: "agent.turn.cancelled",
+      payload: {
+        type: "turn.cancelled",
+        sessionId: "sess-arch",
+        threadId: "th-1",
+        turnId: "turn-1",
+        turn: {
+          id: "turn-1",
+          sessionId: "sess-arch",
+          threadId: "th-1",
+          status: "interrupted",
+          completedAt: 1764057600000,
+        },
+      },
+      ts: NOW_ISO,
+    });
+    expect(cancelled.type).toBe("agent.turn.interrupted");
+    if (cancelled.type === "agent.turn.interrupted") {
+      expect(cancelled.payload.turnId).toBe("turn-1");
+      expect(cancelled.payload.threadId).toBe("th-1");
+    }
+
+    const roomMsg = EventEnvelope.parse({
+      seq: 303,
+      sessionId: null,
+      type: "room.message",
+      payload: {
+        roomId: "room-1",
+        chainId: "chain-1",
+        state: "TURN_ACTIVE",
+        turnSeq: 2,
+        message: { messageId: "m-1", content: "hi" },
+      },
+      ts: NOW_ISO,
+    });
+    expect(roomMsg.type).toBe("room.message");
+
+    for (const type of ["room.halted", "room.halted_budget", "room.halted_loop"] as const) {
+      const env = EventEnvelope.parse({
+        seq: 304,
+        sessionId: null,
+        type,
+        payload: { roomId: "room-1", chainId: "chain-1", reason: "limit", haltReason: "limit" },
+        ts: NOW_ISO,
+      });
+      expect(env.type).toBe(type);
+    }
+
+    const rawProgress = RawEventEnvelope.parse({
+      seq: 0,
+      sessionId: null,
+      type: "room.progress",
+      payload: {
+        roomId: "room-1",
+        chainId: "chain-1",
+        botId: "bot-1",
+        displayName: "Helper",
+        provider: "brand-new-provider",
+        model: "brand-new-model",
+        hop: 1,
+        maxHops: 3,
+        phase: "working",
+        label: "Thinking",
+        heartbeat: false,
+        hasOutput: false,
+      },
+      ts: NOW_ISO,
+    });
+    const parsedProgress = RoomProgressEnvelope.parse(rawProgress);
+    expect(parsedProgress.payload.roomId).toBe("room-1");
+    expect(parsedProgress.payload.provider).toBe("brand-new-provider");
   });
 });

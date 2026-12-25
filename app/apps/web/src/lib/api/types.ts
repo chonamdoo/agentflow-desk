@@ -1,6 +1,5 @@
 import type {
   AfCheckCompositionResponse,
-  AfCompositionDetailResponse,
   AfCompositionListResponse,
   AfDeleteCompositionResponse,
   AfReviewMutationResponse,
@@ -23,7 +22,6 @@ export interface SaveAfCompositionBody {
 
 export interface AfCompositionsApi {
   listAfCompositions(projectId: string): Promise<AfCompositionListResponse>;
-  getAfComposition(projectId: string, id: string): Promise<AfCompositionDetailResponse>;
   checkAfComposition(projectId: string, yaml: string): Promise<AfCheckCompositionResponse>;
   saveAfComposition(
     projectId: string,

@@ -33,6 +33,9 @@ targets:
     info:
       path: AgentFlowApp/Info.plist
       properties:
+        CFBundleDevelopmentRegion: ko
+        CFBundleLocalizations:
+          - ko
         CFBundleDisplayName: Nara
         CFBundleShortVersionString: "1.0.0"
         CFBundleVersion: "20"

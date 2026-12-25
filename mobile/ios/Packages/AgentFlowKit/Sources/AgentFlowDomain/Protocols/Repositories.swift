@@ -37,42 +37,32 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     case unauthorized
     case invalidInput(String)
 
-    public var errorDescription: String? {
+    public var errorDescription: String? { userFacingMessageKo }
+
+    public var userFacingMessageKo: String {
         switch self {
         case .noActiveProfile:
             return "연결된 Nara 호스트가 없습니다."
         case .keychainLocked:
             return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
         case .biometricRequired:
-            return "이 작업은 생체 인증이 필요합니다."
+            return "이 작업은 Face ID 확인이 필요합니다."
         case .biometricFailed(let reason):
-            return reason
-        case .actionForbiddenOnMobile(let action):
-            return "\(action.rawValue)은(는) 모바일에서 할 수 없습니다."
-        case .approvalExpired(let id):
-            return "승인 \(id)의 TTL이 지났습니다."
-        case .serverRefused(let code, let message):
-            if code == "invalid_datetime" {
-                return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
-            }
-            return "[\(code)] \(message)"
-        case .networkFailure(let message):
-            return message
-        case .transportFailure(_, let message):
-            return message
-        case .unauthorized:
-            return "인증이 필요합니다."
-        case .invalidInput(let message):
-            return message
-        }
-    }
-
-    public var userFacingMessageKo: String {
-        switch self {
+            return UserFacingCopy.sanitizeRawMessageKo(reason, defaultMessage: "Face ID 확인을 완료하지 못했습니다.")
+        case .actionForbiddenOnMobile:
+            return "이 기기에서는 이 작업을 할 수 없습니다."
+        case .approvalExpired:
+            return "확인 유효 시간이 지나 처리할 수 없습니다."
         case .serverRefused(let code, let message):
             return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
-        default:
-            return errorDescription ?? "요청을 처리하지 못했습니다."
+        case .networkFailure(let message):
+            return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "네트워크 오류로 요청을 처리하지 못했습니다.")
+        case .transportFailure(let kind, _):
+            return UserFacingCopy.transportErrorMessageKo(kind)
+        case .unauthorized:
+            return "인증이 필요합니다. 기기를 다시 연결해 주세요."
+        case .invalidInput(let message):
+            return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "입력 내용을 확인해 주세요.")
         }
     }
 }
@@ -723,6 +713,11 @@ public protocol ProjectRepository: Sendable {
         clientMessageId: String?
     ) async throws -> String
     func interruptSession(sessionId: String) async throws -> String
+    func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws
     func stopSubagent(
         sessionId: String,
         itemId: String,
@@ -830,6 +825,17 @@ public extension ProjectRepository {
 
     func interruptSession(sessionId: String) async throws -> String {
         "interrupted"
+    }
+
+    func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 질문에 답할 수 없습니다."
+        )
     }
 
     func stopSubagent(

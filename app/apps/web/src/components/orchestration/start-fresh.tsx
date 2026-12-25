@@ -15,6 +15,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 
@@ -164,6 +165,7 @@ function StartFreshDialog({
   pending: boolean;
   onConfirm: () => void;
 }) {
+  const { t } = useI18n();
   const name = roleName(session);
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -177,7 +179,7 @@ function StartFreshDialog({
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
+          <AlertDialogCancel disabled={pending}>{t("ambient.cancel")}</AlertDialogCancel>
           <AlertDialogAction
             disabled={pending}
             onClick={(e) => {

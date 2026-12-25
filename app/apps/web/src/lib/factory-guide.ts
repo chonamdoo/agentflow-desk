@@ -93,20 +93,6 @@ export const FACTORY_GUIDE_SOURCE: string = source;
 /** The guide, parsed once. */
 export const FACTORY_GUIDE: Guide = parseGuide(withDocLinks(source));
 
-/**
- * Where the app opens the guide from a place in the Factory view: each pipeline stage's empty
- * state and the "Needs you" lane. A test checks every one is a heading in the doc.
- */
-export const GUIDE_ANCHOR = {
-  intake: "intake-and-classification",
-  type: "agent-slots-and-priority",
-  building: "reproduce-or-analyze-then-implement",
-  reviewing: "review",
-  merge: "the-merge-queue",
-  merged: "watching-main-after-a-merge",
-  needsYou: "what-needs-you",
-} as const;
-
 /** Where a link in the guide goes: `#anchor` stays in the guide, anything else opens a new tab. */
 export function guideLink(
   href: string,

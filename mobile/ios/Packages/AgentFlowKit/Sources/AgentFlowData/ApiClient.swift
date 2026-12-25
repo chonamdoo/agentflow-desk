@@ -404,7 +404,7 @@ public final class AgentFlowAPIClient: Sendable {
         do {
             return try decoder.decode(Response.self, from: data)
         } catch {
-            throw DomainError.networkFailure("응답을 읽지 못했습니다: \(error.localizedDescription)")
+            throw DomainError.networkFailure(UserFacingCopy.errorMessageKo(error))
         }
     }
 
@@ -534,7 +534,10 @@ public final class AgentFlowAPIClient: Sendable {
     static let roomPreExecutionConflictCodes: Set<String> = [
         "turn_seq_conflict",
         "room_not_active",
-        "room_sender_changed"
+        "room_sender_changed",
+        "material_version_mismatch",
+        "material_recipient_mismatch",
+        "material_request_mismatch"
     ]
 
     static func transportKind(for code: URLError.Code) -> TransportFailureKind {
