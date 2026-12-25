@@ -447,6 +447,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.binding.title": "봇별 채널 · 계정 연결",
   "channels.binding.connector": "커넥터",
   "channels.binding.noConnector": "연결된 커넥터 없음",
+  "channels.binding.chooseConnector": "커넥터를 골라 주세요",
   "channels.binding.scope": "허용 범위",
   "channels.binding.mode.readOnly": "읽기 전용",
   "channels.binding.mode.draftOnly": "초안 작성 전용",

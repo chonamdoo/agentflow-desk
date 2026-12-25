@@ -58,8 +58,8 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
     await queryClient.invalidateQueries({ queryKey });
   };
 
-  const targetId =
-    (connectors.find((c) => c.id === selectedConnectorId) ?? connectors[0])?.id ?? "";
+  if (selectedConnectorId === "" && connectors[0]) setSelectedConnectorId(connectors[0].id);
+  const targetId = connectors.some((c) => c.id === selectedConnectorId) ? selectedConnectorId : "";
 
   const handleSave = async () => {
     if (!targetId) return;
@@ -128,8 +128,14 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
             onChange={(e) => setSelectedConnectorId(e.target.value)}
             className="h-8 rounded-md border border-[var(--line)] bg-[var(--sunk)] px-2 text-xs text-foreground"
           >
-            {connectors.length === 0 ? (
-              <option value="">{t("channels.binding.noConnector")}</option>
+            {targetId === "" ? (
+              <option value="">
+                {t(
+                  connectors.length === 0
+                    ? "channels.binding.noConnector"
+                    : "channels.binding.chooseConnector",
+                )}
+              </option>
             ) : null}
             {connectors.map((c) => (
               <option key={c.id} value={c.id}>
@@ -167,7 +173,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
             type="button"
             size="sm"
             data-testid="binding-save-btn"
-            disabled={busy || connectors.length === 0}
+            disabled={busy || targetId === ""}
             onClick={() => void handleSave()}
           >
             {t("channels.binding.connect")}

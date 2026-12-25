@@ -300,6 +300,40 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
     });
   });
 
+  it("never moves the connector choice by itself when the live list changes", async () => {
+    const puts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "PUT") puts.push(String(input));
+        return new Response(JSON.stringify({ bindings: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    const shown = { ...makeConnector(), id: "shown", label: "Shown" };
+    const added = { ...makeConnector(), id: "added", label: "Added" };
+    const view = render(<BotConnectorBindings botId="bot-1" connectors={[shown]} />, {
+      wrapper: ClientWrapper,
+    });
+    const select = screen.getByTestId("binding-connector-select") as HTMLSelectElement;
+    const save = screen.getByTestId("binding-save-btn") as HTMLButtonElement;
+
+    view.rerender(<BotConnectorBindings botId="bot-1" connectors={[added, shown]} />);
+    expect(select.value).toBe("shown");
+    fireEvent.click(save);
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toContain("/bindings/shown");
+    await waitFor(() => expect(save.disabled).toBe(false));
+
+    view.rerender(<BotConnectorBindings botId="bot-1" connectors={[added]} />);
+    expect(select.value).toBe("");
+    expect(save.disabled).toBe(true);
+    fireEvent.change(select, { target: { value: "added" } });
+    expect(save.disabled).toBe(false);
+  });
+
   it("keeps a late list of the previous bot off the screen of the next bot", async () => {
     let releaseFirst = () => {};
     const firstHeld = new Promise<void>((resolve) => {

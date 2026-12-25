@@ -455,6 +455,7 @@ export const enPages = {
   "channels.binding.title": "Channel and account links per bot",
   "channels.binding.connector": "Connector",
   "channels.binding.noConnector": "No connected connector",
+  "channels.binding.chooseConnector": "Choose a connector",
   "channels.binding.scope": "Allowed scope",
   "channels.binding.mode.readOnly": "Read only",
   "channels.binding.mode.draftOnly": "Drafts only",
