@@ -130,19 +130,27 @@ python3 tools/dev-check.py ios
 python3 tools/dev-check.py server --workspace
 python3 tools/dev-check.py changed
 python3 tools/dev-check.py changed main
+python3 tools/dev-check.py changed-full
+python3 tools/dev-check.py changed-full main
 ```
 
-- `changed`는 기준 브랜치(기본 `origin/main`)와의 공통 조상부터 작업 트리까지 바뀐 파일(커밋·미커밋·추적하지 않는 파일)을 보고 영향을 받는 시험만 순서대로 한 번씩 실행합니다. 첫 실패에서 멈춥니다. Android는 `testDebugUnitTest :core:agui:test :core:model:test :domain:test`로, 나머지는 각 명령의 기본 전체 시험으로 실행합니다. `--wait`는 선택한 시험 전체의 대기 시간 합계에 적용합니다. `--force` 같은 옵션은 `changed` 앞에 넣으세요. 기준이 `-`로 시작하면 거절합니다. 표준 오류의 `af-dev-check-plan` JSON에 바뀐 파일 수와 선택한 시험을 남깁니다. 시험마다 읽는 경로는 아래와 같습니다. 서버 시험은 배선·문서 게이트가 저장소 전체를 읽으므로 모든 변경에 실행합니다.
+- `changed`는 작업 중에 씁니다. 기준 브랜치(기본 `origin/main`)와 작업 트리 사이에서 바뀐 파일을 보고, 관련 클라이언트 시험과 바뀐 기능의 서버 시험만 순서대로 실행합니다. 첫 실패에서 멈춥니다. 전체 시험은 병합 직전에 묶음당 한 번 돌립니다. 다른 기능이 깨진 것은 병합 직전에야 드러납니다.
+  - `server-rs/`가 바뀌지 않으면 서버 명령을 돌리지 않습니다.
+  - `server-rs/`가 바뀌면 바뀐 크레이트와 그 크레이트를 쓰는 크레이트를 `cargo check --locked --tests`로 먼저 확인합니다. 이어서 바뀐 시험 파일(`tests/*.rs`, `tests/<이름>/main.rs`와 하위 파일 포함)은 그 파일의 시험을, 바뀐 `src/` 파일은 실제 모듈 경로(`#[path = "..."]` 포함)의 lib 시험(`#[test]`가 있을 때)과 이름이 같은 접두사의 통합 시험을 고릅니다. `tests/suite/all.rs`에 합쳐진 시험은 `--test all -- <모듈>::` 필터로 돌립니다. 고른 서버 시험의 통과 수가 0이면 실패로 끝냅니다.
+  - 고를 시험이 없으면 `cargo check`만 실행하고 `af-dev-check-plan` JSON의 `check_only`와 `unmatched_server_files`에 남깁니다. `Cargo.toml`·`Cargo.lock`·`build.rs`·`migrations/`·`src/lib.rs`·`src/main.rs`·`tests/suite/all.rs`와 `design/`·`skills/`·`tests/`·분류 밖 경로(`tools/`·`.agent-flow/`·`.github/`·`deploy/`·`native/` 등) 변경은 `full_test_needed`와 `full_test_reasons`에 남깁니다. `tools/` 파일은 짝이 되는 `tools/test-<이름>` 파일을 `tool_tests`에 적습니다. 문서만 바뀐 경우를 빼고 실행할 명령이 0개이면 표준 오류에 알리고 실패합니다.
+  - 표준 오류의 `af-dev-check-plan` JSON에는 `scope: "targeted"`, 고른 시험(`steps`), `skipped_full_server: true`, `tool_tests`, `merge_command: "python3 tools/dev-check.py changed-full"`이 들어갑니다.
+- `changed-full`은 병합 직전용입니다. 예전 `changed`처럼 영향받는 시험과 서버 전체 시험을 실행합니다.
+- Android는 `testDebugUnitTest :core:agui:test :core:model:test :domain:test`로, 나머지는 각 명령의 기본 시험으로 실행합니다. `--wait`는 선택한 시험 전체의 대기 시간 합계에 적용합니다. `--force` 같은 옵션은 `changed`·`changed-full` 앞에 넣으세요. 기준이 `-`로 시작하면 거절합니다. 두 명령 모두 `--parallel`과 함께 쓸 수 없습니다. 시험마다 `changed`가 읽는 경로는 아래와 같습니다(`changed-full`은 `ios`·`android`·`gpui`에서 `server-rs/` 전체를, `server`에서 저장소 전체를 읽습니다).
 
-  | 시험 | 읽는 경로 |
+  | 시험 | `changed`에서 읽는 경로 |
   |---|---|
-  | `web` | `app/`, `design/`, `docs/` |
-  | `ios` | `mobile/ios/`, `design/`, `server-rs/` |
-  | `android` | `mobile/android/`, `design/`, `docs/`, `server-rs/` |
-  | `gpui` | `experiments/desk-gpui/`, `server-rs/`, `design/`, `tests/`, `skills/` |
-  | `server` | 저장소 전체 |
+  | `web` / `web-shared` | `app/`, `design/`, `docs/` |
+  | `ios` | `mobile/ios/`, `design/`, `server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json` |
+  | `android` | `mobile/android/`, `design/`, `docs/` |
+  | `gpui` | `experiments/desk-gpui/`, `design/`, `tests/`, `skills/` |
+  | `server-check` / `server` | `server-rs/` (바뀐 크레이트·의존 크레이트 확인, 고친 기능의 시험만 실행) |
 
-  웹만 바꾸면 `web`과 `server`, 서버만 바꾸면 `ios`·`android`·`gpui`·`server`를 실행하고 웹 시험은 건너뜁니다. `changed`는 전체 시험을 실행하므로 `--parallel`과 함께 쓸 수 없습니다.
+  웹만 바꾸면 `web`과 `web-shared`만 실행합니다. 서버 라우트 하나만 바꾸면 `server-check`와 해당 lib·통합 시험만 실행합니다. 서버 변경이 Mac 앱(`gpui`)을 깨뜨리는지는 병합 직전에 확인합니다.
 - 같은 입력은 다시 빌드하지 않습니다. 아래 입력이 모두 같고 24시간 안에 통과한 기록이 있으면 실행하지 않고 `cached: true`로 0을 반환합니다.
   - 시험 이름과 인수
   - HEAD 커밋과 index 상태
@@ -161,9 +169,10 @@ python3 tools/dev-check.py changed main
 
   통과 기록은 `/tmp/af-desk-<uid>-passed/`에 남고 48시간이 지나면 지웁니다. 다른 실행이 잠근 기록은 지우지 않습니다. 실행 중 파일을 바꿨다가 원래대로 되돌린 경우는 알아차리지 못합니다. `.gitignore`가 제외한 파일(설치된 의존성 등)은 비교하지 않으므로, 의존성을 다시 설치했으면 `--force`를 쓰세요.
 
-- 기본값은 단독 실행입니다. 병렬 실행은 메모리 압력이 정상일 때 Rust 그룹(서버·GPUI·빌드) 여러 건과 클라이언트 그룹(Android·iOS·웹) 한 건까지 허용합니다. Rust 동시 실행 수는 CPU 4개와 메모리 10GB당 하나이며 시스템 몫 8GB를 먼저 빼고, 최소 2건입니다(CPU 18개·메모리 48GB 장비에서 4건). 압력이 높으면 실행 중인 다른 작업이 모두 끝난 뒤에 들어갑니다. 들어간 뒤에는 자리를 나누므로, 압력이 정상으로 돌아오면 다음 실행이 바로 함께 돕니다. 근거: `af-desk-server`를 처음부터 빌드할 때 프로세스 하나의 최대 RSS는 9.2GB였고, 작업자 13개가 시험하는 동안 10초마다 잰 컴파일러 전체 RSS 합계는 최대 14.6GB였으며, 두 건만 허용했을 때 29회 실행의 평균 CPU 사용은 18개 중 1.6개였습니다. 작업 트리마다 `CARGO_TARGET_DIR`을 따로 두세요. 같은 폴더를 쓰면 Cargo 잠금에서 다시 기다립니다. 압력을 조회할 수 없으면 끝날 때까지 단독 실행합니다. 단독 실행이 공용 잠금을 기다리는 동안 다른 그룹의 새 시험도 기다립니다.
+- 기본값은 단독 실행입니다. 병렬 실행은 메모리 압력이 정상일 때 Rust 그룹(서버·GPUI·빌드) 여러 건과 클라이언트 그룹(Android·iOS·웹) 두 건까지 허용합니다. 클라이언트 그룹에서는 같은 작업 폴더의 같은 플랫폼(`web`·`web-shared`는 `web`으로 묶음)을 한 번에 한 건만 실행합니다. `ios`는 작업 폴더가 달라도 한 건만 실행합니다. macOS의 `swift test`가 사용자 계정에 하나뿐인 `UserDefaults.standard`를 함께 쓰기 때문입니다. `changed`가 클라이언트 그룹만 고르면 자동으로 병렬 모드로 실행하고, 서버·GPUI가 섞이거나 `changed-full`이면 단독 실행합니다. Rust 동시 실행 수는 CPU 4개와 메모리 10GB당 하나이며 시스템 몫 8GB를 먼저 빼고, 최소 2건입니다(CPU 18개·메모리 48GB 장비에서 4건). 압력이 높으면 실행 중인 다른 작업이 모두 끝난 뒤에 들어갑니다. 들어간 뒤에는 자리를 나누므로, 압력이 정상으로 돌아오면 다음 실행이 바로 함께 돕니다. 근거: `af-desk-server`를 처음부터 빌드할 때 프로세스 하나의 최대 RSS는 9.2GB였고, 작업자 13개가 시험하는 동안 10초마다 잰 컴파일러 전체 RSS 합계는 최대 14.6GB였으며, 두 건만 허용했을 때 29회 실행의 평균 CPU 사용은 18개 중 1.6개였습니다. 작업 트리마다 `CARGO_TARGET_DIR`을 따로 두세요. 같은 폴더를 쓰면 Cargo 잠금에서 다시 기다립니다. 압력을 조회할 수 없으면 끝날 때까지 단독 실행합니다. 단독 실행이 공용 잠금을 기다리는 동안 다른 그룹의 새 시험도 기다립니다.
+- macOS에서 `gpui`가 관찰 패치를 적용할 때는 임시 폴더 대신 `experiments/desk-gpui/target/dev-check-gpui-observe` 고정 경로를 써서 두 번째 실행부터 바뀐 것만 다시 빌드합니다. 매번 같은 부모 폴더의 임시 자리에 패치 결과를 만든 뒤 기존 고정 폴더와 이름·종류·내용·심볼릭 링크 대상이 완전히 같으면 고정 폴더를 그대로 두고(파일 시각 유지) 임시 자리를 지우며, 다르거나 없으면 교체합니다. 고정 경로나 `experiments/desk-gpui/target`이 심볼릭 링크이면 거절하고, 같은 작업 폴더에서는 `dev-check-gpui-observe.lock`으로 동시 사용을 막습니다. `tools/gallery-gate.sh`의 `target/gallery/gpui-observe`와는 분리되어 있습니다.
 - Rust 실행에서는 `CARGO_INCREMENTAL` 값을 지우고 Cargo 기본값(개발·시험 빌드는 증분)을 씁니다. `af-desk-server`에서 함수 하나를 고친 뒤 `--lib` 시험을 다시 빌드할 때 CPU 시간은 증분 20초, `CARGO_INCREMENTAL=0` 343초였습니다. 같은 폴더라도 작업 트리 경로가 바뀌면 증분 캐시를 쓰지 못하므로 다른 작업 트리의 `target`을 복사하거나 나눠 쓰지 마세요.
-- `server` 시험이 `af-desk-server`를 고르면 실행기가 `--features af-desk-server/test-support`를 붙입니다. Cargo를 직접 부를 때는 `-p af-desk-server --features test-support`로 부르세요. 빠뜨리면 `af-test-support-guard`가 컴파일을 멈춥니다. 편집기의 rust-analyzer에는 `rust-analyzer.cargo.features`를 `["af-desk-server/test-support"]`로 설정하세요. 라이브러리를 두 번 컴파일하지 않으면서, 시험이 운영용 프로바이더 경로로 빌드되는 것을 막는 장치입니다.
+- `server` 또는 `server-check`가 `af-desk-server`를 고르면 실행기가 `--features af-desk-server/test-support`를 붙입니다. Cargo를 직접 부를 때는 `-p af-desk-server --features test-support`로 부르세요. 빠뜨리면 `af-test-support-guard`가 컴파일을 멈춥니다. 편집기의 rust-analyzer에는 `rust-analyzer.cargo.features`를 `["af-desk-server/test-support"]`로 설정하세요. 라이브러리를 두 번 컴파일하지 않으면서, 시험이 운영용 프로바이더 경로로 빌드되는 것을 막는 장치입니다.
 - 작업 트리는 `~/.agentflow-worktrees/<이름>`처럼 재부팅해도 남는 곳에 만드세요. macOS는 재부팅할 때 `/tmp`를 비우므로 커밋하지 않은 변경도 사라집니다.
 - Rust 명령을 실제로 실행한 뒤에는 최대 30분에 한 번, 분리된 프로세스가 연결된 작업 트리의 Cargo 캐시를 정리합니다. 대상은 `server-rs/target`, `experiments/desk-gpui/target`, 화면 갤러리 빌드의 `debug`·`release` 안에 있는 `deps`와 `incremental`입니다. 다시 필요하면 Cargo가 처음부터 빌드합니다. `CARGO_TARGET_DIR`로 지정한 다른 폴더는 정리하지 않습니다.
   - 12시간 동안 쓰지 않은 캐시를 지웁니다. 합계가 100GiB를 넘으면 오래 쓰지 않은 것부터 지우되, 최근 1시간 안에 쓴 것은 남기므로 100GiB를 넘을 수 있습니다.

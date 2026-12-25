@@ -1212,6 +1212,7 @@ impl ServerState {
             );
         }
         state.af_cli_probe.spawn_refresh();
+        crate::workflow_runtime::telegram_receive::spawn_telegram_receive(state);
         Ok(())
     }
 
@@ -1617,6 +1618,16 @@ impl RunningServer {
             .test_webhook_wake_runner
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = runner;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_telegram_receive_interval(&self, interval: Option<Duration>) {
+        *self
+            .state
+            .batch3_state
+            .test_telegram_receive_interval
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = interval;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4444,6 +4455,14 @@ async fn dispatch_in_request_scope(
             boot_hold_response(csp_host_ref, skip_csp),
             set_cookie,
         )));
+    }
+
+    if !proxy_only
+        && state.db.is_some()
+        && parts.method == Method::POST
+        && decoded_path == "/api/af/gc"
+    {
+        state.af_cli_probe.refresh().await;
     }
 
     if !proxy_only

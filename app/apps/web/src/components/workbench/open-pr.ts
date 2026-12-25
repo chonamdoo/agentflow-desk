@@ -73,22 +73,24 @@ export function useAskForPullRequest(sessionId: string): () => void {
   const queryClient = useQueryClient();
   const send = useMutation({
     mutationFn: ({
+      targetSessionId,
       clientMessageId,
     }: {
+      targetSessionId: string;
       clientMessageId: string;
       epoch: number;
       after: string | null;
-    }) => client.sendMessage(sessionId, { text: OPEN_PR_PROMPT }, "queue", { clientMessageId }),
-    onSuccess: () => {
-      failedPrRequestIds.delete(sessionId);
+    }) => client.sendMessage(targetSessionId, { text: OPEN_PR_PROMPT }, "queue", { clientMessageId }),
+    onSuccess: (_data, { targetSessionId }) => {
+      failedPrRequestIds.delete(targetSessionId);
       toast.success("Asked the agent to open a pull request");
     },
-    onError: (e, { clientMessageId, epoch, after }) => {
-      usePrRequestsStore.getState().forget(sessionId);
+    onError: (e, { targetSessionId, clientMessageId, epoch, after }) => {
+      usePrRequestsStore.getState().forget(targetSessionId);
       if (epoch === getComposerDraftAuthEpoch() && shouldPreserveClientMessageIdOnError(e)) {
-        failedPrRequestIds.set(sessionId, { epoch, after, clientMessageId });
+        failedPrRequestIds.set(targetSessionId, { epoch, after, clientMessageId });
       } else {
-        failedPrRequestIds.delete(sessionId);
+        failedPrRequestIds.delete(targetSessionId);
       }
       toast.error("Couldn't ask for a pull request", { description: e.message });
     },
@@ -110,6 +112,6 @@ export function useAskForPullRequest(sessionId: string): () => void {
         : createClientMessageId();
     failedPrRequestIds.delete(sessionId);
     usePrRequestsStore.getState().ask(sessionId, { after });
-    send.mutate({ clientMessageId, epoch, after });
+    send.mutate({ targetSessionId: sessionId, clientMessageId, epoch, after });
   };
 }

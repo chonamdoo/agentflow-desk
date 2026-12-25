@@ -99,7 +99,7 @@ test("a session whose recorded patches have no file headers opens and shows them
       if (request.url().endsWith(`/api/sessions/${sessionId}/restore`))
         restores.push(request.url());
     });
-    const restore = card("notes.txt").getByRole("button", { name: "Restore notes.txt" });
+    const restore = card("notes.txt").getByRole("button", { name: "notes.txt 되돌리기" });
     await restore.focus();
     await restore.press("Enter");
     const dialog = page.getByRole("alertdialog", { name: "파일을 되돌릴까요?" });

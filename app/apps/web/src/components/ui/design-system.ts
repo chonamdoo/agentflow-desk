@@ -3,13 +3,6 @@ export {
   type ActionSheetDialogProps,
 } from "@/components/ui/action-sheet-dialog";
 export {
-  AmbientToastCard,
-  type ShortcutItem,
-  ShortcutList,
-  SubagentChipBar,
-  type SubagentChipItem,
-} from "@/components/ui/ambient";
-export {
   type ApprovalActionClass,
   type ApprovalDecisionScope,
   DsApprovalCard,

@@ -6714,7 +6714,11 @@ export function BotWorkspace({
                   ) : null}
                 </div>
 
-                <BotConnectorBindings botId={activeBot.botId} connectors={availableConnectors} />
+                <BotConnectorBindings
+                  key={`connector-bindings-${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  connectors={availableConnectors}
+                />
 
                 <details
                   open={routinesDisclosureOpen}
