@@ -42,12 +42,13 @@ import {
   parseCommentPolicyBoundary,
   SESSION_DIFF_CACHE,
 } from "@/lib/decision-queries";
-import { DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
+import { cardKeys, DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
 import { drawablePatch } from "@/lib/diff-patch";
 import {
   type CommentAnchor,
   captureRange,
   diffScopeKey,
+  fileEntry,
   type ReviewRange,
   scopeFromKey,
 } from "@/lib/diff-review";
@@ -207,9 +208,10 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const listKey = `${sessionId}\0${scopeKey}`;
   const shown = page.key === listKey ? page.shown : DIFF_LIMITS.filesPerPage;
   const drawn = useMemo(
-    () => visibleFiles(files, shown, (f) => anchors.byPath.has(f.path)),
+    () => visibleFiles(files, shown, (f) => anchors.byFile.has(f)),
     [files, shown, anchors],
   );
+  const keys = useMemo(() => cardKeys(files), [files]);
   const body = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
@@ -412,11 +414,12 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           <div className="space-y-3 p-2">
             {drawn.map((f) => (
               <FilePatch
-                key={f.path}
+                key={keys.get(f)}
                 sessionId={sessionId}
                 scopeKey={scopeKey}
                 file={f}
-                annotations={anchors.byPath.get(f.path) ?? noComments}
+                files={files}
+                annotations={anchors.byFile.get(f) ?? noComments}
                 ranges={anchors.ranges}
                 options={{ theme, split, wrap }}
                 commentable={!comparing}
@@ -442,6 +445,7 @@ function FilePatch({
   sessionId,
   scopeKey,
   file,
+  files,
   annotations,
   ranges,
   options,
@@ -452,6 +456,7 @@ function FilePatch({
   sessionId: string;
   scopeKey: string;
   file: DiffFile;
+  files: DiffFile[];
   /** This file's lines with comments under them (`useReviewAnchors`). */
   annotations: CommentAnchor[];
   /** Where each placed comment's lines are now, by comment id. */
@@ -470,17 +475,20 @@ function FilePatch({
   const editingId = useDiffReviewStore(
     (s) =>
       sessionComments(s, sessionId).findLast(
-        (c) => c.path === file.path && c.scopeKey === scopeKey && c.draft !== undefined,
+        (c) => c.draft !== undefined && annotations.some((a) => a.metadata.includes(c.id)),
       )?.id,
   );
   const editingRange = editingId ? ranges.get(editingId) : undefined;
   const onComment = useCallback(
     (selected: SelectedLineRange) => {
       const { range, quote } = captureRange(file.patch, selected);
-      useDiffReviewStore.getState().start(sessionId, { path: file.path, scopeKey, range, quote });
+      const entry = fileEntry(files, file);
+      useDiffReviewStore
+        .getState()
+        .start(sessionId, { path: file.path, scopeKey, range, quote, entry });
       queueMicrotask(() => setPicked(null));
     },
-    [sessionId, scopeKey, file.path, file.patch],
+    [sessionId, scopeKey, file, files],
   );
   const patch = useMemo(() => (open ? drawablePatch(file) : null), [file, open]);
   const pickLines = commentable && !file.binary && patch !== null;

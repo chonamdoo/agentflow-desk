@@ -2625,85 +2625,99 @@ async fn disabling_a_provider_in_settings_sends_the_closed_result_at_once() {
 
 #[tokio::test]
 async fn a_policy_denial_stops_the_waiting_retry_with_its_code() {
-    let chat = Chat::start("denied", json!(["false"]), "true").await;
-    let hash = chat.approve().await;
-    let (session, _) = chat
-        .db
-        .create_session(
-            &json!({
-                "projectId": chat.project,
-                "role": "agent",
-                "provider": "claude",
-                "purpose": "denied",
-                "autonomy": "full",
-                "cwd": chat.repo.display().to_string(),
-            }),
-            UsageInitiatorKind::Owner,
-        )
-        .expect("session");
-    let turn = chat
-        .db
-        .append_session_turn_message(
+    for (label, chosen) in [
+        ("denied", json!({})),
+        (
+            "default-login",
+            json!({ "model": "claude-sonnet-4-6", "accountId": "default:claude" }),
+        ),
+    ] {
+        let denied = chosen.get("accountId").is_none();
+        let chat = Chat::start(label, json!(["false"]), "true").await;
+        let hash = chat.approve().await;
+        let mut input = json!({
+            "projectId": chat.project,
+            "role": "agent",
+            "provider": "claude",
+            "purpose": "denied",
+            "autonomy": "full",
+            "cwd": chat.repo.display().to_string(),
+        });
+        for (key, value) in chosen.as_object().expect("chosen") {
+            input[key] = value.clone();
+        }
+        let (session, _) = chat
+            .db
+            .create_session(&input, UsageInitiatorKind::Owner)
+            .expect("session");
+        let turn = chat
+            .db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "x" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let thread = turn["threadId"].as_str().expect("thread id");
+        let chain = create_pending_chain(
+            &chat.db,
+            &chat.project,
             &session.id,
-            "messages",
-            &json!({ "text": "x" }),
-            TurnOrigin::Owner,
-        )
-        .expect("turn");
-    let thread = turn["threadId"].as_str().expect("thread id");
-    let chain = create_pending_chain(
-        &chat.db,
-        &chat.project,
-        &session.id,
-        turn["turnId"].as_str().expect("turn id"),
-        thread,
-        &hash,
-    );
-    chat.db
-        .try_start_completion_check(&chain, None)
-        .expect("start check");
-    let queued = chat
-        .db
-        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
-            chain_id: &chain,
-            expected_returned_count: 0,
-            code_fingerprint: "fp-1",
-            failure_signature: "sig",
-            failures: &[sample_failure(0, 1)],
-            prompt: "fix it",
-            origin_thread_id: thread,
-            origin_elevation_grant: "owner",
-        })
-        .expect("queue retry");
-    let EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } = queued else {
-        panic!("retry must be queued");
-    };
-    chat.call(
-        Method::PATCH,
-        "/api/settings",
-        json!({ "providers": { "allowlist": [
+            turn["turnId"].as_str().expect("turn id"),
+            thread,
+            &hash,
+        );
+        chat.db
+            .try_start_completion_check(&chain, None)
+            .expect("start check");
+        let queued = chat
+            .db
+            .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+                chain_id: &chain,
+                expected_returned_count: 0,
+                code_fingerprint: "fp-1",
+                failure_signature: "sig",
+                failures: &[sample_failure(0, 1)],
+                prompt: "fix it",
+                origin_thread_id: thread,
+                origin_elevation_grant: "owner",
+            })
+            .expect("queue retry");
+        let EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } = queued else {
+            panic!("retry must be queued");
+        };
+        chat.call(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "providers": { "allowlist": [
             { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
         ] } }),
-    )
-    .await;
-    let env = chat.check_env();
-    let decision = before_auto_turn_start(
-        &env.db,
-        &env.state,
-        &env.realtime,
-        &env.data_dir,
-        &session,
-        &auto_turn_id,
-        TurnProvenance::unattended(ElevationGrant::Owner),
-    )
-    .await;
-    assert_eq!(decision, AutoTurnStartDecision::Denied);
-    let closed = chat.chains(&session.id).remove(0);
-    assert_eq!(closed.reason.as_deref(), Some(REASON_STOPPED));
-    assert_eq!(closed.stopped_by.as_deref(), Some(STOP_POLICY_DENIED));
-    assert_eq!(closed.stop_detail.as_deref(), Some("model_not_allowed"));
-    assert_eq!(chat.provider_calls(), 0);
-    chat.stop().await;
+        )
+        .await;
+        let env = chat.check_env();
+        let decision = before_auto_turn_start(
+            &env.db,
+            &env.state,
+            &env.realtime,
+            &env.data_dir,
+            &session,
+            &auto_turn_id,
+            TurnProvenance::unattended(ElevationGrant::Owner),
+        )
+        .await;
+        let closed = chat.chains(&session.id).remove(0);
+        if denied {
+            assert_eq!(decision, AutoTurnStartDecision::Denied);
+            assert_eq!(closed.reason.as_deref(), Some(REASON_STOPPED));
+            assert_eq!(closed.stopped_by.as_deref(), Some(STOP_POLICY_DENIED));
+            assert_eq!(closed.stop_detail.as_deref(), Some("model_not_allowed"));
+        } else {
+            assert_eq!(decision, AutoTurnStartDecision::Started, "{closed:?}");
+        }
+        assert_eq!(chat.provider_calls(), 0);
+        chat.stop().await;
+    }
 }
 
 #[tokio::test]
