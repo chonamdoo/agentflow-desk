@@ -2300,9 +2300,13 @@ fn check_schedule_updated(
         && let Some(automation_id) = non_empty_pointer(payload, "/automationId")
     {
         let binding = automation_binding(db, aliases, scope, automation_id)?;
+        let mut owners = payload.clone();
+        if let Some(fields) = owners.as_object_mut() {
+            fields.remove("projectId");
+        }
         return Ok(binding.permits()
             && (binding == Binding::Visible
-                || !ForeignOwners::new(db, aliases, scope).named_in(payload)?));
+                || !ForeignOwners::new(db, aliases, scope).named_in(&owners)?));
     }
     if let Some(automation_id) = non_empty_pointer(payload, "/automationId")
         && automation_binding(db, aliases, scope, automation_id)? == Binding::Foreign
