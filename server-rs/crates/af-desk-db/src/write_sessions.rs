@@ -68,10 +68,6 @@ const fn is_zero_count(count: &u64) -> bool {
     *count == 0
 }
 
-const fn is_false(flag: &bool) -> bool {
-    !*flag
-}
-
 pub(crate) fn bot_conv_compact_counts_key(bot_id: &str, conversation_id: &str) -> String {
     format!(
         "bot_conv_compact_counts:{}:{}",
