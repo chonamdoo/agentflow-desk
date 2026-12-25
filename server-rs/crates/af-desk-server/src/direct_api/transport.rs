@@ -174,25 +174,7 @@ pub(crate) fn is_expected_runtime_path(runtime: DirectApiRuntime, path: &str) ->
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub fn validate_target(
-    runtime: DirectApiRuntime,
-    logical_url: &str,
-    allowed_hosts: &[String],
-) -> Result<ValidatedDirectApiTarget, DirectApiError> {
-    validate_target_inner(runtime, logical_url, allowed_hosts)
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn validate_target(
-    runtime: DirectApiRuntime,
-    logical_url: &str,
-    allowed_hosts: &[String],
-) -> Result<ValidatedDirectApiTarget, DirectApiError> {
-    validate_target_inner(runtime, logical_url, allowed_hosts)
-}
-
-fn validate_target_inner(
     runtime: DirectApiRuntime,
     logical_url: &str,
     allowed_hosts: &[String],
@@ -302,23 +284,7 @@ impl fmt::Debug for DirectApiAuthHeader {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub fn build_auth_header(
-    runtime: DirectApiRuntime,
-    secret: DirectApiSecret,
-) -> DirectApiAuthHeader {
-    build_auth_header_inner(runtime, secret)
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn build_auth_header(
-    runtime: DirectApiRuntime,
-    secret: DirectApiSecret,
-) -> DirectApiAuthHeader {
-    build_auth_header_inner(runtime, secret)
-}
-
-fn build_auth_header_inner(
     runtime: DirectApiRuntime,
     secret: DirectApiSecret,
 ) -> DirectApiAuthHeader {

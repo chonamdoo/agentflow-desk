@@ -1280,25 +1280,7 @@ fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
         .map(|u| (u, false))
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub fn ingest_codex_value(
-    val: &Value,
-    snapshot: &mut CliUsageSnapshot,
-    saw_turn_completed: &mut bool,
-) {
-    ingest_codex_value_inner(val, snapshot, saw_turn_completed);
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn ingest_codex_value(
-    val: &Value,
-    snapshot: &mut CliUsageSnapshot,
-    saw_turn_completed: &mut bool,
-) {
-    ingest_codex_value_inner(val, snapshot, saw_turn_completed);
-}
-
-fn ingest_codex_value_inner(
     val: &Value,
     snapshot: &mut CliUsageSnapshot,
     saw_turn_completed: &mut bool,

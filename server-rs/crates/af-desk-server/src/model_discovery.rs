@@ -1060,17 +1060,7 @@ impl ModelDiscoveryCache {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn with_model_traits(provider: SupportedProvider, models: Vec<Value>) -> Vec<Value> {
-    with_model_traits_inner(provider, models)
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn with_model_traits(provider: SupportedProvider, models: Vec<Value>) -> Vec<Value> {
-    with_model_traits_inner(provider, models)
-}
-
-fn with_model_traits_inner(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
+pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
     for model in &mut models {
         let Some(entry) = model.as_object_mut() else {
             continue;

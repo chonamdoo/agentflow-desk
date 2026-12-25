@@ -194,17 +194,7 @@ impl<'a> ProbeCtx<'a> {
         Self { data_dir, ..self }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn with_settings(self, settings: &'a serde_json::Value) -> Self {
-        self.with_settings_inner(settings)
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    pub fn with_settings(self, settings: &'a serde_json::Value) -> Self {
-        self.with_settings_inner(settings)
-    }
-
-    fn with_settings_inner(self, settings: &'a serde_json::Value) -> Self {
         Self {
             settings: Some(settings),
             ..self

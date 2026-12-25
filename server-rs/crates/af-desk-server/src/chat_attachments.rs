@@ -1596,39 +1596,11 @@ pub struct PendingUploads {
 }
 
 impl PendingUploads {
-    #[cfg(any(test, feature = "test-support"))]
     pub fn files(&self) -> &[SavedChatAttachment] {
-        self.files_inner()
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    pub fn files(&self) -> &[SavedChatAttachment] {
-        self.files_inner()
-    }
-
-    fn files_inner(&self) -> &[SavedChatAttachment] {
         &self.files
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn publish_room(
-        &mut self,
-        tx: &af_desk_db::rusqlite::Connection,
-        room_id: &str,
-    ) -> Result<Vec<String>, af_desk_db::DbError> {
-        self.publish_room_inner(tx, room_id)
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    pub fn publish_room(
-        &mut self,
-        tx: &af_desk_db::rusqlite::Connection,
-        room_id: &str,
-    ) -> Result<Vec<String>, af_desk_db::DbError> {
-        self.publish_room_inner(tx, room_id)
-    }
-
-    fn publish_room_inner(
         &mut self,
         tx: &af_desk_db::rusqlite::Connection,
         room_id: &str,
@@ -1829,17 +1801,7 @@ impl PendingUploads {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn finish(self) -> Vec<SavedChatAttachment> {
-        self.finish_inner()
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    pub fn finish(self) -> Vec<SavedChatAttachment> {
-        self.finish_inner()
-    }
-
-    fn finish_inner(mut self) -> Vec<SavedChatAttachment> {
+    pub fn finish(mut self) -> Vec<SavedChatAttachment> {
         if self.published != self.files.len() {
             return Vec::new();
         }
@@ -1864,25 +1826,7 @@ impl Drop for PendingUploads {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub fn prepare_room_uploads(
-    data_dir: &Path,
-    room_id: &str,
-    body: &Value,
-) -> Result<(Value, PendingUploads), AttachmentError> {
-    prepare_room_uploads_inner(data_dir, room_id, body)
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-pub fn prepare_room_uploads(
-    data_dir: &Path,
-    room_id: &str,
-    body: &Value,
-) -> Result<(Value, PendingUploads), AttachmentError> {
-    prepare_room_uploads_inner(data_dir, room_id, body)
-}
-
-fn prepare_room_uploads_inner(
     data_dir: &Path,
     room_id: &str,
     body: &Value,
