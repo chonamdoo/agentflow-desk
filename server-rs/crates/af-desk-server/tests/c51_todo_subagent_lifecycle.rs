@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::Config;
 use af_desk_server::model_discovery::ModelDiscoveryCache;
-use af_desk_server::providers::{StructuredProgressSupport, SupportedProvider};
+use af_desk_server::providers::{StreamDialect, StructuredProgressSupport, SupportedProvider};
 use af_desk_server::server::spawn_server;
 use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
@@ -53,6 +53,16 @@ async fn http_req(
     path: &str,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value), Box<dyn std::error::Error + Send + Sync>> {
+    http_req_with_token(port, TEST_TOKEN, method, path, body).await
+}
+
+async fn http_req_with_token(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value), Box<dyn std::error::Error + Send + Sync>> {
     let stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
@@ -64,7 +74,7 @@ async fn http_req(
         .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        .header("authorization", format!("Bearer {token}"));
     if !body_bytes.is_empty() {
         builder = builder.header("content-type", "application/json");
     }
@@ -112,6 +122,14 @@ async fn spawn_test_server(
     root: &Path,
     fake_cli: PathBuf,
 ) -> af_desk_server::server::RunningServer {
+    spawn_test_server_with_token(root, fake_cli, TEST_TOKEN).await
+}
+
+async fn spawn_test_server_with_token(
+    root: &Path,
+    fake_cli: PathBuf,
+    token: &str,
+) -> af_desk_server::server::RunningServer {
     let lock_dir = root.join("lock");
     let data_dir = root.join("data");
     fs::create_dir_all(&lock_dir).expect("lock dir");
@@ -119,7 +137,7 @@ async fn spawn_test_server(
     let cfg = Config {
         port: 0,
         host: "127.0.0.1".to_string(),
-        token: TEST_TOKEN.to_string(),
+        token: token.to_string(),
         allowed_origins: Vec::new(),
         legacy_upstream: None,
         shadow_log: None,
@@ -140,10 +158,15 @@ async fn spawn_test_server(
 }
 
 async fn wait_for_session_idle(port: u16, session_id: &str) -> Value {
+    wait_for_session_idle_with_token(port, TEST_TOKEN, session_id).await
+}
+
+async fn wait_for_session_idle_with_token(port: u16, token: &str, session_id: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let (status, snap) = http_req(
+        let (status, snap) = http_req_with_token(
             port,
+            token,
             Method::GET,
             &format!("/api/sessions/{session_id}/snapshot"),
             None,
@@ -1654,4 +1677,191 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"D
             assert_eq!(terminal[0].payload["threadId"], entry["threadId"]);
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_description_and_summary_hide_boundary_values_and_keep_ellipsis() {
+    let root = unique_temp_dir("subagent-boundary-hide");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let secret = "amber-harbor-lantern-9472";
+    let secret_prefix = &secret[..7];
+    let long_desc = format!("{} {}", "d".repeat(232), secret);
+    let long_summary = format!("{} {}", "s".repeat(232), secret);
+    let fake_cli = root.join("fake-codex-boundary");
+    let script = format!(
+        "#!/bin/sh\n\
+printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"codex-bnd-root\"}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"spawn-bnd\",\"type\":\"collab_agent_tool_call\",\"tool\":\"spawn_agent\",\"status\":\"completed\",\"receiver_thread_ids\":[\"child-bnd\"],\"prompt\":\"internal prompt {secret}\",\"agent_type\":\"reviewer\",\"description\":\"{long_desc}\",\"agents_states\":{{\"child-bnd\":{{\"status\":\"running\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"wait-bnd\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"completed\",\"receiver_thread_ids\":[\"child-bnd\"],\"agents_states\":{{\"child-bnd\":{{\"status\":\"completed\",\"message\":\"{long_summary}\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-bnd\",\"type\":\"agent_message\",\"text\":\"Done\"}}}}'\n\
+printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}'\n"
+    );
+    write_executable(&fake_cli, &script);
+
+    let srv = spawn_test_server_with_token(&root, fake_cli, secret).await;
+    let port = srv.port();
+    let (st, created) = http_req_with_token(
+        port,
+        secret,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "text": "Run boundary check",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let snap = wait_for_session_idle_with_token(port, secret, &sid).await;
+    let snap_text = snap.to_string();
+    assert!(!snap_text.contains(secret));
+    assert!(!snap_text.contains(secret_prefix));
+
+    let sub = snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|entry| &entry["item"])
+        .find(|item| item["kind"] == "subagent")
+        .expect("subagent item");
+    assert!(sub.get("prompt").is_none());
+    let desc = sub["description"].as_str().expect("description");
+    let sum = sub["summary"].as_str().expect("summary");
+    assert!(desc.ends_with('…'));
+    assert!(sum.ends_with('…'));
+    assert!(!desc.contains(secret) && !desc.contains(secret_prefix));
+    assert!(!sum.contains(secret) && !sum.contains(secret_prefix));
+
+    let child_thread = snap["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .find(|t| t["id"] == "child-bnd")
+        .expect("child thread");
+    let title = child_thread["title"].as_str().expect("thread title");
+    assert!(title.ends_with('…'));
+    assert!(!title.contains(secret) && !title.contains(secret_prefix));
+
+    let (detail_st, detail) = http_req_with_token(
+        port,
+        secret,
+        Method::GET,
+        &format!("/api/sessions/{sid}"),
+        None,
+    )
+    .await
+    .expect("session detail");
+    assert_eq!(detail_st, StatusCode::OK);
+    let detail_text = detail.to_string();
+    assert!(!detail_text.contains(secret));
+    assert!(!detail_text.contains(secret_prefix));
+
+    srv.shutdown().await;
+
+    let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+        .expect("reopen db");
+    db.with_conn(|conn| {
+        for sql in [
+            "SELECT data FROM items WHERE session_id = ?1",
+            "SELECT title FROM threads WHERE session_id = ?1 AND title IS NOT NULL",
+            "SELECT payload FROM events WHERE session_id = ?1",
+            "SELECT text FROM item_search WHERE session_id = ?1",
+        ] {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([sid.as_str()], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let text = row?;
+                assert!(!text.contains(secret));
+                assert!(!text.contains(secret_prefix));
+            }
+        }
+        Ok(())
+    })
+    .expect("inspect persisted rows");
+    db.close().expect("close db");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_ellipsis_is_uniform_across_stream_providers() {
+    let root = unique_temp_dir("subagent-ellipsis-providers");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let long_desc = "D".repeat(260);
+    let long_summary = "S".repeat(260);
+    let expected_desc = format!("{}…", "D".repeat(240));
+    let expected_summary = format!("{}…", "S".repeat(240));
+    let placeholder_cli = root.join("fake-placeholder");
+    write_executable(&placeholder_cli, "#!/bin/sh\nexit 0\n");
+
+    let srv = spawn_test_server(&root, placeholder_cli).await;
+    let port = srv.port();
+    let mut tested = 0usize;
+
+    for provider in SupportedProvider::ALL {
+        let Some(dialect) = provider.stream_dialect() else {
+            continue;
+        };
+        let cli = root.join(format!("fake-{}", provider.id()));
+        let script = match dialect {
+            StreamDialect::ClaudeStreamJson => format!(
+                "#!/bin/sh\n\
+printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"u-long\",\"name\":\"Agent\",\"input\":{{\"description\":\"{long_desc}\",\"subagent_type\":\"research\",\"prompt\":\"private prompt must not persist\"}}}}]}}}}'\n\
+printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"t-long\",\"tool_use_id\":\"u-long\",\"task_type\":\"local_agent\"}}'\n\
+printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"t-long\",\"tool_use_id\":\"u-long\",\"status\":\"completed\",\"summary\":\"{long_summary}\"}}'\n\
+printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\",\"session_id\":\"sess-{id}\"}}'\n",
+                id = provider.id(),
+            ),
+            StreamDialect::CodexJsonl => format!(
+                "#!/bin/sh\n\
+printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"root-{id}\"}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"spawn-long\",\"type\":\"collab_agent_tool_call\",\"tool\":\"spawn_agent\",\"status\":\"completed\",\"receiver_thread_ids\":[\"child-long\"],\"prompt\":\"private prompt must not persist\",\"agent_type\":\"research\",\"description\":\"{long_desc}\",\"agents_states\":{{\"child-long\":{{\"status\":\"running\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"wait-long\",\"type\":\"collab_agent_tool_call\",\"tool\":\"wait\",\"status\":\"completed\",\"receiver_thread_ids\":[\"child-long\"],\"agents_states\":{{\"child-long\":{{\"status\":\"completed\",\"message\":\"{long_summary}\"}}}}}}}}'\n\
+printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-long\",\"type\":\"agent_message\",\"text\":\"Done\"}}}}'\n\
+printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}'\n",
+                id = provider.id(),
+            ),
+        };
+        write_executable(&cli, &script);
+        srv.set_test_provider_bin(Some(cli));
+
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider.id(),
+                "text": "Check uniform ellipsis",
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(st, StatusCode::CREATED, "{}: {created}", provider.id());
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+        let snap = wait_for_session_idle(port, &sid).await;
+        let sub = snap["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|entry| &entry["item"])
+            .find(|item| item["kind"] == "subagent")
+            .unwrap_or_else(|| panic!("missing subagent for {}", provider.id()));
+        assert_eq!(sub["description"], expected_desc, "{}", provider.id());
+        assert_eq!(sub["summary"], expected_summary, "{}", provider.id());
+        assert!(sub.get("prompt").is_none(), "{}", provider.id());
+        tested += 1;
+    }
+
+    assert!(tested >= 2);
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
 }

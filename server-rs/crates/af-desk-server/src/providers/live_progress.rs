@@ -13,8 +13,6 @@ const MAX_ID_CHARS: usize = 200;
 const MAX_TODO_ID_CHARS: usize = 128;
 const MAX_TODO_TEXT_CHARS: usize = 280;
 const MAX_AGENT_TYPE_CHARS: usize = 96;
-const MAX_DESCRIPTION_CHARS: usize = 200;
-const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_TODO_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,9 +621,8 @@ impl LiveProgressParser {
                             MAX_AGENT_TYPE_CHARS,
                         )
                     });
-                    let description = input.and_then(|i| {
-                        first_display_text(i, &["description", "title"], MAX_DESCRIPTION_CHARS)
-                    });
+                    let description =
+                        input.and_then(|i| first_raw_text(i, &["description", "title"]));
                     let parent_child_id = parent_tool_use_id
                         .as_deref()
                         .and_then(|pid| self.resolve_claude_subagent_key(Some(pid), None));
@@ -777,12 +774,8 @@ impl LiveProgressParser {
                 };
 
                 let summary = tool_use_result
-                    .and_then(|r| first_display_text(r, &["summary", "message"], MAX_SUMMARY_CHARS))
-                    .or_else(|| {
-                        content_text
-                            .as_deref()
-                            .and_then(|t| sanitize_display_text(t, MAX_SUMMARY_CHARS))
-                    });
+                    .and_then(|r| first_raw_text(r, &["summary", "message"]))
+                    .or_else(|| content_text.as_deref().and_then(non_empty_raw_text));
                 let stats = tool_use_result.and_then(extract_subagent_stats);
                 let tracked = self
                     .claude_subagents
@@ -934,8 +927,7 @@ impl LiveProgressParser {
                 } else {
                     None
                 };
-                let description =
-                    first_display_text(val, &["description", "title"], MAX_DESCRIPTION_CHARS);
+                let description = first_raw_text(val, &["description", "title"]);
                 let agent_type = first_display_text(
                     val,
                     &["agent_type", "agentType", "subagent_type"],
@@ -1006,8 +998,7 @@ impl LiveProgressParser {
                 else {
                     return;
                 };
-                let description =
-                    first_display_text(val, &["description", "title"], MAX_DESCRIPTION_CHARS);
+                let description = first_raw_text(val, &["description", "title"]);
                 let tracked = self.claude_subagents.entry(child_id.clone()).or_default();
                 tracked.started = true;
                 if let Some(desc) = description {
@@ -1055,7 +1046,7 @@ impl LiveProgressParser {
                     .get(&child_id)
                     .cloned()
                     .unwrap_or_default();
-                let summary = first_display_text(val, &["summary", "message"], MAX_SUMMARY_CHARS);
+                let summary = first_raw_text(val, &["summary", "message"]);
                 let stats = val.get("usage").and_then(extract_subagent_stats);
                 out.push(NormalizedProgressEvent::Subagent {
                     child_id,
@@ -1202,6 +1193,22 @@ fn first_display_text(val: &Value, keys: &[&str], max_chars: usize) -> Option<St
         val.get(*key)
             .and_then(Value::as_str)
             .and_then(|s| sanitize_display_text(s, max_chars))
+    })
+}
+
+fn non_empty_raw_text(raw: &str) -> Option<String> {
+    let cleaned = strip_untrusted_control_and_bidi_chars(raw, false);
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn first_raw_text(val: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        val.get(*key)
+            .and_then(Value::as_str)
+            .and_then(non_empty_raw_text)
     })
 }
 
@@ -1352,15 +1359,11 @@ fn extract_agent_type(val: &Value) -> Option<String> {
 }
 
 fn extract_description(val: &Value) -> Option<String> {
-    first_display_text(
-        val,
-        &["description", "title", "nickname", "name"],
-        MAX_DESCRIPTION_CHARS,
-    )
+    first_raw_text(val, &["description", "title", "nickname", "name"])
 }
 
 fn extract_summary(val: &Value) -> Option<String> {
-    first_display_text(val, &["summary", "message"], MAX_SUMMARY_CHARS)
+    first_raw_text(val, &["summary", "message"])
 }
 
 fn extract_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats> {

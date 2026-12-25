@@ -99,6 +99,10 @@ impl LiveToolCalls {
         }
     }
 
+    pub(super) fn known_secrets(&self) -> &KnownSecrets {
+        &self.known_secrets
+    }
+
     pub(super) fn next_output_at(&self) -> Option<Instant> {
         self.rows
             .values()
@@ -306,7 +310,7 @@ impl LiveTurnProgressProjector {
     }
 }
 
-fn redact_text(known: &KnownSecrets, raw: &str) -> String {
+pub(super) fn redact_text(known: &KnownSecrets, raw: &str) -> String {
     let without_known = known.hide(raw);
     let raw: &str = &without_known;
     let redacted = RedactedText::redact(raw).into_inner();

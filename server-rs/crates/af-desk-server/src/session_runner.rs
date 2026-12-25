@@ -21,7 +21,7 @@ use af_desk_db::{
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 use af_protocol::policy::resolve_path_for_policy_strict;
-use af_redact::redact_sensitive_text_untruncated;
+use af_redact::{redact_sensitive_text_untruncated, strip_untrusted_control_and_bidi_chars};
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
 };
@@ -57,7 +57,7 @@ use crate::providers::drivers::{
     run_turn_with_live_progress_and_control,
 };
 use crate::providers::live_progress::{
-    NormalizedProgressEvent, NormalizedSubagentStats, NormalizedTodoEntry,
+    NormalizedItemStatus, NormalizedProgressEvent, NormalizedSubagentStats, NormalizedTodoEntry,
     parse_persisted_todo_entries,
 };
 use crate::providers::{
@@ -83,7 +83,7 @@ mod known_secrets;
 mod live_tool_calls;
 
 use known_secrets::KnownSecrets;
-use live_tool_calls::{LiveToolCalls, queued_tool_calls};
+use live_tool_calls::{LiveToolCalls, queued_tool_calls, redact_text};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
@@ -8113,6 +8113,116 @@ fn build_live_subagent_control(
     (Some(cfg), Some(channel_rx), Some(cleanup))
 }
 
+const MAX_SUBAGENT_TEXT_CHARS: usize = 240;
+
+fn sanitize_subagent_text(known_secrets: &KnownSecrets, raw: &str) -> Option<String> {
+    let redacted = redact_text(known_secrets, raw);
+    let cleaned = strip_untrusted_control_and_bidi_chars(&redacted, false);
+    let collapsed: String = cleaned
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix = truncate_utf8_chars(trimmed, MAX_SUBAGENT_TEXT_CHARS);
+    if prefix.len() == trimmed.len() {
+        return Some(trimmed.to_string());
+    }
+    let mut cut = prefix.len();
+    let lookback = cut.saturating_sub(29);
+    for (pos, _) in trimmed[..cut].char_indices() {
+        if pos < lookback {
+            continue;
+        }
+        let rest = &trimmed[pos..];
+        let marker_len = if rest.starts_with("[REDACTED sha256:")
+            && rest.len() >= 30
+            && rest.as_bytes()[29] == b']'
+        {
+            Some(30)
+        } else if rest.starts_with("[REDACTED]") {
+            Some(10)
+        } else {
+            None
+        };
+        if let Some(mlen) = marker_len
+            && pos + mlen > cut
+        {
+            if pos > 0 {
+                cut = pos;
+            }
+            break;
+        }
+    }
+    Some(format!("{}…", &trimmed[..cut]))
+}
+
+fn build_subagent_item_json(
+    entry: &mut LiveSubagentState,
+    status: NormalizedItemStatus,
+    incoming_description: Option<&str>,
+    incoming_summary: Option<&str>,
+    known_secrets: &KnownSecrets,
+) -> Value {
+    if let Some(desc) =
+        incoming_description.and_then(|raw| sanitize_subagent_text(known_secrets, raw))
+    {
+        entry.description = Some(desc);
+    } else {
+        entry.description = entry
+            .description
+            .as_deref()
+            .and_then(|raw| sanitize_subagent_text(known_secrets, raw));
+    }
+    if status.is_terminal()
+        && let Some(sum) =
+            incoming_summary.and_then(|raw| sanitize_subagent_text(known_secrets, raw))
+    {
+        entry.summary = Some(sum);
+    } else {
+        entry.summary = entry
+            .summary
+            .as_deref()
+            .and_then(|raw| sanitize_subagent_text(known_secrets, raw));
+    }
+    let mut item_obj = serde_json::Map::new();
+    item_obj.insert("id".to_string(), Value::String(entry.item_id.clone()));
+    item_obj.insert("kind".to_string(), Value::String("subagent".to_string()));
+    item_obj.insert(
+        "status".to_string(),
+        Value::String(status.as_str().to_string()),
+    );
+    item_obj.insert(
+        "childThreadId".to_string(),
+        Value::String(entry.child_thread_id.clone()),
+    );
+    if let Some(at) = &entry.agent_type {
+        item_obj.insert("agentType".to_string(), Value::String(at.clone()));
+    }
+    if let Some(desc) = &entry.description {
+        item_obj.insert("description".to_string(), Value::String(desc.clone()));
+    }
+    if let Some(sum) = &entry.summary {
+        item_obj.insert("summary".to_string(), Value::String(sum.clone()));
+    }
+    if let Some(stats_json) = entry
+        .stats
+        .as_ref()
+        .and_then(NormalizedSubagentStats::to_wire_json)
+    {
+        item_obj.insert("stats".to_string(), stats_json);
+    }
+    Value::Object(item_obj)
+}
+
 struct LiveTodoState {
     last_item_json: Value,
     terminal: bool,
@@ -8361,6 +8471,7 @@ impl LiveTurnProgressProjector {
                         }
                     }
                 }
+                let known_secrets = self.tool_calls.known_secrets();
                 let Some(entry) = self.subagents.get_mut(&child_thread_id) else {
                     return;
                 };
@@ -8376,45 +8487,16 @@ impl LiveTurnProgressProjector {
                 if let Some(at) = agent_type {
                     entry.agent_type = Some(at);
                 }
-                if let Some(desc) = description {
-                    entry.description = Some(desc);
-                }
-                if status.is_terminal()
-                    && let Some(sum) = summary
-                {
-                    entry.summary = Some(sum);
-                }
                 if let Some(st) = stats {
                     entry.stats = Some(st);
                 }
-                let mut item_obj = serde_json::Map::new();
-                item_obj.insert("id".to_string(), Value::String(entry.item_id.clone()));
-                item_obj.insert("kind".to_string(), Value::String("subagent".to_string()));
-                item_obj.insert(
-                    "status".to_string(),
-                    Value::String(status.as_str().to_string()),
+                let item_json = build_subagent_item_json(
+                    entry,
+                    status,
+                    description.as_deref(),
+                    summary.as_deref(),
+                    known_secrets,
                 );
-                item_obj.insert(
-                    "childThreadId".to_string(),
-                    Value::String(entry.child_thread_id.clone()),
-                );
-                if let Some(at) = &entry.agent_type {
-                    item_obj.insert("agentType".to_string(), Value::String(at.clone()));
-                }
-                if let Some(desc) = &entry.description {
-                    item_obj.insert("description".to_string(), Value::String(desc.clone()));
-                }
-                if let Some(sum) = &entry.summary {
-                    item_obj.insert("summary".to_string(), Value::String(sum.clone()));
-                }
-                if let Some(stats_json) = entry
-                    .stats
-                    .as_ref()
-                    .and_then(NormalizedSubagentStats::to_wire_json)
-                {
-                    item_obj.insert("stats".to_string(), stats_json);
-                }
-                let item_json = Value::Object(item_obj);
                 let effective_started = child_started || entry.thread_started;
                 let emit_thread_started = child_started && !entry.thread_started;
                 if entry.last_item_json.as_ref() == Some(&item_json)
