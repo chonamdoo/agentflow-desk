@@ -414,12 +414,26 @@ pub struct FactoryPassOutcome {
     pub worker: Value,
 }
 
+fn ensure_active_project_on_conn(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<ProjectRecord, DbError> {
+    let project = get_project_on_conn(conn, project_id)?;
+    if project.archived_at.is_some() {
+        return Err(DbError::Conflict {
+            code: "project_archived",
+            message: "The project is archived".to_string(),
+        });
+    }
+    Ok(project)
+}
+
 fn validate_factory_control_on_conn(
     conn: &Connection,
     project_id: &str,
     action: &str,
 ) -> Result<ProjectRecord, DbError> {
-    let project = get_project_on_conn(conn, project_id)?;
+    let project = ensure_active_project_on_conn(conn, project_id)?;
     if project.kill_switch {
         return Err(DbError::Conflict {
             code: "project_kill_switch_active",
@@ -1050,7 +1064,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let current_project = get_project_on_conn(tx, &pid)?;
+                let current_project = ensure_active_project_on_conn(tx, &pid)?;
                 let was_autonomous = matches!(
                     current_project.autonomy_mode.as_str(),
                     "software_factory" | "dark_factory"
@@ -1162,7 +1176,11 @@ impl DeskDb {
         let loop_state = if active { "stopped" } else { "idle" };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = get_project_on_conn(tx, &pid)?;
+                if active {
+                    let _ = get_project_on_conn(tx, &pid)?;
+                } else {
+                    let _ = ensure_active_project_on_conn(tx, &pid)?;
+                }
                 tx.execute(
                     "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(active), now, pid],
@@ -1225,7 +1243,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = get_project_on_conn(tx, &pid)?;
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 tx.execute(
                     "UPDATE projects SET kill_switch = 0, updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
@@ -1602,6 +1620,7 @@ impl DeskDb {
         let encoded = serialize_factory_item_state(&item_state)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 if wk != "work" {
                     let existing_key: Option<String> = tx
                         .query_row(
@@ -1653,6 +1672,20 @@ impl DeskDb {
         at: &str,
     ) -> Result<FactoryItemStateRow, DbError> {
         self.insert_factory_item_state(project_id, &state.work_key(), state, event, at)
+    }
+
+    pub fn apply_item_event_for_active_project(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_rev: i64,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, DbError> {
+        self.with_write_tx(|tx| {
+            let _ = ensure_active_project_on_conn(tx, project_id)?;
+            apply_item_event_on_conn(tx, project_id, item_id, expected_rev, event, at)
+        })
     }
 
     pub fn apply_item_event(
@@ -1863,7 +1896,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = get_project_on_conn(tx, &pid)?;
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 tx.execute(
                     "UPDATE projects SET vision_path = ?1, updated_at = ?2 WHERE id = ?3",
                     params![vp, now, pid],
@@ -2165,6 +2198,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 let changed = tx.execute(
                     "UPDATE factory_lessons SET removed_at = ?3 WHERE id = ?1 AND project_id = ?2",
                     params![lid, pid, now],
@@ -2261,6 +2295,7 @@ impl DeskDb {
             })?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, project_id)?;
                 let (stage, mut item) =
                     load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
                 let now = now_iso();
@@ -2301,6 +2336,7 @@ impl DeskDb {
             .to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, project_id)?;
                 let (stage, mut item) =
                     load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
                 let now = now_iso();
@@ -2389,6 +2425,7 @@ impl DeskDb {
     ) -> Result<SpotCheckFilingStep, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, project_id)?;
                 let (_, mut item) = load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
                 let Some(spot) = item.get("spotCheck").filter(|v| v.is_object()) else {
                     return Err(DbError::Conflict {
@@ -2641,6 +2678,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 let existing: Option<(String, String)> = tx
                     .query_row(
                         "SELECT work_key, item FROM factory_items WHERE id = ?1 AND project_id = ?2 LIMIT 1",
@@ -2702,6 +2740,7 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 let mut stmt = tx.prepare(
                     "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1 \
                      ORDER BY created_at, id",

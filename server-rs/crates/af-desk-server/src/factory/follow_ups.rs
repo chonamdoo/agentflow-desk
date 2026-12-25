@@ -263,7 +263,13 @@ pub(super) async fn handle_set_type(
     let wt_str = work_type_wire_str(work_type);
     let pid_notify = project_id.clone();
     let res = run_db(ctx.db, move |db| {
-        db.get_project(&project_id)?;
+        let project = db.get_project(&project_id)?;
+        if project.archived_at.is_some() {
+            return Err(DbError::Conflict {
+                code: "project_archived",
+                message: "The project is archived".to_string(),
+            });
+        }
         let existing = db.get_factory_item(&project_id, &item_id)?;
         let stage = existing.get("stage").and_then(Value::as_str).unwrap_or("");
         if !matches!(stage, "candidate" | "backlog" | "queued") {
@@ -329,6 +335,9 @@ pub(super) async fn handle_follow_up_file(
         Ok(v) => v,
         Err(err) => return db_error_response(err, &b1),
     };
+    if let Some(resp) = super::ensure_project_not_archived(&project, ctx) {
+        return resp;
+    }
 
     let item_obj = item_row.get("item").cloned().unwrap_or_else(|| json!({}));
     let list = match extract_follow_ups_vec(&item_obj, &item_id, index) {
@@ -424,7 +433,13 @@ pub(super) async fn handle_follow_up_dismiss(
     };
 
     let res = run_db(ctx.db, move |db| {
-        db.get_project(&project_id)?;
+        let project = db.get_project(&project_id)?;
+        if project.archived_at.is_some() {
+            return Err(DbError::Conflict {
+                code: "project_archived",
+                message: "The project is archived".to_string(),
+            });
+        }
         let current = db.get_factory_item(&project_id, &item_id)?;
         let stage = current
             .get("stage")
@@ -492,6 +507,12 @@ pub(super) async fn handle_spot_check_file_issue(
     let pid_repo = project_id.clone();
     let repo = match run_db(ctx.db, move |db| {
         let project = db.get_project(&pid_repo)?;
+        if project.archived_at.is_some() {
+            return Err(DbError::Conflict {
+                code: "project_archived",
+                message: "The project is archived".to_string(),
+            });
+        }
         Ok(crate::factory::loop_task::resolve_project_repo(&project))
     })
     .await
