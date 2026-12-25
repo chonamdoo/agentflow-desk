@@ -81,17 +81,15 @@ test("two screens changing browser capabilities detect conflicts and reload with
     await expect(screenA.interactToggle).toHaveAttribute("aria-pressed", "false");
     await expect(screenB.interactToggle).toHaveAttribute("aria-pressed", "false");
 
-    let holdRefresh = true;
-    let releaseRefresh!: () => void;
-    const conflictSeen = new Promise<void>((resolve) => {
-      releaseRefresh = resolve;
-    });
-    await pageB.route(`**${botPath}`, async (route) => {
-      if (route.request().method() === "GET" && holdRefresh) {
-        await conflictSeen;
-      }
-      await route.continue();
-    });
+    const cdpB = await contextB.newCDPSession(pageB);
+    await cdpB.send("Network.enable");
+    const setLatencyB = (latency: number) =>
+      cdpB.send("Network.emulateNetworkConditions", {
+        offline: false,
+        latency,
+        downloadThroughput: -1,
+        uploadThroughput: -1,
+      });
 
     const patchesFromB: Array<Record<string, unknown>> = [];
     pageB.on("request", (req) => {
@@ -100,6 +98,7 @@ test("two screens changing browser capabilities detect conflicts and reload with
       }
     });
 
+    await setLatencyB(5_000);
     const saveAPromise = page.waitForResponse(
       (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname === botPath,
     );
@@ -120,8 +119,7 @@ test("two screens changing browser capabilities detect conflicts and reload with
     const saveBBody = (await saveBRes.json()) as { error?: { code?: string } };
     expect(saveBBody.error?.code).toBe("bot_capabilities_changed");
 
-    holdRefresh = false;
-    releaseRefresh();
+    await setLatencyB(0);
     const reloadBRes = await reloadBPromise;
     expect(reloadBRes.status()).toBe(200);
 
