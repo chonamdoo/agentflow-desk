@@ -9,9 +9,13 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use af_desk_db::DeskDb;
+use af_desk_db::{
+    DeskDb, NewPmSwarmSlice, NewPmWorkTask, PmWorkPlanInput, SliceMode, SliceProvenance,
+    UsageInitiatorKind, WORK_SESSION_PURPOSE, WorkCompletion, plan_slice_request_id,
+};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::drivers::TestProviderExecEnv;
+use af_desk_server::providers::{SupportedProvider, read_only_supported};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::setup_status::SetupProbeEnv;
 use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
@@ -3030,4 +3034,252 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     .await;
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
+}
+
+fn session_count(db: &DeskDb) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("session count")
+}
+
+fn turn_statuses(snap: &Value) -> Vec<&str> {
+    snap["turns"]
+        .as_array()
+        .expect("turns")
+        .iter()
+        .filter_map(|turn| turn["status"].as_str())
+        .collect()
+}
+
+async fn assert_sending_is_refused(fx: &Fx, sid: &str, code: &str, label: &str) {
+    let (status, before_snap) = fx
+        .call(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{before_snap}");
+    let before = turn_statuses(&before_snap).len();
+    let (q_status, before_queue) = fx
+        .call(Method::GET, &format!("/api/sessions/{sid}/queue"), None)
+        .await;
+    assert_eq!(q_status, StatusCode::OK, "{label}: {before_queue}");
+    let queued_ids: Vec<String> = before_queue["messages"]
+        .as_array()
+        .expect("queued messages")
+        .iter()
+        .filter_map(|message| message["id"].as_str().map(str::to_string))
+        .collect();
+    for action in ["messages", "steer", "queue", "compact"] {
+        let (status, refused) = fx
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{sid}/{action}"),
+                Some(json!({ "text": "too late" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label} {action}: {refused}");
+        assert_eq!(refused["error"]["code"], code, "{label} {action}");
+    }
+    let (status, refused) = fx
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/side-chat"),
+            Some(json!({ "question": "too late" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{label} side-chat: {refused}");
+    assert_eq!(
+        refused["error"]["code"], "session_archived",
+        "{label} side-chat"
+    );
+    for mid in &queued_ids {
+        let (status, refused) = fx
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{sid}/queue/{mid}/send-now"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{label} send-now {mid}: {refused}"
+        );
+        assert_eq!(refused["error"]["code"], code, "{label} send-now {mid}");
+    }
+    let (status, after) = fx
+        .call(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert!(after["session"]["archivedAt"].is_string(), "{label}");
+    assert_eq!(turn_statuses(&after).len(), before, "{label}");
+    let (q_status, after_queue) = fx
+        .call(Method::GET, &format!("/api/sessions/{sid}/queue"), None)
+        .await;
+    assert_eq!(q_status, StatusCode::OK, "{label}: {after_queue}");
+    assert_eq!(after_queue["messages"], before_queue["messages"], "{label}");
+}
+
+#[tokio::test]
+async fn archived_work_session_and_queued_messages_refuse_sending() {
+    let fx = Fx::start("archive-work-refuse").await;
+    let desk = fx.project("work-refuse").await;
+    let project_id = desk.project_id;
+    let cwd = desk.dir.display().to_string();
+    let db = DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("server db");
+    let provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|provider| read_only_supported(Some(&fx.root.join("data")), *provider))
+        .expect("read-only provider")
+        .id();
+    let pm_path = format!("/api/orchestration/projects/{project_id}/pm/start-fresh");
+    let fresh = fx
+        .ok(
+            Method::POST,
+            &pm_path,
+            Some(json!({ "provider": provider })),
+        )
+        .await;
+    assert_eq!(fresh["session"]["provider"], provider, "{fresh}");
+    let pm_sid = fresh["session"]["id"]
+        .as_str()
+        .expect("role session id")
+        .to_string();
+
+    let plan_id = "plan-archived";
+    let plan_sha = "sha-archived";
+    let slice_id = "slice-archived-work";
+    let task = |slice_id: &str, title: &str, index| NewPmWorkTask {
+        slice: NewPmSwarmSlice {
+            slice_id: slice_id.to_string(),
+            project_id: project_id.clone(),
+            mode: SliceMode::Plan,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: "[]".to_string(),
+            plan_id: Some(plan_id.to_string()),
+            plan_sha: Some(plan_sha.to_string()),
+            authorized_estop_epoch: 0,
+            request_id: plan_slice_request_id(plan_id, "work", index),
+            pinned_provider: provider.to_string(),
+            pinned_model: "model-x".to_string(),
+            pinned_effort: None,
+        },
+        completion: WorkCompletion::HumanApproval,
+        kind: Some("design".to_string()),
+        title: Some(title.to_string()),
+        depends_on: Vec::new(),
+    };
+    db.create_pm_work_plan(&PmWorkPlanInput {
+        parent_session_id: &pm_sid,
+        project_id: &project_id,
+        plan_id,
+        plan_sha,
+        body_json: "{}",
+        tasks: &[
+            task(slice_id, "보관 작업", 0),
+            task("slice-waiting-work", "대기 작업", 1),
+        ],
+    })
+    .expect("create work plan");
+    db.decide_pm_batch(&project_id, plan_id, plan_sha, true, |_, _| Ok(()))
+        .expect("approve work plan");
+    let work_sid = db
+        .start_pm_work_session(slice_id, &[], "작업 시작")
+        .expect("start work session")
+        .session_id
+        .expect("work session id");
+    let work_row = db.get_session(&work_sid).expect("work session");
+    assert_eq!(work_row.role, "worker");
+    assert_eq!(work_row.purpose, WORK_SESSION_PURPOSE);
+
+    for (sid, code, label) in [
+        (&work_sid, "session_archived", "work"),
+        (&pm_sid, "role_session_archived", "pm"),
+    ] {
+        db.enqueue_session_message(
+            sid,
+            &json!({ "text": "waiting before archive" }),
+            Some("user"),
+            None,
+        )
+        .expect("enqueue");
+        fx.ok(
+            Method::POST,
+            &format!("/api/sessions/{sid}/archive"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            db.list_queued_messages(sid).expect("queue").len(),
+            1,
+            "{label}"
+        );
+        let sessions_before = session_count(&db);
+        assert_sending_is_refused(&fx, sid, code, label).await;
+        assert_eq!(session_count(&db), sessions_before, "{label}");
+    }
+
+    for prov in SupportedProvider::ALL {
+        let id = prov.id();
+        let (worker, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project_id,
+                    "role": "worker",
+                    "autonomy": "read_only",
+                    "provider": id,
+                    "cwd": cwd
+                }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create read-only worker");
+        let (queued, _) = db
+            .enqueue_session_message(
+                &worker.id,
+                &json!({ "text": "waiting before archive" }),
+                Some("user"),
+                None,
+            )
+            .expect("enqueue worker");
+        fx.ok(
+            Method::POST,
+            &format!("/api/sessions/{}/archive", worker.id),
+            Some(json!({})),
+        )
+        .await;
+        let sessions_before = session_count(&db);
+        let (status, refused) = fx
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{}/side-chat", worker.id),
+                Some(json!({ "question": "too late" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id} side-chat: {refused}");
+        assert_eq!(
+            refused["error"]["code"], "session_archived",
+            "{id} side-chat"
+        );
+        let (status, refused) = fx
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{}/queue/{}/send-now", worker.id, queued.id),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id} send-now: {refused}");
+        assert_eq!(
+            refused["error"]["code"], "session_archived",
+            "{id} send-now"
+        );
+        assert_eq!(session_count(&db), sessions_before, "{id}");
+        assert_eq!(
+            db.list_queued_messages(&worker.id).expect("queue").len(),
+            1,
+            "{id}"
+        );
+    }
 }
