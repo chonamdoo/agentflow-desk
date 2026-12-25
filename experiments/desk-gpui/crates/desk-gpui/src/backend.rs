@@ -373,6 +373,7 @@ pub enum BackendMsg {
         result: Result<SessionTranscriptExport, String>,
     },
     HomeProjectRequestStarted {
+        request: u64,
         target_label: String,
         content: String,
     },

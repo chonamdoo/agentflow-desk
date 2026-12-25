@@ -37,8 +37,10 @@ use crate::{CenterMode, DeskApp, build_app_keybindings};
 
 #[path = "scenarios/live_approval.rs"]
 pub(crate) mod live_approval;
+#[path = "scenarios/moved_chat.rs"]
+mod moved_chat;
 #[path = "scenarios/read_only_send.rs"]
-mod read_only_send;
+pub(crate) mod read_only_send;
 #[path = "scenarios/think_recent.rs"]
 mod think_recent;
 
@@ -2487,6 +2489,7 @@ async fn run_all_journeys(
         ));
     }
     real_pending_rooms.assert_unchanged("after read_only_send")?;
+    moved_chat::run(cx, &runtime).await?;
     let initial_bots = count_server_bots(&base_url, &owner_token)?;
 
     let cfg = DeskConfig::new(base_url, owner_token).map_err(|e| format!("DeskConfig: {e}"))?;

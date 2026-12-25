@@ -205,7 +205,9 @@ impl BackendController {
                         match response.status {
                             SendMessageStatus::Sent
                             | SendMessageStatus::Steered
-                            | SendMessageStatus::Queued => Ok(None),
+                            | SendMessageStatus::Queued => {
+                                Ok(moved_chat_id(sid, response.session_id.as_deref()))
+                            }
                             SendMessageStatus::Unknown => Err(SendFailure::Unknown),
                         }
                     }
@@ -258,6 +260,13 @@ impl BackendController {
             }
         });
     }
+}
+
+fn moved_chat_id(sent_to: &str, answered: Option<&str>) -> Option<String> {
+    answered
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != sent_to)
+        .map(str::to_owned)
 }
 
 fn classify_send_error(error: DeskError) -> SendFailure {
