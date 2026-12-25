@@ -264,3 +264,75 @@ async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscript
     );
     let _ = fs::remove_dir_all(&install.root);
 }
+
+#[tokio::test]
+async fn a_fourth_provider_can_be_saved_as_a_workflow_default() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "workflow-default");
+    let srv = install.boot().await;
+
+    let (status, body) = call(
+        srv.port(),
+        Method::PATCH,
+        "/api/settings",
+        json!({
+            "af": {
+                "workflowDefaults": {
+                    "custom-flow": { "provider": NEW.id() }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+        json!(NEW.id())
+    );
+
+    let (get_st, get_body) = call(srv.port(), Method::GET, "/api/settings", Value::Null).await;
+    assert_eq!(get_st, StatusCode::OK, "{get_body}");
+    assert_eq!(
+        get_body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+        json!(NEW.id())
+    );
+
+    for alias in NEW.provider_id().registration().aliases {
+        let (alias_st, alias_body) = call(
+            srv.port(),
+            Method::PATCH,
+            "/api/settings",
+            json!({
+                "af": {
+                    "workflowDefaults": {
+                        "custom-flow": { "provider": alias }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(alias_st, StatusCode::OK, "{alias}: {alias_body}");
+        assert_eq!(
+            alias_body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+            json!(NEW.id())
+        );
+    }
+
+    let (bad_st, bad_body) = call(
+        srv.port(),
+        Method::PATCH,
+        "/api/settings",
+        json!({
+            "af": {
+                "workflowDefaults": {
+                    "custom-flow": { "provider": "never-registered" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_body}");
+    assert_eq!(bad_body["error"]["code"], "invalid_settings_patch");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
