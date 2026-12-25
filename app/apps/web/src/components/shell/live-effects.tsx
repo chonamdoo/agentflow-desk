@@ -6,7 +6,7 @@ import {
   type UiLanguage,
 } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
@@ -18,9 +18,11 @@ import {
   notifiesFor,
   UPDATE_TOAST_MS,
 } from "@/lib/attention/updates";
+import { type MessageKey, t } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { isDeletingSessionLocally } from "@/lib/session-actions";
 import { startReadAloud } from "@/lib/voice/read-aloud";
 import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer, type ThemePreference } from "@/stores/theme";
@@ -31,10 +33,13 @@ const ROOM_TURN_EVENTS = new Set<string>([
   "room.updated",
   "room.completed",
   "room.chain_completed",
+  "room.halted",
+  "room.halted_budget",
+  "room.halted_loop",
 ]);
-const blockingVerb: Partial<Record<InboxItem["kind"], string>> = {
-  approval: "Approval needed",
-  question: "Question from an agent",
+const blockingVerbKey: Partial<Record<InboxItem["kind"], MessageKey>> = {
+  approval: "approval.needed",
+  question: "attention.question",
 };
 
 /**
@@ -48,6 +53,7 @@ export function LiveEffects() {
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const { data } = useSnapshot();
   const openCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
   const serverLanguage = data?.settings.appearance.language;
@@ -88,6 +94,23 @@ export function LiveEffects() {
     };
     const offBot = onBotEvent(refreshBots);
     const offLive = onLiveEvent((env) => {
+      if (env.type === "session.deleted") {
+        const pathname = router?.state.location.pathname;
+        const { sessionId, projectId } = env.payload;
+        if (isDeletingSessionLocally(sessionId)) return;
+        if (
+          pathname === `/sessions/${sessionId}` ||
+          pathname === `/sessions/${encodeURIComponent(sessionId)}`
+        ) {
+          toast.info(t("sessionMenu.deletedElsewhere"));
+          if (projectId) {
+            void navigate({ to: "/projects/$projectId", params: { projectId }, replace: true });
+          } else {
+            void navigate({ to: "/", replace: true });
+          }
+        }
+        return;
+      }
       if (isBotEnvelope(env) || ROOM_TURN_EVENTS.has(env.type)) refreshBots();
       if (
         isAgentEnvelope(env) &&
@@ -110,7 +133,8 @@ export function LiveEffects() {
       if (isBlockingKind(item)) {
         // The sticky toast comes from useAttention; this is its desktop notification.
         if (background) {
-          platform.notify(blockingVerb[item.kind] ?? "AgentFlow", {
+          const verbKey = blockingVerbKey[item.kind];
+          platform.notify(verbKey ? t(verbKey) : "AgentFlow", {
             body: item.title,
             tag: item.id,
             onClick: () => void navigate(attentionTarget(item)),
@@ -140,7 +164,7 @@ export function LiveEffects() {
       offBot();
       offLive();
     };
-  }, [queryClient, navigate, grouper]);
+  }, [queryClient, navigate, router, grouper]);
 
   // Read the final message aloud when any session's turn completes (§11.3).
   useEffect(() => startReadAloud(client, queryClient), [client, queryClient]);

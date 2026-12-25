@@ -32,7 +32,7 @@ test("the phone pairing code says when it ends and goes away then", async ({ pag
     await page.getByTestId("tailscale-toggle").click();
     const answer = page.waitForResponse((res) => res.url().endsWith("/network/tailscale/pair"));
     await page.getByTestId("tailscale-pair-button").click();
-    const { expiresAt } = await (await answer).json();
+    const { expiresAt, pairUri, verificationCode } = await (await answer).json();
     const left = Date.parse(expiresAt) - (await page.evaluate(() => Date.now()));
     expect(left).toBeGreaterThan(280_000);
     expect(left).toBeLessThanOrEqual(300_000);
@@ -41,6 +41,8 @@ test("the phone pairing code says when it ends and goes away then", async ({ pag
     );
     const card = page.getByTestId("tailscale-pairing-card");
     const first = await card.getByTestId("tailscale-pair-uri").textContent();
+    await expect(card.getByTestId("tailscale-mobile-deeplink")).toHaveText(pairUri);
+    await expect(card.getByTestId("tailscale-verification-code")).toHaveText(verificationCode);
     await page.clock.runFor(left + 2_000);
     await expect(card).toHaveCount(0);
     await expect(page.getByTestId("tailscale-pairing-expired")).toContainText(

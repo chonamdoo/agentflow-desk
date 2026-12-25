@@ -69,7 +69,7 @@ function renderPanel() {
 }
 
 const restoreButton = (path: string) =>
-  screen.findByRole("button", { name: `Restore ${path}`, hidden: true });
+  screen.findByRole("button", { name: `${path} 되돌리기`, hidden: true });
 
 beforeEach(() => {
   files = recorded;
@@ -114,9 +114,9 @@ describe("restoring one file from the diff", () => {
     files = [file("src/new.ts", "add"), file("src/new.ts", "modify")];
     renderPanel();
     await waitFor(() =>
-      expect(screen.getAllByRole("button", { name: "Restore src/new.ts" })).toHaveLength(2),
+      expect(screen.getAllByRole("button", { name: "src/new.ts 되돌리기" })).toHaveLength(2),
     );
-    const [, later] = screen.getAllByRole("button", { name: "Restore src/new.ts" });
+    const [, later] = screen.getAllByRole("button", { name: "src/new.ts 되돌리기" });
     fireEvent.click(later as HTMLElement);
     const dialog = await screen.findByRole("alertdialog");
     expect(within(dialog).getByText("되돌리면 이 파일이 지워져요.")).toBeTruthy();

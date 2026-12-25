@@ -625,6 +625,12 @@ it("shows the tab picked between the side chat and a subagent", async () => {
   fireEvent.click(screen.getByRole("tab", { name: "서브에이전트" }));
   expect(await screen.findByText(helper.title)).toBeTruthy();
   expect(panel()).toBeNull();
+
+  act(() => {
+    useLayoutStore.getState().closeSideChat();
+    useLayoutStore.getState().openRightTab("diff");
+  });
+  expect(screen.getByText(helper.title)).toBeTruthy();
 });
 
 it("shows the summary of a subagent that wrote no text", async () => {

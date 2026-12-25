@@ -379,7 +379,7 @@ const botDetailRoute = createRoute({
   path: "/bots/$botId",
   component: withPage(BotsPage, function BotDetail() {
     const { botId } = botDetailRoute.useParams();
-    return <BotsPage key={botId} routeBotId={botId} />;
+    return <BotsPage routeBotId={botId} />;
   }),
 });
 

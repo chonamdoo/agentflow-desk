@@ -1426,6 +1426,7 @@ pub enum SessionReseedReason {
     PriorTurnPoisoned,
     AccountChanged,
     OneShotQuoteIsolation,
+    IdleCacheExpired,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -4311,9 +4312,210 @@ async fn resolve_role_prompt_for_session(
 
 #[derive(Debug, Clone)]
 struct PendingAutoCompactionRecord {
+    reason: &'static str,
     owner: &'static str,
     threshold_tokens: Option<i64>,
     context_tokens: Option<i64>,
+}
+
+fn evaluate_idle_compaction_record(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+    context_window_tokens: Option<i64>,
+) -> Option<PendingAutoCompactionRecord> {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return None;
+    }
+    let policy = af_desk_db::idle_compaction::read_idle_compaction_policy(Some(data_dir))?;
+    let status = db
+        .evaluate_idle_compaction(
+            policy,
+            af_desk_db::idle_compaction::IdleCompactionQuery {
+                session_id,
+                exclude_turn_id: Some(turn_id),
+                context_window_tokens,
+                now_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        )
+        .ok()?;
+    (status.verdict == af_desk_db::idle_compaction::IdleCompactionVerdict::Ready).then_some(
+        PendingAutoCompactionRecord {
+            reason: af_desk_db::idle_compaction::IDLE_COMPACTION_REASON,
+            owner: af_desk_db::idle_compaction::IDLE_COMPACTION_OWNER,
+            threshold_tokens: status.min_used_tokens,
+            context_tokens: status.used_tokens,
+        },
+    )
+}
+
+struct SessionReseedOutlook {
+    decision: SessionResumeDecision,
+    previous_context_tokens: Option<i64>,
+    observed_compaction_tokens: Option<i64>,
+    threshold_owner: &'static str,
+    threshold_tokens: Option<i64>,
+    known_window: Option<i64>,
+}
+
+fn assess_session_reseed(
+    d: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    exclude_turn_id: Option<&str>,
+    resolved_account_id: Option<&str>,
+) -> Result<SessionReseedOutlook, DbError> {
+    let sid = session.id.as_str();
+    let role = session.role.as_str();
+    let provider = session.provider.as_str();
+    let start_meta_str = session
+        .start_meta
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let is_floating_account = session
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let resolved_norm = resolved_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let latest_usage = d.latest_session_usage_metrics(sid, exclude_turn_id)?;
+    let prev_last_context_tokens = latest_usage
+        .as_ref()
+        .map(|u| u.last_context_tokens)
+        .filter(|&tokens| tokens > 0);
+    let prior_outcome =
+        d.latest_prior_session_turn_outcome(sid, exclude_turn_id.unwrap_or_default())?;
+    let prior_ref = prior_outcome
+        .as_ref()
+        .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
+    let explicit_model = session
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        .map(ToString::to_string);
+    let eff_model = match explicit_model {
+        Some(m) => Some(m),
+        None => d.latest_session_usage_model(sid, exclude_turn_id)?,
+    };
+    let session_override =
+        af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
+    let global_pct = af_desk_db::read_global_auto_compact_threshold_percent(Some(data_dir));
+    let known_window =
+        af_desk_db::resolve_known_model_context_window(provider, eff_model.as_deref());
+    let resolved = af_desk_db::resolve_effective_compaction_threshold(
+        role,
+        known_window,
+        session_override,
+        global_pct,
+    );
+    let mut observed_compaction_tokens = prev_last_context_tokens;
+    let mut decision = if resolved.source == "session_provider_delegation" {
+        evaluate_session_resume_policy(
+            "worker",
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            None,
+            prior_ref,
+        )
+    } else if resolved.owner == "session" || resolved.owner == "user" {
+        let mut base = evaluate_session_resume_policy(
+            "worker",
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            None,
+            prior_ref,
+        );
+        if base.reseed_reason.is_none()
+            && base.effective_resume_token.is_some()
+            && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
+            && let Some(usage) = latest_usage.as_ref()
+        {
+            let observed_tokens = if usage.last_context_tokens > 0 {
+                Some(usage.last_context_tokens)
+            } else if usage.peak_context_tokens > 0 {
+                Some(usage.peak_context_tokens)
+            } else {
+                let total_in = usage
+                    .input_tokens
+                    .saturating_add(usage.cache_read_tokens)
+                    .saturating_add(usage.cache_write_tokens);
+                (total_in > 0).then_some(total_in)
+            };
+            if let Some(tokens) = observed_tokens
+                && tokens >= limit
+            {
+                observed_compaction_tokens = Some(tokens);
+                base = SessionResumeDecision {
+                    effective_resume_token: None,
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
+                    use_structured_handoff: true,
+                };
+            }
+        }
+        base
+    } else {
+        evaluate_session_resume_policy(
+            role,
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            latest_usage.as_ref(),
+            prior_ref,
+        )
+    };
+    if d.has_session_account_reseed(sid)? {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::AccountChanged),
+            use_structured_handoff: true,
+        };
+    } else if is_floating_account
+        && let Some(ref token) = decision.effective_resume_token
+        && let Some(issuer_account) = d.get_session_resume_account_id(sid, token)?
+        && issuer_account != resolved_norm
+    {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::AccountChanged),
+            use_structured_handoff: true,
+        };
+    } else if decision.effective_resume_token.is_none()
+        && crate::work_items::has_session_compaction_pending(d, sid)
+    {
+        decision.use_structured_handoff = true;
+    }
+    Ok(SessionReseedOutlook {
+        decision,
+        previous_context_tokens: prev_last_context_tokens,
+        observed_compaction_tokens,
+        threshold_owner: resolved.owner,
+        threshold_tokens: resolved.threshold_tokens,
+        known_window,
+    })
+}
+
+pub(crate) fn next_message_reseeds_for_account_change(
+    d: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let session = d.get_session(session_id)?;
+    let Some(next) = next_turn_account(
+        &session,
+        &d.list_provider_accounts()?,
+        d.session_login_in_use(session_id, &session.provider)?,
+    ) else {
+        return Ok(false);
+    };
+    let outlook = assess_session_reseed(d, data_dir, &session, None, next.id.as_deref())?;
+    Ok(outlook.decision.reseed_reason == Some(SessionReseedReason::AccountChanged))
 }
 
 async fn resolve_session_resume_decision(
@@ -4330,143 +4532,52 @@ async fn resolve_session_resume_decision(
     ),
     DbError,
 > {
-    let sid = session.id.clone();
+    let session = session.clone();
     let tid = turn_id.to_string();
-    let role = session.role.clone();
-    let provider = session.provider.clone();
-    let model = session.model.clone();
-    let incoming_token = session.resume_token.clone();
-    let start_meta_str = session
-        .start_meta
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
     let data_dir_owned = data_dir.to_path_buf();
-    let is_floating_account = session
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(str::is_empty);
-    let resolved_norm = resolved_account_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let resolved_account = resolved_account_id.map(ToString::to_string);
     run_db(db, move |d| {
-        let latest_usage = d.latest_session_usage_metrics(&sid, Some(&tid))?;
-        let prev_last_context_tokens = latest_usage
-            .as_ref()
-            .map(|u| u.last_context_tokens)
-            .filter(|&tokens| tokens > 0);
-        let prior_outcome = d.latest_prior_session_turn_outcome(&sid, &tid)?;
-        let prior_ref = prior_outcome
-            .as_ref()
-            .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        let explicit_model = model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-            .map(ToString::to_string);
-        let eff_model = match explicit_model {
-            Some(m) => Some(m),
-            None => d.latest_session_usage_model(&sid, Some(&tid))?,
-        };
-        let session_override =
-            af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
-        let global_pct =
-            af_desk_db::read_global_auto_compact_threshold_percent(Some(&data_dir_owned));
-        let known_window =
-            af_desk_db::resolve_known_model_context_window(&provider, eff_model.as_deref());
-        let resolved = af_desk_db::resolve_effective_compaction_threshold(
-            &role,
+        let sid = session.id.as_str();
+        let SessionReseedOutlook {
+            mut decision,
+            previous_context_tokens,
+            observed_compaction_tokens,
+            threshold_owner,
+            threshold_tokens,
             known_window,
-            session_override,
-            global_pct,
-        );
-        let mut observed_compaction_tokens = prev_last_context_tokens;
-        let mut decision = if resolved.source == "session_provider_delegation" {
-            evaluate_session_resume_policy(
-                "worker",
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                None,
-                prior_ref,
-            )
-        } else if resolved.owner == "session" || resolved.owner == "user" {
-            let mut base = evaluate_session_resume_policy(
-                "worker",
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                None,
-                prior_ref,
-            );
-            if base.reseed_reason.is_none()
-                && base.effective_resume_token.is_some()
-                && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
-                && let Some(usage) = latest_usage.as_ref()
-            {
-                let observed_tokens = if usage.last_context_tokens > 0 {
-                    Some(usage.last_context_tokens)
-                } else if usage.peak_context_tokens > 0 {
-                    Some(usage.peak_context_tokens)
-                } else {
-                    let total_in = usage
-                        .input_tokens
-                        .saturating_add(usage.cache_read_tokens)
-                        .saturating_add(usage.cache_write_tokens);
-                    (total_in > 0).then_some(total_in)
-                };
-                if let Some(tokens) = observed_tokens
-                    && tokens >= limit
-                {
-                    observed_compaction_tokens = Some(tokens);
-                    base = SessionResumeDecision {
-                        effective_resume_token: None,
-                        reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
-                        use_structured_handoff: true,
-                    };
-                }
-            }
-            base
-        } else {
-            evaluate_session_resume_policy(
-                &role,
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                latest_usage.as_ref(),
-                prior_ref,
-            )
-        };
-        if d.has_session_account_reseed(&sid)? {
-            decision = SessionResumeDecision {
-                effective_resume_token: None,
-                reseed_reason: Some(SessionReseedReason::AccountChanged),
-                use_structured_handoff: true,
-            };
-        } else if is_floating_account
-            && let Some(ref token) = decision.effective_resume_token
-            && let Some(issuer_account) = d.get_session_resume_account_id(&sid, token)?
-            && issuer_account != resolved_norm
-        {
-            decision = SessionResumeDecision {
-                effective_resume_token: None,
-                reseed_reason: Some(SessionReseedReason::AccountChanged),
-                use_structured_handoff: true,
-            };
-        } else if decision.effective_resume_token.is_none()
-            && crate::work_items::has_session_compaction_pending(d, &sid)
-        {
-            decision.use_structured_handoff = true;
-        }
-        let pending_compaction = (decision.reseed_reason
+        } = assess_session_reseed(
+            d,
+            &data_dir_owned,
+            &session,
+            Some(&tid),
+            resolved_account.as_deref(),
+        )?;
+        let mut pending_compaction = (decision.reseed_reason
             == Some(SessionReseedReason::ContextThresholdExceeded))
         .then_some(PendingAutoCompactionRecord {
-            owner: resolved.owner,
-            threshold_tokens: resolved.threshold_tokens,
+            reason: "threshold_exceeded",
+            owner: threshold_owner,
+            threshold_tokens,
             context_tokens: observed_compaction_tokens,
         });
-        Ok((decision, prev_last_context_tokens, pending_compaction))
+        let mut drop_baseline_tokens = previous_context_tokens;
+        if d.idle_compaction_explains_context_drop(sid, Some(&tid), previous_context_tokens)? {
+            drop_baseline_tokens = None;
+        }
+        if decision.reseed_reason.is_none()
+            && decision.effective_resume_token.is_some()
+            && let Some(record) =
+                evaluate_idle_compaction_record(d, &data_dir_owned, sid, &tid, known_window)
+        {
+            decision = SessionResumeDecision {
+                effective_resume_token: None,
+                reseed_reason: Some(SessionReseedReason::IdleCacheExpired),
+                use_structured_handoff: true,
+            };
+            pending_compaction = Some(record);
+            drop_baseline_tokens = None;
+        }
+        Ok((decision, drop_baseline_tokens, pending_compaction))
     })
     .await
 }
@@ -4834,6 +4945,9 @@ pub fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput
     };
     (parsed, files)
 }
+
+#[cfg(test)]
+mod idle_provider_tests;
 
 #[cfg(test)]
 mod file_stream_tests {
@@ -8399,7 +8513,7 @@ pub fn spawn_session_turn_with_provenance(
             1
         };
 
-        let (mut resume_decision, prev_last_context_tokens, pending_compaction) =
+        let (mut resume_decision, prev_last_context_tokens, mut pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
                 &data_dir,
@@ -8468,6 +8582,9 @@ pub fn spawn_session_turn_with_provenance(
         };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
+            if resume_decision.reseed_reason == Some(SessionReseedReason::IdleCacheExpired) {
+                pending_compaction = None;
+            }
             resume_decision = SessionResumeDecision {
                 effective_resume_token: None,
                 reseed_reason: Some(SessionReseedReason::OneShotQuoteIsolation),
@@ -8483,7 +8600,7 @@ pub fn spawn_session_turn_with_provenance(
                     let _ = d.record_session_compaction_event(
                         &sid_clear,
                         false,
-                        "threshold_exceeded",
+                        rec.reason,
                         rec.owner,
                         rec.threshold_tokens,
                         rec.context_tokens,
