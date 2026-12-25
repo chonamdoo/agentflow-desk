@@ -2056,7 +2056,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "git.updateFallback": "변경 사항",
   "git.detached": "분리된 HEAD",
   "git.clean": "변경 없음",
-  "git.uncommitted": "Commit 안 된 변경 {count}개",
+  "git.uncommitted": "Commit 전 {count}개",
   "git.commit": "Commit",
   "git.committing": "Commit 중…",
   "git.committed": "Commit 완료 ({sha})",
