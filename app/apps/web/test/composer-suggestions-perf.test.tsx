@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
 import type { CodeDenClient } from "@/lib/api/client";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import type { MentionCandidate } from "@/lib/api/types";
 import { startRealtime } from "@/lib/realtime";
@@ -240,6 +241,54 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     expect(betaOption.getAttribute("aria-selected")).toBe("true");
   });
 
+  it("starts from the first row when the menu closes, reopens or the query changes", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = requestUrl(input);
+      if (!url.endsWith("/api/bots")) throw new Error(`Unexpected fetch: ${url}`);
+      return botsResponse([
+        { botId: "b-alpha", slug: "alpha-bot", displayName: "Alpha Bot" },
+        { botId: "b-beta", slug: "beta-bot", displayName: "Beta Bot" },
+      ]);
+    });
+    const client = createStaticClient({
+      searchMentions: vi.fn<CodeDenClient["searchMentions"]>(async () => []),
+    });
+
+    renderWithClient(
+      <Composer
+        draftKey="s-reopen"
+        source={{ kind: "session", sessionId: "s-reopen", homeMentions: true }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    const open = async (value: string) => {
+      typeIntoComposer(box, value);
+      await flushTimers(120);
+    };
+    const first = () => screen.getAllByRole("option")[0]?.id;
+    const active = () => box.getAttribute("aria-activedescendant");
+
+    for (const [start, between, again] of [
+      ["@", "", "@"],
+      ["@", "@beta-bot @", "@beta-bot @"],
+      ["@b", "@bo", "@b"],
+    ] as const) {
+      await open(start);
+      expect(active(), start).toBe(first());
+      fireEvent.keyDown(box, { key: "ArrowDown" });
+      expect(active(), `${start} moved`).not.toBe(first());
+      await open(between);
+      await open(again);
+      expect(active(), `${start} then ${again}`).toBe(first());
+    }
+  });
+
   it("aborts prior request within 120ms and stays loading on empty filter", async () => {
     vi.useFakeTimers();
     const calls: Array<{
@@ -373,6 +422,48 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     await flushTimers();
     expect(botsFetchCount).toBe(1);
     expect(listSlashCommands).toHaveBeenCalledTimes(1);
+  });
+
+  it("never reuses one login's file list for another login", async () => {
+    const answer = (name: string) =>
+      Response.json({
+        root: "/work",
+        entries: [{ path: name, name, kind: "file", sizeBytes: 1 }],
+        truncated: false,
+      });
+    const replies: Array<() => Response | Promise<Response>> = [];
+    const fetched = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const next = replies.shift();
+      if (!next) throw new Error("Unexpected file request");
+      return next();
+    });
+    const client = createHttpClient("http://desk.test");
+    const paths = async () => (await client.searchMentions("s-1", "")).map((m) => m.path);
+
+    replies.push(() => answer("a.md"));
+    expect(await paths()).toEqual(["a.md"]);
+    expect(await paths()).toEqual(["a.md"]);
+    expect(fetched).toHaveBeenCalledTimes(1);
+
+    useConnectionStore.setState({ accountScope: "account-b" });
+    replies.push(() => answer("b.md"));
+    expect(await paths()).toEqual(["b.md"]);
+
+    useComposerDraftAuthEpoch.setState(2);
+    const slow = deferred<Response>();
+    replies.push(() => slow.promise);
+    const pending = paths();
+    useComposerDraftAuthEpoch.setState(3);
+    slow.resolve(answer("late.md"));
+    await pending;
+    replies.push(() => answer("c.md"));
+    expect(await paths()).toEqual(["c.md"]);
+
+    replies.push(() => Response.json({ error: "unauthorized" }, { status: 401 }));
+    await expect(client.searchMentions("s-2", "")).rejects.toThrow();
+    useConnectionStore.setState({ auth: "ok", accountScope: "account-b" });
+    replies.push(() => answer("d.md"));
+    expect(await paths()).toEqual(["d.md"]);
   });
 
   it("hides stale bots on 401/403 after 60s and clears caches on auth change", async () => {

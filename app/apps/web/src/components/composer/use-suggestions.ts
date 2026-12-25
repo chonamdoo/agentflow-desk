@@ -254,13 +254,15 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   ]);
 
   const activeSourceKey = trigger?.kind === "mention" ? mentionSourceKey : sourceKey;
-  const triggerKey = trigger ? `${trigger.kind}:${trigger.query}` : "";
+  const open = Boolean(trigger) && dismissedAt !== trigger?.start;
+  const triggerKey = trigger && open ? `${trigger.kind}:${trigger.start}:${trigger.query}` : "";
   const resetKey = `${triggerKey}\0${activeSourceKey.join("\0")}\0${authScope}`;
   const [selection, setSelection] = useState<{
     resetKey: string;
     index: number;
     key: string | null;
   }>({ resetKey, index: 0, key: null });
+  if (selection.resetKey !== resetKey) setSelection({ resetKey, index: 0, key: null });
 
   const safeActive = resolveActiveIndex(items, selection, resetKey);
   const setActive = (next: SetStateAction<number>) => {
@@ -277,7 +279,6 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     });
   };
 
-  const open = Boolean(trigger) && dismissedAt !== trigger?.start;
   const loading =
     !unauthorized &&
     (trigger?.kind === "mention"
