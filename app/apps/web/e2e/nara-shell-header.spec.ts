@@ -224,7 +224,11 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       if (width === 390) {
         await header.getByTestId("project-title-menu").click();
         await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
+        await page.evaluate(
+          () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+        );
         await page.keyboard.press("Escape");
+        await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
       }
     } else {
       expect(
@@ -296,7 +300,11 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
 
   await header.getByTestId("project-title-menu").click();
   await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
   await page.keyboard.press("Escape");
+  await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
 
   const panelToggle = header.getByRole("button", {
     name: /^(Toggle right panel|오른쪽 패널 토글)$/,
@@ -315,7 +323,11 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("ambient-connection-menu")).toBeVisible();
   await expect(page.getByTestId("ambient-palette-trigger")).toBeVisible();
   await expect(page.getByTestId("ambient-estop-btn")).toBeVisible();
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
   await page.keyboard.press("Escape");
+  await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
 
   await page.context().setOffline(true);
   await expect(page.getByTestId("host-disconnect-banner")).toBeVisible();
