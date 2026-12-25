@@ -206,4 +206,114 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     expect(persistedUserTexts).toEqual([EXPECTED_MESSAGE]);
     expect(pageErrors).toEqual([]);
   });
+
+  test("lists bots and files on @ in an orchestrator session and allows selecting them", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const authHeaders = { authorization: `Bearer ${server.token}` };
+    const setupRes = await page.request.fetch(`${server.url}/api/setup/complete`, {
+      method: "POST",
+      headers: authHeaders,
+      data: {},
+    });
+    expect(setupRes.status()).toBeLessThan(300);
+
+    const projectRes = await page.request.fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: authHeaders,
+      data: { name: "Mention Perf E2E", path: server.repo, defaultBranch: "main" },
+    });
+    expect(projectRes.status(), await projectRes.text()).toBe(201);
+    const { project } = (await projectRes.json()) as { project: { id: string } };
+
+    for (const bot of [
+      {
+        botId: "mention-alpha-bot",
+        slug: "mention-alpha-bot",
+        displayName: "Alpha Mention Bot",
+        role: "coordinator",
+        agentHarness: "claude",
+        model: "claude-sonnet-4-6",
+      },
+      {
+        botId: "mention-beta-bot",
+        slug: "mention-beta-bot",
+        displayName: "Beta Mention Bot",
+        role: "coding",
+        agentHarness: "claude",
+        model: "claude-sonnet-4-6",
+      },
+    ]) {
+      const botRes = await page.request.fetch(`${server.url}/api/bots`, {
+        method: "POST",
+        headers: authHeaders,
+        data: bot,
+      });
+      expect(botRes.status(), await botRes.text()).toBe(201);
+    }
+
+    const sessionRes = await page.request.fetch(`${server.url}/api/sessions`, {
+      method: "POST",
+      headers: authHeaders,
+      data: {
+        projectId: project.id,
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        purpose: "mention-perf-3308",
+        role: "orchestrator",
+        workKey: "issue:3308",
+        autonomy: "supervised",
+        cwd: server.repo,
+      },
+    });
+    expect(sessionRes.status(), await sessionRes.text()).toBe(201);
+    const { session } = (await sessionRes.json()) as { session: { id: string } };
+
+    const origin = new URL(server.url).origin;
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${origin}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "networkidle",
+    });
+
+    await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
+    const sessionTextarea = page.locator("fieldset textarea").first();
+    await expect(sessionTextarea).toBeVisible({ timeout: 15_000 });
+    await sessionTextarea.click();
+    await page.keyboard.type("@", { delay: 0 });
+
+    const alphaBotOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "Alpha Mention Bot",
+    });
+    const betaBotOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "Beta Mention Bot",
+    });
+    const sessionReadmeOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "README.md",
+    });
+    await expect(alphaBotOption.first()).toBeVisible({ timeout: 5_000 });
+    await expect(betaBotOption.first()).toBeVisible({ timeout: 5_000 });
+    await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
+
+    const betaIndex = Number(await betaBotOption.first().getAttribute("data-index"));
+    const alphaIndex = Number(await alphaBotOption.first().getAttribute("data-index"));
+    const lowerIndex = Math.max(alphaIndex, betaIndex);
+    const lowerName = alphaIndex > betaIndex ? "Alpha Mention Bot" : "Beta Mention Bot";
+    const lowerSlug = alphaIndex > betaIndex ? "mention-alpha-bot" : "mention-beta-bot";
+    expect(lowerIndex).toBeGreaterThan(0);
+    for (let step = 0; step < lowerIndex; step += 1) await page.keyboard.press("ArrowDown");
+    const selectedOption = page.locator('[role="listbox"] [role="option"][aria-selected="true"]');
+    await expect(selectedOption).toContainText(lowerName);
+    await page.keyboard.press("Enter");
+    await expect(sessionTextarea).toHaveValue(`@${lowerSlug} `);
+
+    await sessionTextarea.fill("");
+    await page.keyboard.type("@", { delay: 0 });
+    await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
+    await sessionReadmeOption.first().click();
+    await expect(sessionTextarea).toHaveValue("@README.md ");
+    expect(pageErrors).toEqual([]);
+  });
 });

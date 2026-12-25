@@ -82,18 +82,21 @@ function writeSearchProviderBin(base: string): string {
     },
   ];
   const scriptSource = [
+    'import { readFileSync } from "node:fs";',
     "const args = process.argv.slice(2);",
-    'const joined = args.join(" ");',
     'if (args.includes("exec")) {',
     '  process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "e2e-search-thread" }) + "\\n");',
     '  process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text: "ok" } }) + "\\n");',
     '  process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }) + "\\n");',
-    '} else if (joined.includes("root986 parent prompt")) {',
-    `  for (const line of ${JSON.stringify(claudeNestedLines)}) {`,
-    '    process.stdout.write(JSON.stringify(line) + "\\n");',
-    "  }",
     "} else {",
-    '  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "e2e-search-session", result: "ok" }) + "\\n");',
+    '  const promptText = args.join(" ") + "\\n" + readFileSync(0, "utf8");',
+    '  if (promptText.includes("root986 parent prompt")) {',
+    `    for (const line of ${JSON.stringify(claudeNestedLines)}) {`,
+    '      process.stdout.write(JSON.stringify(line) + "\\n");',
+    "    }",
+    "  } else {",
+    '    process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "e2e-search-session", result: "ok" }) + "\\n");',
+    "  }",
     "}",
   ].join("\n");
   writeFileSync(scriptPath, `${scriptSource}\n`, "utf8");
