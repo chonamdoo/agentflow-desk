@@ -334,11 +334,11 @@ describe("ChannelsPage Web UI", () => {
       confirmedHuman: true,
       isOwner: true,
     });
-    expect(screen.getByTestId("paired-record-pair-rec-2").textContent).toContain("소유자");
+    expect(screen.getByTestId("paired-record-pair-rec-2").textContent).toMatch(/Owner|소유자/);
 
     fireEvent.click(screen.getByTestId("revoke-pairing-btn-pair-rec-1"));
     await waitFor(() =>
-      expect(screen.getByTestId("paired-record-pair-rec-1").textContent).toContain("Revoked"),
+      expect(screen.getByTestId("paired-record-pair-rec-1").textContent).toMatch(/Revoked|해제됨/),
     );
 
     fireEvent.click(screen.getByTestId("channels-tab-tickets"));

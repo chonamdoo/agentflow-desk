@@ -351,7 +351,7 @@ export function AssistantMessage({
   current?: boolean;
   menuTurnId?: string;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   const rendered = useMemo(
     () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
@@ -386,7 +386,7 @@ export function AssistantMessage({
               className="flex items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground touch:opacity-100 pointer-coarse:px-[var(--s2u)]"
               onClick={() => void copyWithFeedback(item.text, "Copied message")}
             >
-              <Copy className="size-3" /> Copy
+              <Copy className="size-3" /> {t("setup.copy")}
             </button>
           )}
           {item.text && sessionId && menuTurnId && (

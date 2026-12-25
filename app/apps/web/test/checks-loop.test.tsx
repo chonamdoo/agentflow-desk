@@ -90,7 +90,7 @@ describe("the check-run card", () => {
     expect(screen.queryByText("FAIL src/a.test.ts")).toBeNull();
     fireEvent.click(failed);
     expect(screen.getByText("FAIL src/a.test.ts")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Stop/ }));
+    fireEvent.click(screen.getByRole("button", { name: /(Stop|멈추기)/ }));
     await waitFor(() => expect(interrupt).toHaveBeenCalledWith("s1"));
   });
 

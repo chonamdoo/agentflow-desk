@@ -151,8 +151,10 @@ describe("the Factory view's needs-you lane (#265)", () => {
         .getAllByTestId("factory-view-need")
         .find((n) => n.dataset.need === kind) as HTMLElement;
     expect(within(need("merge")).getByRole("button", { name: /open pr/i })).toBeTruthy();
-    expect(within(need("retry")).getByRole("button", { name: "Retry #2" })).toBeTruthy();
-    expect(within(need("retry")).queryByRole("button", { name: /dismiss/i })).toBeNull();
+    expect(
+      within(need("retry")).getByRole("button", { name: /^(Retry|다시 시도) #2$/ }),
+    ).toBeTruthy();
+    expect(within(need("retry")).queryByRole("button", { name: /(dismiss|닫기)/i })).toBeNull();
     expect(
       within(need("answer"))
         .getByRole("link", { name: /answer/i })
@@ -163,9 +165,11 @@ describe("the Factory view's needs-you lane (#265)", () => {
         .getByRole("link", { name: /review the spec/i })
         .getAttribute("href"),
     ).toBe("/projects/p1/factory/spec");
-    fireEvent.click(within(need("retry_or_dismiss")).getByRole("button", { name: "Dismiss #3" }));
+    fireEvent.click(
+      within(need("retry_or_dismiss")).getByRole("button", { name: /^(Dismiss|닫기) #3$/ }),
+    );
     await waitFor(() => expect(dismiss).toHaveBeenCalledWith("p1", "no-pr"));
-    fireEvent.click(within(need("retry")).getByRole("button", { name: "Retry #2" }));
+    fireEvent.click(within(need("retry")).getByRole("button", { name: /^(Retry|다시 시도) #2$/ }));
     await waitFor(() => expect(retry).toHaveBeenCalledWith("p1", "rounds", {}));
   });
 

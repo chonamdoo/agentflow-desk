@@ -93,6 +93,7 @@ export function CheckRunCard({
   sessionId: string;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const stop = useMutation({
     mutationFn: () => client.interrupt(sessionId),
     onError: (e) => toast.error("Couldn't stop the checks", { description: e.message }),
@@ -126,7 +127,7 @@ export function CheckRunCard({
             disabled={stop.isPending}
             onClick={() => stop.mutate()}
           >
-            <Square className="size-2.5 fill-current" /> Stop
+            <Square className="size-2.5 fill-current" /> {t("sessionMenu.stop")}
           </Button>
         )}
       </div>

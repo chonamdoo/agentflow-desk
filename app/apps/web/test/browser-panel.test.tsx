@@ -141,10 +141,12 @@ describe("BrowserPanel and useSessionBrowser guards", () => {
       closedFake.emit({ type: "state", viewerId: "v1", watching: false, open: false, tabs: [] });
     });
     expect(
-      (screen.getByRole("button", { name: /Open browser/ }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: /(Open browser|브라우저 열기)/ }) as HTMLButtonElement)
+        .disabled,
     ).toBe(true);
     expect(
-      (screen.getByRole("button", { name: /Dev servers/ }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: /(Dev servers|개발 서버)/ }) as HTMLButtonElement)
+        .disabled,
     ).toBe(true);
   });
 
