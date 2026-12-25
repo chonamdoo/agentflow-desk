@@ -641,6 +641,16 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.pw.setToast": "비밀번호를 설정했습니다",
   "settings.network.pw.changedToast": "비밀번호를 바꿨고 모든 기기를 로그아웃했습니다",
   "settings.network.pw.failed": "비밀번호를 저장하지 못했습니다",
+  "settings.network.pw.unprotected": "이 비밀번호는 지금 접속을 보호하지 않아요.",
+  "settings.network.pw.delete": "저장된 비밀번호 지우기",
+  "settings.network.pw.deleteTitle": "저장된 비밀번호를 지울까요?",
+  "settings.network.pw.deleteDesc":
+    "저장된 비밀번호가 삭제돼요. 이 비밀번호는 지금 접속을 보호하지 않아요. 휴대폰은 Tailscale로 연결하세요.",
+  "settings.network.pw.deleteConfirm": "지우기",
+  "settings.network.pw.deleteCancel": "취소",
+  "settings.network.pw.deletedToast": "저장된 비밀번호를 지웠어요",
+  "settings.network.pw.deleteUnsupported": "이 서버에서는 지울 수 없어요",
+  "settings.network.pw.deleteFailed": "비밀번호를 지우지 못했어요",
   "settings.network.pw.signsOut": "바꾸면 모든 스마트폰과 태블릿이 로그아웃됩니다.",
   "settings.network.pw.rule":
     "{min}자 이상으로 정하세요. 짧은 문장이나 아무 단어 몇 개를 이으면 좋습니다. 아주 흔한 비밀번호, 반복되는 글자, abcdef… 나 12345… 같은 단순한 순서는 쓸 수 없습니다.",
@@ -654,8 +664,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.addressesOnDesc": "휴대폰에서 Tailscale 주소를 열거나 QR 코드를 스캔하세요.",
   "settings.network.addressesOffDesc":
     "지금은 이 컴퓨터에서만 열 수 있어요. 휴대폰은 Tailscale로 연결하세요.",
-  "settings.network.vpnTip":
-    "Tailscale이 켜져 있으면 Tailscale 주소가 여기에 자동으로 표시돼요. 팁: 휴대폰에서 Nara를 열고 '홈 화면에 추가'를 사용하세요.",
+  "settings.network.vpnTip": "Tailscale 모바일 인그레스를 켜면 Tailscale 주소가 여기에 표시돼요.",
   "settings.network.signedInDevices": "로그인된 기기",
   "settings.network.signedInDevicesDesc":
     "각 기기는 로그아웃하기 전까지 90일간 로그인 상태를 유지합니다.",
