@@ -3599,6 +3599,7 @@ mod workbench_subpath_tests {
         let (sess, _) = db
             .create_session(
                 &serde_json::json!({
+                    "role": "agent",
                     "projectId": proj.id,
                     "cwd": repo.display().to_string()
                 }),
