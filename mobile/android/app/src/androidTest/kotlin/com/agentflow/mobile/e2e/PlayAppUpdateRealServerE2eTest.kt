@@ -7,9 +7,9 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.collectAsState
@@ -41,10 +41,11 @@ import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.AppUpdateBannerSlot
 import com.agentflow.mobile.ui.screens.AppDeviceConnectionUpdateEntryRow
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
-import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.update.AppInstallerVerification
 import com.agentflow.mobile.update.AppReleaseInstalledBuild
 import com.agentflow.mobile.update.AppReleasePhase
@@ -284,7 +285,18 @@ class PlayAppUpdateFakePlayBoundaryE2eTest {
         compose.setContent {
             val state by vm.state.collectAsState()
             AgentFlowTheme(darkTheme = false) {
-                Box(modifier = Modifier.fillMaxSize().background(AgentFlowTokens.colors.bg)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(AgentFlowTokens.colors.bg)
+                        .let { if (screen == "updates") it else it.statusBarsPadding() },
+                ) {
+                    AppUpdateBannerSlot(
+                        state = state,
+                        currentKey = if (screen == "updates") AppDestination.AppUpdates else AppDestination.Projects(),
+                        onOpenUpdates = { screen = "updates" },
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                    )
                     if (screen == "updates") {
                         AppReleaseUpdateScreen(
                             state = state,
@@ -295,21 +307,18 @@ class PlayAppUpdateFakePlayBoundaryE2eTest {
                             onToggleDefer = { vm.toggleDeferCurrentVersion() },
                             onToggleAlerts = vm::toggleAlertsEnabled,
                             onBack = { screen = "home" },
+                            modifier = Modifier.weight(1f),
                         )
                     } else {
                         Column(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .statusBarsPadding()
+                                .weight(1f)
+                                .fillMaxWidth()
                                 .padding(AgentFlowSpacing.s4u),
                         ) {
-                            val release = state.availableRelease
-                            if (state.shouldShowHomeNotice && release != null) {
-                                AppUpdateHomeNoticeBanner(versionName = release.versionName, onOpenUpdates = { screen = "updates" })
-                            }
                             AppDeviceConnectionUpdateEntryRow(
                                 installedVersion = state.installedBuild.versionName,
-                                availableVersion = release?.versionName,
+                                availableVersion = state.availableRelease?.versionName,
                                 onOpenUpdates = { screen = "updates" },
                                 modifier = Modifier.padding(top = AgentFlowSpacing.s4u),
                             )
@@ -323,6 +332,7 @@ class PlayAppUpdateFakePlayBoundaryE2eTest {
         assertEquals("새 버전이 있습니다", compose.textOf("app-update-status-title"))
         assertEquals("빌드 $nextCode", compose.textOf("app-update-target-version"))
         compose.onNodeWithTag("app-update-release-summary", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("app-update-home-notice").assertDoesNotExist()
         assertTrue(!compose.exists(hasText(serverVersion, substring = true), unmerged = true) || serverVersion == installed.versionName)
         saveScreen(compose, "fake-1-update-available")
 
