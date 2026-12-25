@@ -6,9 +6,11 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useRef } from "react";
 import { toast } from "sonner";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { useClient } from "./api";
 import { createClientMessageId, shouldPreserveClientMessageIdOnError } from "./client-message-id";
 import { useI18n } from "./i18n";
@@ -39,6 +41,12 @@ export function lastFinishedAnswer(
   return null;
 }
 
+const failedTellIds = new Map<string, string>();
+
+useComposerDraftAuthEpoch.subscribe(() => {
+  failedTellIds.clear();
+});
+
 export function useTellPm(session: Session) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -55,7 +63,6 @@ export function useTellPm(session: Session) {
     filters: { mutationKey, status: "success" },
     select: (sent) => (sent.state.variables as TellPmInput).answerId,
   });
-  const failedIdsRef = useRef<Map<string, string>>(new Map());
   const tell = useMutation({
     networkMode: "always",
     retry: false,
@@ -64,6 +71,7 @@ export function useTellPm(session: Session) {
     onMutate: () => ({ epoch: getComposerDraftAuthEpoch() }),
     mutationFn: async ({ kind, about, answer, answerId }: TellPmInput) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
+      const epoch = getComposerDraftAuthEpoch();
       const lead = t(kind === "task" ? "tellPm.taskLead" : "tellPm.noteLead");
       const source = t("tellPm.source", { title: about.title ?? about.purpose, id: about.id });
       const text = `${lead}\n\n${source}\n\n${quoteText(answer)}`;
@@ -75,15 +83,15 @@ export function useTellPm(session: Session) {
         answerId ?? null,
         text,
       ]);
-      const clientMessageId = failedIdsRef.current.get(retryKey) ?? createClientMessageId();
-      failedIdsRef.current.delete(retryKey);
+      const clientMessageId = failedTellIds.get(retryKey) ?? createClientMessageId();
+      failedTellIds.delete(retryKey);
       try {
         return await client.orchestration.send("pm", projectId, { text }, "queue", {
           clientMessageId,
         });
       } catch (error) {
-        if (shouldPreserveClientMessageIdOnError(error)) {
-          failedIdsRef.current.set(retryKey, clientMessageId);
+        if (epoch === getComposerDraftAuthEpoch() && shouldPreserveClientMessageIdOnError(error)) {
+          failedTellIds.set(retryKey, clientMessageId);
         }
         throw error;
       }
