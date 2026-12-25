@@ -1,4 +1,4 @@
-import { AfStartRefusalDiagnostic } from "@codeden/contracts";
+import { type AfOperationResult, AfStartRefusalDiagnostic } from "@codeden/contracts";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -82,6 +82,37 @@ export class ApiRequestError extends Error {
         this.capabilityReason = details.capabilityReason;
       }
     }
+  }
+}
+
+export function throwIfAfResultFailed(
+  op: string,
+  res: AfOperationResult,
+  reportsPartial = false,
+): void {
+  if (res.timedOut) {
+    throw new ApiRequestError(200, "af_timeout", `af ${op} timed out`, {
+      exitCode: res.code,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      timedOut: true,
+    });
+  }
+  if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
+    const detail = (res.stderr || res.stdout).trim();
+    throw new ApiRequestError(
+      200,
+      "af_failed",
+      detail
+        ? `af ${op} failed (exit ${res.code}): ${detail}`
+        : `af ${op} failed with exit code ${res.code}`,
+      {
+        exitCode: res.code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        timedOut: false,
+      },
+    );
   }
 }
 

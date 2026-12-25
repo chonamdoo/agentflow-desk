@@ -12,6 +12,7 @@ import type {
   CloneProjectResponse,
   CompactSessionResponse,
   ConflictRecord,
+  CreateEmptyProjectRequest,
   CreateProjectRequest,
   CreateProjectResponse,
   DiffResult,
@@ -271,7 +272,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
     input: UserInputInit,
     mode: SendMode,
-    opts?: { materialRef?: MaterialRef },
+    opts?: { materialRef?: MaterialRef; clientMessageId?: string },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
@@ -389,6 +390,7 @@ export interface CodeDenClient extends AfCompositionsApi {
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
+  createEmptyProject(input: CreateEmptyProjectRequest): Promise<AfOperationResult>;
   cloneProject(input: CloneProjectRequest): Promise<CloneProjectResponse>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;
@@ -481,15 +483,27 @@ export interface CodeDenClient extends AfCompositionsApi {
   gitPush(sessionId: string, req: GitPushRequest): Promise<GitPushResponse>;
   listFiles(sessionId: string): Promise<SessionFileList>;
   readFile(sessionId: string, path: string): Promise<SessionFileContent>;
-  searchMentions(sessionId: string, query: string): Promise<MentionCandidate[]>;
+  searchMentions(
+    sessionId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The session's `/` commands and skills for the composer, sorted by name. */
-  listSlashCommands(sessionId: string): Promise<SlashCommand[]>;
+  listSlashCommands(sessionId: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** `@` mention candidates from the project folder, for the New session draft. */
-  searchProjectMentions(projectId: string, query: string): Promise<MentionCandidate[]>;
+  searchProjectMentions(
+    projectId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The `/` commands and skills `provider` would load in the project (the New session draft). */
-  listProjectSlashCommands(projectId: string, provider: string): Promise<SlashCommand[]>;
+  listProjectSlashCommands(
+    projectId: string,
+    provider: string,
+    signal?: AbortSignal,
+  ): Promise<SlashCommand[]>;
   /** Global `/` commands and skills for Home / role drafts before a session exists. */
-  listGlobalSlashCommands?(provider?: string): Promise<SlashCommand[]>;
+  listGlobalSlashCommands?(provider?: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** The project's checks a new session would freeze (§9 Project checks), for the draft. */
   listProjectChecks(projectId: string): Promise<ProjectCheck[]>;
   getProjectReviewOutcomes?(

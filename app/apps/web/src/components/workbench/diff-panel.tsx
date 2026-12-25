@@ -58,7 +58,14 @@ import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { useSession, useSnapshotData } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
-import { type ReviewComment, sessionComments, useDiffReviewStore } from "@/stores/diff-review";
+import { VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
+import {
+  isUnsavedEdit,
+  type ReviewComment,
+  sessionComments,
+  useDiffReviewStore,
+} from "@/stores/diff-review";
 import { useResolvedTheme } from "@/stores/theme";
 import { CollapsedFile, MoreFiles } from "./diff-collapsed";
 import { CompareLegend, CompareMenuItems, sessionName } from "./diff-compare";
@@ -119,6 +126,16 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const queryClient = useQueryClient();
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const archived = Boolean(session?.archivedAt);
+  const commentsReadOnly = archived || viewOnly;
+  const commentsReadOnlyReason = archived
+    ? lang === "ko"
+      ? "보관한 대화라 의견을 남길 수 없어요."
+      : "This conversation is archived, so comments cannot be added or sent."
+    : viewOnly
+      ? VIEW_ONLY_SEND_REASON
+      : null;
   const sessions = useSnapshotData((s) => s.sessions, noSessions);
   // The session it was forked, handed off or reviewed from, by id: it may be archived and out
   // of the snapshot (§6).
@@ -209,6 +226,13 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   // Until it's loaded, none are on screen, so the review bar offers a way to every open one.
   const ready = !isLoading && !failed;
   const anchors = useReviewAnchors(sessionId, scopeKey, ready ? files : null);
+  const reviewBarVisible = useDiffReviewStore(
+    (s) =>
+      Boolean(session) &&
+      sessionComments(s, sessionId).some(
+        (c) => c.body.trim() !== "" || (isUnsavedEdit(c) && !(ready && c.scopeKey === scopeKey)),
+      ),
+  );
   const [page, setPage] = useState<{ key: string; shown: number }>({
     key: "",
     shown: DIFF_LIMITS.filesPerPage,
@@ -368,6 +392,15 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
       {session && (
         <ReviewBar session={session} scopeKey={scopeKey} diffShown={ready} onShow={show} />
       )}
+      {commentsReadOnlyReason && !comparing && !reviewBarVisible && (
+        <p
+          role="status"
+          data-testid="diff-comment-readonly-reason"
+          className="shrink-0 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] px-3 py-1.5 text-2xs text-muted-foreground"
+        >
+          {commentsReadOnlyReason}
+        </p>
+      )}
       <div ref={body} className="min-h-0 flex-1 overflow-y-auto pb-10 scroll-pb-10 scroll-thin">
         {commentPolicy && (
           <div className="p-2 pb-0">
@@ -387,7 +420,11 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         )}
         {anchors.outdated.length > 0 && (
           <div className="p-2 pb-0">
-            <OutdatedComments sessionId={sessionId} ids={anchors.outdated} />
+            <OutdatedComments
+              sessionId={sessionId}
+              ids={anchors.outdated}
+              readOnly={commentsReadOnly}
+            />
           </div>
         )}
         {isLoading ? (
@@ -437,7 +474,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 annotations={anchors.byFile.get(f) ?? noComments}
                 ranges={anchors.ranges}
                 options={{ theme, split, wrap }}
-                commentable={!comparing}
+                commentable={!comparing && !commentsReadOnly}
+                readOnlyComments={commentsReadOnly}
                 removedByRestore={removedByRestore.has(f.path)}
                 onRestore={canRestore && f.path ? () => restore.mutate([f.path]) : undefined}
               />
@@ -465,6 +503,7 @@ function FilePatch({
   ranges,
   options,
   commentable,
+  readOnlyComments,
   removedByRestore,
   onRestore,
 }: {
@@ -479,6 +518,7 @@ function FilePatch({
   options: { theme: "dark" | "light"; split: boolean; wrap: boolean };
   /** Whether lines can be picked and commented on (not in a comparison). */
   commentable: boolean;
+  readOnlyComments: boolean;
   removedByRestore: boolean;
   onRestore?: () => void;
 }) {
@@ -589,7 +629,9 @@ function FilePatch({
           }}
           selectedLines={picked ?? editingRange ?? null}
           lineAnnotations={annotations}
-          renderAnnotation={(a) => <LineComments sessionId={sessionId} ids={a.metadata} />}
+          renderAnnotation={(a) => (
+            <LineComments sessionId={sessionId} ids={a.metadata} readOnly={readOnlyComments} />
+          )}
           renderHeaderMetadata={() => actions}
         />
       )}

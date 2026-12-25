@@ -223,20 +223,25 @@ export function DevServerMenu({
   sessionId,
   browser,
   variant = "icon",
+  disabled = false,
+  title,
 }: {
   sessionId: string;
   browser: SessionBrowser;
   variant?: "icon" | "button";
+  disabled?: boolean;
+  title?: string;
 }) {
   const client = useClient();
   const [open, setOpen] = useState(false);
   const servers = useQuery({
     queryKey: ["dev-servers"],
     queryFn: () => client.browser.devServers(PROBE_PORTS),
-    enabled: open,
+    enabled: open && !disabled,
     staleTime: 5_000,
   });
   const launch = (port: number, url: string) => {
+    if (disabled) return;
     if (browser.open)
       void browser.run("Couldn't open the dev server", () =>
         client.browser.openDevServer(sessionId, port),
@@ -244,7 +249,7 @@ export function DevServerMenu({
     else void browser.openBrowser(url);
   };
   return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenu open={!disabled && open} onOpenChange={(next) => setOpen(!disabled && next)}>
       <DropdownMenuTrigger asChild>
         {variant === "icon" ? (
           <Button
@@ -252,12 +257,14 @@ export function DevServerMenu({
             variant="ghost"
             size="icon-xs"
             className={iconBtn}
+            disabled={disabled}
+            title={title}
             aria-label="Dev servers"
           >
             <Server />
           </Button>
         ) : (
-          <Button type="button" size="sm" variant="outline">
+          <Button type="button" size="sm" variant="outline" disabled={disabled} title={title}>
             <Server /> Dev servers
           </Button>
         )}

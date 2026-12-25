@@ -325,6 +325,18 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "diff.restoreFileRemoves": "되돌리면 이 파일이 지워져요.",
   "diff.restoreFileConfirm": "되돌리기",
   "transcript.latest": "최신으로",
+  "workItems.aiTodos.title": "AI가 적은 할 일 {done}/{total}",
+  "workItems.myTodos.title": "내 할 일",
+  "workItems.reopen": "다시 열기",
+  "workItems.error.readOnly": "읽기 전용 권한에서는 할 일을 추가하거나 바꿀 수 없어요.",
+  "workItems.error.revisionConflict":
+    "다른 곳에서 먼저 바뀐 할 일이에요. 새 목록을 불러왔어요. ({code})",
+  "workItems.error.unmetDependencies":
+    "먼저 끝내야 할 일이 아직 남아 있어요. 새 목록을 불러왔어요. ({code})",
+  "workItems.error.terminalRevivalBlocked":
+    "이미 끝난 할 일이라 바꿀 수 없어요. 새 목록을 불러왔어요. ({code})",
+  "workItems.error.duplicate": "중복된 할 일 요청이 거절됐어요. ({code})",
+  "workItems.error.conflictOther": "지금 상태에서는 바꿀 수 없어요. 새 목록을 불러왔어요. ({code})",
   "common.close": "닫기",
   "common.delete": "삭제",
   "common.edit": "수정",

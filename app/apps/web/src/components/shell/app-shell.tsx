@@ -21,7 +21,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
+import { focusParentAfterSheet, keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
   RIGHT,
@@ -276,6 +276,7 @@ function Workspace() {
             <SheetContent
               side="right"
               showCloseButton={false}
+              onCloseAutoFocus={focusParentAfterSheet}
               className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
               data-testid="right-sheet"
               onInteractOutside={keepOpenOnToast}

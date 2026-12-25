@@ -44,8 +44,24 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let createdAt: Date?
     /// The server's own `kind` when this app does not know it; shown instead of being hidden.
     public let rawKind: String?
+    public let isApproval: Bool
+    public let sessionId: String?
+    public let projectId: String?
 
-    public init(id: String, title: String, kind: NotificationKind, isError: Bool, createdAt: Date?, rawKind: String? = nil) {
+    public init(
+        id: String,
+        title: String,
+        kind: NotificationKind,
+        isError: Bool,
+        createdAt: Date?,
+        rawKind: String? = nil,
+        isApproval: Bool = false,
+        sessionId: String? = nil,
+        projectId: String? = nil
+    ) {
+        self.isApproval = isApproval
+        self.sessionId = sessionId
+        self.projectId = projectId
         self.rawKind = rawKind
         self.id = id
         self.title = title
@@ -122,6 +138,7 @@ public enum NotificationsIntent: Sendable, Equatable {
     case loaded([NotificationItem])
     case loadFailed(String)
     case loadDiscarded(generation: Int)
+    case resetForConnectionChange
     case select(NotificationFilter)
     case markRead(String)
     case markAllRead
@@ -170,6 +187,10 @@ public struct NotificationsReducer: MviReducer {
         case .loadDiscarded(let generation):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
+            return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            next = NotificationsState()
+            next.loadGeneration = state.loadGeneration + 1
             return ReduceResult(state: next)
         case .select(let filter):
             next.filter = filter
@@ -338,6 +359,7 @@ public enum UsageIntent: Sendable, Equatable {
     case load
     case loaded(UsageOverview)
     case loadFailed(String)
+    case resetForConnectionChange
 }
 
 public enum UsageEffect: Sendable, Equatable {
@@ -358,6 +380,8 @@ public struct UsageReducer: MviReducer {
             next.isLoading = false
             next.overview = overview
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: UsageState())
         case .loadFailed(let message):
             next.isLoading = false
             next.errorMessage = message
@@ -467,6 +491,7 @@ public enum IncidentsIntent: Sendable, Equatable {
     case load
     case loaded(IncidentOverview)
     case loadFailed(String)
+    case resetForConnectionChange
 }
 
 public enum IncidentsEffect: Sendable, Equatable {
@@ -487,6 +512,8 @@ public struct IncidentsReducer: MviReducer {
             next.isLoading = false
             next.overview = overview
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: IncidentsState())
         case .loadFailed(let message):
             next.isLoading = false
             next.errorMessage = message
@@ -1036,6 +1063,21 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
         return .pending
     }
 
+    public var displayKindLabelKo: String {
+        if kind == .haltedLoop && UserFacingCopy.isManualHaltReason(reason) {
+            return "직접 멈춤"
+        }
+        return kind.labelKo
+    }
+
+    public var displayReasonKo: String? {
+        if kind == .haltedLoop || kind == .haltedBudget {
+            return UserFacingCopy.roomHaltReasonLabelKo(reason)
+        }
+        let written = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return written.isEmpty ? nil : written
+    }
+
     public func isActionable(at now: Date) -> Bool {
         !effectiveStatus(at: now).isSettled
     }
@@ -1363,6 +1405,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             || normalizedState == "ESTOPPED"
     }
 
+    public var isManualHalt: Bool {
+        isHalted && UserFacingCopy.isManualHaltReason(haltReason)
+    }
+
     public var isHaltedBudget: Bool {
         normalizedState == "HALTED_BUDGET"
     }
@@ -1447,7 +1493,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var metaLine: String {
-        "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state))"
+        "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state, haltReason: haltReason))"
     }
 
     public func applying(_ patch: RoomSummaryPatch) -> RoomSummary {
@@ -1795,9 +1841,9 @@ public struct PairedDevice: Identifiable, Sendable, Equatable, Hashable {
     public var scopeLabel: String? {
         guard let scope else { return nil }
         switch MobileScope(rawValue: scope) {
-        case .standard?: return "승인·검토 (\(scope))"
-        case .readonly?: return "보기만 (\(scope))"
-        case nil: return scope
+        case .standard?: return "승인·검토"
+        case .readonly?: return "보기 전용"
+        case nil: return "권한 확인 필요"
         }
     }
 }
@@ -1974,6 +2020,7 @@ public enum EvidenceIntent: Sendable, Equatable {
     case perform(RunAction)
     case performed(ActionResult)
     case performFailed(String)
+    case resetForConnectionChange
 }
 
 public enum EvidenceEffect: Sendable, Equatable {
@@ -2024,6 +2071,8 @@ public struct EvidenceReducer: MviReducer {
             next.pendingActionIndex = nil
             next.errorMessage = message
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: EvidenceState(layout: next.layout))
         }
     }
 }

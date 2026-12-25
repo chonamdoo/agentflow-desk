@@ -75,6 +75,7 @@ import {
   fetchRoomReplyProgress,
   mapApiBotToRosterItem,
   mergeBotDetailIntoRosterItem,
+  normalizeBotComputerState,
   normalizeBotWriteMode,
   patchBot,
   patchBotRoom,
@@ -1006,7 +1007,10 @@ function ScopedBotsPage({
                 ? {
                     ...item,
                     status: mapRealtimeBotState(event.payload.state, item.status),
-                    computerState: event.payload.computerState ?? item.computerState,
+                    computerState:
+                      event.payload.computerState != null
+                        ? normalizeBotComputerState(event.payload.computerState)
+                        : item.computerState,
                     currentRunId:
                       event.payload.runId !== undefined ? event.payload.runId : item.currentRunId,
                   }
@@ -1723,18 +1727,36 @@ function ScopedBotsPage({
         botId,
         onConnected: setLiveComputerConnected,
         onStatus: (evt) => {
+          const nextComputerState = normalizeBotComputerState(evt.computerState, evt.takeoverState);
+          const redacted =
+            nextComputerState === "human_control" || evt.takeoverState === "user_takeover";
+          setStatus((prev) => ({
+            estop: typeof evt.estop === "boolean" ? evt.estop : (prev?.estop ?? false),
+            ...(prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
+            ...(prev?.estopEpoch !== undefined ? { estopEpoch: prev.estopEpoch } : {}),
+            ...(prev?.policyEpoch !== undefined ? { policyEpoch: prev.policyEpoch } : {}),
+            ...(prev?.guaranteeGrade !== undefined ? { guaranteeGrade: prev.guaranteeGrade } : {}),
+            runDriverRunning: prev?.runDriverRunning ?? false,
+            classBEnabled: prev?.classBEnabled ?? false,
+            arbiterOwner: evt.arbiterOwner ?? prev?.arbiterOwner ?? null,
+            takeoverState: evt.takeoverState ?? prev?.takeoverState ?? null,
+            ...(prev?.activeBrokerGrants !== undefined
+              ? { activeBrokerGrants: prev.activeBrokerGrants }
+              : {}),
+            ...(prev?.afBridgeReady !== undefined ? { afBridgeReady: prev.afBridgeReady } : {}),
+          }));
           setBots((prev) =>
             prev.map((b) =>
-              b.botId === evt.botId ? { ...b, computerState: evt.computerState } : b,
+              b.botId === evt.botId ? { ...b, computerState: nextComputerState } : b,
             ),
           );
           setLiveComputerFrame((prev) => ({
             botId: evt.botId,
-            timestamp: evt.at,
+            timestamp: evt.at ?? Date.now(),
             seq: prev?.seq,
-            url: prev?.url ?? null,
-            previewUrl: prev?.botId === evt.botId ? prev.previewUrl : null,
-            redacted: evt.computerState === "human_control",
+            url: redacted ? null : (prev?.url ?? null),
+            previewUrl: !redacted && prev?.botId === evt.botId ? prev.previewUrl : null,
+            redacted,
             arbiterOwner: evt.arbiterOwner,
           }));
         },

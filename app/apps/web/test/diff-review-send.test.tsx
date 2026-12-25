@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ReviewBar } from "@/components/workbench/diff-review";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
+import { VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
 import { sessionComments, useDiffReviewStore } from "@/stores/diff-review";
 import { renderWithClient } from "./utils";
 
@@ -40,7 +42,8 @@ function deferred() {
 }
 
 afterEach(() => {
-  useDiffReviewStore.setState({ comments: {}, sending: {} });
+  useDiffReviewStore.setState({ comments: {}, sending: {}, pendingKeys: {} });
+  useConnectionStore.setState({ viewOnly: false, disconnected: false });
   vi.restoreAllMocks();
 });
 
@@ -103,6 +106,28 @@ describe("sendReview", () => {
     expect(await store().sendReview(sid, deliver)).toBe("unsaved");
     expect(deliver).not.toHaveBeenCalled();
   });
+
+  it("reuses clientMessageId on retry after failure and rotates it after edits", async () => {
+    const id = comment("Retry safely.");
+    const failing = vi.fn(async (_text: string, _clientMessageId: string) => {
+      throw new Error("network");
+    });
+    await expect(store().sendReview(sid, failing)).rejects.toThrow("network");
+    const firstKey = failing.mock.calls[0]?.[1];
+    expect(typeof firstKey).toBe("string");
+    expect(firstKey?.length).toBeGreaterThan(0);
+
+    await expect(store().sendReview(sid, failing)).rejects.toThrow("network");
+    expect(failing.mock.calls[1]?.[1]).toBe(firstKey);
+
+    store().edit(sid, id);
+    store().setDraft(sid, id, "Retry with updated comment.");
+    store().save(sid, id);
+    const succeeding = vi.fn(async (_text: string, _clientMessageId: string) => {});
+    expect(await store().sendReview(sid, succeeding)).toBe("sent");
+    expect(succeeding.mock.calls[0]?.[1]).not.toBe(firstKey);
+    expect(store().pendingKeys[sid]).toBeUndefined();
+  });
 });
 
 describe("ReviewBar", () => {
@@ -131,5 +156,43 @@ describe("ReviewBar", () => {
     request.resolve();
     await waitFor(() => expect(screen.queryByTestId("diff-review-bar")).toBeNull());
     expect(list()).toEqual([]);
+  });
+
+  it("disables sending and explains why for archived, view-only, and disconnected sessions", () => {
+    comment("Check this line.");
+    const sendMessage = vi.fn(async (..._args: Parameters<CodeDenClient["sendMessage"]>) => {});
+    const client = { ...createMockClient(), sendMessage };
+    const archivedSession = {
+      ...session,
+      archivedAt: "2026-12-01T00:00:00Z",
+    } as Session;
+
+    const first = renderWithClient(
+      <ReviewBar session={archivedSession} scopeKey="session" />,
+      client,
+    );
+    const archivedBtn = screen.getByRole("button", { name: /Send to agent/ }) as HTMLButtonElement;
+    expect(archivedBtn.disabled).toBe(true);
+    expect(screen.getByTestId("diff-review-blocked-reason").textContent).toContain("archived");
+    fireEvent.click(archivedBtn);
+    expect(sendMessage).not.toHaveBeenCalled();
+    first.unmount();
+
+    useConnectionStore.setState({ viewOnly: true });
+    const second = renderWithClient(<ReviewBar session={session} scopeKey="session" />, client);
+    expect(
+      (screen.getByRole("button", { name: /Send to agent/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("diff-review-blocked-reason").textContent).toBe(
+      VIEW_ONLY_SEND_REASON,
+    );
+    second.unmount();
+
+    useConnectionStore.setState({ viewOnly: false, disconnected: true });
+    renderWithClient(<ReviewBar session={session} scopeKey="session" />, client);
+    expect(
+      (screen.getByRole("button", { name: /Send to agent/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("diff-review-blocked-reason").textContent?.length).toBeGreaterThan(0);
   });
 });
