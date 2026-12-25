@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
-import { duration, plural } from "@/lib/format";
+import { duration } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { summarizeWork, type WorkEntry, type WorkStep } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
 import { isInternalOrchestrationTool } from "../working-card";
@@ -64,6 +65,7 @@ export function WorkGroup({
   live: boolean;
   focusItemId?: string;
 }) {
+  const { lang, t } = useI18n();
   const work = entries.filter(isEntry);
   const holdsFocus = Boolean(focusItemId && work.some((e) => e.id === focusItemId));
   const [open, setOpen] = useState(holdsFocus);
@@ -92,7 +94,10 @@ export function WorkGroup({
           )
       : undefined;
   const total = work.reduce((ms, e) => ms + (e.kind === "tool_call" ? (e.durationMs ?? 0) : 0), 0);
-  const meta = [plural(work.length, "step"), ...(total > 0 ? [duration(total)] : [])].join(" · ");
+  const meta = [
+    t(work.length === 1 ? "thread.work.step" : "thread.work.steps", { count: work.length }),
+    ...(total > 0 ? [duration(total, lang)] : []),
+  ].join(" · ");
 
   return (
     <div>

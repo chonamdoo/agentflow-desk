@@ -110,6 +110,15 @@ impl JsxOpeningTag {
         self.literal("data-testid")
             .filter(|v| !v.is_empty() && v.bytes().all(is_selector_byte))
     }
+
+    pub fn component_test_id_prop(&self) -> Option<&str> {
+        let leaf = self.name.rsplit('.').next().unwrap_or(&self.name);
+        if !leaf.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        self.literal("testId")
+            .filter(|v| !v.is_empty() && v.bytes().all(is_selector_byte))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -196,7 +205,7 @@ fn skip_comment(bytes: &[u8], start: usize) -> usize {
     (cur + 2).min(bytes.len())
 }
 
-fn skip_braced(bytes: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn skip_braced(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut cur = open;
     while cur < bytes.len() {
@@ -223,6 +232,32 @@ fn skip_braced(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+fn skip_type_args(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut cur = open;
+    while cur < bytes.len() {
+        match bytes[cur] {
+            b'<' => {
+                depth += 1;
+                cur += 1;
+            }
+            b'>' => {
+                depth = depth.checked_sub(1)?;
+                cur += 1;
+                if depth == 0 {
+                    return Some(cur);
+                }
+            }
+            b'=' if bytes.get(cur + 1) == Some(&b'>') => cur += 2,
+            b'"' | b'\'' => cur = skip_quoted(bytes, cur),
+            b'`' => cur = skip_template(bytes, cur)?,
+            b'{' => cur = skip_braced(bytes, cur)?,
+            _ => cur += 1,
+        }
+    }
+    None
+}
+
 fn parse_opening_tag(text: &str, name_start: usize) -> Option<JsxOpeningTag> {
     let bytes = text.as_bytes();
     let mut cur = name_start;
@@ -230,6 +265,10 @@ fn parse_opening_tag(text: &str, name_start: usize) -> Option<JsxOpeningTag> {
         cur += 1;
     }
     let name = text[name_start..cur].to_string();
+    let leaf = name.rsplit('.').next().unwrap_or(&name);
+    if leaf.starts_with(|c: char| c.is_ascii_uppercase()) && bytes.get(cur) == Some(&b'<') {
+        cur = skip_type_args(bytes, cur)?;
+    }
     let mut attrs = Vec::new();
     loop {
         cur = skip_ascii_ws(bytes, cur);
