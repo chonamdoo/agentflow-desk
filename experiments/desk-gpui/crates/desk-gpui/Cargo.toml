@@ -278,3 +278,8 @@ harness = false
 name = "model_defaults_source_real_server_journey"
 path = "tests/entrypoints/run_model_defaults_source_real_server_journey.rs"
 harness = false
+
+[[test]]
+name = "archive_restore_real_server_journey"
+path = "tests/entrypoints/run_archive_restore_real_server_journey.rs"
+harness = false

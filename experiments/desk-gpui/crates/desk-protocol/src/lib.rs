@@ -426,6 +426,7 @@ pub use transcript_repair::{
     merge_compact_summaries, repair_unanswered_tool_calls, unanswered_tool_calls,
     with_stored_answers, without_waiting_placeholders,
 };
+pub use types::ArchivedSession;
 pub use types::{
     AfAttachBlocked, AfAttachState, AfAttempt, AfBoardRunReview, AfBoardRunReviewSlot, AfCard,
     AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState,

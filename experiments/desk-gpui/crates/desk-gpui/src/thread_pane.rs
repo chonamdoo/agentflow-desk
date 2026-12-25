@@ -1916,6 +1916,7 @@ pub struct ThreadPane {
     pub session_title: String,
     pub session_status: String,
     pub session_archived: bool,
+    pub(crate) own_archive: bool,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
@@ -2119,6 +2120,7 @@ impl ThreadPane {
             session_title: "홈".to_string(),
             session_status: "idle".to_string(),
             session_archived: false,
+            own_archive: false,
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
@@ -2388,6 +2390,17 @@ impl ThreadPane {
         self.archive_project_id.is_some()
             || self.session_archived
             || self.session_status.eq_ignore_ascii_case("archived")
+    }
+
+    pub(crate) fn archive_notice(&self) -> &'static str {
+        if self.own_archive
+            || self.archive_project_id.is_some()
+            || self.session_status.eq_ignore_ascii_case("archived")
+        {
+            "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
+        } else {
+            "프로젝트가 보관돼 있어서 읽기만 할 수 있어요."
+        }
     }
 
     fn render_work_items_checklist_bar(
@@ -4099,6 +4112,7 @@ impl ThreadPane {
         self.compaction_threshold_draft_percent = None;
         self.archive_project_id = None;
         self.session_archived = false;
+        self.own_archive = false;
         self.displayed_session_id = None;
         self.items.clear();
         self.pending_approvals.clear();
@@ -4546,6 +4560,7 @@ impl ThreadPane {
         if changed {
             self.displayed_session_id = None;
             self.session_archived = false;
+            self.own_archive = false;
             self.archive_project_id = None;
             self.unread_message_id = None;
             self.items.clear();
@@ -8040,7 +8055,7 @@ impl Render for ThreadPane {
                             }
                         })
                     })
-                    .child("보관한 대화 · 읽기 전용"),
+                    .child(self.archive_notice()),
             );
         }
 
