@@ -66,7 +66,7 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
     const projectId = createdProject.project?.id ?? createdProject.id ?? "";
     expect(projectId).toBeTruthy();
 
-    const projDb = new DatabaseSync(join(server.home, "projection.db"));
+    const projDb = new DatabaseSync(join(server.home, "projection.db"), { timeout: 5_000 });
     try {
       projDb.exec(`
         CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT);
@@ -181,6 +181,7 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
         .evaluateAll((links) => links.map((link) => link.getAttribute("data-section")));
       expect(pickerValues).toContain("general");
       expect(pickerValues).toContain("utility");
+      expect(pickerValues).not.toContain("code-review");
       await expect(page.getByTestId("settings-pr-feedback-row")).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({

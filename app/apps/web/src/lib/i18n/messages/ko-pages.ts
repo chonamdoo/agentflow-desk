@@ -1056,7 +1056,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "비워 두거나, 점(.)으로 시작하거나, /, \\, .., 줄바꿈을 넣을 수 없고 255바이트까지 쓸 수 있어요.",
   "addProject.error.folderUnavailableTitle": "이 자리에 폴더를 만들 수 없어요",
   "addProject.error.folderUnavailableDesc":
-    "홈 폴더와 AgentFlow 폴더의 상태를 확인하거나 다른 자리를 정해 주세요.",
+    "홈 폴더와 AgentFlow 폴더의 상태를 확인한 뒤 다시 시도해 주세요.",
   "addProject.error.folderExistsTitle": "같은 이름의 폴더가 이미 있어요",
   "addProject.error.folderExistsDesc": "다른 이름을 써 주세요.",
   "addProject.error.gitNotFoundTitle": "이 컴퓨터에 Git이 없어요",
