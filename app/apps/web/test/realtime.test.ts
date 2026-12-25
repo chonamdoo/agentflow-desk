@@ -730,7 +730,7 @@ describe("realtime runner status", () => {
     });
     const ts = seedSnap.generatedAt;
     const event = (offset: number, type: string, payload: object) => ({
-      type: "events",
+      type: "events" as const,
       events: [{ seq: seedSnap.seq + offset, sessionId: null, ts, type, payload }],
     });
     const archived = { ...agent, status: "stopped", archivedAt: ts };

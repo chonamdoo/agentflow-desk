@@ -75,6 +75,7 @@ import {
   fetchRoomReplyProgress,
   mapApiBotToRosterItem,
   mergeBotDetailIntoRosterItem,
+  normalizeBotComputerState,
   normalizeBotWriteMode,
   patchBot,
   patchBotRoom,
@@ -529,6 +530,7 @@ function ScopedBotsPage({
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
   const settlingSendsRef = useRef(new Set<string>());
+  const [settlingApprovalIds, setSettlingApprovalIds] = useState<string[]>([]);
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
   const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
   const displayedDispatchError = dispatchError ?? activeBotSendError;
@@ -1011,7 +1013,10 @@ function ScopedBotsPage({
                 ? {
                     ...item,
                     status: mapRealtimeBotState(event.payload.state, item.status),
-                    computerState: event.payload.computerState ?? item.computerState,
+                    computerState:
+                      event.payload.computerState != null
+                        ? normalizeBotComputerState(event.payload.computerState)
+                        : item.computerState,
                     currentRunId:
                       event.payload.runId !== undefined ? event.payload.runId : item.currentRunId,
                   }
@@ -1020,6 +1025,12 @@ function ScopedBotsPage({
           );
           break;
         case "bot.approval_resolved":
+          settlingSendsRef.current.delete(event.payload.approvalId);
+          setSettlingApprovalIds((prev) =>
+            prev.includes(event.payload.approvalId)
+              ? prev.filter((id) => id !== event.payload.approvalId)
+              : prev,
+          );
           setNeedsYouCards((prev) =>
             prev.filter((card) => card.approvalId !== event.payload.approvalId),
           );
@@ -1336,11 +1347,24 @@ function ScopedBotsPage({
     (ticket: CardTicketDispatch) => {
       const sourceCard = needsYouCardsRef.current.find((c) => c.cardId === ticket.cardId);
       const preview = sourceCard?.sendPreview;
-      if (preview && settlingSendsRef.current.has(ticket.approvalId)) return;
-      if (preview) settlingSendsRef.current.add(ticket.approvalId);
+      const tracksFlight = Boolean(preview || sourceCard?.skillScript);
+      if (tracksFlight && settlingSendsRef.current.has(ticket.approvalId)) return;
+      if (tracksFlight) {
+        settlingSendsRef.current.add(ticket.approvalId);
+        setSettlingApprovalIds((prev) =>
+          prev.includes(ticket.approvalId) ? prev : [...prev, ticket.approvalId],
+        );
+      }
       setDispatchError(null);
       void dispatchCardTicket(ticket, sourceCard).then((result) => {
         if (result.ok) {
+          if (sourceCard?.skillScript) {
+            settlingSendsRef.current.delete(ticket.approvalId);
+            setSettlingApprovalIds((prev) => prev.filter((id) => id !== ticket.approvalId));
+            setNeedsYouCards((prev) =>
+              prev.filter((card) => card.approvalId !== ticket.approvalId),
+            );
+          }
           if (preview && ticket.action === "approve") {
             toast.success(
               t("bots.send.sent", {
@@ -1356,6 +1380,7 @@ function ScopedBotsPage({
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
+        setSettlingApprovalIds((prev) => prev.filter((id) => id !== ticket.approvalId));
         setDispatchError(sendFailureText(t, preview, result));
         void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
@@ -1763,18 +1788,36 @@ function ScopedBotsPage({
         botId,
         onConnected: setLiveComputerConnected,
         onStatus: (evt) => {
+          const nextComputerState = normalizeBotComputerState(evt.computerState, evt.takeoverState);
+          const redacted =
+            nextComputerState === "human_control" || evt.takeoverState === "user_takeover";
+          setStatus((prev) => ({
+            estop: typeof evt.estop === "boolean" ? evt.estop : (prev?.estop ?? false),
+            ...(prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
+            ...(prev?.estopEpoch !== undefined ? { estopEpoch: prev.estopEpoch } : {}),
+            ...(prev?.policyEpoch !== undefined ? { policyEpoch: prev.policyEpoch } : {}),
+            ...(prev?.guaranteeGrade !== undefined ? { guaranteeGrade: prev.guaranteeGrade } : {}),
+            runDriverRunning: prev?.runDriverRunning ?? false,
+            classBEnabled: prev?.classBEnabled ?? false,
+            arbiterOwner: evt.arbiterOwner ?? prev?.arbiterOwner ?? null,
+            takeoverState: evt.takeoverState ?? prev?.takeoverState ?? null,
+            ...(prev?.activeBrokerGrants !== undefined
+              ? { activeBrokerGrants: prev.activeBrokerGrants }
+              : {}),
+            ...(prev?.afBridgeReady !== undefined ? { afBridgeReady: prev.afBridgeReady } : {}),
+          }));
           setBots((prev) =>
             prev.map((b) =>
-              b.botId === evt.botId ? { ...b, computerState: evt.computerState } : b,
+              b.botId === evt.botId ? { ...b, computerState: nextComputerState } : b,
             ),
           );
           setLiveComputerFrame((prev) => ({
             botId: evt.botId,
-            timestamp: evt.at,
+            timestamp: evt.at ?? Date.now(),
             seq: prev?.seq,
-            url: prev?.url ?? null,
-            previewUrl: prev?.botId === evt.botId ? prev.previewUrl : null,
-            redacted: evt.computerState === "human_control",
+            url: redacted ? null : (prev?.url ?? null),
+            previewUrl: !redacted && prev?.botId === evt.botId ? prev.previewUrl : null,
+            redacted,
             arbiterOwner: evt.arbiterOwner,
           }));
         },
@@ -2294,6 +2337,7 @@ function ScopedBotsPage({
               setCreateModalOpen(true);
             }}
             onDispatchTicket={handleDispatchTicket}
+            settlingApprovalIds={settlingApprovalIds}
             onTakeControl={handleTakeControl}
             onHandBackControl={handleHandBackControl}
             onAutonomyChange={handleAutonomyChange}

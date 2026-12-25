@@ -649,6 +649,25 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     await waitFor(() => {
       expect(screen.getByTestId("live-computer-frame-panel")).toBeTruthy();
     });
+    expect(
+      within(screen.getByTestId("live-computer-frame-panel")).getByRole("img", {
+        name: /Live computer frame for/,
+      }),
+    ).toBeTruthy();
+    stream.emit("status", {
+      type: "status",
+      botId: "bot-chief",
+      computerState: "user_takeover",
+      takeoverState: "user_takeover",
+      arbiterOwner: "user",
+      estop: false,
+    });
+    await waitFor(() => {
+      const framePanel = screen.getByTestId("live-computer-frame-panel");
+      expect(within(framePanel).queryByRole("img")).toBeNull();
+      expect(framePanel.textContent).toContain("차단됨");
+      expect(framePanel.textContent).toContain("직접 제어 중 · 화면 관측이 가려졌습니다");
+    });
 
     const livePanel = screen.getByTestId("live-computer-panel");
     fireEvent.click(within(livePanel).getByRole("button", { name: "직접 제어" }));

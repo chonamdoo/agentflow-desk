@@ -211,7 +211,7 @@ describe("telling the PM what a side chat found", () => {
       client,
       { withRouter: true },
     );
-    const button = await screen.findByRole("button", { name: "PM 대화에 알려 주기" });
+    const button = await screen.findByRole("button", { name: "PM에게 전하기" });
     act(() => {
       button.click();
       button.click();
@@ -230,7 +230,7 @@ describe("telling the PM what a side chat found", () => {
       client,
       { withRouter: true },
     );
-    fireEvent.click(await screen.findByRole("button", { name: "PM 대화에 알려 주기" }));
+    fireEvent.click(await screen.findByRole("button", { name: "PM에게 전하기" }));
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "switch tab" }));
     await act(async () => sent.resolve({ sessionId: "s-pm", status: "sent" }));
@@ -239,7 +239,7 @@ describe("telling the PM what a side chat found", () => {
     expect(toast.success.mock.calls[0]?.[1].action.label).toBe("PM 대화 열기");
     fireEvent.click(screen.getByRole("button", { name: "switch tab" }));
     expect(await screen.findByRole("button", { name: /PM에게 알려 줬어요/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "PM 대화에 알려 주기" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "PM에게 전하기" })).toBeNull();
   });
 
   it("names the chat it was asked from and does not offer the same answer twice", async () => {
@@ -250,9 +250,9 @@ describe("telling the PM what a side chat found", () => {
       client,
       { withRouter: true },
     );
-    fireEvent.click(await screen.findByRole("button", { name: "PM 대화에 알려 주기" }));
+    fireEvent.click(await screen.findByRole("button", { name: "PM에게 전하기" }));
     expect(await screen.findByRole("button", { name: /PM에게 알려 줬어요/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "PM 대화에 알려 주기" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "PM에게 전하기" })).toBeNull();
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]?.[2].text).toContain(session.id);
     expect(send.mock.calls[0]?.[2].text).toContain("> 하나");
