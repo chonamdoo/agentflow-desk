@@ -6215,6 +6215,8 @@ mod tests {
             view["af"]["workflowDefaults"]["wf-unknown"]["provider"],
             Value::Null
         );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
