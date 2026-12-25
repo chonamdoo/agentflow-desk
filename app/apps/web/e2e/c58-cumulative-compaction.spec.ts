@@ -677,6 +677,8 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
 
     await page.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
     await expect(page.getByTestId("global-compaction-setting")).toBeVisible();
+    await expect(page.getByTestId("idle-compaction-setting")).toBeHidden();
+    await expect(page.getByTestId("idle-compaction-min-input")).toBeHidden();
     for (const invalidVal of ["0", "101", "65.9"]) {
       await page.getByTestId("global-compaction-input").fill(invalidVal);
       await expect(page.getByTestId("global-compaction-apply")).toBeDisabled();
@@ -716,6 +718,49 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     expect(gDark.bodyBg).not.toBe(gLight.bodyBg);
     await page.setViewportSize({ width: 1280, height: 800 });
 
+    await fetchJson(server.url, "PATCH", "/settings", server.token, {
+      compaction: { idleCompactEnabled: false },
+    });
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("idle-compaction-switch")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(page.getByTestId("idle-compaction-min-input")).toBeHidden();
+    await page.getByTestId("idle-compaction-switch").click();
+    await expect(page.getByTestId("idle-compaction-switch")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(page.getByTestId("idle-compaction-min-input")).toHaveValue("50");
+    for (const invalidIdle of ["39", "91", "55.5", ""]) {
+      await page.getByTestId("idle-compaction-min-input").fill(invalidIdle);
+      await expect(page.getByTestId("idle-compaction-min-apply")).toBeDisabled();
+    }
+    await page.getByTestId("idle-compaction-min-input").fill("70");
+    await expect(page.getByTestId("idle-compaction-min-apply")).toBeEnabled();
+    await page.getByTestId("idle-compaction-min-apply").click();
+    await expect
+      .poll(async () => {
+        const s = await fetchJson<{
+          compaction?: {
+            idleCompactEnabled?: boolean | null;
+            idleCompactMinUsedPercent?: number | null;
+          };
+        }>(server.url, "GET", "/settings", server.token);
+        return `${s.compaction?.idleCompactEnabled}:${s.compaction?.idleCompactMinUsedPercent}`;
+      })
+      .toBe("true:70");
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("idle-compaction-switch")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(page.getByTestId("idle-compaction-min-input")).toHaveValue("70");
+    await fetchJson(server.url, "PATCH", "/settings", server.token, {
+      compaction: { idleCompactEnabled: null, idleCompactMinUsedPercent: null },
+    });
+
     await expect
       .poll(async () => {
         const u = await fetchJson<{
@@ -742,6 +787,13 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       desktopComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
     await expect(
+      desktopComposerContext.surface.getByTestId("session-compaction-toggle"),
+    ).toBeVisible();
+    await expect(
+      desktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeHidden();
+    await desktopComposerContext.surface.getByTestId("session-compaction-toggle").click();
+    await expect(
       desktopComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();
     const desktopDialogMeasure = await measureControls(page, "session-compaction-controls");
@@ -750,9 +802,17 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     expect(desktopDialogMeasure?.overlap).toBe(false);
     expect(desktopDialogMeasure?.clipped).toBe(false);
     expect(desktopDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
-    await desktopComposerContext.close();
+    await desktopComposerContext.surface.getByTestId("open-compaction-settings").click();
+    await expect(page).toHaveURL(/\/settings\/general#compaction$/);
+    await expect(page.getByTestId("global-compaction-setting")).toBeInViewport();
+    await page.goBack();
+    await expect(desktopComposer).toBeVisible();
     await openDetailsTab(page, false);
     await expect(page.getByTestId("context-compaction-policy")).toBeVisible();
+    await expect(page.getByTestId("session-compaction-toggle")).toBeVisible();
+    await expect(page.getByTestId("session-compaction-controls")).toBeHidden();
+    await page.getByTestId("session-compaction-toggle").click();
+    await expect(page.getByTestId("session-compaction-controls")).toBeVisible();
 
     for (const invalidVal of ["0", "101", "65.9"]) {
       await page.getByTestId("compaction-threshold-input").fill(invalidVal);
@@ -806,6 +866,13 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       touchComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
     await expect(
+      touchComposerContext.surface.getByTestId("session-compaction-toggle"),
+    ).toBeVisible();
+    await expect(
+      touchComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeHidden();
+    await touchComposerContext.surface.getByTestId("session-compaction-toggle").click();
+    await expect(
       touchComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();
     const touchDialogMeasure = await measureControls(
@@ -819,6 +886,9 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     expect(touchDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
     await touchComposerContext.close();
     await openDetailsTab(touchMeasurePage, true);
+    await expect(touchMeasurePage.getByTestId("session-compaction-toggle")).toBeVisible();
+    await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeHidden();
+    await touchMeasurePage.getByTestId("session-compaction-toggle").click();
     await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeVisible();
     for (const theme of ["dark", "light"] as const) {
       await touchMeasurePage.evaluate((mode) => {
@@ -883,6 +953,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
 
     await page.reload({ waitUntil: "networkidle" });
     await openDetailsTab(page, false);
+    await page.getByTestId("session-compaction-toggle").click();
     await page.getByTestId("compaction-release-override").click();
     await expect(page.getByTestId("compaction-release-override")).toBeDisabled();
     await expect
@@ -1000,6 +1071,13 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     await expect(
       restartedDesktopComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("session-compaction-toggle"),
+    ).toBeVisible();
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeHidden();
+    await restartedDesktopComposerContext.surface.getByTestId("session-compaction-toggle").click();
     await expect(
       restartedDesktopComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();

@@ -134,7 +134,9 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
       ? "thread"
       : showSideChat && (!hasWorkbench || tab === "side-chat")
         ? "side-chat"
-        : validTab;
+        : !hasWorkbench && showChild
+          ? "thread"
+          : validTab;
 
   return (
     <aside className="ds-drawer-enter flex h-full w-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]">

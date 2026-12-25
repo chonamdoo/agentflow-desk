@@ -1093,7 +1093,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.neutralHint": "CLI가 설치되어 있습니다. 첫 세션을 시작할 때 로그인 상태를 확인합니다.",
   "setup.checking": "확인 중…",
   "setup.commandCopied": "명령어를 복사했습니다",
-  "setup.optionalProviders": "선택 프로바이더 (OpenCode, Cursor)",
   "setup.noProvidersBefore":
     "준비된 구독 CLI 프로바이더가 아직 없습니다. AgentFlow를 먼저 열 수는 있지만, 작업을 시작하려면 Claude Code, Codex, Antigravity (agy) 중 하나를 설치해 로그인해야 합니다. 바로 들어가려면 ",
   "setup.noProvidersAfter": "를 누르세요. 나중에 설정에서 언제든 초기 설정으로 돌아올 수 있습니다.",

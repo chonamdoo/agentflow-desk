@@ -295,7 +295,11 @@ export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContex
       if (menuRef.current?.contains(event.target as Node)) return;
       onClose();
     };
-    const handleScrollOrResize = () => onClose();
+    const handleOutsideScroll = (event: WheelEvent | TouchEvent) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      onClose();
+    };
+    const handleResize = () => onClose();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -329,13 +333,15 @@ export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContex
       }
     };
     window.addEventListener("mousedown", handlePointerDown, true);
-    window.addEventListener("scroll", handleScrollOrResize, true);
-    window.addEventListener("resize", handleScrollOrResize);
+    window.addEventListener("wheel", handleOutsideScroll, { capture: true, passive: true });
+    window.addEventListener("touchmove", handleOutsideScroll, { capture: true, passive: true });
+    window.addEventListener("resize", handleResize);
     window.addEventListener("keydown", handleKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", handlePointerDown, true);
-      window.removeEventListener("scroll", handleScrollOrResize, true);
-      window.removeEventListener("resize", handleScrollOrResize);
+      window.removeEventListener("wheel", handleOutsideScroll, { capture: true });
+      window.removeEventListener("touchmove", handleOutsideScroll, { capture: true });
+      window.removeEventListener("resize", handleResize);
       window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [open, onClose, entries, actionableIndices, activeIndex]);
