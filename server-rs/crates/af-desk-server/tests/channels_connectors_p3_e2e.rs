@@ -4110,6 +4110,10 @@ async fn a_stopped_bot_gets_no_new_card_and_a_finished_send_keeps_its_answer() {
 #[tokio::test]
 async fn a_threads_post_that_is_never_ready_is_given_up_before_the_mac_stops_waiting() {
     let rig = PhoneRig::start("threads-never").await;
+    rig.srv.set_test_outbound_delivery_timings(
+        Some(std::time::Duration::from_millis(150)),
+        Some(std::time::Duration::from_millis(20)),
+    );
     rig.bot("bot-never", "codex", None).await;
     let phone = rig.phone("mobile:standard", &[]).await;
     let card = rig
@@ -4169,6 +4173,8 @@ async fn a_send_finishes_when_the_phone_loses_its_connection() {
 #[tokio::test]
 async fn a_threads_post_is_sent_only_when_it_is_published() {
     let rig = PhoneRig::start("threads-publish").await;
+    rig.srv
+        .set_test_outbound_delivery_timings(None, Some(std::time::Duration::from_millis(20)));
     rig.bot("bot-threads", "codex", None).await;
     let phone = rig.phone("mobile:standard", &[]).await;
     for (published, (case, status, state, reason_code)) in [

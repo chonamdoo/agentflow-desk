@@ -1795,20 +1795,14 @@ async fn room_queue_all_and_auto_share_three_state_machine_and_block_leak_on_pau
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_auto_retry() {
-    use af_desk_db::room_summary::QueueLaunchState;
-    use af_desk_server::room_runner::{RoomQueueLaunchReceipt, write_room_queue_launch_receipt};
+    async fn run_reconcile_scenario(scenario: &'static str) {
+        use af_desk_db::room_summary::QueueLaunchState;
+        use af_desk_server::room_runner::{
+            RoomQueueLaunchReceipt, write_room_queue_launch_receipt,
+        };
 
-    for scenario in [
-        "still_unknown",
-        "not_executed",
-        "confirmed_executed",
-        "explicit_resume",
-        "auto_mention_resume",
-        "spawn_failed",
-        "deleted_before_resume",
-    ] {
         let fixture = Fixture::start().await;
         fixture.create_two_bots().await;
         let room_id = format!("reconcile-{scenario}");
@@ -1838,7 +1832,7 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
         assert_eq!(status, StatusCode::OK, "{first}");
         tokio::time::timeout(TIMEOUT, async {
             while !fixture.root.join("queue.ready").exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -1963,7 +1957,7 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
                 assert_eq!(fixture.call_count(), before);
                 drop(db);
                 fixture.finish().await;
-                continue;
+                return;
             }
             let (st, ack) = fixture
                 .request(Method::POST, &format!("{path}/resume-delivery"), query)
@@ -1976,7 +1970,7 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
             assert_eq!(fixture.invocation(before + 1, "bytes"), "second\n");
             drop(db);
             fixture.finish().await;
-            continue;
+            return;
         }
         if matches!(scenario, "explicit_resume" | "auto_mention_resume") {
             let path = format!("/api/bots/rooms/{room_id}");
@@ -2081,7 +2075,7 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
             );
             drop(db);
             fixture.finish().await;
-            continue;
+            return;
         }
         assert!(
             db.pop_next_p4_room_queued_item_and_open_turn(&room_id)
@@ -2147,7 +2141,7 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
                 assert_eq!(st, StatusCode::OK, "{resumed}");
                 tokio::time::timeout(TIMEOUT, async {
                     while fixture.call_count() < calls_before + 2 {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
                 .await
@@ -2208,11 +2202,40 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
             _ => unreachable!(),
         }
     }
+
+    let scenarios = [
+        "still_unknown",
+        "not_executed",
+        "confirmed_executed",
+        "explicit_resume",
+        "auto_mention_resume",
+        "spawn_failed",
+        "deleted_before_resume",
+    ];
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+    let handles: Vec<(&'static str, tokio::task::JoinHandle<()>)> = scenarios
+        .into_iter()
+        .map(|scenario| {
+            let permit_sem = std::sync::Arc::clone(&semaphore);
+            let handle = tokio::spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.expect("semaphore");
+                run_reconcile_scenario(scenario).await;
+            });
+            (scenario, handle)
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for (scenario, handle) in handles {
+        if let Err(err) = handle.await {
+            failures.push(format!("{scenario}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin() {
-    for case in ["patch", "replace", "pause", "tools", "write", "keep"] {
+    async fn run_hold_case(case: &'static str) {
         let fixture = Fixture::start().await;
         fixture.create_two_bots().await;
         let (status, room) = fixture
@@ -2246,7 +2269,7 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
         assert_eq!(status, StatusCode::OK, "{first}");
         tokio::time::timeout(TIMEOUT, async {
             while !fixture.root.join("queue.ready").exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2305,7 +2328,7 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
         if case == "keep" {
             tokio::time::timeout(TIMEOUT, async {
                 while fixture.call_count() < 2 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -2319,7 +2342,7 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
             assert!(!expected_request_id.is_empty());
             assert_eq!(fixture.invocation(2, "request_id"), expected_request_id);
             fixture.finish().await;
-            continue;
+            return;
         }
         let room = fixture.wait_for_room_state("hold", "HALTED_LOOP").await;
         assert_eq!(
@@ -2350,7 +2373,7 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
         assert_eq!(fixture.call_count(), 1);
         if !matches!(case, "patch" | "replace") {
             fixture.finish().await;
-            continue;
+            return;
         }
         fixture.server.shutdown().await;
         let fixture = Fixture::start_at(fixture.root).await;
@@ -2382,7 +2405,7 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
         assert_eq!(status, StatusCode::OK, "{resume}");
         tokio::time::timeout(TIMEOUT, async {
             while fixture.call_count() < 3 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2397,6 +2420,19 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
         assert_eq!(fixture.invocation(3, "request_id"), expected_request_id);
         fixture.finish().await;
     }
+
+    let cases = ["patch", "replace", "pause", "tools", "write", "keep"];
+    let handles: Vec<(&'static str, tokio::task::JoinHandle<()>)> = cases
+        .into_iter()
+        .map(|case| (case, tokio::spawn(run_hold_case(case))))
+        .collect();
+    let mut failures = Vec::new();
+    for (case, handle) in handles {
+        if let Err(err) = handle.await {
+            failures.push(format!("{case}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[tokio::test]

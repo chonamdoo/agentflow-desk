@@ -1140,215 +1140,232 @@ async fn wait_for_session_idle_and_slot_release(srv: &RunningServer, sid: &str) 
             "timed out waiting for session {sid} to leave {status} with 0 active turns (count={})",
             srv.active_turn_count()
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
 #[tokio::test]
 async fn cancel_and_terminal_paths_release_active_turn_slot() {
     let root = unique_temp_dir("turn-lifecycle");
-    let repo_dir = root.join("repo");
-    fs::create_dir_all(&repo_dir).expect("repo dir");
-    let srv = spawn_test_server(&root, None).await;
-    let port = srv.port();
+    let futures = SupportedProvider::ALL.iter().copied().map(|provider| {
+        let provider_root = root.join(provider.id());
+        async move {
+            let pid = provider.id();
+            let repo_dir = provider_root.join("repo");
+            fs::create_dir_all(&repo_dir).expect("repo dir");
+            let srv = spawn_test_server(&provider_root, None).await;
+            let port = srv.port();
 
-    for provider in SupportedProvider::ALL {
-        let slow_pid = root.join(format!("slow-{}.pid", provider.id()));
-        let slow_gc_pid = root.join(format!("slow-{}-gc.pid", provider.id()));
-        let slow_bin = root.join(format!("slow-{}", provider.id()));
-        build_universal_fake_cli(
-            &slow_bin,
-            &FakeCliSpec {
-                mode: FakeCliMode::Slow,
-                pid_file: Some(&slow_pid),
-                grandchild_pid_file: Some(&slow_gc_pid),
-                ..FakeCliSpec::default()
-            },
-        );
-        srv.set_test_provider_bin(Some(slow_bin));
+            let slow_pid = provider_root.join(format!("slow-{pid}.pid"));
+            let slow_gc_pid = provider_root.join(format!("slow-{pid}-gc.pid"));
+            let slow_bin = provider_root.join(format!("slow-{pid}"));
+            build_universal_fake_cli(
+                &slow_bin,
+                &FakeCliSpec {
+                    mode: FakeCliMode::Slow,
+                    pid_file: Some(&slow_pid),
+                    grandchild_pid_file: Some(&slow_gc_pid),
+                    ..FakeCliSpec::default()
+                },
+            );
+            srv.set_test_provider_bin(Some(slow_bin));
 
-        let (st, created) = http_req(
-            port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": provider.id(),
-                "text": "slow task",
-                "cwd": repo_dir.display().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let slow_sid = created["sessionId"].as_str().expect("sid").to_string();
+            let (st, created) = http_req(
+                port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": pid,
+                    "text": "slow task",
+                    "cwd": repo_dir.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{pid} slow create: {created}");
+            let slow_sid = created["sessionId"].as_str().expect("sid").to_string();
 
-        let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let (child_pid, grandchild_pid) = loop {
-            if let (Ok(raw_child), Ok(raw_gc)) = (
-                fs::read_to_string(&slow_pid),
-                fs::read_to_string(&slow_gc_pid),
-            ) {
-                let c = raw_child.trim().to_string();
-                let g = raw_gc.trim().to_string();
-                if !c.is_empty() && !g.is_empty() {
-                    break (c, g);
+            let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let (child_pid, grandchild_pid) = loop {
+                if let (Ok(raw_child), Ok(raw_gc)) = (
+                    fs::read_to_string(&slow_pid),
+                    fs::read_to_string(&slow_gc_pid),
+                ) {
+                    let c = raw_child.trim().to_string();
+                    let g = raw_gc.trim().to_string();
+                    if !c.is_empty() && !g.is_empty() {
+                        break (c, g);
+                    }
                 }
-            }
+                assert!(
+                    tokio::time::Instant::now() < pid_deadline,
+                    "{pid} slow CLI did not write child/grandchild pid files"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let pgid_target = format!("-{child_pid}");
             assert!(
-                tokio::time::Instant::now() < pid_deadline,
-                "{} slow CLI did not write child/grandchild pid files",
-                provider.id()
+                Command::new("/bin/kill")
+                    .args(["-0", &grandchild_pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success()),
+                "{pid} grandchild {grandchild_pid} must be alive before interrupt"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        let pgid_target = format!("-{child_pid}");
-        assert!(
-            Command::new("/bin/kill")
-                .args(["-0", &grandchild_pid])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success()),
-            "{} grandchild {grandchild_pid} must be alive before interrupt",
-            provider.id()
-        );
-        assert!(
-            Command::new("/bin/kill")
-                .args(["-0", "--", &pgid_target])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success()),
-            "{} pgid {pgid_target} must be alive before interrupt",
-            provider.id()
-        );
-
-        let (int_st, int_body) = http_req(
-            port,
-            Method::POST,
-            &format!("/api/sessions/{slow_sid}/interrupt"),
-            Some(json!({})),
-        )
-        .await;
-        assert_eq!(int_st, StatusCode::OK);
-        assert_eq!(int_body["status"], "idle");
-
-        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let child_alive = Command::new("/bin/kill")
-                .args(["-0", &child_pid])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            let grandchild_alive = Command::new("/bin/kill")
-                .args(["-0", &grandchild_pid])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            let pgid_alive = Command::new("/bin/kill")
-                .args(["-0", "--", &pgid_target])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !child_alive && !grandchild_alive && !pgid_alive {
-                break;
-            }
             assert!(
-                tokio::time::Instant::now() < kill_deadline,
-                "{} processes still alive after interrupt (child={child_alive}, grandchild={grandchild_alive}, pgid={pgid_alive})",
-                provider.id()
+                Command::new("/bin/kill")
+                    .args(["-0", "--", &pgid_target])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success()),
+                "{pid} pgid {pgid_target} must be alive before interrupt"
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            let (int_st, int_body) = http_req(
+                port,
+                Method::POST,
+                &format!("/api/sessions/{slow_sid}/interrupt"),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(int_st, StatusCode::OK, "{pid} interrupt: {int_body}");
+            assert_eq!(int_body["status"], "idle", "{pid} interrupt status");
+
+            let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let child_alive = Command::new("/bin/kill")
+                    .args(["-0", &child_pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let grandchild_alive = Command::new("/bin/kill")
+                    .args(["-0", &grandchild_pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let pgid_alive = Command::new("/bin/kill")
+                    .args(["-0", "--", &pgid_target])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !child_alive && !grandchild_alive && !pgid_alive {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < kill_deadline,
+                    "{pid} processes still alive after interrupt (child={child_alive}, grandchild={grandchild_alive}, pgid={pgid_alive})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let slow_snap = wait_for_session_idle_and_slot_release(&srv, &slow_sid).await;
+            assert_eq!(slow_snap["session"]["status"], "idle", "{pid} slow snap");
+            assert_eq!(srv.active_turn_count(), 0, "{pid} slow active turns");
+
+            let ok_bin = provider_root.join(format!("ok-{pid}"));
+            build_universal_fake_cli(&ok_bin, &FakeCliSpec::default());
+            srv.set_test_provider_bin(Some(ok_bin));
+            let (st, ok_created) = http_req(
+                port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": pid,
+                    "text": "complete cleanly",
+                    "cwd": repo_dir.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{pid} ok create: {ok_created}");
+            let ok_sid = ok_created["sessionId"]
+                .as_str()
+                .expect("ok sid")
+                .to_string();
+            let ok_snap = wait_for_session_idle_and_slot_release(&srv, &ok_sid).await;
+            assert_eq!(ok_snap["session"]["status"], "idle", "{pid} ok snap");
+            assert_eq!(srv.active_turn_count(), 0, "{pid} ok active turns");
+
+            let fail_bin = provider_root.join(format!("fail-{pid}"));
+            build_universal_fake_cli(
+                &fail_bin,
+                &FakeCliSpec {
+                    mode: FakeCliMode::Fail,
+                    ..FakeCliSpec::default()
+                },
+            );
+            srv.set_test_provider_bin(Some(fail_bin));
+            let (st, fail_created) = http_req(
+                port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": pid,
+                    "text": "fail with exit 17",
+                    "cwd": repo_dir.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{pid} fail create: {fail_created}");
+            let fail_sid = fail_created["sessionId"]
+                .as_str()
+                .expect("fail sid")
+                .to_string();
+            let fail_snap = wait_for_session_idle_and_slot_release(&srv, &fail_sid).await;
+            assert_eq!(fail_snap["session"]["status"], "idle", "{pid} fail snap");
+            assert_eq!(fail_snap["turns"][0]["status"], "failed", "{pid} fail turn");
+            assert_eq!(
+                fail_snap["items"][1]["item"]["kind"], "error",
+                "{pid} fail item"
+            );
+            assert_eq!(srv.active_turn_count(), 0, "{pid} fail active turns");
+
+            srv.set_test_provider_bin(Some(provider_root.join("missing-provider-binary")));
+            let (st, missing_created) = http_req(
+                port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": pid,
+                    "text": "missing binary",
+                    "cwd": repo_dir.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CREATED,
+                "{pid} missing create: {missing_created}"
+            );
+            let missing_sid = missing_created["sessionId"]
+                .as_str()
+                .expect("missing sid")
+                .to_string();
+            let missing_snap = wait_for_session_idle_and_slot_release(&srv, &missing_sid).await;
+            assert_eq!(
+                missing_snap["session"]["status"], "idle",
+                "{pid} missing snap"
+            );
+            assert_eq!(
+                missing_snap["turns"][0]["status"], "failed",
+                "{pid} missing turn"
+            );
+            assert_eq!(
+                missing_snap["items"][1]["item"]["kind"], "error",
+                "{pid} missing item"
+            );
+            assert_eq!(
+                missing_snap["items"][1]["item"]["error"]["code"], "cli_spawn_failed",
+                "{pid} missing error code"
+            );
+            assert_eq!(srv.active_turn_count(), 0, "{pid} missing active turns");
+
+            drop(srv);
         }
-        let slow_snap = wait_for_session_idle_and_slot_release(&srv, &slow_sid).await;
-        assert_eq!(slow_snap["session"]["status"], "idle");
-        assert_eq!(srv.active_turn_count(), 0);
-
-        let ok_bin = root.join(format!("ok-{}", provider.id()));
-        build_universal_fake_cli(&ok_bin, &FakeCliSpec::default());
-        srv.set_test_provider_bin(Some(ok_bin));
-        let (st, ok_created) = http_req(
-            port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": provider.id(),
-                "text": "complete cleanly",
-                "cwd": repo_dir.display().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let ok_sid = ok_created["sessionId"]
-            .as_str()
-            .expect("ok sid")
-            .to_string();
-        let ok_snap = wait_for_session_idle_and_slot_release(&srv, &ok_sid).await;
-        assert_eq!(ok_snap["session"]["status"], "idle");
-        assert_eq!(srv.active_turn_count(), 0);
-
-        let fail_bin = root.join(format!("fail-{}", provider.id()));
-        build_universal_fake_cli(
-            &fail_bin,
-            &FakeCliSpec {
-                mode: FakeCliMode::Fail,
-                ..FakeCliSpec::default()
-            },
-        );
-        srv.set_test_provider_bin(Some(fail_bin));
-        let (st, fail_created) = http_req(
-            port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": provider.id(),
-                "text": "fail with exit 17",
-                "cwd": repo_dir.display().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let fail_sid = fail_created["sessionId"]
-            .as_str()
-            .expect("fail sid")
-            .to_string();
-        let fail_snap = wait_for_session_idle_and_slot_release(&srv, &fail_sid).await;
-        assert_eq!(fail_snap["session"]["status"], "idle");
-        assert_eq!(fail_snap["turns"][0]["status"], "failed");
-        assert_eq!(fail_snap["items"][1]["item"]["kind"], "error");
-        assert_eq!(srv.active_turn_count(), 0);
-
-        srv.set_test_provider_bin(Some(root.join("missing-provider-binary")));
-        let (st, missing_created) = http_req(
-            port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": provider.id(),
-                "text": "missing binary",
-                "cwd": repo_dir.display().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let missing_sid = missing_created["sessionId"]
-            .as_str()
-            .expect("missing sid")
-            .to_string();
-        let missing_snap = wait_for_session_idle_and_slot_release(&srv, &missing_sid).await;
-        assert_eq!(missing_snap["session"]["status"], "idle");
-        assert_eq!(missing_snap["turns"][0]["status"], "failed");
-        assert_eq!(missing_snap["items"][1]["item"]["kind"], "error");
-        assert_eq!(
-            missing_snap["items"][1]["item"]["error"]["code"],
-            "cli_spawn_failed"
-        );
-        assert_eq!(srv.active_turn_count(), 0);
-    }
-
-    drop(srv);
+    });
+    futures_util::future::join_all(futures).await;
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -2478,7 +2495,7 @@ async fn last_bot_assistant_after(port: u16, before: usize) -> Value {
             tokio::time::Instant::now() < deadline,
             "bot {PARITY_BOT_ID} did not settle: {body}"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -2499,24 +2516,51 @@ async fn bot_assistant_count(port: u16) -> usize {
 
 async fn provider_disable_observation(srv: &RunningServer, repo_dir: &Path) -> Value {
     let port = srv.port();
-    let stored = stored_disabled_providers(port).await;
-    let (st, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
-    assert_eq!(st, StatusCode::OK, "{snapshot}");
-    let (st, providers) = http_req(port, Method::GET, "/api/providers", None).await;
-    assert_eq!(st, StatusCode::OK, "{providers}");
+    let (stored, (snap_st, snapshot), (prov_st, providers), before) = tokio::join!(
+        stored_disabled_providers(port),
+        http_req(port, Method::GET, "/api/snapshot", None),
+        http_req(port, Method::GET, "/api/providers", None),
+        bot_assistant_count(port),
+    );
+    assert_eq!(snap_st, StatusCode::OK, "{snapshot}");
+    assert_eq!(prov_st, StatusCode::OK, "{providers}");
+    let cwd = repo_dir.display().to_string();
+    let sessions_fut =
+        futures_util::future::join_all(["claude", "claude-code", "codex"].into_iter().map(
+            |requested| {
+                let cwd = cwd.clone();
+                async move {
+                    let (st, created) = http_req(
+                        port,
+                        Method::POST,
+                        "/api/sessions",
+                        Some(json!({
+                            "provider": requested,
+                            "text": format!("q6 parity probe for {requested}"),
+                            "cwd": cwd
+                        })),
+                    )
+                    .await;
+                    (requested, st, created)
+                }
+            },
+        ));
+    let bot_path = format!("/api/bots/{PARITY_BOT_ID}/messages");
+    let bot_fut = http_req(
+        port,
+        Method::POST,
+        &bot_path,
+        Some(json!({ "content": "q6 parity bot probe" })),
+    );
+    let (session_results, (bot_st, sent)) = tokio::join!(sessions_fut, bot_fut);
+    let bot = if bot_st == StatusCode::CREATED {
+        let settled = last_bot_assistant_after(port, before).await;
+        json!({ "status": bot_st.as_u16(), "phase": settled["phase"], "reasonCode": settled["reasonCode"] })
+    } else {
+        json!({ "status": bot_st.as_u16(), "code": sent["error"]["code"] })
+    };
     let mut sessions = serde_json::Map::new();
-    for requested in ["claude", "claude-code", "codex"] {
-        let (st, created) = http_req(
-            port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": requested,
-                "text": format!("q6 parity probe for {requested}"),
-                "cwd": repo_dir.display().to_string()
-            })),
-        )
-        .await;
+    for (requested, st, created) in session_results {
         if let Some(sid) = created["sessionId"].as_str() {
             wait_for_session_idle_and_slot_release(srv, sid).await;
         }
@@ -2525,20 +2569,6 @@ async fn provider_disable_observation(srv: &RunningServer, repo_dir: &Path) -> V
             json!({ "status": st.as_u16(), "code": created["error"]["code"] }),
         );
     }
-    let before = bot_assistant_count(port).await;
-    let (st, sent) = http_req(
-        port,
-        Method::POST,
-        &format!("/api/bots/{PARITY_BOT_ID}/messages"),
-        Some(json!({ "content": "q6 parity bot probe" })),
-    )
-    .await;
-    let bot = if st == StatusCode::CREATED {
-        let settled = last_bot_assistant_after(port, before).await;
-        json!({ "status": st.as_u16(), "phase": settled["phase"], "reasonCode": settled["reasonCode"] })
-    } else {
-        json!({ "status": st.as_u16(), "code": sent["error"]["code"] })
-    };
     json!({
         "stored": stored,
         "snapshot": snapshot["settings"]["providers"]["disabled"],

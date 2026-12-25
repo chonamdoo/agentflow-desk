@@ -294,7 +294,7 @@ impl Rig {
                 "waited for {count} pushes: {:?}",
                 self.pushes.lock().expect("pushes")
             );
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -343,9 +343,6 @@ impl Rig {
 
 #[tokio::test]
 async fn every_provider_tells_each_phone_once_in_the_same_words() {
-    let rig = Rig::start("push-providers").await;
-    rig.add_phone("apns", "apns-phone", &[]).await;
-    rig.add_phone("fcm", "fcm-phone", &[]).await;
     let both = |text: &str, sid: &str| {
         let text = format!("{PROJECT}: {text}");
         vec![
@@ -353,38 +350,46 @@ async fn every_provider_tells_each_phone_once_in_the_same_words() {
             heard("fcm-phone", &text, sid),
         ]
     };
-    for provider in SupportedProvider::ALL {
-        let sid = rig.say(provider, FakeCliMode::Ok).await;
-        assert_eq!(
-            rig.everything_heard(2).await,
-            both("대화가 끝났어요", &sid),
-            "{}",
-            provider.id()
-        );
-        let sid = rig.say(provider, FakeCliMode::Fail).await;
-        assert_eq!(
-            rig.everything_heard(2).await,
-            both("대화가 실패했어요", &sid),
-            "{}",
-            provider.id()
-        );
-        let sid = rig.say(provider, FakeCliMode::Slow).await;
-        rig.ask_approval(provider, &sid).await;
-        assert_eq!(
-            rig.everything_heard(2).await,
-            both("승인을 기다려요", &sid),
-            "{}",
-            provider.id()
-        );
-        rig.stop(&sid).await;
-        assert_eq!(
-            rig.everything_heard(0).await,
-            Vec::<Heard>::new(),
-            "{}: a person stopped it",
-            provider.id()
-        );
-    }
-    rig.harness.shutdown().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let rig = Rig::start(&format!("push-providers-{}", provider.id())).await;
+                rig.add_phone("apns", "apns-phone", &[]).await;
+                rig.add_phone("fcm", "fcm-phone", &[]).await;
+                let sid = rig.say(provider, FakeCliMode::Ok).await;
+                assert_eq!(
+                    rig.everything_heard(2).await,
+                    both("대화가 끝났어요", &sid),
+                    "{}",
+                    provider.id()
+                );
+                let sid = rig.say(provider, FakeCliMode::Fail).await;
+                assert_eq!(
+                    rig.everything_heard(2).await,
+                    both("대화가 실패했어요", &sid),
+                    "{}",
+                    provider.id()
+                );
+                let sid = rig.say(provider, FakeCliMode::Slow).await;
+                rig.ask_approval(provider, &sid).await;
+                assert_eq!(
+                    rig.everything_heard(2).await,
+                    both("승인을 기다려요", &sid),
+                    "{}",
+                    provider.id()
+                );
+                rig.stop(&sid).await;
+                assert_eq!(
+                    rig.everything_heard(0).await,
+                    Vec::<Heard>::new(),
+                    "{}: a person stopped it",
+                    provider.id()
+                );
+                rig.harness.shutdown().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]

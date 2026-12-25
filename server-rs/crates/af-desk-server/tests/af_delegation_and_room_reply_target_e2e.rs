@@ -16,7 +16,9 @@ use af_desk_server::features::af_cli::delegation::{
     DelegationOrigin, poll_af_delegation_until_terminal, resume_active_af_delegations_on_boot,
     start_af_delegation,
 };
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{
+    RunningServer, spawn_server, spawn_server_with_delegation_poll_interval,
+};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -147,6 +149,7 @@ impl TestFixture {
         let cli = root.join("fake-provider.sh");
         write_fake_provider_script(&cli, &provider_args_log);
         server.set_test_provider_bin(Some(cli));
+        server.set_test_delegation_poll_interval(Some(Duration::from_millis(20)));
 
         Self {
             server,
@@ -1233,7 +1236,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
     )
     .expect("write lock");
 
-    let server = spawn_server(
+    let server = spawn_server_with_delegation_poll_interval(
         Config {
             port: 0,
             host: "127.0.0.1".to_string(),
@@ -1253,6 +1256,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
             resume_cmd: None,
         },
         None,
+        Duration::from_millis(20),
     )
     .await
     .expect("spawn server after restart");
@@ -1334,17 +1338,24 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
 async fn multi_mention_runs_subset_in_order_readonly_and_steer_preserves_reply_target() {
     let fixture = TestFixture::start().await;
     let slow_provider = fixture.root.join("fake-slow-provider.sh");
+    let slow_gate = fixture.root.join("slow-gate");
+    let slow_entered = fixture.root.join("slow-entered");
     let slow_body = format!(
         r#"#!/bin/sh
 afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf 'ARGS:%s\n' "$*" >> "{log}"
-sleep 0.35
+if [ -f "{gate}" ]; then
+  : > "{entered}"
+  while [ -f "{gate}" ]; do sleep 0.01; done
+fi
 printf '%s\n' '{{"type":"thread.started","thread_id":"t-p2a-slow"}}'
 printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"느린 응답 완료"}}}}'
 printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}'
 "#,
-        log = fixture.provider_args_log.display()
+        log = fixture.provider_args_log.display(),
+        gate = slow_gate.display(),
+        entered = slow_entered.display(),
     );
     fs::write(&slow_provider, slow_body).expect("write slow provider");
     fs::set_permissions(&slow_provider, fs::Permissions::from_mode(0o755))
@@ -1431,6 +1442,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     );
     fs::write(&fixture.provider_args_log, "").expect("truncate args log");
 
+    let _ = fs::remove_file(&slow_entered);
+    fs::write(&slow_gate, "").expect("write slow gate");
     let (st, first_send) = fixture
         .request(
             Method::POST,
@@ -1442,7 +1455,11 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         .await;
     assert_eq!(st, StatusCode::OK, "{first_send}");
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !slow_entered.exists() {
+        assert!(Instant::now() < deadline, "first turn never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (st, steer_res) = fixture
         .request(
             Method::POST,
@@ -1456,6 +1473,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         .await;
     assert_eq!(st, StatusCode::OK, "{steer_res}");
     assert_eq!(steer_res["steered"], true);
+    let _ = fs::remove_file(&slow_gate);
+    let _ = fs::remove_file(&slow_entered);
 
     let after_steer = fixture.wait_room_completed("room-multi-mention", 4).await;
     let bot_ids_after_steer: Vec<&str> = after_steer["messages"]
@@ -1477,6 +1496,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     );
 
     fs::write(&fixture.provider_args_log, "").expect("truncate args log");
+    fs::write(&slow_gate, "").expect("write slow gate");
     let (st, second_send) = fixture
         .request(
             Method::POST,
@@ -1488,7 +1508,11 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         .await;
     assert_eq!(st, StatusCode::OK, "{second_send}");
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !slow_entered.exists() {
+        assert!(Instant::now() < deadline, "second turn never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (st, steer_all_res) = fixture
         .request(
             Method::POST,
@@ -1503,6 +1527,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     assert_eq!(st, StatusCode::OK, "{steer_all_res}");
     assert_eq!(steer_all_res["steered"], true);
     assert_eq!(steer_all_res["message"]["replyTarget"]["mode"], "all");
+    let _ = fs::remove_file(&slow_gate);
+    let _ = fs::remove_file(&slow_entered);
 
     let after_steer_all = fixture.wait_room_completed("room-multi-mention", 8).await;
     let bot_ids_after_all: Vec<&str> = after_steer_all["messages"]
@@ -1994,8 +2020,10 @@ case "$cmd" in
       case "$sub_mode" in
         summary)
           printf '%s\n' started >> "{root}/summary-started.log"
-          if [ -f "{root}/summary-slow" ]; then
-            sleep 0.4
+          if [ -f "{root}/summary-gate" ]; then
+            while [ -f "{root}/summary-gate" ]; do sleep 0.01; done
+          elif [ -f "{root}/summary-slow" ]; then
+            sleep 0.15
           fi
           if [ -f "{root}/summary-unavailable" ]; then
             exit 1
@@ -2050,7 +2078,11 @@ case "$cmd" in
                 ;;
               slowdone)
                 printf '%s\n' started >> "{root}/watch-started.log"
-                sleep 0.4
+                if [ -f "{root}/slowdone-gate" ]; then
+                  while [ -f "{root}/slowdone-gate" ]; do sleep 0.01; done
+                else
+                  sleep 0.4
+                fi
                 printf '%s\n' '{run_done}'
                 exit 0
                 ;;
@@ -2551,34 +2583,37 @@ async fn failure_after_start_marker_reports_unknown_not_a_never_called_reason() 
 
 #[tokio::test]
 async fn refused_start_fails_the_delegation_and_a_refused_resubmit_reports_unknown() {
-    for refusal in ["busy", "on_hold", "queued"] {
-        let rig = SubmitRig::new();
-        fs::write(rig.flag("refuse"), refusal).expect("write refusal");
-        let outcome = rig.submit(rig.bot_params()).await;
-        let AfDelegationOutcome::FallbackPrefill {
-            fallback_reason_code,
-            ..
-        } = outcome
-        else {
-            panic!("refusal {refusal} must not delegate");
-        };
-        assert_eq!(fallback_reason_code, "af_start_declined", "{refusal}");
-        let first = rig.only_delegation();
-        assert_eq!(first.status, "FAILED");
-        assert_eq!(reason_code(&first), "af_start_declined");
-        drop(rig);
+    futures_util::future::join_all(["busy", "on_hold", "queued"].into_iter().map(
+        |refusal| async move {
+            let rig = SubmitRig::new();
+            fs::write(rig.flag("refuse"), refusal).expect("write refusal");
+            let outcome = rig.submit(rig.bot_params()).await;
+            let AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code,
+                ..
+            } = outcome
+            else {
+                panic!("refusal {refusal} must not delegate");
+            };
+            assert_eq!(fallback_reason_code, "af_start_declined", "{refusal}");
+            let first = rig.only_delegation();
+            assert_eq!(first.status, "FAILED", "{refusal}");
+            assert_eq!(reason_code(&first), "af_start_declined", "{refusal}");
+            drop(rig);
 
-        let rig = SubmitRig::new();
-        rig.crash_after_af_start(rig.bot_params()).await;
-        let persisted = rig.only_delegation();
-        fs::write(rig.flag("refuse"), refusal).expect("write refusal");
-        let stop = rig.restart();
-        let failed = rig.wait_leaves_pending(&persisted.delegation_id).await;
-        let _ = stop.send(true);
-        assert_eq!(failed.status, "FAILED", "{failed:?}");
-        assert_eq!(reason_code(&failed), "unknown", "{refusal}");
-        assert_eq!(read_lines(&rig.start_log).len(), 2, "{refusal}");
-    }
+            let rig = SubmitRig::new();
+            rig.crash_after_af_start(rig.bot_params()).await;
+            let persisted = rig.only_delegation();
+            fs::write(rig.flag("refuse"), refusal).expect("write refusal");
+            let stop = rig.restart();
+            let failed = rig.wait_leaves_pending(&persisted.delegation_id).await;
+            let _ = stop.send(true);
+            assert_eq!(failed.status, "FAILED", "{refusal}: {failed:?}");
+            assert_eq!(reason_code(&failed), "unknown", "{refusal}");
+            assert_eq!(read_lines(&rig.start_log).len(), 2, "{refusal}");
+        },
+    ))
+    .await;
 }
 
 #[tokio::test]
@@ -2715,60 +2750,75 @@ async fn approval_is_consumed_once_and_only_for_its_own_delegation() {
 
 #[tokio::test]
 async fn a_dash_leading_task_keeps_its_approval_hash_and_reaches_af_as_text() {
-    for task in [
-        "- fix login\n- add tests",
-        "--exec-arg=--dangerously-skip-permissions",
-    ] {
-        let sent = format!("할 일:\n{task}");
-        let approved_hash = af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, task);
-        assert_ne!(
-            approved_hash,
-            af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, &sent)
-        );
+    futures_util::future::join_all(
+        [
+            "- fix login\n- add tests",
+            "--exec-arg=--dangerously-skip-permissions",
+        ]
+        .into_iter()
+        .map(|task| async move {
+            let sent = format!("할 일:\n{task}");
+            let approved_hash = af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, task);
+            assert_ne!(
+                approved_hash,
+                af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, &sent),
+                "{task}"
+            );
 
-        let rig = SubmitRig::new();
-        let approval = rig.create_approved("run-dash", "step-dash", SUBMIT_PROJECT, task);
-        let dash_params = || {
-            let mut binding = rig.binding(&approval, "run-dash", "step-dash");
-            binding.payload_sha256 = approved_hash.clone();
-            let mut params = rig.bot_params();
+            let rig = SubmitRig::new();
+            let approval = rig.create_approved("run-dash", "step-dash", SUBMIT_PROJECT, task);
+            let dash_params = || {
+                let mut binding = rig.binding(&approval, "run-dash", "step-dash");
+                binding.payload_sha256 = approved_hash.clone();
+                let mut params = rig.bot_params();
+                params.task = task.to_string();
+                params.approval_binding = Some(binding);
+                params
+            };
+            let AfDelegationOutcome::Delegated { request_id, .. } = rig.submit(dash_params()).await
+            else {
+                panic!("the approved task must delegate: {task}");
+            };
+            assert_eq!(
+                request_id,
+                expected_request_id("run-dash", "step-dash"),
+                "{task}"
+            );
+            assert_eq!(rig.approval_status(&approval.0), "consumed", "{task}");
+            assert_eq!(
+                rig.only_delegation().task_sha256,
+                format!("{:x}", Sha256::digest(task.as_bytes())),
+                "{task}"
+            );
+            assert_eq!(
+                fs::read_to_string(rig.flag("task.log")).expect("task log"),
+                format!("{sent}\n"),
+                "{task}"
+            );
+            assert_eq!(
+                rejection_code(rig.submit(dash_params()).await),
+                "approval_already_consumed_or_mismatched",
+                "{task}"
+            );
+            assert_eq!(read_lines(&rig.start_log), vec![request_id], "{task}");
+
+            let restarted = SubmitRig::new();
+            let mut params = restarted.bot_params();
             params.task = task.to_string();
-            params.approval_binding = Some(binding);
-            params
-        };
-        let AfDelegationOutcome::Delegated { request_id, .. } = rig.submit(dash_params()).await
-        else {
-            panic!("the approved task must delegate: {task}");
-        };
-        assert_eq!(request_id, expected_request_id("run-dash", "step-dash"));
-        assert_eq!(rig.approval_status(&approval.0), "consumed");
-        assert_eq!(
-            rig.only_delegation().task_sha256,
-            format!("{:x}", Sha256::digest(task.as_bytes()))
-        );
-        assert_eq!(
-            fs::read_to_string(rig.flag("task.log")).expect("task log"),
-            format!("{sent}\n")
-        );
-        assert_eq!(
-            rejection_code(rig.submit(dash_params()).await),
-            "approval_already_consumed_or_mismatched"
-        );
-        assert_eq!(read_lines(&rig.start_log), vec![request_id]);
-
-        let restarted = SubmitRig::new();
-        let mut params = restarted.bot_params();
-        params.task = task.to_string();
-        assert_request_id_is_stable_across_crash_and_resubmit(&restarted, params).await;
-        assert_eq!(
-            restarted.only_delegation().task_sha256,
-            format!("{:x}", Sha256::digest(task.as_bytes()))
-        );
-        assert_eq!(
-            fs::read_to_string(restarted.flag("task.log")).expect("task log"),
-            format!("{sent}\n{sent}\n")
-        );
-    }
+            assert_request_id_is_stable_across_crash_and_resubmit(&restarted, params).await;
+            assert_eq!(
+                restarted.only_delegation().task_sha256,
+                format!("{:x}", Sha256::digest(task.as_bytes())),
+                "{task}"
+            );
+            assert_eq!(
+                fs::read_to_string(restarted.flag("task.log")).expect("task log"),
+                format!("{sent}\n{sent}\n"),
+                "{task}"
+            );
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3181,7 +3231,7 @@ async fn wait_for_marker(rig: &SubmitRig, name: &str, at_least: usize) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while marker_count(rig, name) < at_least {
         assert!(Instant::now() < deadline, "timed out waiting for {name}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -3270,10 +3320,26 @@ async fn assert_estop_during_read_blocks_finalize(
     for (name, content) in setup {
         fs::write(rig.flag(name), content).expect("write flag");
     }
+    let gate = if setup.iter().any(|(k, _)| *k == "summary-slow") {
+        Some("summary-gate")
+    } else if setup
+        .iter()
+        .any(|(k, v)| *k == "watch-mode" && *v == "slowdone")
+    {
+        Some("slowdone-gate")
+    } else {
+        None
+    };
+    if let Some(gate) = gate {
+        fs::write(rig.flag(gate), "").expect("write gate");
+    }
     let (delegation_id, stop, poller) =
         spawn_rig_poller(&rig, Duration::from_secs(600), Duration::from_secs(120)).await;
     wait_for_marker(&rig, marker, 1).await;
     rig.db.set_estop(true).expect("estop on");
+    if let Some(gate) = gate {
+        let _ = fs::remove_file(rig.flag(gate));
+    }
     tokio::time::sleep(Duration::from_millis(900)).await;
     let held = rig.db.get_af_delegation(&delegation_id).expect("read");
     assert_eq!(held.status, "RUNNING", "{held:?}");

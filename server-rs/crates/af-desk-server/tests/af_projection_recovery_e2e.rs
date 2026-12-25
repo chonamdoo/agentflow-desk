@@ -12,7 +12,8 @@ use af_desk_server::publish_credential::{
     PublishCredentialError, PublishCredentialErrorCode, PublishCredentialOptions,
 };
 use af_desk_server::server::{
-    spawn_server, spawn_server_with_attach_config, spawn_server_with_publish_credential,
+    spawn_server, spawn_server_with_attach_and_projection_poll,
+    spawn_server_with_publish_credential,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -1733,13 +1734,14 @@ async fn two_runs_changing_one_file_reach_the_inbox_with_class_b_off_and_leave_a
     .expect("write board");
     install_fake_af(&root.join("bin"), &data_dir, &state_root, &board_file, None);
 
-    let srv = spawn_server_with_attach_config(
+    let srv = spawn_server_with_attach_and_projection_poll(
         test_config(&data_dir, &lock_dir),
         None,
         Some(AfAttachConfig {
             class_b_off_override: Some(true),
             ..AfAttachConfig::default()
         }),
+        Duration::from_millis(50),
     )
     .await
     .expect("spawn server");

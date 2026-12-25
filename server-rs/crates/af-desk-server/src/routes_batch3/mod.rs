@@ -124,6 +124,14 @@ pub struct Batch3State {
     pub workspace_write_lease_timeout: Mutex<Option<Duration>>,
     #[cfg(any(test, feature = "test-support"))]
     pub session_auto_retry_delays: Mutex<Option<Vec<Duration>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub pm_work_busy_interval: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub outbound_prepare_limit: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub outbound_container_check_pause: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub running_output_interval: Mutex<Option<Duration>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
@@ -522,6 +530,38 @@ impl Batch3State {
         if let Ok(mut guard) = self.workspace_write_lease_timeout.lock() {
             *guard = timeout;
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pm_work_busy_interval(&self) -> Option<Duration> {
+        self.pm_work_busy_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn outbound_prepare_limit(&self) -> Option<Duration> {
+        self.outbound_prepare_limit
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn outbound_container_check_pause(&self) -> Option<Duration> {
+        self.outbound_container_check_pause
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn running_output_interval(&self) -> Option<Duration> {
+        self.running_output_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     /// Returns the active progress heartbeat interval, falling back to the 5-second default.

@@ -57,6 +57,11 @@ pub(super) async fn workflow_fixture(tag: &str, provider: &str) -> (Fx, Seeded) 
     let fx = Fx::start(tag, if provider == "agy" { &sandbox } else { &[] }).await;
     let seeded = fx.seed_provider(provider).await;
     fs::rename(fx.sub("fake-af.sh"), fx.sub("fake-af-base.sh")).expect("base af");
+    let base_af = fs::read_to_string(fx.sub("fake-af-base.sh")).expect("read base af");
+    let fast_base_af = base_af.replace("\n    sleep 0.3\n", "\n");
+    if fast_base_af != base_af {
+        write_exec(&fx.sub("fake-af-base.sh"), &fast_base_af);
+    }
     write_exec(
         &fx.sub("fake-af.sh"),
         &WORKFLOW_AF.replace("__ROOT__", &fx.root.display().to_string()),
