@@ -117,9 +117,14 @@ export function ProjectSettings({ project }: { project: Project }) {
           ]}
         />
         {cap !== "full" && (
-          <p className="mt-2 text-2xs text-muted-foreground" data-testid="project-owner-cap">
-            {t("settings.cap.project", { level: t(`composer.level.${cap}`) })}
-          </p>
+          <>
+            <p className="mt-2 text-2xs text-muted-foreground" data-testid="project-owner-cap">
+              {t("settings.cap.project", { level: t(`composer.level.${cap}`) })}
+            </p>
+            <p className="mt-2 text-2xs text-muted-foreground">
+              {t("settings.cap.codingReadOnly")}
+            </p>
+          </>
         )}
         <SessionsKeepingLevel projectId={project.id} level={level} />
       </SettingRow>
