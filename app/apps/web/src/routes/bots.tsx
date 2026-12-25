@@ -1820,7 +1820,6 @@ function ScopedBotsPage({
         hydrationAbortRef.current?.abort();
         const createdItem = mapApiBotToRosterItem(result.bot);
         botScopeSeqRef.current += 1;
-        setScopedLibrary(null);
         closePage();
         setBots((prev) => [...prev, createdItem]);
         setSelectedBotId(createdItem.botId);
@@ -1879,7 +1878,6 @@ function ScopedBotsPage({
         if (result.botId) {
           if (result.botId !== effectiveSelectedBotIdRef.current) {
             botScopeSeqRef.current += 1;
-            setScopedLibrary(null);
             closePage();
           }
           setSelectedBotId(result.botId);
@@ -2213,7 +2211,6 @@ function ScopedBotsPage({
             onSelectBot={(id) => {
               if (id !== effectiveSelectedBotIdRef.current) {
                 botScopeSeqRef.current += 1;
-                setScopedLibrary(null);
                 closePage();
               }
               effectiveSelectedBotIdRef.current = id;
@@ -2327,7 +2324,6 @@ function ScopedBotsPage({
           onSelectExistingBot={(botId) => {
             if (botId !== effectiveSelectedBotIdRef.current) {
               botScopeSeqRef.current += 1;
-              setScopedLibrary(null);
               closePage();
             }
             setSelectedBotId(botId);
@@ -2353,7 +2349,6 @@ function ScopedBotsPage({
             if (botId) {
               if (botId !== effectiveSelectedBotIdRef.current) {
                 botScopeSeqRef.current += 1;
-                setScopedLibrary(null);
                 closePage();
               }
               setSelectedBotId(botId);

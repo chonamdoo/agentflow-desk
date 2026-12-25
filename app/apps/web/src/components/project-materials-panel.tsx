@@ -2,6 +2,7 @@ import type {
   Project,
   ProjectMaterialItem,
   ProjectMaterialPreviewResponse,
+  ProjectMaterialsListResponse,
   UiLanguage,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
@@ -160,7 +161,7 @@ export function ProjectMaterialsPanel({
     enabled: shouldQuery,
     staleTime: 30_000,
     gcTime: 60_000,
-    placeholderData: (prev, prevQuery) => {
+    placeholderData: (prev: ProjectMaterialsListResponse | undefined, prevQuery) => {
       const key = prevQuery?.queryKey;
       return key &&
         key[1] === project.id &&
