@@ -608,9 +608,28 @@ export const MessageDeliveryStatus = z.preprocess(
 );
 export type MessageDeliveryStatus = z.infer<typeof MessageDeliveryStatus>;
 
-export const SendMessageResponse = z.object({
-  status: MessageDeliveryStatus,
-});
+export const DuplicateTurnStatus = z.enum([
+  "sent",
+  "queued",
+  "steered",
+  "running",
+  "starting",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+export type DuplicateTurnStatus = z.infer<typeof DuplicateTurnStatus>;
+
+export const SendMessageResponse = z.union([
+  z.object({
+    duplicate: z.literal(true),
+    status: DuplicateTurnStatus,
+  }),
+  z.object({
+    duplicate: z.literal(false).optional(),
+    status: MessageDeliveryStatus,
+  }),
+]);
 export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 
 /**

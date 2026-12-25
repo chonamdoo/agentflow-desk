@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { MessageDeliveryStatus, StartSessionRequest, StartSessionResponse } from "./api";
+import {
+  DuplicateTurnStatus,
+  MessageDeliveryStatus,
+  StartSessionRequest,
+  StartSessionResponse,
+} from "./api";
 import { CheckRounds } from "./checks";
 import { AutonomyLevel, Id, ReasoningEffort } from "./common";
 import { InboxItemStatus } from "./entities/inbox";
@@ -75,11 +80,20 @@ export const RoleMessageRequest = z.object({
 export type RoleMessageRequest = z.infer<typeof RoleMessageRequest>;
 export type RoleMessageRequestInit = z.input<typeof RoleMessageRequest>;
 
-export const RoleMessageResponse = z.object({
-  sessionId: Id,
-  status: MessageDeliveryStatus,
-  workCard: HomeWorkCardRef.optional(),
-});
+export const RoleMessageResponse = z.union([
+  z.object({
+    sessionId: Id,
+    duplicate: z.literal(true),
+    status: DuplicateTurnStatus,
+    workCard: HomeWorkCardRef.optional(),
+  }),
+  z.object({
+    sessionId: Id,
+    duplicate: z.literal(false).optional(),
+    status: MessageDeliveryStatus,
+    workCard: HomeWorkCardRef.optional(),
+  }),
+]);
 export type RoleMessageResponse = z.infer<typeof RoleMessageResponse>;
 
 export const HomeProjectRequest = z.object({

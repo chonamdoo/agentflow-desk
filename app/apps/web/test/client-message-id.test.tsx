@@ -1,5 +1,9 @@
-import type { MaterialRef } from "@codeden/contracts";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import {
+  type MaterialRef,
+  RoleMessageResponse,
+  SendMessageResponse,
+} from "@codeden/contracts";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import { roleDraftKey, StartComposer } from "@/components/orchestration/role-chat";
@@ -14,6 +18,7 @@ import {
   purgePersistedComposerDrafts,
   useComposerStore,
 } from "@/stores/composer";
+import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
 import { type DraftScope, useConnectionStore } from "@/stores/connection";
 import { sessionComments, useDiffReviewStore } from "@/stores/diff-review";
 import { useLocaleStore } from "@/stores/locale";
@@ -49,15 +54,21 @@ afterEach(() => {
 describe("clientMessageId on web message sends", () => {
   it("attaches clientMessageId on session and role HTTP routes", async () => {
     const calls: { method: string; url: string; body: Record<string, unknown> }[] = [];
+    let roleAttempt = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
         calls.push({ method: init?.method ?? "GET", url, body });
-        const payload = url.includes("/orchestration/")
-          ? { sessionId: "s-role", status: "sent" }
-          : { status: "sent" };
-        return new Response(JSON.stringify(payload), { status: 200 });
+        if (url.includes("/orchestration/")) {
+          roleAttempt += 1;
+          const payload =
+            roleAttempt === 3
+              ? { ok: true, duplicate: true, sessionId: "s-role", status: "completed" }
+              : { sessionId: "s-role", status: "sent" };
+          return new Response(JSON.stringify(payload), { status: 200 });
+        }
+        return new Response(JSON.stringify({ status: "sent" }), { status: 200 });
       }),
     );
 
@@ -78,8 +89,22 @@ describe("clientMessageId on web message sends", () => {
     await client.orchestration.send("pm", "p-1", { text: "pm retry" }, "steer", {
       clientMessageId: "fixed-pm-id",
     });
+    const duplicate = await client.orchestration.send("pm", "p-1", { text: "pm retry" }, "queue", {
+      clientMessageId: "fixed-pm-id",
+    });
 
-    expect(calls).toHaveLength(4);
+    expect(duplicate).toEqual({ sessionId: "s-role", duplicate: true, status: "completed" });
+    for (const status of ["completed", "failed", "interrupted", "starting"] as const) {
+      expect(
+        RoleMessageResponse.parse({ ok: true, duplicate: true, sessionId: "s-role", status }),
+      ).toEqual({ sessionId: "s-role", duplicate: true, status });
+      expect(SendMessageResponse.parse({ ok: true, duplicate: true, status })).toEqual({
+        duplicate: true,
+        status,
+      });
+    }
+
+    expect(calls).toHaveLength(5);
     expect(calls[0]?.url).toBe("http://127.0.0.1:4318/api/sessions/s-plain/messages");
     expect(calls[0]?.body.clientMessageId).toEqual(expect.stringMatching(/^[a-f0-9]{32}$/));
 
@@ -102,8 +127,15 @@ describe("clientMessageId on web message sends", () => {
     });
   });
 
-  it("reuses clientMessageId on retry and rotates after edit, conflict, or success", async () => {
-    const session = makeSession({ id: "s-retry-draft", role: "agent", status: "idle" });
+  it("reuses clientMessageId on retry and rotates after edit, conflict, or 401", async () => {
+    const session = makeSession({
+      id: "s-retry-draft",
+      role: "agent",
+      status: "idle",
+      provider: "local-llm-x",
+      purpose: "Retry test",
+      workKey: "test:retry-draft",
+    });
     const base = createMockClient();
     const sendMessage = vi
       .fn<CodeDenClient["sendMessage"]>()
@@ -116,7 +148,7 @@ describe("clientMessageId on web message sends", () => {
       .mockResolvedValueOnce(undefined);
     const client: CodeDenClient = { ...base, sendMessage };
 
-    renderWithClient(<SessionComposer session={session} running={false} />, client, {
+    const view = renderWithClient(<SessionComposer session={session} running={false} />, client, {
       withRouter: true,
     });
     const textarea = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
@@ -166,18 +198,62 @@ describe("clientMessageId on web message sends", () => {
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(5));
     const afterEditId = sendMessage.mock.calls[4]?.[3]?.clientMessageId;
     expect(afterEditId).not.toBe(afterSuccessId);
+    await waitFor(() => expect(getDraft(useComposerStore.getState(), session.id).text).toBe(""));
+
+    view.unmount();
+    const materialRef: MaterialRef = {
+      id: "mat-auth",
+      projectId: "p-1",
+      sha256: "b".repeat(64),
+      kind: "document",
+    };
+    const sendWith401 = vi
+      .fn<CodeDenClient["sendMessage"]>()
+      .mockRejectedValueOnce(new ApiRequestError(401, "unauthorized", "Expired"))
+      .mockResolvedValueOnce(undefined);
+    renderWithClient(
+      <SessionComposer session={session} running={false} materialRef={materialRef} />,
+      { ...base, sendMessage: sendWith401 },
+      { withRouter: true },
+    );
+    const authBox = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    fireEvent.change(authBox, { target: { value: "keep draft on 401" } });
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(sendWith401).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(getDraft(useComposerStore.getState(), session.id).text).toBe("keep draft on 401");
+      expect(sendButton().disabled).toBe(false);
+    });
+    const failed401Id = sendWith401.mock.calls[0]?.[3]?.clientMessageId;
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(sendWith401).toHaveBeenCalledTimes(2));
+    expect(sendWith401.mock.calls[1]?.[3]?.clientMessageId).not.toBe(failed401Id);
   });
 
-  it("reuses clientMessageId on failed PM StartComposer and diff review retries", async () => {
+  it("handles duplicate completed replies and auth resets on PM and diff reviews", async () => {
     const base = createMockClient();
-    const orchSend = vi
-      .fn<CodeDenClient["orchestration"]["send"]>()
-      .mockRejectedValueOnce(new ApiRequestError(0, "network", "lost response"))
-      .mockResolvedValueOnce({ sessionId: "s-pm-1", status: "sent" })
-      .mockResolvedValueOnce({ sessionId: "s-pm-1", status: "sent" });
+    const sentBodies: Record<string, unknown>[] = [];
+    let attempt = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        attempt += 1;
+        const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        sentBodies.push(parsed);
+        if (attempt === 1) {
+          throw new TypeError("network lost");
+        }
+        const payload =
+          attempt === 2
+            ? { ok: true, duplicate: true, sessionId: "s-pm-1", status: "completed" }
+            : { sessionId: "s-pm-1", status: "running" };
+        return new Response(JSON.stringify(payload), { status: 200 });
+      }),
+    );
+    const httpClient = createHttpClient("http://127.0.0.1:4318");
     const client: CodeDenClient = {
       ...base,
-      orchestration: { ...base.orchestration, send: orchSend },
+      orchestration: { ...base.orchestration, send: httpClient.orchestration.send },
     };
     const key = roleDraftKey("pm", "p-storefront");
     useComposerStore.getState().setText(key, "plan milestone");
@@ -189,24 +265,24 @@ describe("clientMessageId on web message sends", () => {
 
     await waitFor(() => expect(sendButton().disabled).toBe(false));
     fireEvent.click(sendButton());
-    await waitFor(() => expect(orchSend).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(sentBodies).toHaveLength(1));
     await waitFor(() => {
       expect(getDraft(useComposerStore.getState(), key).text).toBe("plan milestone");
       expect(sendButton().disabled).toBe(false);
     });
 
     fireEvent.click(sendButton());
-    await waitFor(() => expect(orchSend).toHaveBeenCalledTimes(2));
-    const pmFirstId = orchSend.mock.calls[0]?.[4]?.clientMessageId;
+    await waitFor(() => expect(sentBodies).toHaveLength(2));
+    const pmFirstId = sentBodies[0]?.clientMessageId;
     expect(pmFirstId).toEqual(expect.stringMatching(/^[a-f0-9]{32}$/));
-    expect(orchSend.mock.calls[1]?.[4]?.clientMessageId).toBe(pmFirstId);
-
+    expect(sentBodies[1]?.clientMessageId).toBe(pmFirstId);
     await waitFor(() => expect(getDraft(useComposerStore.getState(), key).text).toBe(""));
+
     useComposerStore.getState().setText(key, "plan milestone");
     await waitFor(() => expect(sendButton().disabled).toBe(false));
     fireEvent.click(sendButton());
-    await waitFor(() => expect(orchSend).toHaveBeenCalledTimes(3));
-    expect(orchSend.mock.calls[2]?.[4]?.clientMessageId).not.toBe(pmFirstId);
+    await waitFor(() => expect(sentBodies).toHaveLength(3));
+    expect(sentBodies[2]?.clientMessageId).not.toBe(pmFirstId);
 
     const store = useDiffReviewStore.getState();
     store.start("s-diff", {
@@ -220,11 +296,15 @@ describe("clientMessageId on web message sends", () => {
     store.save("s-diff", commentId);
 
     const ids: string[] = [];
-    const failOnce = vi
+    const deliver = vi
       .fn<(text: string, clientMessageId: string) => Promise<void>>()
       .mockImplementationOnce(async (_text, id) => {
         ids.push(id);
         throw new ApiRequestError(0, "network", "lost response");
+      })
+      .mockImplementationOnce(async (_text, id) => {
+        ids.push(id);
+        throw new ApiRequestError(401, "unauthorized", "Expired");
       })
       .mockImplementationOnce(async (_text, id) => {
         ids.push(id);
@@ -234,14 +314,15 @@ describe("clientMessageId on web message sends", () => {
         ids.push(id);
       });
 
-    await expect(store.sendReview("s-diff", failOnce)).rejects.toThrow("lost response");
-    await expect(store.sendReview("s-diff", failOnce)).rejects.toThrow("lost response again");
+    await expect(store.sendReview("s-diff", deliver)).rejects.toThrow("lost response");
+    await expect(store.sendReview("s-diff", deliver)).rejects.toThrow("Expired");
     expect(ids[1]).toBe(ids[0]);
 
-    store.edit("s-diff", commentId);
-    store.setDraft("s-diff", commentId, "Check edited retry key");
-    store.save("s-diff", commentId);
-    await expect(store.sendReview("s-diff", failOnce)).resolves.toBe("sent");
+    await expect(store.sendReview("s-diff", deliver)).rejects.toThrow("lost response again");
     expect(ids[2]).not.toBe(ids[1]);
+
+    act(() => clearScopedComposerDraftStorage());
+    await expect(store.sendReview("s-diff", deliver)).resolves.toBe("sent");
+    expect(ids[3]).not.toBe(ids[2]);
   });
 });

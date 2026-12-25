@@ -9,6 +9,10 @@ import {
   type ReviewRange,
   sameRange,
 } from "@/lib/diff-review";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "./composer-draft-storage";
 
 /** A line comment drafted in the Diff panel, waiting to be sent to the agent. */
 export interface ReviewComment {
@@ -215,6 +219,7 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
         sent: Object.fromEntries(saved.map((c) => [c.id, c.body])),
         empty: list.filter(isBlank).map((c) => c.id),
       };
+      const epoch = getComposerDraftAuthEpoch();
       const text = formatReviewMessage(saved.map((c) => ({ ...c, range: currentRange(c) })));
       const previous = failedReviewSends.get(sessionId);
       const clientMessageId =
@@ -224,7 +229,7 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
       try {
         await deliver(text, clientMessageId);
       } catch (error) {
-        if (shouldPreserveClientMessageIdOnError(error)) {
+        if (epoch === getComposerDraftAuthEpoch() && shouldPreserveClientMessageIdOnError(error)) {
           failedReviewSends.set(sessionId, { text, clientMessageId });
         } else {
           failedReviewSends.delete(sessionId);
@@ -252,4 +257,8 @@ useDiffReviewStore.subscribe((next, prev) => {
       failedReviewSends.delete(sessionId);
     }
   }
+});
+
+useComposerDraftAuthEpoch.subscribe(() => {
+  failedReviewSends.clear();
 });
