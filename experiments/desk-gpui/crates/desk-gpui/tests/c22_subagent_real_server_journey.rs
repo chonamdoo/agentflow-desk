@@ -704,6 +704,16 @@ pub fn run() {
                 }).unwrap();
                 eprintln!("C22_STEP5_DISCONNECT_REVOKED_AND_RETRY_VERIFIED");
 
+                verify_work_items_journey(
+                    cx,
+                    window,
+                    &app_entity,
+                    &base_url_after,
+                    host_token,
+                    &sid,
+                )
+                .await;
+
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);
                 eprintln!("C22_SUBAGENT_REAL_SERVER_JOURNEY: PASSED");
@@ -813,4 +823,626 @@ async fn verify_short_window(
                 .unwrap();
         }
     }
+}
+
+#[cfg(feature = "gallery-observe")]
+fn observe_frame(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+) -> Vec<gpui::observe::ObservedNode> {
+    window
+        .update(cx, |_, win, cx| {
+            win.observe_begin();
+            win.draw(cx).clear();
+            win.observe_take()
+        })
+        .expect("observe window frame")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn find_visible_node_center(
+    nodes: &[gpui::observe::ObservedNode],
+    id: &str,
+) -> Option<Point<gpui::Pixels>> {
+    let node = nodes.iter().find(|n| n.id.as_deref() == Some(id))?;
+    let b = node.bounds;
+    if b.size.width > px(0.0)
+        && b.size.height > px(0.0)
+        && b.left() >= node.clip.left()
+        && b.right() <= node.clip.right()
+        && b.top() >= node.clip.top()
+        && b.bottom() <= node.clip.bottom()
+    {
+        Some(b.center())
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn wait_for_visible_node_center(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    id: &str,
+    label: &str,
+) -> Point<gpui::Pixels> {
+    let started = Instant::now();
+    loop {
+        let nodes = observe_frame(cx, window);
+        if let Some(center) = find_visible_node_center(&nodes, id) {
+            return center;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "timed out waiting for visible selector '{id}' ({label})"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
+fn press_and_release(win: &mut gpui::Window, cx: &mut gpui::App, position: Point<gpui::Pixels>) {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+    let modifiers = Modifiers::default();
+    win.observe_dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn click_selector(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    id: &str,
+    label: &str,
+) {
+    let center = wait_for_visible_node_center(cx, window, id, label).await;
+    window
+        .update(cx, |_, win, cx| {
+            press_and_release(win, cx, center);
+            win.draw(cx).clear();
+        })
+        .expect("dispatch click on selector");
+}
+
+#[cfg(feature = "gallery-observe")]
+fn dispatch_text(cx: &mut AsyncApp, window: gpui::AnyWindowHandle, text: &str) {
+    use gpui::{Keystroke, Modifiers};
+    window
+        .update(cx, |_, win, cx| {
+            for ch in text.chars() {
+                let s = ch.to_string();
+                win.dispatch_keystroke(
+                    Keystroke {
+                        modifiers: Modifiers::default(),
+                        key: s.clone(),
+                        key_char: Some(s),
+                    },
+                    cx,
+                );
+            }
+            win.draw(cx).clear();
+        })
+        .expect("dispatch text keystrokes");
+}
+
+#[cfg(feature = "gallery-observe")]
+fn work_items_bar_contains_text(nodes: &[gpui::observe::ObservedNode], needle: &str) -> bool {
+    let Some(bar) = nodes
+        .iter()
+        .find(|n| n.id.as_deref() == Some("thread-work-items-bar"))
+    else {
+        return false;
+    };
+    nodes.iter().any(|n| {
+        n.bounds.top() >= bar.bounds.top()
+            && n.bounds.bottom() <= bar.bounds.bottom()
+            && n.text.as_ref().is_some_and(|t| t.text.contains(needle))
+    })
+}
+
+#[cfg(feature = "gallery-observe")]
+fn mcp_transition_work_item(
+    base_url: &str,
+    token: &str,
+    sid: &str,
+    item_id: &str,
+    status: &str,
+    expected_revision: i64,
+) -> (u16, Value) {
+    http_json(
+        base_url,
+        "POST",
+        "/mcp",
+        token,
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 3360,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": item_id,
+                    "status": status,
+                    "expectedRevision": expected_revision,
+                }
+            }
+        })),
+    )
+}
+
+#[cfg(feature = "gallery-observe")]
+fn find_server_work_item(base_url: &str, token: &str, sid: &str, item_id: &str) -> Option<Value> {
+    let (st, resp) = http_json(
+        base_url,
+        "GET",
+        &format!("/api/sessions/{sid}/work-items"),
+        token,
+        None,
+    );
+    assert_eq!(st, 200, "GET work-items HTTP {st}: {resp}");
+    resp["workItems"]
+        .as_array()
+        .expect("workItems array")
+        .iter()
+        .find(|item| item["id"].as_str() == Some(item_id))
+        .cloned()
+}
+
+#[cfg(feature = "gallery-observe")]
+fn displayed_row_index(cx: &mut AsyncApp, app: &Entity<DeskApp>, item_id: &str) -> usize {
+    app.read_with(cx, |app, cx| {
+        let pane = app.thread_pane.read(cx);
+        let displayed = crate::thread_pane::filter_displayed_work_items(
+            &pane.work_items,
+            pane.work_items_show_closed,
+        );
+        displayed
+            .iter()
+            .position(|w| w.id == item_id)
+            .unwrap_or_else(|| panic!("work item {item_id} missing from displayed list"))
+    })
+    .expect("read displayed work item row index")
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn prepare_work_items_surface(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+    sid: &str,
+) {
+    let target = size(px(1440.0), px(900.0));
+    window.update(cx, |_, win, _| win.resize(target)).unwrap();
+    wait_for(
+        cx,
+        "desktop window resized to 1440x900 for work items",
+        Duration::from_secs(5),
+        |cx| {
+            window
+                .update(cx, |_, win, _| win.viewport_size() == target)
+                .unwrap()
+        },
+    )
+    .await;
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            pane.pending_approvals.clear();
+            pane.layout_probe = None;
+            cx.notify();
+        });
+    })
+    .expect("reset pane overlays for work items journey");
+    wait_for(
+        cx,
+        "active writable session ready for work items",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |app, cx| {
+                let pane = app.thread_pane.read(cx);
+                pane.session_id.as_deref() == Some(sid)
+                    && pane.can_mutate_work_items()
+                    && !pane.loading
+            })
+            .unwrap_or(false)
+        },
+    )
+    .await;
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn step_add_and_sync_remote_work_items(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+    base_url: &str,
+    token: &str,
+    sid: &str,
+) -> (String, String) {
+    let human_title = "저장 방식 확인";
+    let human_constraint = "30번 저장 유지";
+    click_selector(cx, window, "work-items-add-toggle", "할 일 넣기 단추").await;
+    click_selector(cx, window, "work-item-title-input", "할 일 제목 입력 칸").await;
+    dispatch_text(cx, window, human_title);
+    click_selector(
+        cx,
+        window,
+        "work-item-constraint-input",
+        "할 일 조건 입력 칸",
+    )
+    .await;
+    dispatch_text(cx, window, human_constraint);
+    click_selector(cx, window, "work-item-create-submit", "할 일 넣기 제출").await;
+
+    wait_for(
+        cx,
+        "human-created work item displayed on screen",
+        Duration::from_secs(15),
+        |cx| {
+            app.read_with(cx, |app, cx| {
+                app.thread_pane.read(cx).work_items.iter().any(|w| {
+                    w.title == human_title
+                        && w.verbatim_constraint.as_deref() == Some(human_constraint)
+                        && w.status == "open"
+                        && w.revision == 1
+                })
+            })
+            .unwrap_or(false)
+        },
+    )
+    .await;
+    let human_item_id = app
+        .read_with(cx, |app, cx| {
+            app.thread_pane
+                .read(cx)
+                .work_items
+                .iter()
+                .find(|w| w.title == human_title)
+                .expect("human work item")
+                .id
+                .clone()
+        })
+        .expect("read human_item_id");
+    let server_human = find_server_work_item(base_url, token, sid, &human_item_id)
+        .expect("second device GET must include human work item");
+    assert_eq!(server_human["title"], human_title);
+    assert_eq!(server_human["verbatimConstraint"], human_constraint);
+    assert_eq!(server_human["status"], "open");
+    assert_eq!(server_human["revision"], 1);
+
+    let remote_title = "다른 기기 할 일";
+    let (st_remote, remote_json) = http_json(
+        base_url,
+        "POST",
+        &format!("/api/sessions/{sid}/work-items"),
+        token,
+        Some(&json!({
+            "title": remote_title,
+            "verbatimConstraint": "자동 동기화 확인",
+            "idempotencyKey": "c22-wi-remote-1",
+        })),
+    );
+    assert!(
+        st_remote == 200 || st_remote == 201,
+        "remote POST work-item HTTP {st_remote}: {remote_json}"
+    );
+    let remote_item_id = remote_json["workItem"]["id"]
+        .as_str()
+        .expect("remote workItem id")
+        .to_string();
+    wait_for(
+        cx,
+        "remote REST work item pushed without manual refresh",
+        Duration::from_secs(15),
+        |cx| {
+            app.read_with(cx, |app, cx| {
+                app.thread_pane.read(cx).work_items.iter().any(|w| {
+                    w.id == remote_item_id
+                        && w.title == remote_title
+                        && w.verbatim_constraint.as_deref() == Some("자동 동기화 확인")
+                        && w.status == "open"
+                        && w.revision == 1
+                })
+            })
+            .unwrap_or(false)
+        },
+    )
+    .await;
+    let expanded = app
+        .read_with(cx, |app, cx| app.thread_pane.read(cx).work_items_expanded)
+        .unwrap_or(false);
+    if !expanded {
+        click_selector(cx, window, "work-items-toggle", "할 일 펼치기 단추").await;
+    }
+    let _ = wait_for_visible_node_center(cx, window, "work-item-row-0", "첫 할 일 줄").await;
+    let _ = wait_for_visible_node_center(cx, window, "work-item-row-1", "둘째 할 일 줄").await;
+    (human_item_id, remote_item_id)
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn step_mcp_progress_complete_and_reject_revert(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+    base_url: &str,
+    token: &str,
+    sid: &str,
+    human_item_id: &str,
+) {
+    let (st_mcp, mcp_ok) =
+        mcp_transition_work_item(base_url, token, sid, human_item_id, "in_progress", 1);
+    assert_eq!(st_mcp, 200, "MCP in_progress HTTP {st_mcp}: {mcp_ok}");
+    assert!(
+        mcp_ok.get("error").is_none(),
+        "MCP in_progress error: {mcp_ok}"
+    );
+    assert_eq!(
+        mcp_ok["result"]["structuredContent"]["workItem"]["status"],
+        "in_progress"
+    );
+    assert_eq!(
+        mcp_ok["result"]["structuredContent"]["workItem"]["revision"],
+        2
+    );
+    wait_for(
+        cx,
+        "MCP in_progress status reflected on screen",
+        Duration::from_secs(15),
+        |cx| {
+            let state_ok = app
+                .read_with(cx, |app, cx| {
+                    app.thread_pane.read(cx).work_items.iter().any(|w| {
+                        w.id == human_item_id && w.status == "in_progress" && w.revision == 2
+                    })
+                })
+                .unwrap_or(false);
+            state_ok && work_items_bar_contains_text(&observe_frame(cx, window), "진행 중")
+        },
+    )
+    .await;
+
+    let human_idx = displayed_row_index(cx, app, human_item_id);
+    click_selector(
+        cx,
+        window,
+        &format!("work-item-confirm-{human_idx}"),
+        "할 일 완료 처리 단추",
+    )
+    .await;
+    wait_for(
+        cx,
+        "human completion verified_done on screen",
+        Duration::from_secs(15),
+        |cx| {
+            app.read_with(cx, |app, cx| {
+                app.thread_pane.read(cx).work_items.iter().any(|w| {
+                    w.id == human_item_id
+                        && w.status == "verified_done"
+                        && w.evidence_ref.as_deref() == Some("user_confirmed")
+                        && w.revision == 3
+                })
+            })
+            .unwrap_or(false)
+        },
+    )
+    .await;
+    let server_done = find_server_work_item(base_url, token, sid, human_item_id)
+        .expect("server item after completion");
+    assert_eq!(server_done["status"], "verified_done");
+    assert_eq!(server_done["evidenceRef"], "user_confirmed");
+    assert_eq!(server_done["revision"], 3);
+
+    let (st_revert, revert_resp) =
+        mcp_transition_work_item(base_url, token, sid, human_item_id, "open", 3);
+    assert_eq!(st_revert, 200, "MCP revert HTTP {st_revert}: {revert_resp}");
+    assert_eq!(
+        revert_resp["error"]["data"]["code"],
+        "mcp_terminal_status_locked",
+        "unexpected MCP revert response: {revert_resp}"
+    );
+    let server_still_done = find_server_work_item(base_url, token, sid, human_item_id)
+        .expect("server item after rejected MCP revert");
+    assert_eq!(server_still_done["status"], "verified_done");
+    assert_eq!(server_still_done["revision"], 3);
+    click_selector(cx, window, "work-items-toggle-closed", "완료·제외 보기").await;
+    wait_for(
+        cx,
+        "closed work items toggle enabled",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |app, cx| app.thread_pane.read(cx).work_items_show_closed)
+                .unwrap_or(false)
+        },
+    )
+    .await;
+    let done_idx = displayed_row_index(cx, app, human_item_id);
+    let _ = wait_for_visible_node_center(
+        cx,
+        window,
+        &format!("work-item-row-{done_idx}"),
+        "완료된 할 일 줄",
+    )
+    .await;
+    wait_for(
+        cx,
+        "completed item stays visible as 완료 after rejected MCP revert",
+        Duration::from_secs(10),
+        |cx| {
+            let state_ok = app
+                .read_with(cx, |app, cx| {
+                    app.thread_pane.read(cx).work_items.iter().any(|w| {
+                        w.id == human_item_id && w.status == "verified_done" && w.revision == 3
+                    })
+                })
+                .unwrap_or(false);
+            state_ok && work_items_bar_contains_text(&observe_frame(cx, window), "완료")
+        },
+    )
+    .await;
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn step_stale_revision_conflict_refreshes_with_korean_notice(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+    base_url: &str,
+    token: &str,
+    sid: &str,
+    remote_item_id: &str,
+) {
+    let remote_idx = displayed_row_index(cx, app, remote_item_id);
+    click_selector(
+        cx,
+        window,
+        &format!("work-item-more-{remote_idx}"),
+        "할 일 더 보기 단추",
+    )
+    .await;
+    let _ = wait_for_visible_node_center(
+        cx,
+        window,
+        "work-item-menu-in_progress",
+        "더 보기 진행 중 항목",
+    )
+    .await;
+
+    let (st_bump, bump_resp) = http_json(
+        base_url,
+        "PATCH",
+        &format!("/api/sessions/{sid}/work-items/{remote_item_id}"),
+        token,
+        Some(&json!({ "status": "blocked", "expectedRevision": 1 })),
+    );
+    assert_eq!(st_bump, 200, "remote bump HTTP {st_bump}: {bump_resp}");
+    assert_eq!(bump_resp["workItem"]["status"], "blocked");
+    assert_eq!(bump_resp["workItem"]["revision"], 2);
+    wait_for(
+        cx,
+        "screen receives remote blocked revision 2 while menu holds revision 1",
+        Duration::from_secs(15),
+        |cx| {
+            app.read_with(cx, |app, cx| {
+                app.thread_pane
+                    .read(cx)
+                    .work_items
+                    .iter()
+                    .any(|w| w.id == remote_item_id && w.status == "blocked" && w.revision == 2)
+            })
+            .unwrap_or(false)
+        },
+    )
+    .await;
+
+    click_selector(
+        cx,
+        window,
+        "work-item-menu-in_progress",
+        "낡은 버전으로 진행 중 전환",
+    )
+    .await;
+    wait_for(
+        cx,
+        "409 revision conflict notice shown and latest blocked state retained",
+        Duration::from_secs(15),
+        |cx| {
+            let state_ok = app
+                .read_with(cx, |app, cx| {
+                    let pane = app.thread_pane.read(cx);
+                    pane.work_items_error
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("다른 기기나 AI가 먼저"))
+                        && pane.work_items.iter().any(|w| {
+                            w.id == remote_item_id && w.status == "blocked" && w.revision == 2
+                        })
+                })
+                .unwrap_or(false);
+            state_ok
+                && find_visible_node_center(&observe_frame(cx, window), "work-items-error-banner")
+                    .is_some()
+        },
+    )
+    .await;
+    let server_after = find_server_work_item(base_url, token, sid, remote_item_id)
+        .expect("server item after 409 conflict");
+    assert_eq!(server_after["status"], "blocked");
+    assert_eq!(server_after["revision"], 2);
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn verify_work_items_journey(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+    base_url: &str,
+    token: &str,
+    sid: &str,
+) {
+    prepare_work_items_surface(cx, window, app, sid).await;
+    let (human_item_id, remote_item_id) =
+        step_add_and_sync_remote_work_items(cx, window, app, base_url, token, sid).await;
+    step_mcp_progress_complete_and_reject_revert(
+        cx,
+        window,
+        app,
+        base_url,
+        token,
+        sid,
+        &human_item_id,
+    )
+    .await;
+    step_stale_revision_conflict_refreshes_with_korean_notice(
+        cx,
+        window,
+        app,
+        base_url,
+        token,
+        sid,
+        &remote_item_id,
+    )
+    .await;
+    eprintln!("C22_STEP6_WORK_ITEMS_REAL_SERVER_VERIFIED");
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+async fn verify_work_items_journey(
+    _cx: &mut AsyncApp,
+    _window: gpui::AnyWindowHandle,
+    _app: &Entity<DeskApp>,
+    _base_url: &str,
+    _token: &str,
+    _sid: &str,
+) {
+    eprintln!(
+        "C22_STEP6_WORK_ITEMS_JOURNEY_SKIPPED: selector clicks require --features gallery-observe"
+    );
 }
