@@ -102,6 +102,7 @@ final class TranscriptFocus {
     }
 
     private func record(_ window: SessionWindow) {
+        guard !Task.isCancelled else { return }
         anchor = window.anchor
         resumesAtMessageId = window.resumesAtMessageId
         hasEarlierTurns = window.hasEarlierTurns
