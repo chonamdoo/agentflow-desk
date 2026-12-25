@@ -2,7 +2,6 @@ import type { enSettings } from "./en-settings";
 
 export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.title": "설정",
-  "settings.sectionPicker": "설정 섹션",
   "settings.sectionNav": "설정 섹션",
   "settings.exitToWork": "작업으로 돌아가기",
   "settings.searchPlaceholder": "설정 검색",
@@ -51,12 +50,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.cap.failed": "대화 {count}개는 바꾸지 못했어요.",
   "settings.desc.codeReview": "병렬 리뷰 정책, 계정별 리뷰어 슬롯과 대체 순서",
   "settings.desc.github": "GitHub 저장소와 PR 연동 설정",
-  "settings.desc.voice": "음성 입력과 받아쓰기 언어",
   "settings.desc.images": "이미지 생성 모델과 출력 설정",
   "settings.desc.utility": "요약과 보조 작업에 사용하는 모델",
   "settings.desc.memory": "다음 대화에서도 쓰도록 승인한 이전 지시",
   "settings.desc.notifications": "알림음, 조용한 시간과 음성 입력",
-  "settings.desc.network": "연결된 기기, 모바일 페어링과 원격 접속",
   "settings.desc.updates": "연결된 기기, 네트워크와 업데이트",
   "settings.desc.desktop": "데스크톱 앱 동작과 시스템 통합",
   "settings.desc.shortcuts": "작업 공간과 대화에서 쓰는 키",
@@ -889,7 +886,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.features.reasonMissingRuntime": "필수 런타임 또는 시스템 샌드박스가 없음",
   "settings.features.reasonUnsupportedPlatform": "이 운영체제에서 지원하지 않음",
   "settings.features.reasonReleasePrerequisiteUnmet": "출시 선행 조건 미충족",
-  "settings.features.reasonUnknown": "이 서버에서 사용할 수 없음",
   "settings.utility.title": "유틸리티 모델",
   "settings.utility.desc":
     "보조 작업에 쓸 모델입니다. 설치된 프로바이더로 실행되며 추가 API 키가 필요 없습니다. 자동에서는 모델을 부르지 않고, 제목은 첫 답변 글에서 만들며 후속 제안과 요약은 건너뜁니다.",
