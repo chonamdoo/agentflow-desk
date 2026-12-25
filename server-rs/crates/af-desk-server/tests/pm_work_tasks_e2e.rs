@@ -3044,7 +3044,10 @@ mod prior_attempt_readonly {
         let other = fx.project("beta").await;
         fx.rule(
             "# one",
-            json!([work_tool("ask_owner", json!({ "question": "먼저 물을게요" }))]),
+            json!([work_tool(
+                "ask_owner",
+                json!({ "question": "먼저 물을게요" })
+            )]),
         );
         let plan = fx.plan(&desk, one_then_two()).await;
         let plan_id = plan["data"]["plan_id"].as_str().expect("plan id");
@@ -3071,11 +3074,13 @@ mod prior_attempt_readonly {
             .as_str()
             .expect("first request id")
             .to_string();
-        assert!(before["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .all(|row| row.get("attempts").is_none()));
+        assert!(
+            before["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .all(|row| row.get("attempts").is_none())
+        );
         let first_detail = fx
             .ok(
                 Method::GET,
@@ -3129,14 +3134,18 @@ mod prior_attempt_readonly {
                 row["attempt"] == 2
                     && row["status"] == "needs_review"
                     && row["reason"] == "result"
-                    && row["sessionId"].as_str().is_some_and(|s| s != first_session)
+                    && row["sessionId"]
+                        .as_str()
+                        .is_some_and(|s| s != first_session)
             })
             .await;
-        assert!(after["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .all(|row| row.get("attempts").is_none()));
+        assert!(
+            after["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .all(|row| row.get("attempts").is_none())
+        );
         let retry_one = task(&after, "one");
         let second_session = retry_one["sessionId"]
             .as_str()

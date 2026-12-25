@@ -1852,8 +1852,14 @@ mod work_attempts_tests {
         assert!(db.is_prior_pm_work_attempt_session(&s0).expect("s0 prior"));
         assert!(db.is_prior_pm_work_attempt_session(&s1).expect("s1 prior"));
         assert!(!db.is_prior_pm_work_attempt_session(&s2).expect("s2 latest"));
-        assert!(!db.is_prior_pm_work_attempt_session(&sb0).expect("sb0 latest"));
-        assert!(!db.is_prior_pm_work_attempt_session(&pm_a).expect("pm not prior"));
+        assert!(
+            !db.is_prior_pm_work_attempt_session(&sb0)
+                .expect("sb0 latest")
+        );
+        assert!(
+            !db.is_prior_pm_work_attempt_session(&pm_a)
+                .expect("pm not prior")
+        );
         assert!(
             !db.is_prior_pm_work_attempt_session("missing")
                 .expect("missing not prior")

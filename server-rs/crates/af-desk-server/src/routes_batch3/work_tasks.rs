@@ -164,11 +164,7 @@ pub(crate) async fn handle_work_tasks(
     })
 }
 
-async fn task_detail(
-    ctx: &Batch3Context<'_>,
-    snapshot: &WorkSnapshot,
-    task: &PmWorkTask,
-) -> Reply {
+async fn task_detail(ctx: &Batch3Context<'_>, snapshot: &WorkSnapshot, task: &PmWorkTask) -> Reply {
     let now = chrono::Utc::now();
     let attempts = match attempts::load_attempts_json(ctx, snapshot, task, now).await {
         Ok(attempts) => attempts,

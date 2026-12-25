@@ -18,10 +18,7 @@ fn session_is_visible(conn: &Connection, session_id: Option<&str>) -> Result<boo
     )?)
 }
 
-fn task_attempts_on_conn(
-    conn: &Connection,
-    task: &PmWorkTask,
-) -> Result<Vec<PmWorkTask>, DbError> {
+fn task_attempts_on_conn(conn: &Connection, task: &PmWorkTask) -> Result<Vec<PmWorkTask>, DbError> {
     let Some(plan_id) = task.slice.plan_id.as_deref() else {
         return Ok(Vec::new());
     };
