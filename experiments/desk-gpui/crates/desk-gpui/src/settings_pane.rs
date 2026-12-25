@@ -682,6 +682,26 @@ fn should_refresh_voice_inventory(caps: Option<&Capabilities>) -> bool {
     )
 }
 
+fn is_utility_model_auto(provider: &str) -> bool {
+    let trimmed = provider.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto")
+}
+
+fn followups_auto_utility_help(provider: &str, lang: &str) -> Option<&'static str> {
+    if !is_utility_model_auto(provider) {
+        return None;
+    }
+    if lang.eq_ignore_ascii_case("en") {
+        Some(
+            "Only created when you pick a utility model. If you pick one, it calls that model once more after each reply.",
+        )
+    } else {
+        Some(
+            "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+        )
+    }
+}
+
 fn sanitize_computer_feedback_ko(result: Result<String, String>) -> (String, bool) {
     match result {
         Ok(msg) => {
@@ -2139,6 +2159,18 @@ impl SettingsPane {
         cx.notify();
     }
 
+    fn open_utility_model_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.is_capability_available(CapabilityId::SettingsUtilityModel) {
+            return;
+        }
+        self.active_tab = SettingsTab::Models;
+        self.active_field = None;
+        self.app_update.close_install_guide();
+        self.refresh_active_tab_data(cx);
+        (self.callbacks.on_open_provider_accounts)();
+        cx.notify();
+    }
+
     fn render_section_card(
         palette: &'static ThemePalette,
         title: &'static str,
@@ -3029,6 +3061,11 @@ impl SettingsPane {
         let followups_enabled = self.settings.followups.enabled;
         let followups_send = self.settings.followups.send_on_click;
         let pr_feedback_available = self.is_capability_available(CapabilityId::SessionsPrFeedback);
+        let utility_model_available =
+            self.is_capability_available(CapabilityId::SettingsUtilityModel);
+        let followups_auto_help =
+            followups_auto_utility_help(&self.settings.utility_model.provider, &lang);
+        let show_utility_jump = followups_auto_help.is_some() && utility_model_available;
         let pr_feedback = self.settings.sessions.pr_feedback;
         let auto_retry = self.settings.sessions.auto_retry;
         let mut behavior = Self::render_section_card(
@@ -3044,21 +3081,51 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "후속 제안 표시",
-                None,
-                Self::render_toggle_button(
-                    "settings-followups-enabled",
-                    followups_enabled,
-                    "켜짐",
-                    "꺼짐",
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.followups.enabled;
-                        this.settings.followups.enabled = next;
-                        this.dispatch_settings_patch(json!({ "followups": { "enabled": next } }));
-                        cx.notify();
-                    },
-                    cx,
-                ),
+                followups_auto_help.map(str::to_string),
+                {
+                    let toggle = Self::render_toggle_button(
+                        "settings-followups-enabled",
+                        followups_enabled,
+                        "켜짐",
+                        "꺼짐",
+                        palette,
+                        |this, _, cx| {
+                            let next = !this.settings.followups.enabled;
+                            this.settings.followups.enabled = next;
+                            this.dispatch_settings_patch(
+                                json!({ "followups": { "enabled": next } }),
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    );
+                    if show_utility_jump {
+                        let jump_label = if lang.eq_ignore_ascii_case("en") {
+                            "Pick utility model"
+                        } else {
+                            "보조 모델 고르기"
+                        };
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(Self::render_action_button(
+                                "settings-followups-open-utility-model",
+                                jump_label,
+                                false,
+                                palette,
+                                |this, _, cx| this.open_utility_model_settings(cx),
+                                cx,
+                            ))
+                            .child(toggle)
+                            .into_any_element()
+                    } else {
+                        toggle.into_any_element()
+                    }
+                },
             ))
             .child(Self::render_setting_row(
                 palette,
@@ -7822,6 +7889,22 @@ mod tests {
             ),
             Some(("auto".to_string(), None))
         );
+    }
+
+    #[test]
+    fn followups_auto_utility_help_only_shows_on_auto_and_matches_language() {
+        let ko = "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.";
+        let en = "Only created when you pick a utility model. If you pick one, it calls that model once more after each reply.";
+
+        for provider in ["", "  ", "auto", "AUTO"] {
+            assert_eq!(followups_auto_utility_help(provider, "ko"), Some(ko));
+            assert_eq!(followups_auto_utility_help(provider, "en"), Some(en));
+        }
+
+        for provider in ["claude", "future-provider", "off", "none", "disabled"] {
+            assert_eq!(followups_auto_utility_help(provider, "ko"), None);
+            assert_eq!(followups_auto_utility_help(provider, "en"), None);
+        }
     }
 
     #[test]
