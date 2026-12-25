@@ -6,9 +6,50 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 
 export const secretsKey = ["secrets"] as const;
+
+type SecretTranslate = (key: MessageKey) => string;
+
+export function secretStorageDescription(
+  backend: string | undefined,
+  t: SecretTranslate,
+): string | undefined {
+  switch (backend) {
+    case "keyring":
+      return t("settings.secrets.savedKeychainDesc");
+    case "file":
+      return t("settings.secrets.savedFileDesc");
+    case "memory":
+      return t("settings.secrets.savedMemoryDesc");
+    default:
+      return undefined;
+  }
+}
+
+export function secretStoragePlaceholder(backend: string | undefined, t: SecretTranslate): string {
+  switch (backend) {
+    case "keyring":
+      return t("settings.secrets.storedPlaceholder");
+    case "file":
+      return t("settings.secrets.storedFilePlaceholder");
+    default:
+      return t("settings.secrets.storedGenericPlaceholder");
+  }
+}
+
+export function withSecretStorage(
+  text: string,
+  backend: string | undefined,
+  t: SecretTranslate,
+): string {
+  const location =
+    backend === "keyring"
+      ? t("settings.secrets.locationKeychain")
+      : secretStorageDescription(backend, t);
+  return location ? `${text} ${location}` : text;
+}
 
 /** Which keychain secrets are set (values are never sent to the browser). */
 export function useSecrets() {
@@ -49,12 +90,12 @@ export function SecretField({
     onSuccess: () => {
       setValue("");
       done();
-      toast.success(t("settings.secrets.savedToast", { label }), {
-        description:
-          status.data?.backend === "memory"
-            ? t("settings.secrets.savedMemoryDesc")
-            : t("settings.secrets.savedKeychainDesc"),
-      });
+      const description = secretStorageDescription(status.data?.backend, t);
+      if (description) {
+        toast.success(t("settings.secrets.savedToast", { label }), { description });
+      } else {
+        toast.success(t("settings.secrets.savedToast", { label }));
+      }
     },
     onError: (e) =>
       toast.error(t("settings.secrets.saveErrorToast", { label }), { description: e.message }),
@@ -75,7 +116,9 @@ export function SecretField({
         value={value}
         onChange={(e) => setValue(e.target.value)}
         placeholder={
-          isSet ? t("settings.secrets.storedPlaceholder") : t("settings.secrets.pastePlaceholder")
+          isSet
+            ? secretStoragePlaceholder(status.data?.backend, t)
+            : t("settings.secrets.pastePlaceholder")
         }
         className="h-8 font-mono text-xs"
       />

@@ -497,7 +497,7 @@ export const enSettings = {
   "settings.images.dailyCapHelp":
     "Maximum images per day across all agents. 0 turns generation off.",
   "settings.images.geminiKey": "Gemini API key",
-  "settings.images.geminiKeyHelp": "For Gemini image models. Stored in the OS keychain.",
+  "settings.images.geminiKeyHelp": "For Gemini image models.",
   "settings.images.openaiKey": "OpenAI API key",
   "settings.images.openaiKeyHelp": "For OpenAI Images (also used for OpenAI dictation).",
   "settings.images.testEngine": "Test the active engine",
@@ -545,7 +545,7 @@ export const enSettings = {
   "settings.voice.pushToTalkHelp":
     "Hold to dictate, release to stop. Click, then press a key with {mod} or {alt} (or an F key).",
   "settings.voice.openaiKey": "OpenAI API key",
-  "settings.voice.openaiKeyHelp": "Shared with OpenAI Images. Stored in the OS keychain.",
+  "settings.voice.openaiKeyHelp": "Shared with OpenAI Images.",
   "settings.voice.readAloudTitle": "Read aloud",
   "settings.voice.readAloudDesc":
     "Speaks an agent's final message when any session finishes a turn, with code and markdown stripped.",
@@ -572,8 +572,7 @@ export const enSettings = {
   "settings.voice.playError": "Couldn't play the voice",
   "settings.voice.onlyUnfocused": "Only when the tab isn't focused",
   "settings.voice.elevenKey": "ElevenLabs API key",
-  "settings.voice.elevenKeyHelp":
-    "Optional, for ElevenLabs voices and dictation. Stored in the OS keychain.",
+  "settings.voice.elevenKeyHelp": "Optional, for ElevenLabs voices and dictation.",
   "settings.desktop.title": "App",
   "settings.desktop.desc": "How AgentFlow behaves as an app on this computer.",
   "settings.desktop.openAtLogin": "Open at login",
@@ -733,13 +732,17 @@ export const enSettings = {
   "settings.network.tsState.paired_active": "Paired",
   "settings.network.tsState.degraded": "Degraded",
   "settings.secrets.storedPlaceholder": "•••••••• stored in keychain",
+  "settings.secrets.storedFilePlaceholder": "•••••••• stored in data folder",
+  "settings.secrets.storedGenericPlaceholder": "•••••••• stored",
   "settings.secrets.pastePlaceholder": "Paste key",
   "settings.secrets.save": "Save",
   "settings.secrets.removeAria": "Remove {label}",
   "settings.secrets.savedToast": "{label} saved",
   "settings.secrets.savedMemoryDesc":
     "No OS keychain is available, so it lasts until the server restarts.",
+  "settings.secrets.savedFileDesc": "Stored in this server's data folder.",
   "settings.secrets.savedKeychainDesc": "Stored in the OS keychain.",
+  "settings.secrets.locationKeychain": "Stored in the OS keychain.",
   "settings.secrets.saveErrorToast": "{label} not saved",
   "settings.secrets.removedToast": "{label} removed",
   "settings.httpHosts.title": "HTTP endpoint allowed hosts",
@@ -757,14 +760,14 @@ export const enSettings = {
     "Enter a strict lowercase public hostname (e.g. api.venice.ai) with no scheme, port, path, wildcards, or LAN suffix.",
   "settings.providerKeys.title": "Provider API keys",
   "settings.providerKeys.desc":
-    "Per-provider API keys stored in the OS keychain under provider.<slug>.apiKey. Values are write-only and never displayed.",
+    "Per-provider API keys under provider.<slug>.apiKey. Values are write-only and never displayed.",
   "settings.providerKeys.configuredLabel": "Configured provider keys",
   "settings.providerKeys.empty": "No provider API keys configured yet.",
   "settings.providerKeys.statusSet": "Stored",
   "settings.providerKeys.statusUnset": "Not set",
   "settings.providerKeys.addLabel": "Add provider API key",
   "settings.providerKeys.addHelp":
-    "Choose a lowercase slug (e.g. venice) and paste the API key. Saved as provider.<slug>.apiKey in the OS keychain.",
+    "Choose a lowercase slug (e.g. venice) and paste the API key. Saved as provider.<slug>.apiKey.",
   "settings.providerKeys.slugPlaceholder": "Provider slug (e.g. venice)",
   "settings.providerKeys.slugAria": "Provider slug",
   "settings.providerKeys.keyPlaceholder": "Paste API key",

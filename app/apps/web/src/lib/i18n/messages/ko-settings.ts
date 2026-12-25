@@ -490,7 +490,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.images.dailyCapHelp":
     "모든 에이전트 합산 일일 최대 이미지 수입니다. 0으로 설정하면 생성이 비활성화됩니다.",
   "settings.images.geminiKey": "Gemini API 키",
-  "settings.images.geminiKeyHelp": "Gemini 이미지 모델에 사용됩니다. OS 키체인에 저장됩니다.",
+  "settings.images.geminiKeyHelp": "Gemini 이미지 모델에 사용됩니다.",
   "settings.images.openaiKey": "OpenAI API 키",
   "settings.images.openaiKeyHelp": "OpenAI 이미지 생성 및 OpenAI 음성 입력에 사용됩니다.",
   "settings.images.testEngine": "활성 엔진 테스트",
@@ -538,7 +538,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.pushToTalkHelp":
     "누르고 있는 동안 음성 입력을 받고 떼면 중지합니다. 클릭한 뒤 {mod} 또는 {alt} 조합 키(또는 F 키)를 누르세요.",
   "settings.voice.openaiKey": "OpenAI API 키",
-  "settings.voice.openaiKeyHelp": "OpenAI 이미지 생성과 공유됩니다. OS 키체인에 저장됩니다.",
+  "settings.voice.openaiKeyHelp": "OpenAI 이미지 생성과 공유됩니다.",
   "settings.voice.readAloudTitle": "소리 내어 읽기",
   "settings.voice.readAloudDesc":
     "세션 턴이 끝나면 코드와 마크다운을 제거한 에이전트의 최종 메시지를 읽어줍니다.",
@@ -564,8 +564,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.playError": "음성을 재생할 수 없습니다",
   "settings.voice.onlyUnfocused": "탭이 비활성 상태일 때만 재생",
   "settings.voice.elevenKey": "ElevenLabs API 키",
-  "settings.voice.elevenKeyHelp":
-    "ElevenLabs 음성 및 음성 입력용 선택 항목입니다. OS 키체인에 저장됩니다.",
+  "settings.voice.elevenKeyHelp": "ElevenLabs 음성 및 음성 입력용 선택 항목입니다.",
   "settings.desktop.title": "앱",
   "settings.desktop.desc": "이 컴퓨터에서 AgentFlow 데스크톱 앱이 동작하는 방식입니다.",
   "settings.desktop.openAtLogin": "로그인 시 자동 실행",
@@ -723,13 +722,17 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsState.paired_active": "페어링됨",
   "settings.network.tsState.degraded": "성능 저하",
   "settings.secrets.storedPlaceholder": "•••••••• OS 키체인에 저장됨",
+  "settings.secrets.storedFilePlaceholder": "•••••••• 데이터 폴더에 저장됨",
+  "settings.secrets.storedGenericPlaceholder": "•••••••• 저장됨",
   "settings.secrets.pastePlaceholder": "키 붙여넣기",
   "settings.secrets.save": "저장",
   "settings.secrets.removeAria": "{label} 삭제",
   "settings.secrets.savedToast": "{label} 저장됨",
   "settings.secrets.savedMemoryDesc":
     "사용 가능한 OS 키체인이 없어 서버가 재시작될 때까지만 유지됩니다.",
+  "settings.secrets.savedFileDesc": "이 서버의 데이터 폴더에 저장됩니다.",
   "settings.secrets.savedKeychainDesc": "OS 키체인에 저장되었습니다.",
+  "settings.secrets.locationKeychain": "OS 키체인에 저장됩니다.",
   "settings.secrets.saveErrorToast": "{label} 저장 실패",
   "settings.secrets.removedToast": "{label} 삭제됨",
   "settings.httpHosts.title": "HTTP 엔드포인트 허용 호스트",
@@ -748,14 +751,14 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "스킴, 포트, 경로, 와일드카드, LAN 접미사 없이 정확한 소문자 공개 호스트명(예: api.venice.ai)을 입력하세요.",
   "settings.providerKeys.title": "프로바이더 API 키",
   "settings.providerKeys.desc":
-    "provider.<slug>.apiKey 형식으로 OS 키체인에 저장되는 프로바이더별 API 시크릿 키입니다. 값은 쓰기 전용이며 화면에 표시되지 않습니다.",
+    "provider.<slug>.apiKey 형식의 프로바이더별 API 시크릿 키입니다. 값은 쓰기 전용이며 화면에 표시되지 않습니다.",
   "settings.providerKeys.configuredLabel": "등록된 프로바이더 키",
   "settings.providerKeys.empty": "아직 등록된 프로바이더 API 키가 없습니다.",
   "settings.providerKeys.statusSet": "저장됨",
   "settings.providerKeys.statusUnset": "미설정",
   "settings.providerKeys.addLabel": "프로바이더 API 키 추가",
   "settings.providerKeys.addHelp":
-    "소문자 슬러그(예: venice)와 API 키를 입력하면 OS 키체인에 provider.<slug>.apiKey로 저장됩니다.",
+    "소문자 슬러그(예: venice)와 API 키를 입력하세요. 키 이름은 provider.<slug>.apiKey입니다.",
   "settings.providerKeys.slugPlaceholder": "프로바이더 슬러그 (예: venice)",
   "settings.providerKeys.slugAria": "프로바이더 슬러그",
   "settings.providerKeys.keyPlaceholder": "API 키 붙여넣기",

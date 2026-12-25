@@ -8,7 +8,13 @@ import { Input } from "@/components/ui/input";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
-import { SecretField, secretsKey, useSecrets } from "./secret-field";
+import {
+  SecretField,
+  secretStorageDescription,
+  secretsKey,
+  useSecrets,
+  withSecretStorage,
+} from "./secret-field";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 export function HttpEndpointHostsSettings() {
@@ -194,12 +200,14 @@ export function ProviderSecretKeysSettings() {
       setLastSavedKey(parsedKey.data);
       await queryClient.cancelQueries({ queryKey: secretsKey });
       await queryClient.invalidateQueries({ queryKey: secretsKey });
-      toast.success(t("settings.providerKeys.savedToast", { key: parsedKey.data }), {
-        description:
-          secrets.data?.backend === "memory"
-            ? t("settings.secrets.savedMemoryDesc")
-            : t("settings.secrets.savedKeychainDesc"),
-      });
+      const description = secretStorageDescription(secrets.data?.backend, t);
+      if (description) {
+        toast.success(t("settings.providerKeys.savedToast", { key: parsedKey.data }), {
+          description,
+        });
+      } else {
+        toast.success(t("settings.providerKeys.savedToast", { key: parsedKey.data }));
+      }
     } catch (err) {
       const description = resolveSecretSaveError(err, t);
       setError(description);
@@ -215,7 +223,7 @@ export function ProviderSecretKeysSettings() {
     <SettingsSection
       testId="provider-secret-keys-section"
       title={t("settings.providerKeys.title")}
-      description={t("settings.providerKeys.desc")}
+      description={withSecretStorage(t("settings.providerKeys.desc"), secrets.data?.backend, t)}
     >
       <SettingRow label={t("settings.providerKeys.configuredLabel")} stacked>
         {providerKeys.length === 0 ? (
@@ -246,7 +254,7 @@ export function ProviderSecretKeysSettings() {
       </SettingRow>
       <SettingRow
         label={t("settings.providerKeys.addLabel")}
-        help={t("settings.providerKeys.addHelp")}
+        help={withSecretStorage(t("settings.providerKeys.addHelp"), secrets.data?.backend, t)}
         stacked
       >
         <div className="space-y-2">
