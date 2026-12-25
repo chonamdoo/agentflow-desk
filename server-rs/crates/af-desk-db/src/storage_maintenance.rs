@@ -15,6 +15,45 @@ pub const EVENTS_MIN_RETAIN_ROWS: i64 = 10_000;
 pub const EVENTS_MIN_RETAIN_DAYS: i64 = 7;
 pub const IDLE_SHRINK_MS: i64 = 30_000;
 pub const INCREMENTAL_VACUUM_PAGES: i64 = 128;
+pub const INCREMENTAL_VACUUM_MAX_PAGES: i64 = 2048;
+pub const INCREMENTAL_VACUUM_MAX_BYTES_PER_SLICE: i64 = 8 * 1024 * 1024;
+pub const INCREMENTAL_VACUUM_MIN_FREELIST_BYTES: i64 = 16 * 1024 * 1024;
+pub const INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES: i64 = 64 * 1024 * 1024;
+pub const SHORT_LIVED_SQLITE_CACHE_SIZE_KIB: i64 = -65_536;
+
+fn configure_short_lived_cache_size(conn: &Connection) -> Result<(), DbError> {
+    conn.pragma_update(None, "cache_size", SHORT_LIVED_SQLITE_CACHE_SIZE_KIB)?;
+    Ok(())
+}
+
+pub fn adaptive_incremental_vacuum_pages(
+    base_pages: i64,
+    freelist_pages: i64,
+    page_size: i64,
+    idle_ms: i64,
+    min_idle_ms: i64,
+) -> i64 {
+    if freelist_pages <= 0 {
+        return 0;
+    }
+    let safe_page_size = page_size.max(1);
+    let max_pages_by_bytes = (INCREMENTAL_VACUUM_MAX_BYTES_PER_SLICE / safe_page_size).max(1);
+    let max_pages = INCREMENTAL_VACUUM_MAX_PAGES.min(max_pages_by_bytes);
+    let base = base_pages.clamp(1, max_pages);
+    let freelist_bytes = freelist_pages.saturating_mul(safe_page_size);
+    let budget = if idle_ms >= min_idle_ms {
+        if freelist_bytes >= INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES {
+            base.saturating_mul(16)
+        } else if freelist_bytes >= INCREMENTAL_VACUUM_MIN_FREELIST_BYTES {
+            base.saturating_mul(8)
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+    budget.clamp(1, max_pages).min(freelist_pages)
+}
 pub const TEMP_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const UPLOAD_PART_TTL_MS: i64 = 60 * 60 * 1000;
 pub const BOT_SCREENSHOT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -648,6 +687,7 @@ fn reapply_staged_history_purges(
          PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = DELETE;",
     )?;
+    configure_short_lived_cache_size(&conn)?;
     with_write_tx(&conn, |tx| {
         for rec in live_purges {
             tx.execute(
@@ -734,6 +774,7 @@ pub fn reconcile_staged_memory_tombstones(
              PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = DELETE;",
         )?;
+        configure_short_lived_cache_size(&conn)?;
         for required_table in [
             "bot_memory_tombstones",
             "bot_memory_generation_floors",
@@ -1021,6 +1062,7 @@ pub fn reconcile_staged_memory_tombstones(
 
     let ro = Connection::open_with_flags(staged_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ro.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    configure_short_lived_cache_size(&ro)?;
 
     if table_exists(&ro, "p4_bot_memory_notes")? {
         let leaked: i64 = ro.query_row(
@@ -1246,6 +1288,7 @@ pub fn apply_migrations_to_staged_db_path(
     migrations_dir: Option<&Path>,
 ) -> Result<(), DbError> {
     let stage_conn = Connection::open(staged_db_path)?;
+    configure_short_lived_cache_size(&stage_conn)?;
     crate::migrate::apply_migrations_to_staging_conn(&stage_conn, migrations_dir)
 }
 
@@ -1316,6 +1359,7 @@ fn prepare_staged_backup_file<T>(
         }
         {
             let stage_conn = Connection::open(staged_path)?;
+            configure_short_lived_cache_size(&stage_conn)?;
             crate::migrate::apply_migrations_to_staging_conn(&stage_conn, migrations_dir)?;
         }
         let outcome = sanitize_staged(db_path, staged_path)?;
@@ -1598,6 +1642,7 @@ pub fn verify_sqlite_snapshot_readonly(
 ) -> Result<VerifiedBackupMeta, DbError> {
     let ro = Connection::open_with_flags(target_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ro.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    configure_short_lived_cache_size(&ro)?;
     if require_incremental {
         let mode: i64 = ro.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
         if mode != 2 {
@@ -1676,6 +1721,7 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
     let stage_result = (|| -> Result<u64, DbError> {
         {
             let stage_conn = Connection::open(&staging_path)?;
+            configure_short_lived_cache_size(&stage_conn)?;
             stage_conn.execute_batch(
                 "PRAGMA busy_timeout = 5000;
                  PRAGMA journal_mode = DELETE;
@@ -1685,6 +1731,7 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
         }
         let verified = verify_sqlite_snapshot_readonly(&staging_path, true)?;
         let ro = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        configure_short_lived_cache_size(&ro)?;
         let dst_parity = capture_migration_parity(&ro)?;
         if dst_parity != src_parity {
             return Err(DbError::Conflict {
@@ -1735,6 +1782,7 @@ pub fn vacuum_into_verified_from_path(
     {
         let conn = Connection::open(db_path)?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        configure_short_lived_cache_size(&conn)?;
         conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
     }
     match verify_sqlite_snapshot_readonly(target_path, false) {
@@ -2351,7 +2399,40 @@ impl DeskDb {
 
     /// Runs a single bounded `PRAGMA incremental_vacuum(pages)` slice when incremental mode is active and freelist exceeds thresholds.
     pub fn run_incremental_vacuum_slice(&self, pages: i64) -> Result<bool, DbError> {
-        let clamped_pages = pages.clamp(1, 2048);
+        let clamped_pages = pages.clamp(1, INCREMENTAL_VACUUM_MAX_PAGES);
+        self.run_incremental_vacuum_with_budget(|_, _| clamped_pages)
+    }
+
+    pub fn run_incremental_vacuum_adaptive(
+        &self,
+        base_pages: i64,
+        min_idle_ms: i64,
+    ) -> Result<bool, DbError> {
+        let idle_ms = self.idle_millis();
+        self.run_incremental_vacuum_adaptive_with_idle(base_pages, idle_ms, min_idle_ms)
+    }
+
+    pub fn run_incremental_vacuum_adaptive_with_idle(
+        &self,
+        base_pages: i64,
+        idle_ms: i64,
+        min_idle_ms: i64,
+    ) -> Result<bool, DbError> {
+        self.run_incremental_vacuum_with_budget(|freelist_count, page_size| {
+            adaptive_incremental_vacuum_pages(
+                base_pages,
+                freelist_count,
+                page_size,
+                idle_ms,
+                min_idle_ms,
+            )
+        })
+    }
+
+    fn run_incremental_vacuum_with_budget(
+        &self,
+        budget_fn: impl FnOnce(i64, i64) -> i64,
+    ) -> Result<bool, DbError> {
         let ran = self.try_with_conn_maintenance(|conn| {
             let auto_vac: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
             if auto_vac != 2 {
@@ -2365,8 +2446,17 @@ impl DeskDb {
             let page_size: i64 = conn.query_row("PRAGMA page_size;", [], |r| r.get(0))?;
             let freelist_bytes = freelist_count.saturating_mul(page_size);
             let ten_percent_pages = page_count / 10;
-            if freelist_bytes >= 16 * 1024 * 1024 && freelist_count >= ten_percent_pages {
-                conn.execute_batch(&format!("PRAGMA incremental_vacuum({clamped_pages});"))?;
+            if freelist_bytes >= INCREMENTAL_VACUUM_MIN_FREELIST_BYTES
+                && freelist_count >= ten_percent_pages
+            {
+                let target_pages = budget_fn(freelist_count, page_size);
+                if target_pages <= 0 {
+                    return Ok(false);
+                }
+                let mut stmt =
+                    conn.prepare(&format!("PRAGMA incremental_vacuum({target_pages});"))?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
                 return Ok(true);
             }
             Ok(false)
@@ -3532,6 +3622,177 @@ mod tests {
             .expect("consume resume token bumps floor");
         assert!(epoch_after_consume > epoch_on_recreate);
         assert_eq!(resume_floor_after_consume, epoch_after_consume);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_incremental_vacuum_pages_scales_when_idle_and_stays_bounded() {
+        use super::{
+            IDLE_SHRINK_MS, INCREMENTAL_VACUUM_MAX_PAGES, INCREMENTAL_VACUUM_PAGES,
+            adaptive_incremental_vacuum_pages,
+        };
+
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                0,
+                4096,
+                IDLE_SHRINK_MS,
+                IDLE_SHRINK_MS
+            ),
+            0
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                32_768,
+                4096,
+                0,
+                IDLE_SHRINK_MS
+            ),
+            INCREMENTAL_VACUUM_PAGES
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                1024,
+                4096,
+                IDLE_SHRINK_MS,
+                IDLE_SHRINK_MS
+            ),
+            INCREMENTAL_VACUUM_PAGES
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                64,
+                4096,
+                IDLE_SHRINK_MS,
+                IDLE_SHRINK_MS
+            ),
+            64
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                4096,
+                4096,
+                IDLE_SHRINK_MS,
+                IDLE_SHRINK_MS
+            ),
+            INCREMENTAL_VACUUM_PAGES * 8
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                16_384,
+                4096,
+                IDLE_SHRINK_MS,
+                IDLE_SHRINK_MS
+            ),
+            INCREMENTAL_VACUUM_PAGES * 16
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                65_536,
+                4096,
+                IDLE_SHRINK_MS * 2,
+                IDLE_SHRINK_MS
+            ),
+            INCREMENTAL_VACUUM_MAX_PAGES
+        );
+        assert_eq!(
+            adaptive_incremental_vacuum_pages(
+                INCREMENTAL_VACUUM_PAGES,
+                8192,
+                16_384,
+                IDLE_SHRINK_MS,
+                IDLE_SHRINK_MS
+            ),
+            512
+        );
+    }
+
+    #[test]
+    fn adaptive_incremental_vacuum_reclaims_large_freelist_faster_than_fixed_slice() {
+        use super::{
+            IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
+            configure_short_lived_cache_size, vacuum_into_verified_from_path,
+        };
+        use rusqlite::OpenFlags;
+
+        let dir = unique_temp_dir("adaptive-inc-vacuum");
+        let db_path = dir.join("agentflow.db");
+        let backup_path = dir.join("backup.db");
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+
+        let long_lived_cache: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?))
+            .expect("read long-lived cache_size");
+        assert_ne!(long_lived_cache, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB);
+
+        db.with_conn(|conn| {
+            conn.execute_batch("CREATE TABLE vac_scratch (id INTEGER PRIMARY KEY, payload BLOB);")?;
+            let tx = conn.unchecked_transaction()?;
+            for id in 0..20i64 {
+                tx.execute(
+                    "INSERT INTO vac_scratch (id, payload) VALUES (?1, zeroblob(1048576))",
+                    params![id],
+                )?;
+            }
+            tx.commit()?;
+            conn.execute("DELETE FROM vac_scratch;", [])?;
+            Ok(())
+        })
+        .expect("seed freelist");
+
+        let read_freelist = || -> i64 {
+            db.with_conn(|conn| Ok(conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?))
+                .expect("read freelist_count")
+        };
+
+        let initial_freelist = read_freelist();
+        assert!(initial_freelist >= 4096);
+
+        let ran_active = db
+            .run_incremental_vacuum_adaptive_with_idle(INCREMENTAL_VACUUM_PAGES, 0, IDLE_SHRINK_MS)
+            .expect("active adaptive vacuum");
+        assert!(ran_active);
+        let after_active_freelist = read_freelist();
+        let active_reclaimed = initial_freelist - after_active_freelist;
+        assert_eq!(active_reclaimed, INCREMENTAL_VACUUM_PAGES);
+
+        let ran_idle = db
+            .run_incremental_vacuum_adaptive_with_idle(
+                INCREMENTAL_VACUUM_PAGES,
+                IDLE_SHRINK_MS,
+                IDLE_SHRINK_MS,
+            )
+            .expect("idle adaptive vacuum");
+        assert!(ran_idle);
+        let after_idle_freelist = read_freelist();
+        let idle_reclaimed = after_active_freelist - after_idle_freelist;
+        assert_eq!(idle_reclaimed, INCREMENTAL_VACUUM_PAGES * 8);
+
+        let meta = vacuum_into_verified_from_path(&db_path, &backup_path).expect("vacuum into");
+        assert!(meta.integrity_ok);
+        assert!(meta.foreign_keys_ok);
+
+        let ro =
+            Connection::open_with_flags(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        configure_short_lived_cache_size(&ro).expect("set short-lived cache_size");
+        let ro_cache: i64 = ro
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .expect("read short-lived cache_size");
+        assert_eq!(ro_cache, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB);
+        drop(ro);
+
+        let long_lived_cache_after: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?))
+            .expect("re-read long-lived cache_size");
+        assert_eq!(long_lived_cache_after, long_lived_cache);
 
         let _ = fs::remove_dir_all(&dir);
     }

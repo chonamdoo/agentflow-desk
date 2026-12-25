@@ -40,18 +40,40 @@ pub async fn run_storage_maintenance_tick(
     data_dir: &Path,
     required_consumers: &[&'static str],
 ) -> StorageMaintenanceTickReport {
-    let mut report = StorageMaintenanceTickReport::default();
+    let report = StorageMaintenanceTickReport::default();
 
     let Some(_shared_gate) = storage_gate.try_read() else {
         return report;
     };
 
+    let idle_ms = db.idle_millis();
+    run_storage_maintenance_tick_with_idle(
+        db,
+        realtime,
+        disk_guard,
+        data_dir,
+        required_consumers,
+        idle_ms,
+        report,
+    )
+    .await
+}
+
+async fn run_storage_maintenance_tick_with_idle(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    disk_guard: &Arc<DiskGuard>,
+    data_dir: &Path,
+    required_consumers: &[&'static str],
+    idle_ms: i64,
+    mut report: StorageMaintenanceTickReport,
+) -> StorageMaintenanceTickReport {
     let estop_active = run_db(db, |d| d.get_estop_state().map(|(e, _, _)| e))
         .await
         .unwrap_or(false);
     report.estop_active = estop_active;
 
-    if let Ok(sessions) = run_db(db, |d| d.pending_session_purges()).await {
+    if let Ok(Some(sessions)) = run_db(db, |d| d.try_pending_session_purges()).await {
         for session_id in sessions {
             remove_deleted_session_files(data_dir, &session_id);
         }
@@ -92,8 +114,12 @@ pub async fn run_storage_maintenance_tick(
         return report;
     }
 
-    if let Ok(vac) = run_db(db, |d| {
-        d.run_incremental_vacuum_slice(INCREMENTAL_VACUUM_PAGES)
+    if let Ok(vac) = run_db(db, move |d| {
+        d.run_incremental_vacuum_adaptive_with_idle(
+            INCREMENTAL_VACUUM_PAGES,
+            idle_ms,
+            IDLE_SHRINK_MS,
+        )
     })
     .await
     {
@@ -248,4 +274,90 @@ where
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::storage_maintenance::{
+        IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
+    };
+
+    use super::{StorageMaintenanceTickReport, run_storage_maintenance_tick_with_idle};
+    use crate::disk_guard::DiskGuard;
+    use crate::event_hub::Batch4State;
+
+    #[tokio::test]
+    async fn maintenance_tick_uses_pre_tick_idle_time_for_adaptive_vacuum() {
+        let root = std::env::temp_dir().join(format!("af-maint-tick-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create temp root");
+        let db_path = root.join("agentflow.db");
+        let migrations_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations");
+        let db = Arc::new(DeskDb::open(&db_path, Some(&migrations_dir)).expect("open db"));
+
+        db.with_conn(|conn| {
+            conn.execute_batch("CREATE TABLE vac_scratch (id INTEGER PRIMARY KEY, payload BLOB);")?;
+            let tx = conn.unchecked_transaction()?;
+            for id in 0..20i64 {
+                tx.execute(
+                    "INSERT INTO vac_scratch (id, payload) VALUES (?1, zeroblob(1048576))",
+                    [id],
+                )?;
+            }
+            tx.commit()?;
+            conn.execute("DELETE FROM vac_scratch;", [])?;
+            Ok(())
+        })
+        .expect("seed freelist");
+
+        let realtime = Arc::new(Batch4State::default());
+        let disk_guard = Arc::new(DiskGuard::new());
+        disk_guard.set_override_free_bytes(Some(10 * 1024 * 1024 * 1024));
+
+        let read_freelist = || -> i64 {
+            db.with_conn(|conn| Ok(conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?))
+                .expect("read freelist")
+        };
+
+        let before_active = read_freelist();
+        let active_report = run_storage_maintenance_tick_with_idle(
+            &db,
+            &realtime,
+            &disk_guard,
+            &root,
+            &["realtime_hub"],
+            0,
+            StorageMaintenanceTickReport::default(),
+        )
+        .await;
+        assert!(active_report.ran_incremental_vacuum);
+        let after_active = read_freelist();
+        assert_eq!(before_active - after_active, INCREMENTAL_VACUUM_PAGES);
+
+        let idle_report = run_storage_maintenance_tick_with_idle(
+            &db,
+            &realtime,
+            &disk_guard,
+            &root,
+            &["realtime_hub"],
+            IDLE_SHRINK_MS,
+            StorageMaintenanceTickReport::default(),
+        )
+        .await;
+        assert!(idle_report.ran_incremental_vacuum);
+        let after_idle = read_freelist();
+        assert_eq!(after_active - after_idle, INCREMENTAL_VACUUM_PAGES * 8);
+
+        let cache_size: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?))
+            .expect("read cache_size");
+        assert_ne!(cache_size, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
