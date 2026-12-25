@@ -39,7 +39,7 @@ fn owner_required(ctx: &Batch3Context<'_>) -> Reply {
 }
 
 async fn may_see(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Reply> {
-    let scope = crate::approved_recall::recall_scope_for_request(ctx)
+    let scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(|err| err.into_response(ctx.csp_host, ctx.skip_csp))?;
     let id = session_id.to_string();
     run_db(ctx.db, move |db| {
@@ -477,13 +477,13 @@ mod tests {
 
     use super::*;
     use crate::auth::IngressMode;
+    use crate::batch2_state::Batch2State;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
     use crate::orchestration::pm_work::updated_frame;
     use crate::orchestration::pm_work_tools::{
         ASK_OWNER, REQUEST_SEND, SUBMIT_RESULT, execute_work_task_tool,
     };
-    use crate::batch2_state::Batch2State;
     use crate::routes_batch3::Batch3State;
     use crate::routes_batch3::connectors_runtime::{
         connector_vault_key, send_approved_work_message,

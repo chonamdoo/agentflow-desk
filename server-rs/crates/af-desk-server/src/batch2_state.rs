@@ -1251,6 +1251,34 @@ pub struct Batch2RequestContext<'a> {
 }
 
 impl<'a> Batch2RequestContext<'a> {
+    pub fn as_af(&self) -> crate::features::af_cli::context::AfHttpContext<'a> {
+        crate::features::af_cli::context::AfHttpContext {
+            db: self.db,
+            actor: self.actor,
+            bearer_token: self.bearer_token,
+            data_dir: self.data_dir,
+            version: self.version,
+            install_token: self.install_token,
+            host_state: self.host_state,
+            model_discovery: self.model_discovery,
+            usage_cache: &self.state.usage_cache,
+            setup_status_cache: &self.state.setup_status_cache,
+            provider_update: &self.state.provider_update,
+            diagnostics: &self.state.diagnostics,
+            mobile_tokens: self.state.as_ref(),
+            attach_view: None,
+            af_attach: None,
+            af_projector: None,
+            af_cli_probe: None,
+            pty_sessions: None,
+            publish_credential: None,
+            csp_host: self.csp_host,
+            skip_csp: self.skip_csp,
+            raw_query: self.raw_query,
+            body: self.body,
+        }
+    }
+
     pub fn as_batch1(&self) -> crate::batch1_context::Batch1Context<'a> {
         crate::batch1_context::Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(self.actor),

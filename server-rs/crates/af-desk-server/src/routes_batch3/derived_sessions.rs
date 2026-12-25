@@ -1852,7 +1852,7 @@ async fn run_promote(
     }
     if target == "project"
         && let Some(path) = req_path.as_deref()
-        && let Some(refusal) = access::refuse_new_project(&ctx.as_batch2()).await
+        && let Some(refusal) = access::refuse_new_project(&ctx.as_batch2().as_af()).await
     {
         let Some(registered) = phone_project_folder(ctx, path).await? else {
             return Err(RouteErr::Raw(Box::new(refusal)));

@@ -1929,7 +1929,7 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         Ok(text) => text,
         Err(err) => return respond_error_response(ctx, err),
     };
-    let direct_api = std::sync::Arc::clone(&ctx.state.direct_api);
+    let direct_api = std::sync::Arc::clone(&ctx.state.bot.direct_api);
     let data_dir = ctx.data_dir.to_path_buf();
     let checked = std::sync::Arc::clone(&input);
     match run_db(ctx.db, move |db| {
@@ -1980,7 +1980,7 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     spawn_bot_chat_turn(
         BotChatRuntime {
             db: ctx.db.clone(),
-            state: ctx.state.clone(),
+            state: ctx.state.bot.clone(),
             realtime: ctx.realtime.clone(),
             data_dir: ctx.data_dir.to_path_buf(),
         },

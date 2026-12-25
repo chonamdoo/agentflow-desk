@@ -1150,7 +1150,7 @@ pub fn prepare_direct_chat_turn(
     )
 }
 
-pub(crate) fn prepare_device_answer_turn(
+pub fn prepare_device_answer_turn(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
@@ -1167,7 +1167,7 @@ pub(crate) fn prepare_device_answer_turn(
     )
 }
 
-pub(crate) fn device_answer_rejection(
+pub fn device_answer_rejection(
     db: &DeskDb,
     bot_id: &str,
     probe: &crate::capability::ProbeCtx<'_>,

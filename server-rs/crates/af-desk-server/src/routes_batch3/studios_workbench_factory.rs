@@ -1608,7 +1608,7 @@ async fn handle_workbench(
     if changes_repository
         && let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
             session.project_id.as_deref().unwrap_or_default(),
-            &ctx.as_batch2(),
+            &ctx.as_batch2().as_af(),
         )
         .await
     {
