@@ -4,13 +4,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.AnnotatedString
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.EmptyProjectOutcome
@@ -157,14 +158,16 @@ class VisionRefusalServerTest : WiringServerCase() {
                 )
             }
         }
-        compose.onNodeWithTag("empty-project-name-input").performScrollTo().performTextInput("..bad")
+        compose.onNodeWithTag("empty-project-name-input").performScrollTo()
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("..bad")) }
         compose.onNodeWithTag("empty-project-submit").performScrollTo().performClick()
         await { !busy && error != null }
         assertTrue(error.orEmpty().contains("프로젝트 이름을 다시 정해 주세요"))
         assertTrue(compose.onAllNodesWithText("프로젝트 이름을 다시 정해 주세요", substring = true).fetchSemanticsNodes().isNotEmpty())
         compose.onNodeWithTag("empty-project-name-input").assertTextContains("..bad")
 
-        compose.onNodeWithTag("empty-project-name-input").performScrollTo().performTextReplacement("dup")
+        compose.onNodeWithTag("empty-project-name-input").performScrollTo()
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("dup")) }
         compose.onNodeWithTag("empty-project-submit").performScrollTo().performClick()
         await { !busy && conflict != null }
         assertTrue(conflict?.snapshotChecked == true)
