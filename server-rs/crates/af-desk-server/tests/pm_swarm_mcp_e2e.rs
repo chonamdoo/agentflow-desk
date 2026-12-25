@@ -18,6 +18,11 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/pm_workflow_plan.rs"]
+mod workflow_plan;
+#[path = "support/pm_workflow_start.rs"]
+mod workflow_start;
+
 const TEST_TOKEN: &str = "pm-swarm-mcp-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(25);
 const PM_TOOLS: [&str; 5] = [
@@ -32,6 +37,8 @@ const RECORDING_PROVIDER: &str = r#"#!__PY__
 import json, os, sys, threading, time, urllib.request
 log = "__LOG__"
 argv = sys.argv[1:]
+if "-p" in argv and "--input-format" not in argv and "--" not in argv and all(a.startswith("--") for a in argv[argv.index("-p") + 1:][:1]):
+    argv.insert(argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 servers = {}
 def emit(obj):
     print(json.dumps(obj), flush=True)
@@ -113,7 +120,7 @@ for i, arg in enumerate(argv):
     if arg in ("--resume", "resume") and i + 1 < len(argv):
         resume_sid = argv[i + 1]
         break
-stdin_prompt = sys.stdin.read() if "acp" not in argv and "exec" in argv and "-" in argv else ""
+stdin_prompt = (sys.stdin.read() or sys.exit('fake cli: empty input')) if "acp" not in argv and "exec" in argv and "-" in argv else ""
 record = {
     "argv": argv,
     "servers": sorted(servers),
@@ -202,6 +209,17 @@ if "afdesk_pm" in servers:
             pm.append(["first", {}])
         else:
             pm.append(["start_queued", pm_tool("start_session", start_args("req-queued-1"))])
+    elif scenario == "calls":
+        for label, tool, args in json.load(open(os.path.join(log, "calls.json"))):
+            pm.append([label, pm_tool(tool, args)])
+    elif scenario == "handoff":
+        with open(os.path.join(log, "handoff.tmp"), "w") as f:
+            json.dump(servers["afdesk_pm"], f)
+        os.replace(os.path.join(log, "handoff.tmp"), os.path.join(log, "handoff.json"))
+        deadline = time.time() + 20
+        while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
+            time.sleep(0.05)
+        pm.append(["handoff", {}])
     elif scenario == "budget":
         for i in range(7):
             pm.append(["status_%d" % i, pm_tool("get_project_status", {})])
@@ -289,6 +307,10 @@ case "$cmd" in
       cat "{root}/board-all.json"
       exit 0
     fi
+    if [ "${{2:-}}" = "--board" ] && [ -f "{root}/queued-${{PWD##*/}}.json" ]; then
+      cat "{root}/queued-${{PWD##*/}}.json"
+      exit 0
+    fi
     if [ "${{2:-}}" = "--project" ]; then
       printf '%s\n' "${{PWD##*/}}" >> "{root}/board-reads.log"
       if [ -f "{root}/board-${{PWD##*/}}.fail" ]; then exit 1; fi
@@ -298,6 +320,14 @@ case "$cmd" in
       fi
     fi
     printf '%s\n' '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}'
+    exit 0
+    ;;
+  abort)
+    printf '%s\n' "$*" >> "{root}/af-abort.log"
+    if [ "${{2:-}}" = "--request" ]; then
+      rm -f "{root}/queued-${{PWD##*/}}.json"
+      printf '{{"schema":"af-board/1","projects":[],"global":{{}}}}' > "{root}/board-all.json"
+    fi
     exit 0
     ;;
   *)
@@ -1725,11 +1755,14 @@ async fn check_stage4_approval(provider: &str) {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
     assert_eq!(err["error"]["code"], "plan_not_found", "{err}");
+    let elsewhere = fx
+        .create_project("Elsewhere", &fx.make_repo("elsewhere"))
+        .await;
     let (status, pair) = fx
         .api(
             Method::POST,
             "/api/network/mobile-pair",
-            Some(json!({"allowLoopback":true,"scope":"mobile:standard"})),
+            Some(json!({"allowLoopback":true,"scope":"mobile:standard","projectIds":[elsewhere]})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -1744,8 +1777,8 @@ async fn check_stage4_approval(provider: &str) {
         )
         .await
         .unwrap();
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
-    assert_eq!(denial["error"]["code"], "owner_required", "{denial}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denial}");
+    assert_eq!(denial["error"]["code"], "project_not_found", "{denial}");
     assert!(fx.af_start_lines().is_empty());
     let (first, second) = tokio::join!(
         fx.api(Method::POST, &path, Some(body.clone())),
@@ -2120,6 +2153,45 @@ async fn queued_pm_start_waits_for_a_slot_of_its_provider_while_another_provider
         assert_eq!(
             fx.started_requests(),
             BTreeSet::from([open.request_id, blocked.request_id])
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_pm_start_is_recorded_again_under_the_unattended_cap() {
+    for (provider, permission) in [
+        ("claude", "--dangerously-skip-permissions"),
+        ("codex", "--dangerously-bypass-approvals-and-sandbox"),
+    ] {
+        let fx = Fx::start(&format!("queue-cap-{provider}"), &[]).await;
+        fx.install_fakes();
+        let mut waiting = fx.waiting_slice("alpha", provider).await;
+        waiting.board["requests"][0]["start_args"] =
+            json!(["--provider", provider, "--exec-arg", permission, "the task"]);
+        fs::write(fx.sub("queued-alpha.json"), waiting.board.to_string()).expect("queued board");
+        let (status, patched) = fx
+            .api(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({"autonomy": {"ownerCap": "full", "unattendedCap": "supervised"}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
+        fx.write_queue(&[&waiting]);
+        fx.wait_submitted(&waiting).await;
+
+        let starts = fx.af_start_lines();
+        assert!(!starts.is_empty(), "the queued slice was not called again");
+        assert!(!starts[0].contains("--exec-arg"), "{starts:?}");
+        assert!(!starts[0].contains(&waiting.request_id), "{starts:?}");
+        assert!(
+            starts[0].contains(&format!("--origin card:{}", waiting.slice_id)),
+            "{starts:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.sub("af-abort.log")).expect("abort log"),
+            format!("abort --request {}\n", waiting.request_id)
         );
     }
 }

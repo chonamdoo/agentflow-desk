@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
 import com.agentflow.mobile.core.model.BotRoutineSummary
@@ -19,10 +20,9 @@ import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
+import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
-import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
@@ -207,7 +207,7 @@ interface EvidenceRepository {
 
 interface AfActionRepository {
     /** Sends the ledger's own action by index; the server derives argv from its projection. */
-    suspend fun act(target: EvidenceTarget, action: AfActionRef): Result<ApprovalOutcome>
+    suspend fun act(target: EvidenceTarget, action: AfActionRef, answer: AfActionAnswer): Result<ApprovalOutcome>
 }
 
 interface UsageRepository {
@@ -491,10 +491,10 @@ interface HealthStudioRepository {
 interface AccountFailoverRepository {
     suspend fun load(): Result<AccountFailoverSnapshot>
     suspend fun patchPolicy(
-        provider: AccountFailoverProvider,
+        provider: ProviderId,
         autoSwitchOnLimit: Boolean? = null,
         backupAccountIds: List<String>? = null,
-    ): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>>
+    ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>>
 }
 
 interface UpdatesRepository {
@@ -505,5 +505,5 @@ interface UpdatesRepository {
     ): Result<ServerDeskUpdateStatus>
     suspend fun restartServerUpdate(): Result<ServerDeskUpdateStatus>
     suspend fun rollbackServerUpdate(): Result<ServerDeskUpdateStatus>
-    suspend fun triggerProviderCliUpdate(provider: CliProviderId): Result<ProviderCliToolStatus>
+    suspend fun triggerProviderCliUpdate(provider: ProviderId): Result<ProviderCliToolStatus>
 }

@@ -33,8 +33,9 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 ### 2.1 Python 강제 기준 (`Tier 2: CI`)
 
-- 앱에 들어가거나 제품이 실행 중에 부르는 Python은 금지한다.
+- 앱에 들어가거나 제품이 실행 중에 부르는 Python은 금지한다. VM 배포 스크립트(`deploy/vm/`)에 남은 인라인 `python3`는 §2.2의 잔여분이며 Rust로 옮길 대상이다.
 - 개발과 시험에만 쓰는 Python 스크립트는 `tools/check-adr-ci.sh`의 `STAGE10_DEV_PYTHON_FILES`에 적은 정확한 경로만 허용한다. 이 배열이 목록의 정본이다. 폴더나 와일드카드로 적지 않는다.
+- **VM 배포 도구 예외(소유자 결정 2026-12-23, `#2576`):** `deploy/vm/afdesk-release.py`는 서버 VM에서 root로 도는 도구라 개발용이 아니지만 Python으로 둔다. 예외는 이 파일과 그 시험 `deploy/vm/test-release.py` 두 개뿐이고, 같은 배열에 정확한 경로로 적는다. `deploy/vm/`의 다른 파일로 넓히지 않는다. `ADR-0017` D4에서 `deploy/vm`을 Rust로 바꿀 때 두 파일과 목록의 두 줄을 지운다.
 
 | 허용 경로 | 쓰는 때 |
 |---|---|
@@ -44,9 +45,10 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 | `tools/generate-bot-profiles.py` | 시안의 봇 프로필 자산 생성 |
 | `tools/run-android-shell-approvals-v9.py` | Android 실서버 시험 실행 |
 | `native/computer-use-macos/IntegrationTests/background_button.py`, `replay_background.py` | 컴퓨터 사용 도구의 실기기 시험 |
+| `deploy/vm/afdesk-release.py`, `deploy/vm/test-release.py` | 위의 VM 배포 도구 예외와 그 시험. 앱 묶음에는 담지 않는다 |
 
-- `tools/check-adr-ci.sh` Stage 10은 목록에 없는 추적 `.py`가 있거나 목록의 파일이 없으면 즉시 실패(종료 코드 `1`)하고, 이어서 `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`를 실행한다.
-- `experiments/desk-gpui/scripts/check-mac-signature.sh`는 만든 앱 묶음 안에 `.py`가 있으면 실패한다.
+- `tools/check-adr-ci.sh` Stage 10은 목록에 없는 추적 `.py`가 있거나 목록의 파일이 추적되지 않거나 없으면 즉시 실패(종료 코드 `1`)하고, 이어서 `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`를 실행한다.
+- `experiments/desk-gpui/scripts/check-mac-signature.sh`는 만든 앱 묶음 안에 `.py`나 `.pyc`(대소문자 무관)가 있으면 실패한다.
 - `.github/workflows/feature-map-selectors-ci.yml`은 Python 대신 Rust 툴체인(`1.94.1`)으로 `af-feature-map-check`를 빌드해 기본 Feature Map, `control-desk@1.0.3` 번들 복사본, `--self-test` 3단계를 실행한다.
 - `docs/qa/desk-feature-map.md`, `docs/adr/0017`, `skills/desk/control-desk/1.0.1/SKILL.md`(불변 `1.0.0` 보존, `skills/skills.lock.json` 등록. 현행은 `eb81f774e`(#227)가 게시한 `1.0.3`이고 같은 안내를 담는다. `1.0.2`는 `2ba801388`이 게시했다), `tools/skill-eval-loop/fixtures/control-desk.benchmark.json`의 검증 명령 안내를 모두 `af-feature-map-check`로 동기화했다.
 - `server-rs/crates/af-desk-tools`는 네트워크 모듈(`std::net`, `TcpStream`, `UdpSocket`, `tokio::net`, `reqwest`)을 의존성이나 소스에 포함하지 않으며, 오프라인 결정론 실행과 `paidLlmCalls == 0` 제약을 단위 시험으로 검증한다.
@@ -58,7 +60,7 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 | 위치 | 현재 용도 | 구분 | 후속 제거 계획 |
 |---|---|---|---|
 | `.agent-flow/checks/rust-module-graph.sh` | `af-arch-lint` Stage 9 모듈 의존 그래프 추출기(인라인 `python3` heredoc) | 저장소 내 잔여 셸-인라인 `python3` | 별도 PR에서 `af-arch-lint` Rust 크레이트 내부 그래프 추출기로 이관 후 셸 어댑터의 `python3` 호출을 제거한다. |
-| `deploy/vm/{afdesk-hostctl,backup-status.sh,check-sockets.sh,provision.sh,test-bk1.sh,test-static.sh}` | Ubuntu VM 배포·호스트 상태·소켓 점검 셸 스크립트(인라인 `python3`) | 저장소 내 잔여 셸-인라인 `python3` | `ADR-0017` D4(`deploy/vm` 순수 Rust 전환) 후속 PR에서 Rust CLI로 일괄 치환한다. |
+| `deploy/vm/{afdesk-hostctl,backup-status.sh,check-sockets.sh,provision.sh,test-bk1.sh,test-gcp.sh,test-static.sh}`, `deploy/vm/gcp/{backup-status.sh,firewall-zero-ingress.sh,restore-volume.sh,snapshot-schedule.sh}` | Ubuntu VM 배포·호스트 상태·소켓 점검 셸 스크립트(인라인 `python3`) | 저장소 내 잔여 셸-인라인 `python3` | `ADR-0017` D4(`deploy/vm` 순수 Rust 전환) 후속 PR에서 Rust CLI로 일괄 치환한다. |
 | `.github/workflows/skills-overlap-ci.yml` (`skillevaluator==1.2.1`) | GitHub Actions 러너에 `uv tool install`로 설치하는 외부 PyPI CLI(Tier 1 검사) | 외부 서드파티 CI 바이너리 | 핵심 중복 검사는 이미 `desk-skills check-overlap`(Rust)이 수행한다. Tier 1 규칙을 `af-skill-bundle`·`af-skills-mcp`로 흡수한 뒤 `setup-uv`와 `skillevaluator` 설치 단계를 삭제한다. |
 
 ## 3. 삭제 가능한 하네스 및 Unship 경계 (`ADR-0002` 연계)
@@ -92,4 +94,4 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 - `af-desk-tools`는 외부 크레이트를 새로 추가하지 않고 `server-rs/Cargo.lock`에 이미 잠긴 `serde`, `serde_json`, `sha2`, `chrono`와 내부 `af-redact`만 사용한다.
 - `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`와 `cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --all-targets -- -D warnings`가 경고 0건·미실행(ignored) 0건으로 통과해야 한다.
 - `tools/check-skills-ci.sh`, `tools/test-skills-ci-smoke.sh`, `.github/workflows/feature-map-selectors-ci.yml`은 모두 순수 Rust 바이너리(`af-feature-map-check`, `af-skills-ci-helper`)로 동작한다.
-- 잔여 셸-인라인 `python3`(§2.2 표의 `.agent-flow/checks/rust-module-graph.sh`와 `deploy/vm/*.sh`)이 모두 Rust로 이관되면 Stage 10 게이트를 인라인 `python3` 탐지까지 확장한다.
+- 잔여 셸-인라인 `python3`(§2.2 표의 `.agent-flow/checks/rust-module-graph.sh`와 `deploy/vm/` 스크립트)이 모두 Rust로 이관되면 Stage 10 게이트를 인라인 `python3` 탐지까지 확장한다.

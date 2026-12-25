@@ -67,7 +67,9 @@ PM은 상황을 보고 도구를 고른다. 호스트는 `escalation::decide`(F2
 | 코드 변경 1덩어리 | `start_session` | SingleWorker(단계 ③) | 사용자 턴당 1개(현행) |
 | 경로가 겹치지 않는 코드 변경 2개 이상 | `plan_slices` → 사람 승인 | ParallelBoard(단계 ④) | 승인 CAS 1회 뒤 일괄 시작(현행 계약) |
 | 변경 전에 조사가 필요하다 | `run_task` 다음 `plan_slices` | ③/④ | 둘 다 적용 |
+| 시안이나 문구처럼 검사 명령이 없고 사람이 골라야 끝나는 일이 섞여 2개 이상(`#2631`, `CONTRACTS.md` §54, 표지 `sessions.pm_work_tasks`) | `plan_slices` → 사람 승인 | ParallelBoard(단계 ④) | 같은 승인 CAS. 작업마다 읽기 전용 Desk 세션 하나, 완료는 사람만 |
 
+- 병렬은 기본값이 아니다(`#2631`, 2026-12-23 소유자). 소유자가 지시했거나 PM이 필요하다고 볼 때만 나눈다. 말, 명령, 스킬 어느 쪽이든 `plan_slices` 하나로 들어간다.
 - `decide()`의 `code_change` 입력은 호출한 도구로 정한다. `run_task`면 거짓, `start_session`·`plan_slices`면 참이다. 이로써 F2의 도달 불가 단계가 열린다.
 - PM이 상한을 넘는 단계를 부르면 도구 오류(`isError`)로 돌려준다. 거절 사유와 허용 단계를 함께 줘서 같은 턴에서 다시 고르게 한다.
 - PM 프롬프트에 위 표를 넣는다. 지금 PM 프롬프트(`session_runner.rs:522`)는 `afdesk_pm` 도구와 단계를 언급하지 않는다.
