@@ -30,7 +30,17 @@ export function useRefreshModels() {
                   runner: {
                     ...s.runner,
                     providers: s.runner.providers.map((p) =>
-                      p.id === id ? { ...p, models: result.models } : p,
+                      p.id === id
+                        ? {
+                            ...p,
+                            models: result.models,
+                            capabilities: {
+                              ...p.capabilities,
+                              discoveryStatus: result.status,
+                              discoveryError: null,
+                            },
+                          }
+                        : p,
                     ),
                   },
                 }

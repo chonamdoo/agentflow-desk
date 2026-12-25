@@ -1,6 +1,5 @@
 import type {
   AgentConfigDiff,
-  AgentConfigProvider,
   McpConfigScope,
   McpServerEntry,
   McpServerTarget,
@@ -24,18 +23,21 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { useProviderChoices } from "@/lib/provider-choices";
+import { PROVIDER_LABELS } from "./agent-config-labels";
 import { emptyMcpForm, formToSpec, type McpForm, mcpFormValid, specToForm } from "./mcp-form";
 import { McpTestResultView, useMcpTest } from "./mcp-test-result";
 import { PatchDialog } from "./patch-dialog";
 
-const SCOPES: Record<AgentConfigProvider, { value: McpConfigScope; label: string }[]> = {
+type ScopeOption = { value: McpConfigScope; label: string };
+const USER_SCOPE: ScopeOption[] = [{ value: "user", label: "User" }];
+const SCOPES: Readonly<Record<string, ScopeOption[]>> = {
   claude: [
     { value: "user", label: "User" },
     { value: "local", label: "Local (this project, private)" },
     { value: "project", label: "Project (.mcp.json)" },
   ],
   codex: [{ value: "user", label: "User (config.toml)" }],
-  agy: [{ value: "user", label: "User" }],
 };
 
 function Field({ id, label, children }: { id: string; label: string; children: React.ReactNode }) {
@@ -69,7 +71,9 @@ export function McpServerDialog({
   onSaved: () => void;
 }) {
   const client = useClient();
-  const [provider, setProvider] = useState<AgentConfigProvider>("claude");
+  const choices = useProviderChoices(PROVIDER_LABELS);
+  const [picked, setPicked] = useState<string | null>(null);
+  const provider = picked ?? choices.first;
   const [scope, setScope] = useState<McpConfigScope>("user");
   const [name, setName] = useState("");
   const [form, setForm] = useState<McpForm>(emptyMcpForm);
@@ -84,12 +88,12 @@ export function McpServerDialog({
     if (!open) return;
     resetTest();
     if (editing && editing.provider !== "codeden") {
-      setProvider(editing.provider);
+      setPicked(editing.provider);
       setScope(editing.scope);
       setName(editing.name);
       setForm(specToForm(editing.spec));
     } else {
-      setProvider("claude");
+      setPicked(null);
       setScope("user");
       setName("");
       setForm(emptyMcpForm);
@@ -125,9 +129,13 @@ export function McpServerDialog({
   const valid = nameValid && mcpFormValid(form) && !needsProject && duplicateEntry === null;
   const testable = mcpFormValid(form) && !needsProject;
 
-  const runTest = () => void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
+  const runTest = () => {
+    setPicked(provider);
+    void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
+  };
 
   const preview = async () => {
+    setPicked(provider);
     setDiff(undefined);
     setDiffError(null);
     setReview(true);
@@ -165,27 +173,26 @@ export function McpServerDialog({
           <div className="space-y-4">
             {!locked && (
               <div className="flex flex-wrap items-center gap-3">
-                <Segmented
-                  value={provider}
-                  onChange={(p) => {
-                    resetTest();
-                    setProvider(p);
-                    setScope("user");
-                    if (p !== "claude" && form.type === "sse") set({ type: "http" });
-                  }}
-                  options={[
-                    { value: "claude", label: "Claude Code" },
-                    { value: "codex", label: "Codex" },
-                    { value: "agy", label: "AGY" },
-                  ]}
-                />
+                <div data-testid="mcp-provider-choice" className="min-w-0">
+                  <Segmented
+                    wrap
+                    value={provider}
+                    onChange={(p) => {
+                      resetTest();
+                      setPicked(p);
+                      setScope("user");
+                      if (p !== "claude" && form.type === "sse") set({ type: "http" });
+                    }}
+                    options={choices.ids.map((id) => ({ value: id, label: choices.label(id) }))}
+                  />
+                </div>
                 <Segmented
                   value={scope}
                   onChange={(nextScope) => {
                     resetTest();
                     setScope(nextScope);
                   }}
-                  options={SCOPES[provider]}
+                  options={(Object.hasOwn(SCOPES, provider) && SCOPES[provider]) || USER_SCOPE}
                 />
               </div>
             )}

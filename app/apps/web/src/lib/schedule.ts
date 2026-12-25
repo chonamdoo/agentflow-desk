@@ -1,4 +1,7 @@
+import type { UiLanguage } from "@codeden/contracts";
 import { cronError, describeCron, nextRuns } from "./cron";
+
+export { DAY_NAMES } from "./cron";
 
 /**
  * Human schedule choices (§10) and their cron expressions. The editor offers these first and
@@ -15,30 +18,20 @@ export type ScheduleChoice =
 
 export type ScheduleKind = ScheduleChoice["kind"];
 
-export const SCHEDULE_KINDS: { id: ScheduleKind; label: string }[] = [
-  { id: "minutes", label: "Every few minutes" },
-  { id: "hours", label: "Every few hours" },
-  { id: "daily", label: "Daily" },
-  { id: "weekdays", label: "Weekdays" },
-  { id: "weekly", label: "Weekly" },
-  { id: "monthly", label: "Monthly" },
-  { id: "custom", label: "Custom (cron)" },
+export const SCHEDULE_KINDS: ScheduleKind[] = [
+  "minutes",
+  "hours",
+  "daily",
+  "weekdays",
+  "weekly",
+  "monthly",
+  "custom",
 ];
 
 /** Minute intervals that divide an hour, so `*\/N` runs evenly. */
 export const MINUTE_STEPS = [5, 10, 15, 20, 30];
 /** Hour intervals that divide a day. */
 export const HOUR_STEPS = [1, 2, 3, 4, 6, 8, 12];
-export const DAY_NAMES = [
-  "Sunday",
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-];
-
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const num = (s: string | undefined) => (s !== undefined && /^\d+$/.test(s) ? Number(s) : null);
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -148,11 +141,12 @@ export function schedulePreview(
   timezone: string,
   count = 3,
   after?: Date,
+  lang?: UiLanguage,
 ): { summary: string; next: Date[]; error: string | null } {
   const error = cronError(expression, timezone);
   if (error) return { summary: "Invalid schedule", next: [], error };
   return {
-    summary: describeCron(expression),
+    summary: describeCron(expression, lang),
     next: nextRuns(expression, timezone, count, after),
     error,
   };
