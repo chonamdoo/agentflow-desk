@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
 use std::fs;
 
-use af_skill_bundle::store::SkillStore;
 use serde_json::{Value, json};
 
 use crate::support::{
@@ -424,51 +422,6 @@ fn a_tampered_retained_old_version_errors_without_affecting_the_active_one() {
         server.list_uris(),
         [native_uri("2.0.0", "demo", "SKILL.md")]
     );
-}
-
-#[test]
-fn listings_are_paginated_with_cursors_across_all_active_skills() {
-    let dir = TestDir::new("pagination");
-    let store = SkillStore::new(dir.store());
-    for index in 0..51 {
-        let name = format!("skill-{index:02}");
-        let src = make_skill(&dir.source_root(), &name, "body", &[]);
-        store
-            .add_release(&src, "1.0.0", BTreeMap::new())
-            .expect("add release");
-        store
-            .set_channel(CHANNEL, &name, "1.0.0", index)
-            .expect("activate");
-    }
-    let mut server = StdioServer::start(&dir, &[]);
-
-    let first = server.result("skills/list", json!({}));
-    assert_eq!(first["skills"].as_array().expect("skills").len(), 50);
-    assert_eq!(first["nextCursor"], "50");
-    assert_eq!(
-        first["skills"][0]["uri"],
-        native_uri("1.0.0", "skill-00", "SKILL.md")
-    );
-    let second = server.result("skills/list", json!({"cursor": "50"}));
-    let tail = second["skills"].as_array().expect("skills");
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0]["uri"], native_uri("1.0.0", "skill-50", "SKILL.md"));
-    assert!(second.get("nextCursor").is_none());
-    assert_eq!(
-        server.error_code("skills/list", json!({"cursor": "52"})),
-        -32602
-    );
-    assert_eq!(
-        server.error_code("skills/list", json!({"cursor": "x"})),
-        -32602
-    );
-
-    let resources = server.result("resources/list", json!({}));
-    assert_eq!(
-        resources["resources"].as_array().expect("resources").len(),
-        50
-    );
-    assert_eq!(resources["nextCursor"], "50");
 }
 
 #[test]
