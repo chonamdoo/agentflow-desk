@@ -184,6 +184,20 @@ public struct ApprovalSummaryDTO: Decodable, Sendable {
     public let createdAt: FlexibleTimestamp?
 }
 
+public struct SkillScriptFileDTO: Decodable, Sendable {
+    public let relPath: String
+    public let sha256: String
+    public let bytes: Int64
+}
+
+public struct SkillScriptApprovalDTO: Decodable, Sendable {
+    public let skillId: String
+    public let skillName: String
+    public let treeSha256: String
+    public let files: [SkillScriptFileDTO]
+    public let keptUntil: String?
+}
+
 public struct ApprovalsListResponseDTO: Decodable, Sendable {
     public struct ApprovalItemDTO: Decodable, Sendable {
         public let approvalId: String
@@ -205,6 +219,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let expiresAt: FlexibleTimestamp?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let skillScript: SkillScriptApprovalDTO?
     }
 
     public struct NeedsYouCardDTO: Decodable, Sendable {
@@ -218,6 +233,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let descriptor: DescriptorDTO?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let skillScript: SkillScriptApprovalDTO?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -740,6 +756,7 @@ enum DtoMapper {
         let createdAt = dto.createdAt?.date ?? Date()
         let expiresAt = dto.expiresAt?.date ?? createdAt.addingTimeInterval(300)
         let actionClass = ActionClass(rawValue: dto.actionClass) ?? .writeExternal
+        let skillScript = (dto.skillScript ?? card?.skillScript).map(mapSkillScript)
         return ApprovalRequest(
             id: dto.approvalId,
             cardId: dto.cardId ?? card?.cardId,
@@ -749,7 +766,7 @@ enum DtoMapper {
             runId: dto.runId,
             actionId: dto.actionId ?? dto.approvalId,
             actionClass: actionClass,
-            title: dto.title ?? "Approve \(actionClass.rawValue)",
+            title: dto.title ?? (skillScript != nil ? "스크립트가 든 스킬을 쓸까요?" : "Approve \(actionClass.rawValue)"),
             authorityTool: dto.tool ?? dto.summary?.tool ?? card?.descriptor?.tool ?? card?.summary?.tool ?? actionClass.rawValue,
             authorityTarget: dto.target ?? dto.summary?.target ?? card?.descriptor?.target ?? card?.summary?.target ?? dto.runId,
             payloadSha256: dto.payloadSha256 ?? "unverified",
@@ -760,7 +777,18 @@ enum DtoMapper {
             createdAt: createdAt,
             expiresAt: expiresAt,
             summary: mapSummary(dto.summary ?? card?.summary),
-            sendPreview: (dto.sendPreview ?? card?.sendPreview).map(mapSendPreview)
+            sendPreview: (dto.sendPreview ?? card?.sendPreview).map(mapSendPreview),
+            skillScript: skillScript
+        )
+    }
+
+    static func mapSkillScript(_ dto: SkillScriptApprovalDTO) -> SkillScriptApproval {
+        SkillScriptApproval(
+            skillId: dto.skillId,
+            skillName: dto.skillName,
+            treeSha256: dto.treeSha256,
+            files: dto.files.map { SkillScriptFile(relPath: $0.relPath, sha256: $0.sha256, bytes: $0.bytes) },
+            keptUntil: dto.keptUntil
         )
     }
 

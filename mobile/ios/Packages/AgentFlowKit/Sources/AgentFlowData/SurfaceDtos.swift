@@ -1079,7 +1079,7 @@ enum SurfaceMapper {
             cards.append(
                 BoardCard(
                     id: "approval:\(approval.id)",
-                    title: approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
+                    title: approval.skillScript != nil || approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
                     cardState: .needsYou,
                     waitingKind: .human,
                     kindTag: "approval",

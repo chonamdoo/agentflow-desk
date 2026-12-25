@@ -299,6 +299,16 @@ public enum UserFacingCopy {
              "idempotency_key_conflict", "cross_scope_recall_forbidden",
              "recall_budget_exceeded", "recall_permission_denied", "recall_memory_not_found":
             return ConversationRecallPolicy.classifyCode(code, fallbackMessage: fallback).userFacingMessageKo
+        case "approval_already_consumed", "approval_already_consumed_or_mismatched":
+            return "다른 기기에서 먼저 답했거나 요청 상태가 바뀌었어요. 목록을 다시 확인해 주세요."
+        case "approval_not_found":
+            return "이미 처리되었거나 찾을 수 없는 요청이에요. 목록을 다시 확인해 주세요."
+        case "script_approval_denied":
+            return "이 실행에서 쓰지 않기로 정한 스크립트예요."
+        case "script_approval_rejected":
+            return "내용이나 정책이 바뀌어 다시 승인이 필요해요."
+        case "script_execution_not_approved":
+            return "스크립트가 든 스킬은 승인한 뒤에만 쓸 수 있어요."
         case "capability_unavailable":
             return koreanFallback(fallback) ?? "현재 서버에서 이 기능을 지원하지 않습니다."
         default:
