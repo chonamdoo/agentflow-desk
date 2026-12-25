@@ -102,7 +102,7 @@ async fn server_state_vault_uses_fake_keystore_in_tests_and_enforces_memory_defa
 
     let fake_ks = Arc::new(InMemoryKeyStore::new());
     let injected = ServerVault::with_backends(
-        Some(data_dir.clone()),
+        Some(root.join("injected")),
         fake_ks.clone(),
         Arc::new(MapEnvLookup::empty()),
     );

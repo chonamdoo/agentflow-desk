@@ -48,6 +48,7 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "turn_running" to "이미 답변을 만드는 중입니다. 끝난 뒤 다시 시도해 주세요.",
     "turn_timeout" to "정해진 시간 안에 끝나지 않아 멈췄습니다.",
     "turn_cancelled" to "실행이 취소되었습니다.",
+    "run_state_not_waiting_human_wall" to "이미 끝났거나 기다리는 작업이 없어서 처리하지 못했어요.",
     "approval_already_decided" to SETTLED_KO,
     "approval_not_pending" to SETTLED_KO,
     "ticket_already_consumed" to SETTLED_KO,

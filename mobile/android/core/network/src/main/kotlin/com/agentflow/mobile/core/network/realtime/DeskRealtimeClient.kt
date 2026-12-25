@@ -140,6 +140,7 @@ object DeskRealtimeEventParser {
         val payload = (obj["payload"] as? JsonObject) ?: obj
         val timestampMs = parseTimestampMs(obj, payload) ?: fallbackNowMs
         val envelopeSessionId = obj.optionalString("sessionId")
+        parseReportedTodoEvent(type, payload, envelopeSessionId, timestampMs)?.let { return it }
 
         return when (type) {
             "agent.turn.progress" -> DeskRealtimeEvent.AgentTurnProgress(
@@ -257,6 +258,11 @@ object DeskRealtimeEventParser {
                     )
                 }
             }
+
+            "session.tool_approval.requested", "session.tool_approval.resolved" ->
+                (payload.optionalString("sessionId") ?: envelopeSessionId)?.let {
+                    DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
+                }
 
             "bot.page_updated" -> {
                 val botId = payload.optionalString("botId") ?: return null

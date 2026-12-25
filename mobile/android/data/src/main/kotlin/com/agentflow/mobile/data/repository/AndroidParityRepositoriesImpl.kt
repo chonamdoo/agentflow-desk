@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.network.dto.ChecklistPatchRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionInputDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardEvidenceInputDto
 import com.agentflow.mobile.core.network.dto.DashboardMilestoneInputDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
@@ -423,6 +424,9 @@ class BotParityRepositoryImpl @Inject constructor(
                             title = it.title.trim(),
                             reason = it.reason.trim().takeIf { r -> r.isNotEmpty() },
                             status = it.status.trim().takeIf { s -> s.isNotEmpty() },
+                            evidenceLinks = it.evidenceLinks
+                                .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                .takeIf { links -> links.isNotEmpty() },
                         )
                     },
                 ),

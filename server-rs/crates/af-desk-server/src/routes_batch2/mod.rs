@@ -1,6 +1,7 @@
 pub use crate::features::af_cli::cli as af_cli;
 pub use crate::features::af_cli::compositions as af_compositions;
 pub mod automations_github_qa;
+mod empty_project;
 pub mod network_mobile_config;
 pub mod projects_settings;
 pub mod providers_secrets;
@@ -1288,6 +1289,7 @@ impl<'a> Batch2Context<'a> {
                 |token| self.state.verify_cds_token(token),
             ),
             subagent_control: None,
+            work_tasks: None,
         }
     }
 }
@@ -1457,6 +1459,12 @@ pub async fn try_handle_batch2(
         return Some(resp);
     }
     if let Some(resp) = crate::project_materials::handle(method, trimmed, ctx).await {
+        return Some(resp);
+    }
+    if trimmed == "/projects/empty" && *method == Method::POST {
+        return Some(empty_project::create(ctx).await);
+    }
+    if let Some(resp) = crate::completion_checks::handle(method, trimmed, ctx).await {
         return Some(resp);
     }
     if trimmed == "/projects"

@@ -21,6 +21,19 @@ class KoreanReasonLabelsTest {
     }
 
     @Test
+    fun aBrowserWallThatIsNoLongerWaitingSaysWhyInKorean() {
+        listOf(
+            "No run is waiting on a human wall for bot bot-1",
+            "Bot run run-1 is in state CANCELLED, not WAITING_HUMAN_WALL",
+        ).forEach { sent ->
+            assertEquals(
+                "이미 끝났거나 기다리는 작업이 없어서 처리하지 못했어요.",
+                serverErrorMessageKo("run_state_not_waiting_human_wall", sent),
+            )
+        }
+    }
+
+    @Test
     fun aManualRoomStopIsNotCalledARepetitionStop() {
         fun room(reason: String) = RoomSummary(
             roomId = "r", name = "방", mode = "coordinator", memberCount = 1, turnSeq = 1, maxHops = 4,

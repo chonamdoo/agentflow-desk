@@ -682,4 +682,48 @@ class DeskRealtimeEventParserTest {
         assertEquals("sess-wi-1", first.sessionId)
         assertEquals("sess-wi-2", second.sessionId)
     }
+
+    @Test
+    fun parsesToolApprovalChangesFromPayloadAndEnvelope() {
+        val raw = """
+            {
+              "type": "events",
+              "events": [
+                {
+                  "seq": 940,
+                  "sessionId": "sess-ta-1",
+                  "type": "session.tool_approval.requested",
+                  "ts": 1732902000000,
+                  "payload": {
+                    "approvalId": "ta-1",
+                    "sessionId": "sess-ta-1",
+                    "provider": "never-seen-provider",
+                    "status": "pending"
+                  }
+                },
+                {
+                  "seq": 941,
+                  "sessionId": "sess-ta-2",
+                  "type": "session.tool_approval.resolved",
+                  "ts": 1732902005000,
+                  "payload": {}
+                },
+                {
+                  "seq": 942,
+                  "type": "session.tool_approval.resolved",
+                  "ts": 1732902006000,
+                  "payload": {}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        assertEquals(
+            listOf(
+                DeskRealtimeEvent.SessionToolApprovalsChanged("sess-ta-1", 1_732_902_000_000L),
+                DeskRealtimeEvent.SessionToolApprovalsChanged("sess-ta-2", 1_732_902_005_000L),
+            ),
+            DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L),
+        )
+    }
 }
