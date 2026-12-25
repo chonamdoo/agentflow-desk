@@ -20,12 +20,10 @@ import { throwIfAfResultFailed } from "@/lib/api/http";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
-import { platform } from "@/lib/platform";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
-import { NativeFolderField } from "./native-folder-field";
 
 interface ProjectAddRemediation {
   code: string;
@@ -289,24 +287,12 @@ export function ProjectSourcePicker({
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
-  const [isRemoteAttach, setIsRemoteAttach] = useState<boolean | null>(() =>
-    platform.capabilities.folderPicker ? null : false,
-  );
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
   const [remediation, setRemediation] = useState<ProjectAddRemediation | null>(null);
   const submitLockRef = useRef(false);
   const attemptSeqRef = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!platform.capabilities.folderPicker) return;
-    let active = true;
-    void platform.remoteAttach().then((remote) => {
-      if (active) setIsRemoteAttach(remote);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
   const refreshWaitMs = 5000;
   const [refreshDeadline, setRefreshDeadline] = useState<number | null>(null);
   const refreshPaused = pendingProjectId !== null && refreshDeadline === null;
@@ -384,6 +370,13 @@ export function ProjectSourcePicker({
       setActiveAction(null);
       onCreatingChange?.(false);
       const classified = classifyProjectAddRemediation(e, lang);
+      if (!rootRef.current) {
+        const reason =
+          classified ?? (input.type === "empty" ? classifyEmptyProjectError(e, t, lang) : null);
+        const known = reason !== null && reason.title !== t("addProject.error.unknownTitle");
+        toast.error(t("addProject.addError"), { description: known ? reason.title : e.message });
+        return;
+      }
       if (classified) {
         setRemediation(classified);
         return;
@@ -455,7 +448,7 @@ export function ProjectSourcePicker({
   };
 
   return (
-    <div className="min-w-0 space-y-4">
+    <div ref={rootRef} className="min-w-0 space-y-4">
       {offline ? (
         <p data-testid="add-project-offline" className="t-2xs ink3 leading-snug">
           {offlineActionErrorMessage(lang)}
@@ -556,12 +549,7 @@ export function ProjectSourcePicker({
           {(
             [
               ["clone", GitBranch, t("addProject.cloneTitle"), t("addProject.cloneDesc")],
-              [
-                "folder",
-                FolderOpen,
-                isRemoteAttach ? t("addProject.remoteFolderTitle") : t("addProject.folderTitle"),
-                isRemoteAttach ? t("addProject.remoteFolderDesc") : t("addProject.folderDesc"),
-              ],
+              ["folder", FolderOpen, t("addProject.folderTitle"), t("addProject.folderDesc")],
             ] as const
           ).map(([id, Icon, title, desc]) => (
             <button
@@ -583,41 +571,13 @@ export function ProjectSourcePicker({
         </div>
       </div>
       {source === "folder" ? (
-        isRemoteAttach ? (
-          <div className="space-y-2" data-testid="remote-folder-field">
-            <Input
-              value={folder ?? ""}
-              onChange={(e) => {
-                setFolder(e.target.value.trim() || null);
-                setRemediation(null);
-              }}
-              placeholder={t("addProject.remoteFolderPlaceholder")}
-              aria-label="Remote folder path"
-              data-testid="remote-folder-path-input"
-              className="font-mono text-[13px]"
-              autoFocus
-            />
-            <p className="t-2xs ink3 leading-snug">{t("addProject.remoteFolderHint")}</p>
-          </div>
-        ) : platform.capabilities.folderPicker ? (
-          isRemoteAttach === false ? (
-            <NativeFolderField
-              value={folder}
-              onChange={(next) => {
-                setFolder(next);
-                setRemediation(null);
-              }}
-            />
-          ) : null
-        ) : (
-          <FolderBrowser
-            value={folder}
-            onChange={(next) => {
-              setFolder(next);
-              setRemediation(null);
-            }}
-          />
-        )
+        <FolderBrowser
+          value={folder}
+          onChange={(next) => {
+            setFolder(next);
+            setRemediation(null);
+          }}
+        />
       ) : (
         <Input
           value={url}

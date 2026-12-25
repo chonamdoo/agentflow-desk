@@ -1,4 +1,4 @@
-import type { ImageGenerationOverride, ImageTestResponse, SettingsPatch } from "@codeden/contracts";
+import type { ImageGenerationOverride, SettingsPatch } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { NumberField } from "@/components/common/number-field";
@@ -14,9 +14,15 @@ import {
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
+import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { EngineSelect, TestResult } from "./image-controls";
 import { SecretField } from "./secret-field";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
+
+const TEST_ERRORS: ErrorMessages = {
+  daily_cap_exceeded: "settings.images.capReached",
+  no_image_engine: "settings.images.engineHidden",
+};
 
 /** Image generation settings (§12.5): engines, the active one, caps, overrides, keys, test. */
 export function ImageSettings() {
@@ -28,26 +34,23 @@ export function ImageSettings() {
   const projects = useSnapshotData((s) => s.projects, []);
   const [projectId, setProjectId] = useState<string>("");
   const engines = useQuery({
+    networkMode: "always",
+    refetchOnReconnect: "always",
     queryKey: ["image-engines", projectId, ig],
     queryFn: () => client.images.engines(projectId || null),
   });
   const recheck = () => void queryClient.invalidateQueries({ queryKey: ["image-engines"] });
-  const [result, setResult] = useState<ImageTestResponse | null>(null);
   const test = useMutation({
+    networkMode: "always",
     mutationFn: () => client.images.test({ projectId: projectId || undefined }),
-    onMutate: () => setResult(null),
-    onSuccess: (r) => {
-      setResult(r);
-      recheck();
-    },
-    onError: (e) =>
-      setResult({
-        ok: false,
-        engine: null,
-        durationMs: 0,
-        error: { code: "error", message: e.message },
-      }),
+    onSuccess: recheck,
   });
+  const result = test.data;
+  const testFailure = test.error
+    ? describeRequestError(test.error, t, TEST_ERRORS)
+    : result && !result.ok
+      ? describeErrorCode(result.error?.code, t, TEST_ERRORS)
+      : null;
   const override: ImageGenerationOverride | undefined = projectId
     ? ig.projects[projectId]
     : undefined;
@@ -66,6 +69,7 @@ export function ImageSettings() {
     if (Object.keys(next).length > 0) await client.updateSettings(patchOf(next));
   };
   const active = engines.data?.active;
+  const engineLabel = (id: string) => engines.data?.engines.find((e) => e.id === id)?.label ?? id;
 
   return (
     <>
@@ -96,6 +100,16 @@ export function ImageSettings() {
           {engines.isLoading && (
             <div className="text-xs text-muted-foreground">{t("settings.images.checking")}</div>
           )}
+          {engines.isError && (
+            <div role="alert" className="space-y-2 text-xs sm:col-span-3">
+              <p className="text-status-failed">
+                {t("settings.images.loadFailed")} {describeRequestError(engines.error, t)}
+              </p>
+              <Button size="sm" variant="outline" onClick={recheck}>
+                {t("request.retry")}
+              </Button>
+            </div>
+          )}
         </div>
         <SettingRow
           label={t("settings.images.engine")}
@@ -103,9 +117,7 @@ export function ImageSettings() {
             active
               ? active.engine
                 ? t("settings.images.engineUsing", {
-                    label:
-                      engines.data?.engines.find((e) => e.id === active.engine)?.label ??
-                      active.engine,
+                    label: engineLabel(active.engine),
                   })
                 : (active.reason ?? t("settings.images.engineHidden"))
               : t("settings.images.engineAutoHelp")
@@ -113,6 +125,7 @@ export function ImageSettings() {
         >
           <EngineSelect
             label={t("settings.images.globalEngineLabel")}
+            engines={engines.data?.engines ?? []}
             value={ig.engine}
             onChange={(engine) => engine !== "inherit" && update({ imageGeneration: { engine } })}
           />
@@ -128,7 +141,7 @@ export function ImageSettings() {
             ]}
           />
         </SettingRow>
-        <SettingRow label={t("settings.images.quality")}>
+        <SettingRow label={t("settings.images.quality")} help={t("settings.images.qualityHelp")}>
           <Segmented
             value={ig.quality}
             onChange={(quality) => update({ imageGeneration: { quality } })}
@@ -174,7 +187,13 @@ export function ImageSettings() {
           help={t("settings.images.testEngineHelp")}
           stacked
         >
-          <TestResult result={result} pending={test.isPending} onTest={() => test.mutate()} />
+          <TestResult
+            result={result}
+            failure={testFailure && `${t("settings.images.testFailed")} ${testFailure}`}
+            engineLabel={result?.engine ? engineLabel(result.engine) : ""}
+            pending={test.isPending}
+            onTest={() => test.mutate()}
+          />
         </SettingRow>
       </SettingsSection>
 
@@ -210,6 +229,7 @@ export function ImageSettings() {
               <EngineSelect
                 label={t("settings.images.projectEngineAria")}
                 inherit
+                engines={engines.data?.engines ?? []}
                 value={override?.engine ?? "inherit"}
                 onChange={(v) => void setOverride({ engine: v === "inherit" ? undefined : v })}
               />

@@ -238,7 +238,13 @@ export function requestChannelPairing(input: {
   requestedScopes: ChannelScope[];
   allowedProjects?: string[];
 }) {
-  return requestJson<{ pending: PendingPairingRequest }>("/pairings/request", {
+  return requestJson<{
+    id?: string;
+    pairingId?: string;
+    status?: string;
+    confirmationCode?: string;
+    pending: PendingPairingRequest;
+  }>("/pairings/request", {
     method: "POST",
     body: JSON.stringify(input),
   });

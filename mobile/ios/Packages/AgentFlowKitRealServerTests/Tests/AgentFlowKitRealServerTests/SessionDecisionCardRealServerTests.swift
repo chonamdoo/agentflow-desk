@@ -174,8 +174,8 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         #!/bin/sh
         set -eu
         CLI_ARGS="$*"
-        cat >/dev/null 2>&1 || true
-        case "$CLI_ARGS" in
+        CLI_INPUT=$(cat 2>/dev/null || true)
+        case "$CLI_ARGS $CLI_INPUT" in
           *"skeptical refuter stance"*)
         cat <<'AFDC4TRIEOF'
         \(thread)

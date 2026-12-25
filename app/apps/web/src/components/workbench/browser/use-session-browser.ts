@@ -9,7 +9,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ApiRequestError, useClient } from "@/lib/api";
-import type { BrowserChannel, BrowserConnection } from "@/lib/api/feature-apis";
+import type { BrowserChannel, BrowserConnection, BrowserFatalError } from "@/lib/api/feature-apis";
+
+export type { BrowserFatalError };
 
 export type FrameMessage = Extract<BrowserServerMessage, { type: "frame" }>;
 export type AppliedViewport = Omit<Extract<BrowserServerMessage, { type: "viewport" }>, "type">;
@@ -39,11 +41,6 @@ const PERMANENT_BROWSER_ERROR_CODES = new Set([
   "connection_refused",
 ]);
 
-export interface BrowserFatalError {
-  code: string;
-  message: string;
-}
-
 export interface SessionBrowser {
   connection: BrowserConnection;
   /** Null until the server reported the browser's state. */
@@ -51,7 +48,7 @@ export interface SessionBrowser {
   fatalError: BrowserFatalError | null;
   tabs: BrowserTab[];
   activeTab: BrowserTab | undefined;
-  /** What backs the open browser: native views in the desktop app, or the runner's Chromium. */
+  /** What backs the open browser, as the server reports it. */
   engine: BrowserEngine | null;
   /** The page's viewport, and whether it follows this panel (`mine`). Null until known. */
   viewport: AppliedViewport | null;
@@ -80,10 +77,8 @@ export function isBrowserNotOpen(error: unknown): boolean {
 /**
  * Live state of a session's browser (§12.2): one `/ws/browser` viewer socket for frames,
  * tabs and open/close state, plus the REST commands, with `409 browser_not_open` handled.
- * `native`: this panel can show native views (the desktop app, §17 Phase 2), so opens prefer
- * them and frames only come for a browser on the runner's Chromium.
  */
-export function useSessionBrowser(sessionId: string, native = false): SessionBrowser {
+export function useSessionBrowser(sessionId: string): SessionBrowser {
   const client = useClient();
   const [channel, setChannel] = useState<BrowserChannel | null>(null);
   const [connection, setConnection] = useState<BrowserConnection>("connecting");
@@ -106,10 +101,9 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     };
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `generation` reconnects after close.
   useEffect(() => {
-    // Frame size and quality follow the panel's viewport (runner defaults).
-    const ch = client.browser.openChannel(sessionId, native ? { native } : undefined);
+    void generation;
+    const ch = client.browser.openChannel(sessionId);
     setChannel(ch);
     setOpen(null);
     setFatalError(null);
@@ -120,9 +114,14 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     lastFrame.current = null;
     let activePage: string | undefined;
     let refresh: ReturnType<typeof setTimeout> | undefined;
+    let fatalSeen = false;
     const offConn = ch.onConnection((state) => {
       if (state !== "open") clearTimeout(refresh);
       setConnection(state);
+    });
+    const offFatal = ch.onFatalError?.((err) => {
+      fatalSeen = true;
+      setFatalError(err);
     });
     const offMsg = ch.onMessage((msg) => {
       if (msg.type === "state" || msg.type === "tabs") {
@@ -170,19 +169,20 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
       } else if (msg.type === "error" && msg.code === "browser_not_open") {
         setOpen(false);
       } else if (msg.type === "error" && PERMANENT_BROWSER_ERROR_CODES.has(msg.code)) {
-        setFatalError({ code: msg.code, message: msg.message });
+        setFatalError((prev) => prev ?? { code: msg.code, message: msg.message });
       } else if (msg.type === "error") {
-        toast.error("Browser", { description: msg.message });
+        if (!fatalSeen) toast.error("Browser", { description: msg.message });
       }
     });
     return () => {
       clearTimeout(refresh);
       offConn();
+      offFatal?.();
       offMsg();
       ch.close();
       setChannel(null);
     };
-  }, [client, sessionId, generation, native]);
+  }, [client, sessionId, generation]);
 
   return useMemo(() => {
     const run = async <T>(label: string, action: () => Promise<T>): Promise<T | undefined> => {
@@ -215,7 +215,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
         // Over the viewer socket, so opening and watching happen together server-side.
         if (channel) return channel.open(url);
         const res = await run("Couldn't open the browser", () =>
-          client.browser.open(sessionId, url, native || undefined),
+          client.browser.open(sessionId, url),
         );
         if (res) setTabs(res.tabs);
       },
@@ -232,7 +232,6 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
   }, [
     client,
     sessionId,
-    native,
     channel,
     connection,
     open,

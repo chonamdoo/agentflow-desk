@@ -187,6 +187,9 @@ test("command palette opens the shared stop-all dialog and reflects stopped stat
     };
     await api("POST", "/setup/complete", {});
     await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
     const stopped = async () => (await api("GET", "/bots/status")).estop;
 
     await page.goto(server.launchUrl);
@@ -201,7 +204,17 @@ test("command palette opens the shared stop-all dialog and reflects stopped stat
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
 
+    await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "팔레트를 닫은 사이에 생긴 대화",
+      cwd: server.repo,
+    });
     await trigger.click();
+    await expect(
+      page.getByRole("option", { name: /팔레트를 닫은 사이에 생긴 대화/ }).first(),
+    ).toBeVisible();
     await page.getByTestId("palette-global-estop").click();
     await dialog.getByTestId("ambient-estop-confirm").click();
     await expect(dialog).toHaveCount(0);

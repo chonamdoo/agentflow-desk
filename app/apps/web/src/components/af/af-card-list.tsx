@@ -5,11 +5,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Button } from "@/components/ui/button";
-import {
-  recordAfSnapshotCards,
-  recordUiCancelAfResponse,
-  recordUiCancelClick,
-} from "@/lib/af-diagnostics";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -403,7 +398,6 @@ export function AfCardList({
   }, [project, afState, reachable]);
 
   const startKey = `${projectId}:start`;
-  recordAfSnapshotCards(afState);
 
   const clearTargetTimer = (targetKey: string, expectedAttemptId?: number) => {
     const existing = deadlineTimersRef.current.get(targetKey);
@@ -457,20 +451,12 @@ export function AfCardList({
     }
   };
 
-  const runPinnedAbort = async (target: PinnedAbortTarget, cardOrigin?: string | null) => {
+  const runPinnedAbort = async (target: PinnedAbortTarget) => {
     if (effectiveMutationsLocked) return;
     const targetId = pinnedTargetId(target);
     const pendingKey = `${projectId}:cancel:${targetId}`;
     const attemptId = attemptSeqRef.current + 1;
     attemptSeqRef.current = attemptId;
-
-    const diagTarget = {
-      projectId,
-      runId: target.kind === "run" ? target.run : null,
-      requestId: target.kind === "request" ? target.requestId : null,
-      origin: cardOrigin ?? null,
-    };
-    recordUiCancelClick(diagTarget);
 
     clearTargetTimer(targetId);
     pendingAttemptRef.current.set(pendingKey, attemptId);
@@ -497,7 +483,6 @@ export function AfCardList({
     try {
       const result = await client.afOp(target.op, target.body);
       clearTargetTimer(targetId, attemptId);
-      recordUiCancelAfResponse(diagTarget);
 
       setRequestBanners((current) => {
         const existing = current[targetId];
@@ -550,7 +535,7 @@ export function AfCardList({
   };
 
   const executeAf =
-    (actionKey: string, cancelKey = actionKey, card?: AfCard): ExecuteAf =>
+    (actionKey: string, cancelKey = actionKey): ExecuteAf =>
     async (op, body, successMsg) => {
       if (
         (op === "start" && effectiveStartLocked) ||
@@ -560,21 +545,10 @@ export function AfCardList({
       }
       const isCancel = op === "abort" || op === "abort-run";
       const key = isCancel ? cancelKey : actionKey;
-      const diagTarget = isCancel
-        ? {
-            projectId,
-            runId: typeof body.run === "string" ? body.run : (card?.run ?? null),
-            requestId:
-              typeof body.request_id === "string" ? body.request_id : (card?.request_id ?? null),
-            origin: typeof body.card === "string" ? `card:${body.card}` : (card?.origin ?? null),
-          }
-        : null;
-      if (diagTarget) recordUiCancelClick(diagTarget);
       if (op === "start") setStartRefusal(null);
       setPending((current) => new Set(current).add(key));
       try {
         const result = await client.afOp(op, body);
-        if (diagTarget) recordUiCancelAfResponse(diagTarget);
         await queryClient.refetchQueries({ queryKey: snapshotKey });
         scheduleProjectionSync();
         const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
@@ -888,11 +862,10 @@ export function AfCardList({
                     mutationsLocked={effectiveMutationsLocked}
                     reachable={reachable}
                     requestBanners={cardBanners}
-                    onAbortTarget={(target) => void runPinnedAbort(target, card.origin)}
-                    onRetryBanner={(banner) => void runPinnedAbort(banner.target, card.origin)}
+                    onAbortTarget={(target) => void runPinnedAbort(target)}
+                    onRetryBanner={(banner) => void runPinnedAbort(banner.target)}
                     onRereadBoard={rereadBoard}
-                    executeAf={executeAf(actionKey, cancelKey, card)}
-                    onRenderReport={(report) => void client.reportAfRender(report).catch(() => {})}
+                    executeAf={executeAf(actionKey, cancelKey)}
                   />
                 );
               })
