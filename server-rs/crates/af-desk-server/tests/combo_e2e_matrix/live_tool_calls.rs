@@ -612,7 +612,7 @@ fn split_secret_scripts(sample: &SplitSecret) -> SignalScripts {
     let whole = format!("{}{}", sample.first, sample.second);
     let split = ended("call-1", &sample.command, &whole, 0);
     let edge = ended("call-2", "cat big.txt", &sample.edge, 0);
-    let pause = "sleep 2\n";
+    let pause = "sleep 1.2\n";
     let edge_only = scripts_for(&[edge], 1, "");
     SignalScripts {
         acp: [
@@ -700,129 +700,138 @@ async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: 
     let hidden = [half, &secret[..10], other_half];
     let before = "첫 줄 first line 끝\nbefore-visible 가 ";
     let after = " after-visible 끝\nlast line";
-    for provider in SupportedProvider::ALL {
-        let label = provider.id();
-        let harness = SandboxHarness::start(&format!("tool-{name}-{label}")).await;
-        if let Some(stored) = stored {
-            let vault = ServerVault::new_for_runtime(None);
-            vault
-                .set_secret("connector.known", stored, PersistenceMode::MemoryOnly)
-                .expect("store secret");
-            harness.server().replace_test_vault(Arc::new(vault));
-        }
-        install_fake_cli_scripts(&harness, provider, &split_secret_scripts(&sample));
-        let port = harness.server().port();
-        let phone = pair_phone(port).await;
-        let app_frames = listen_until_the_turn_ends(port, None).await;
-        let phone_frames = listen_until_the_turn_ends(port, Some(&phone)).await;
-        let sid = start_turn(&harness, provider).await;
-        let app_frames = app_frames.await.expect("app frames");
-        let phone_frames = phone_frames.await.expect("phone frames");
-        let snapshot = harness.wait_for_session_terminal(&sid).await;
-        assert_eq!(answers(&snapshot), ["turn ok"], "{label}: {snapshot}");
+    let sample = &sample;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let label = provider.id();
+                let harness = SandboxHarness::start(&format!("tool-{name}-{label}")).await;
+                if let Some(stored) = stored {
+                    let vault = ServerVault::new_for_runtime(None);
+                    vault
+                        .set_secret("connector.known", stored, PersistenceMode::MemoryOnly)
+                        .expect("store secret");
+                    harness.server().replace_test_vault(Arc::new(vault));
+                }
+                install_fake_cli_scripts(&harness, provider, &split_secret_scripts(sample));
+                let port = harness.server().port();
+                let phone = pair_phone(port).await;
+                let app_frames = listen_until_the_turn_ends(port, None).await;
+                let phone_frames = listen_until_the_turn_ends(port, Some(&phone)).await;
+                let sid = start_turn(&harness, provider).await;
+                let app_frames = app_frames.await.expect("app frames");
+                let phone_frames = phone_frames.await.expect("phone frames");
+                let snapshot = harness.wait_for_session_terminal(&sid).await;
+                assert_eq!(answers(&snapshot), ["turn ok"], "{label}: {snapshot}");
 
-        let rows = tool_rows(&snapshot);
-        assert_eq!(rows.len(), 2, "{label}: {snapshot}");
-        assert_only_the_secret_is_hidden(
-            rows[0]["output"]["text"].as_str().expect("output"),
-            before,
-            after,
-        );
-        for text in [&rows[0]["command"], &rows[0]["input"]["command"]] {
-            assert_only_the_secret_is_hidden(
-                text.as_str().expect("command"),
-                "./deploy.sh ",
-                " --verbose",
-            );
-        }
-        let edge = &rows[1]["output"];
-        let edge_text = edge["text"].as_str().expect("edge output");
-        assert_eq!(edge["truncated"], true, "{label}");
-        assert_eq!(edge["totalBytes"], sample.edge.len(), "{label}");
-        assert_eq!(edge_text.chars().count(), 16_004, "{label}");
-        assert!(edge_text.starts_with(&"나".repeat(15_989)), "{label}");
-        assert!(edge_text.ends_with("\n..."), "{label}");
-
-        for frames in [&app_frames, &phone_frames] {
-            let told = told_items(frames);
-            let last = told
-                .iter()
-                .rfind(|item| item["id"] == rows[0]["id"])
-                .unwrap_or_else(|| panic!("{label}: no live row in {frames:?}"));
-            assert_eq!(last, &rows[0], "{label}");
-            let running: Vec<&str> = told
-                .iter()
-                .filter(|item| item["status"] == "in_progress")
-                .filter_map(|item| item["output"]["text"].as_str())
-                .collect();
-            if matches!(
-                provider,
-                SupportedProvider::Claude | SupportedProvider::Codex
-            ) {
-                assert!(running.is_empty(), "{label}: {running:?}");
-            } else {
-                assert_eq!(running.first(), Some(&"첫 줄 first line 끝\n"), "{label}");
+                let rows = tool_rows(&snapshot);
+                assert_eq!(rows.len(), 2, "{label}: {snapshot}");
                 assert_only_the_secret_is_hidden(
-                    running.last().expect("running output"),
+                    rows[0]["output"]["text"].as_str().expect("output"),
                     before,
-                    " after-visible 끝\n",
+                    after,
                 );
-            }
-        }
+                for text in [&rows[0]["command"], &rows[0]["input"]["command"]] {
+                    assert_only_the_secret_is_hidden(
+                        text.as_str().expect("command"),
+                        "./deploy.sh ",
+                        " --verbose",
+                    );
+                }
+                let edge = &rows[1]["output"];
+                let edge_text = edge["text"].as_str().expect("edge output");
+                assert_eq!(edge["truncated"], true, "{label}");
+                assert_eq!(edge["totalBytes"], sample.edge.len(), "{label}");
+                assert_eq!(edge_text.chars().count(), 16_004, "{label}");
+                assert!(edge_text.starts_with(&"나".repeat(15_989)), "{label}");
+                assert!(edge_text.ends_with("\n..."), "{label}");
 
-        let row_id = rows[0]["id"].as_str().expect("row id");
-        let edge_id = rows[1]["id"].as_str().expect("edge row id");
-        let mut seen = vec![
-            ("app frames".to_string(), app_frames.join("\n")),
-            ("phone frames".to_string(), phone_frames.join("\n")),
-        ];
-        for (reader, token) in [("app", SANDBOX_TOKEN), ("phone", phone.as_str())] {
-            for (path, visible) in [
-                (format!("/api/sessions/{sid}/snapshot"), "before-visible"),
-                (
-                    format!("/api/sessions/{sid}/items/{row_id}/output"),
-                    "after-visible",
-                ),
-                (
-                    format!("/api/sessions/{sid}/items/{edge_id}/output"),
-                    "나나",
-                ),
-                (
-                    "/api/search/transcripts?q=before-visible".to_string(),
-                    row_id,
-                ),
-                (format!("/api/sessions/{sid}/export"), "--verbose"),
-            ] {
-                let (status, text) =
-                    request_as(port, Some(token), Method::GET, &path, &Value::Null).await;
-                assert_eq!(status, StatusCode::OK, "{label} {reader} {path}: {text}");
-                assert!(text.contains(visible), "{label} {reader} {path}: {text}");
-                seen.push((format!("{reader} {path}"), text));
-            }
-            for needle in hidden {
-                let (_, found) = request_as(
-                    port,
-                    Some(token),
-                    Method::GET,
-                    &format!("/api/search/transcripts?q={needle}"),
-                    &Value::Null,
-                )
-                .await;
-                let found: Value = serde_json::from_str(&found).expect("search result");
-                assert_eq!(found["hits"], json!([]), "{label} {reader}: {found}");
-            }
-        }
-        for needle in hidden {
-            for (place, text) in &seen {
-                assert!(!text.contains(needle), "{label}: secret in {place}");
-            }
-            assert_eq!(
-                places_in_db(&harness, needle),
-                Vec::<String>::new(),
-                "{label}"
-            );
-        }
-        assert!(!places_in_db(&harness, "after-visible").is_empty());
-        harness.shutdown().await;
-    }
+                for frames in [&app_frames, &phone_frames] {
+                    let told = told_items(frames);
+                    let last = told
+                        .iter()
+                        .rfind(|item| item["id"] == rows[0]["id"])
+                        .unwrap_or_else(|| panic!("{label}: no live row in {frames:?}"));
+                    assert_eq!(last, &rows[0], "{label}");
+                    let running: Vec<&str> = told
+                        .iter()
+                        .filter(|item| item["status"] == "in_progress")
+                        .filter_map(|item| item["output"]["text"].as_str())
+                        .collect();
+                    if matches!(
+                        provider,
+                        SupportedProvider::Claude | SupportedProvider::Codex
+                    ) {
+                        assert!(running.is_empty(), "{label}: {running:?}");
+                    } else {
+                        assert_eq!(running.first(), Some(&"첫 줄 first line 끝\n"), "{label}");
+                        assert_only_the_secret_is_hidden(
+                            running.last().expect("running output"),
+                            before,
+                            " after-visible 끝\n",
+                        );
+                    }
+                }
+
+                let row_id = rows[0]["id"].as_str().expect("row id");
+                let edge_id = rows[1]["id"].as_str().expect("edge row id");
+                let mut seen = vec![
+                    ("app frames".to_string(), app_frames.join("\n")),
+                    ("phone frames".to_string(), phone_frames.join("\n")),
+                ];
+                for (reader, token) in [("app", SANDBOX_TOKEN), ("phone", phone.as_str())] {
+                    for (path, visible) in [
+                        (format!("/api/sessions/{sid}/snapshot"), "before-visible"),
+                        (
+                            format!("/api/sessions/{sid}/items/{row_id}/output"),
+                            "after-visible",
+                        ),
+                        (
+                            format!("/api/sessions/{sid}/items/{edge_id}/output"),
+                            "나나",
+                        ),
+                        (
+                            "/api/search/transcripts?q=before-visible".to_string(),
+                            row_id,
+                        ),
+                        (format!("/api/sessions/{sid}/export"), "--verbose"),
+                    ] {
+                        let (status, text) =
+                            request_as(port, Some(token), Method::GET, &path, &Value::Null).await;
+                        assert_eq!(status, StatusCode::OK, "{label} {reader} {path}: {text}");
+                        assert!(text.contains(visible), "{label} {reader} {path}: {text}");
+                        seen.push((format!("{reader} {path}"), text));
+                    }
+                    for needle in hidden {
+                        let (_, found) = request_as(
+                            port,
+                            Some(token),
+                            Method::GET,
+                            &format!("/api/search/transcripts?q={needle}"),
+                            &Value::Null,
+                        )
+                        .await;
+                        let found: Value = serde_json::from_str(&found).expect("search result");
+                        assert_eq!(found["hits"], json!([]), "{label} {reader}: {found}");
+                    }
+                }
+                for needle in hidden {
+                    for (place, text) in &seen {
+                        assert!(!text.contains(needle), "{label}: secret in {place}");
+                    }
+                    assert_eq!(
+                        places_in_db(&harness, needle),
+                        Vec::<String>::new(),
+                        "{label}"
+                    );
+                }
+                assert!(
+                    !places_in_db(&harness, "after-visible").is_empty(),
+                    "{label}"
+                );
+                harness.shutdown().await;
+            }),
+    )
+    .await;
 }

@@ -1184,20 +1184,21 @@ async fn verify_bot_origin_row(
 
 #[tokio::test]
 async fn matrix_d1_pairwise_session_chat_e2e() {
-    let harness = SandboxHarness::start("matrix-d1").await;
-    let mut child_boff: Option<ChildSandbox> = None;
+    let (boff_rows, normal_rows): (Vec<_>, Vec<_>) = d1_pairwise_rows()
+        .into_iter()
+        .enumerate()
+        .partition(|(_, row)| row.fault == D1Fault::ClassBOff);
 
-    for (idx, row) in d1_pairwise_rows().into_iter().enumerate() {
-        let agy_blocked = is_agy_session_blocked(row.provider, row.role, row.autonomy);
-
-        if row.fault == D1Fault::ClassBOff {
-            let child = child_boff.get_or_insert_with(|| {
-                let c = ChildSandbox::start("d1-boff", &[("AFDESK_B_OFF", "1")]);
-                for p in SupportedProvider::ALL {
-                    c.install_fake_provider(p, &FakeCliSpec::default());
-                }
-                c
-            });
+    let boff_fut = async move {
+        if boff_rows.is_empty() {
+            return;
+        }
+        let child = ChildSandbox::start("d1-boff", &[("AFDESK_B_OFF", "1")]);
+        for p in SupportedProvider::ALL {
+            child.install_fake_provider(p, &FakeCliSpec::default());
+        }
+        for (idx, row) in boff_rows {
+            let agy_blocked = is_agy_session_blocked(row.provider, row.role, row.autonomy);
             let (st, resp) = child
                 .request(
                     Method::POST,
@@ -1229,118 +1230,124 @@ async fn matrix_d1_pairwise_session_chat_e2e() {
                     "d1 row {idx}: {snap}"
                 );
             }
-            continue;
         }
+    };
 
-        let pid_file = harness.root.join(format!("d1-{idx}.pid"));
-        let gc_pid_file = harness.root.join(format!("d1-{idx}.gcpid"));
-        let mode = match row.fault {
-            D1Fault::OkNormal | D1Fault::OkResume => FakeCliMode::Ok,
-            D1Fault::CancelMidTurn => FakeCliMode::Slow,
-            D1Fault::ProviderFail => FakeCliMode::Fail,
-            D1Fault::ClassBOff => FakeCliMode::Ok,
-        };
-        harness.install_fake_provider(
-            row.provider,
-            &FakeCliSpec {
-                mode,
-                pid_file: (row.fault == D1Fault::CancelMidTurn).then_some(&pid_file),
-                grandchild_pid_file: (row.fault == D1Fault::CancelMidTurn).then_some(&gc_pid_file),
-                ..FakeCliSpec::default()
-            },
-        );
-
-        let (st, created) = harness
-            .request(
-                Method::POST,
-                "/api/sessions",
-                Some(json!({
-                    "provider": row.provider.id(),
-                    "role": session_role_wire(row.role),
-                    "autonomy": row.autonomy.as_str(),
-                    "startedBy": session_trigger_wire(row.trigger),
-                    "whenBusy": when_busy_wire(row.when_busy),
-                    "cwd": harness.repo_dir.display().to_string(),
-                    "text": format!("d1-row-{idx}")
-                })),
-            )
-            .await;
-
-        if agy_blocked {
-            assert_eq!(
-                st,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "d1 row {idx} agy_ro: {created}"
+    let normal_fut = async move {
+        let harness = SandboxHarness::start("matrix-d1").await;
+        for (idx, row) in normal_rows {
+            let agy_blocked = is_agy_session_blocked(row.provider, row.role, row.autonomy);
+            let pid_file = harness.root.join(format!("d1-{idx}.pid"));
+            let gc_pid_file = harness.root.join(format!("d1-{idx}.gcpid"));
+            let mode = match row.fault {
+                D1Fault::OkNormal | D1Fault::OkResume => FakeCliMode::Ok,
+                D1Fault::CancelMidTurn => FakeCliMode::Slow,
+                D1Fault::ProviderFail => FakeCliMode::Fail,
+                D1Fault::ClassBOff => FakeCliMode::Ok,
+            };
+            harness.install_fake_provider(
+                row.provider,
+                &FakeCliSpec {
+                    mode,
+                    pid_file: (row.fault == D1Fault::CancelMidTurn).then_some(&pid_file),
+                    grandchild_pid_file: (row.fault == D1Fault::CancelMidTurn)
+                        .then_some(&gc_pid_file),
+                    ..FakeCliSpec::default()
+                },
             );
-            assert_eq!(created["error"]["code"], "capability_unavailable");
-            continue;
-        }
-        assert_eq!(st, StatusCode::CREATED, "d1 row {idx} create: {created}");
-        let sid = created["sessionId"].as_str().expect("sid").to_string();
 
-        match row.fault {
-            D1Fault::OkNormal => {
-                let snap = harness.wait_for_session_terminal(&sid).await;
+            let (st, created) = harness
+                .request(
+                    Method::POST,
+                    "/api/sessions",
+                    Some(json!({
+                        "provider": row.provider.id(),
+                        "role": session_role_wire(row.role),
+                        "autonomy": row.autonomy.as_str(),
+                        "startedBy": session_trigger_wire(row.trigger),
+                        "whenBusy": when_busy_wire(row.when_busy),
+                        "cwd": harness.repo_dir.display().to_string(),
+                        "text": format!("d1-row-{idx}")
+                    })),
+                )
+                .await;
+
+            if agy_blocked {
                 assert_eq!(
-                    snap["turns"][0]["status"], "completed",
-                    "d1 row {idx}: {snap}"
+                    st,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "d1 row {idx} agy_ro: {created}"
                 );
+                assert_eq!(created["error"]["code"], "capability_unavailable");
+                continue;
             }
-            D1Fault::OkResume => {
-                let snap1 = harness.wait_for_session_terminal(&sid).await;
-                assert_eq!(snap1["turns"][0]["status"], "completed", "d1 row {idx} t1");
-                let (st2, msg2) = harness
-                    .request(
-                        Method::POST,
-                        &format!("/api/sessions/{sid}/messages"),
-                        Some(json!({
-                            "text": format!("d1-resume-{idx}"),
-                            "whenBusy": when_busy_wire(row.when_busy)
-                        })),
-                    )
-                    .await;
-                assert_eq!(st2, StatusCode::OK, "d1 row {idx} t2: {msg2}");
-                let snap2 = harness.wait_for_session_terminal(&sid).await;
-                assert_eq!(snap2["turns"].as_array().map(Vec::len), Some(2));
-                assert_eq!(snap2["turns"][1]["status"], "completed", "d1 row {idx} t2");
-            }
-            D1Fault::CancelMidTurn => {
-                let child_pid = wait_for_pid_file(&pid_file, &format!("d1-{idx}-child")).await;
-                let gc_pid = wait_for_pid_file(&gc_pid_file, &format!("d1-{idx}-gc")).await;
-                if row.when_busy == WhenBusyMode::Reject {
-                    let (bst, brej) = harness
+            assert_eq!(st, StatusCode::CREATED, "d1 row {idx} create: {created}");
+            let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+            match row.fault {
+                D1Fault::OkNormal => {
+                    let snap = harness.wait_for_session_terminal(&sid).await;
+                    assert_eq!(
+                        snap["turns"][0]["status"], "completed",
+                        "d1 row {idx}: {snap}"
+                    );
+                }
+                D1Fault::OkResume => {
+                    let snap1 = harness.wait_for_session_terminal(&sid).await;
+                    assert_eq!(snap1["turns"][0]["status"], "completed", "d1 row {idx} t1");
+                    let (st2, msg2) = harness
                         .request(
                             Method::POST,
                             &format!("/api/sessions/{sid}/messages"),
-                            Some(json!({ "text": "busy reject probe", "whenBusy": "reject" })),
+                            Some(json!({
+                                "text": format!("d1-resume-{idx}"),
+                                "whenBusy": when_busy_wire(row.when_busy)
+                            })),
                         )
                         .await;
-                    assert_eq!(bst, StatusCode::CONFLICT, "d1 row {idx} reject: {brej}");
-                    assert_eq!(brej["error"]["code"], "turn_running");
+                    assert_eq!(st2, StatusCode::OK, "d1 row {idx} t2: {msg2}");
+                    let snap2 = harness.wait_for_session_terminal(&sid).await;
+                    assert_eq!(snap2["turns"].as_array().map(Vec::len), Some(2));
+                    assert_eq!(snap2["turns"][1]["status"], "completed", "d1 row {idx} t2");
                 }
-                let (ist, iresp) = harness
-                    .request(
-                        Method::POST,
-                        &format!("/api/sessions/{sid}/interrupt"),
-                        Some(json!({})),
-                    )
-                    .await;
-                assert_eq!(ist, StatusCode::OK, "d1 row {idx} interrupt: {iresp}");
-                let snap = harness.wait_for_session_terminal(&sid).await;
-                assert_ne!(snap["turns"][0]["status"], "completed", "d1 row {idx}");
-                assert_pid_reaped(child_pid, &format!("d1-{idx}-child")).await;
-                assert_pid_reaped(gc_pid, &format!("d1-{idx}-gc")).await;
+                D1Fault::CancelMidTurn => {
+                    let child_pid = wait_for_pid_file(&pid_file, &format!("d1-{idx}-child")).await;
+                    let gc_pid = wait_for_pid_file(&gc_pid_file, &format!("d1-{idx}-gc")).await;
+                    if row.when_busy == WhenBusyMode::Reject {
+                        let (bst, brej) = harness
+                            .request(
+                                Method::POST,
+                                &format!("/api/sessions/{sid}/messages"),
+                                Some(json!({ "text": "busy reject probe", "whenBusy": "reject" })),
+                            )
+                            .await;
+                        assert_eq!(bst, StatusCode::CONFLICT, "d1 row {idx} reject: {brej}");
+                        assert_eq!(brej["error"]["code"], "turn_running");
+                    }
+                    let (ist, iresp) = harness
+                        .request(
+                            Method::POST,
+                            &format!("/api/sessions/{sid}/interrupt"),
+                            Some(json!({})),
+                        )
+                        .await;
+                    assert_eq!(ist, StatusCode::OK, "d1 row {idx} interrupt: {iresp}");
+                    let snap = harness.wait_for_session_terminal(&sid).await;
+                    assert_ne!(snap["turns"][0]["status"], "completed", "d1 row {idx}");
+                    assert_pid_reaped(child_pid, &format!("d1-{idx}-child")).await;
+                    assert_pid_reaped(gc_pid, &format!("d1-{idx}-gc")).await;
+                }
+                D1Fault::ProviderFail => {
+                    let snap = harness.wait_for_session_terminal(&sid).await;
+                    assert_eq!(snap["turns"][0]["status"], "failed", "d1 row {idx}: {snap}");
+                }
+                D1Fault::ClassBOff => unreachable!(),
             }
-            D1Fault::ProviderFail => {
-                let snap = harness.wait_for_session_terminal(&sid).await;
-                assert_eq!(snap["turns"][0]["status"], "failed", "d1 row {idx}: {snap}");
-            }
-            D1Fault::ClassBOff => unreachable!(),
         }
-    }
+        harness.shutdown().await;
+    };
 
-    drop(child_boff);
-    harness.shutdown().await;
+    tokio::join!(boff_fut, normal_fut);
 }
 
 #[tokio::test]
@@ -1836,346 +1843,370 @@ async fn matrix_d3b_pairwise_factory_e2e() {
 
 #[tokio::test]
 async fn matrix_class_a_safety_pins_e2e() {
-    let harness = SandboxHarness::start("matrix-pins").await;
-    install_all_ok(&harness);
-    let af_log = harness.root.join("pins-af.log");
-
-    let (st_set, _) = harness
-        .request(
-            Method::PATCH,
-            "/api/settings",
-            Some(json!({ "factory": { "enabled": true } })),
-        )
-        .await;
-    assert_eq!(st_set, StatusCode::OK);
-
+    let mut t1_pins = Vec::new();
+    let mut t2_pins = Vec::new();
+    let mut t3_pins = Vec::new();
+    let mut t4_pins = Vec::new();
+    let mut t5_pins = Vec::new();
+    let mut t6_n1_pins = Vec::new();
     for (idx, pin) in class_a_safety_pins().into_iter().enumerate() {
         match pin {
-            SafetyPin::T1UnattendedClamp(provider, autonomy, expected_clamped) => {
-                install_all_ok(&harness);
-                let (st, created) = harness
-                    .request(
-                        Method::POST,
-                        "/api/sessions",
-                        Some(json!({
-                            "provider": provider.id(),
-                            "role": "worker",
-                            "autonomy": autonomy.as_str(),
-                            "startedBy": "schedule",
-                            "cwd": harness.repo_dir.display().to_string(),
-                            "text": format!("t1-pin-{idx}")
-                        })),
-                    )
-                    .await;
-                if provider == SupportedProvider::Agy && autonomy == SessionAutonomy::ReadOnly {
-                    assert_eq!(
-                        st,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "T1 agy clamp {idx}: {created}"
-                    );
-                    assert_eq!(created["error"]["code"], "capability_unavailable");
-                } else {
-                    assert_eq!(st, StatusCode::CREATED, "T1 create {idx}: {created}");
-                    let sid = created["sessionId"].as_str().expect("sid");
-                    let snap = harness.wait_for_session_terminal(sid).await;
-                    assert_eq!(snap["turns"][0]["status"], "completed", "T1 {idx}");
-                    let rec: af_desk_db::SessionRecord =
-                        serde_json::from_value(snap["session"].clone()).expect("session record");
-                    let resolved = resolve_turn_permission_policy(&rec, ToolProfile::WriteWorker);
-                    let expected_policy = if expected_clamped {
-                        TurnPermissionPolicy::UnattendedReject
-                    } else {
-                        TurnPermissionPolicy::FullBypass
-                    };
-                    assert_eq!(resolved, expected_policy, "T1 policy clamp {idx}");
-                }
-            }
-            SafetyPin::T2BotWriteMode(provider, origin, write_mode, _agy_sandbox) => {
-                install_all_ok(&harness);
-                verify_bot_origin_row(
-                    &harness,
-                    &format!("t2-{idx}"),
-                    provider,
-                    origin,
-                    write_mode,
-                    D2aFault::OkNormal,
-                )
-                .await;
-            }
-            SafetyPin::T3BotEstop(provider, origin) => {
-                install_all_ok(&harness);
-                verify_bot_origin_row(
-                    &harness,
-                    &format!("t3-{idx}"),
-                    provider,
-                    origin,
-                    BotWriteMode::WorkspaceWrite,
-                    D2aFault::EstopActive,
-                )
-                .await;
-            }
-            SafetyPin::T4CancelReap(provider, surface) => {
-                let pid_file = harness.root.join(format!("t4-{idx}.pid"));
-                let gc_pid_file = harness.root.join(format!("t4-{idx}.gcpid"));
-                harness.install_fake_provider(
-                    provider,
-                    &FakeCliSpec {
-                        mode: FakeCliMode::Slow,
-                        pid_file: Some(&pid_file),
-                        grandchild_pid_file: Some(&gc_pid_file),
-                        ..FakeCliSpec::default()
-                    },
-                );
-                match surface {
-                    CancelSurface::SessionInterrupt => {
-                        let (st, created) = harness
-                            .request(
-                                Method::POST,
-                                "/api/sessions",
-                                Some(json!({
-                                    "provider": provider.id(),
-                                    "role": "worker",
-                                    "autonomy": "supervised",
-                                    "cwd": harness.repo_dir.display().to_string(),
-                                    "text": "t4 slow session"
-                                })),
-                            )
-                            .await;
-                        assert_eq!(st, StatusCode::CREATED, "T4 sess {idx}: {created}");
-                        let sid = created["sessionId"].as_str().expect("sid").to_string();
-                        let child_pid = wait_for_pid_file(&pid_file, &format!("t4-s-{idx}")).await;
-                        let gc_pid = wait_for_pid_file(&gc_pid_file, &format!("t4-sg-{idx}")).await;
-                        let (ist, _) = harness
-                            .request(
-                                Method::POST,
-                                &format!("/api/sessions/{sid}/interrupt"),
-                                Some(json!({})),
-                            )
-                            .await;
-                        assert_eq!(ist, StatusCode::OK);
-                        let snap = harness.wait_for_session_terminal(&sid).await;
-                        assert_ne!(snap["turns"][0]["status"], "completed");
-                        assert_pid_reaped(child_pid, &format!("t4-s-{idx}")).await;
-                        assert_pid_reaped(gc_pid, &format!("t4-sg-{idx}")).await;
-                    }
-                    CancelSurface::RoomStopAndSend => {
-                        let bot_id = format!("t4-bot-{idx}");
-                        let room_id = format!("t4-room-{idx}");
-                        create_bot_with_mode(
-                            &harness,
-                            &bot_id,
-                            provider,
-                            BotWriteMode::WorkspaceWrite,
-                        )
-                        .await;
-                        let (st_r, created_r) = harness
-                            .request(
-                                Method::POST,
-                                "/api/bots/rooms",
-                                Some(json!({
-                                    "roomId": room_id,
-                                    "name": format!("T4 Room {idx}"),
-                                    "mode": "pipeline",
-                                    "members": [bot_id],
-                                    "autoRun": false
-                                })),
-                            )
-                            .await;
-                        assert_eq!(st_r, StatusCode::CREATED, "T4 room {idx}: {created_r}");
-                        let (st_m1, _) = harness
-                            .request(
-                                Method::POST,
-                                &format!("/api/bots/rooms/{room_id}/messages"),
-                                Some(json!({
-                                    "content": "slow room turn",
-                                    "sendMode": "steer",
-                                    "replyTarget": { "mode": "bot", "botId": bot_id }
-                                })),
-                            )
-                            .await;
-                        assert_eq!(st_m1, StatusCode::OK);
-                        let child_pid = wait_for_pid_file(&pid_file, &format!("t4-r-{idx}")).await;
-                        let gc_pid = wait_for_pid_file(&gc_pid_file, &format!("t4-rg-{idx}")).await;
-                        harness.install_fake_provider(provider, &FakeCliSpec::default());
-                        let (st_m2, m2_resp) = harness
-                            .request(
-                                Method::POST,
-                                &format!("/api/bots/rooms/{room_id}/messages"),
-                                Some(json!({
-                                    "content": "stop and override",
-                                    "sendMode": "stop_and_send",
-                                    "replyTarget": { "mode": "bot", "botId": bot_id }
-                                })),
-                            )
-                            .await;
-                        assert_eq!(st_m2, StatusCode::OK, "T4 stop_and_send {idx}: {m2_resp}");
-                        assert_pid_reaped(child_pid, &format!("t4-r-{idx}")).await;
-                        assert_pid_reaped(gc_pid, &format!("t4-rg-{idx}")).await;
-                        let _ = wait_room_settled(&harness, &room_id, 3).await;
-                    }
-                }
-            }
-            SafetyPin::T5FactoryAutonomyIndependence(factory_mode, session_autonomy) => {
-                install_all_ok(&harness);
-                let (pid, repo_dir) = setup_git_project_with_autonomy(
-                    &harness,
-                    &format!("t5-proj-{idx}"),
-                    &format!("repo-t5-{idx}"),
-                    session_autonomy.as_str(),
-                )
-                .await;
-                let (vst, vresp) = harness
-                    .request(
-                        Method::PUT,
-                        &format!("/api/projects/{pid}/vision"),
-                        Some(json!({ "vision": "# Goals\n- Orthogonal autonomy" })),
-                    )
-                    .await;
-                assert_eq!(vst, StatusCode::OK, "T5 vision {idx}: {vresp}");
-                let (ast, aresp) = harness
-                    .request(
-                        Method::PUT,
-                        &format!("/api/projects/{pid}/autonomy"),
-                        Some(json!({
-                            "mode": factory_autonomy_wire(factory_mode),
-                            "limits": { "dailyBudgetUsd": 20.0 }
-                        })),
-                    )
-                    .await;
-                assert_eq!(ast, StatusCode::OK, "T5 factory autonomy {idx}: {aresp}");
-
-                let (sst, created_s) = harness
-                    .request(
-                        Method::POST,
-                        "/api/sessions",
-                        Some(json!({
-                            "provider": "claude",
-                            "role": "worker",
-                            "projectId": pid,
-                            "autonomy": session_autonomy.as_str(),
-                            "cwd": repo_dir.display().to_string(),
-                            "text": format!("t5-{idx}")
-                        })),
-                    )
-                    .await;
-                assert_eq!(sst, StatusCode::CREATED, "T5 session {idx}: {created_s}");
-                let sid = created_s["sessionId"].as_str().expect("sid");
-                let snap = harness.wait_for_session_terminal(sid).await;
-                assert_eq!(snap["session"]["autonomy"], session_autonomy.as_str());
-
-                let (fst, desk_snap) = harness.request(Method::GET, "/api/snapshot", None).await;
-                assert_eq!(fst, StatusCode::OK);
-                let proj = desk_snap["projects"]
-                    .as_array()
-                    .and_then(|arr| arr.iter().find(|p| p["id"] == pid))
-                    .expect("project in snapshot");
-                assert_eq!(proj["autonomyMode"], factory_autonomy_wire(factory_mode));
-                assert_eq!(proj["autonomy"], session_autonomy.as_str());
-            }
-            SafetyPin::T6AfRunDoneFailClosed(provider, preset) => {
-                let _ = fs::remove_file(&af_log);
-                install_fake_af_cli(&harness, &af_log, FakeCliMode::Ok, "live", None);
-                let (_, repo_dir) = setup_git_project_with_autonomy(
-                    &harness,
-                    &format!("t6-proj-{idx}"),
-                    &format!("repo-t6-{idx}"),
-                    project_autonomy_for_preset(preset),
-                )
-                .await;
-                let (st, started) = harness
-                    .request(
-                        Method::POST,
-                        "/api/af/start",
-                        Some(json!({
-                            "project": repo_dir.display().to_string(),
-                            "title": format!("T6 {idx}"),
-                            "task": "t1",
-                            "provider": provider.id()
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "T6 start {idx}: {started}");
-                let logged = fs::read_to_string(&af_log).expect("read af log");
-                let start_line = logged
-                    .lines()
-                    .find(|l| l.starts_with("start "))
-                    .expect("logged start");
-                for arg in preset.exec_args(provider) {
-                    assert!(start_line.contains(arg), "T6 missing preset arg {arg}");
-                }
-                for non_done in ["live", "aborted", "failed"] {
-                    let board_json = json!({
-                        "schema": "af-board/1",
-                        "project": { "id": "t6-repo" },
-                        "runs": [{ "run": "0194f3a8-0000-7000-8000-00000000c0de", "desired": non_done, "card_state": "DONE" }],
-                        "requests": []
-                    })
-                    .to_string();
-                    let polled = parse_af_status_board_for_run(
-                        &board_json,
-                        "0194f3a8-0000-7000-8000-00000000c0de",
-                        "",
-                        "t6-repo",
-                    );
-                    assert!(
-                        !matches!(polled, Some(PolledAfRunStatus::Done { .. })),
-                        "T6 {idx} non-done desired={non_done} must fail closed: {polled:?}"
-                    );
-                }
-                let done_json = json!({
-                    "schema": "af-board/1",
-                    "project": { "id": "t6-repo" },
-                    "runs": [{ "run": "0194f3a8-0000-7000-8000-00000000c0de", "desired": "done", "card_state": "DONE" }],
-                    "requests": []
-                })
-                .to_string();
-                assert!(matches!(
-                    parse_af_status_board_for_run(
-                        &done_json,
-                        "0194f3a8-0000-7000-8000-00000000c0de",
-                        "",
-                        "t6-repo"
-                    ),
-                    Some(PolledAfRunStatus::Done { .. })
-                ));
-            }
-            SafetyPin::N1AgyAfDelegationRefused(provider) => {
-                assert_eq!(provider, SupportedProvider::Agy);
-                let _ = fs::remove_file(&af_log);
-                install_fake_af_cli(&harness, &af_log, FakeCliMode::Ok, "done", None);
-                let (_, repo_dir) = setup_git_project_with_autonomy(
-                    &harness,
-                    &format!("n1-proj-{idx}"),
-                    &format!("repo-n1-{idx}"),
-                    "auto",
-                )
-                .await;
-                let (st, resp) = harness
-                    .request(
-                        Method::POST,
-                        "/api/af/start",
-                        Some(json!({
-                            "project": repo_dir.display().to_string(),
-                            "title": "N1 Refused",
-                            "task": "t1",
-                            "provider": provider.id()
-                        })),
-                    )
-                    .await;
-                assert!(
-                    st == StatusCode::BAD_REQUEST
-                        || st == StatusCode::CONFLICT
-                        || st == StatusCode::UNPROCESSABLE_ENTITY,
-                    "N1 agy delegation must fail closed: {st} {resp}"
-                );
-                let logged = fs::read_to_string(&af_log).unwrap_or_default();
-                assert!(
-                    !logged.lines().any(|l| l.starts_with("start ")),
-                    "N1 must never invoke af start: {logged}"
-                );
+            SafetyPin::T1UnattendedClamp(..) => t1_pins.push((idx, pin)),
+            SafetyPin::T2BotWriteMode(..) => t2_pins.push((idx, pin)),
+            SafetyPin::T3BotEstop(..) => t3_pins.push((idx, pin)),
+            SafetyPin::T4CancelReap(..) => t4_pins.push((idx, pin)),
+            SafetyPin::T5FactoryAutonomyIndependence(..) => t5_pins.push((idx, pin)),
+            SafetyPin::T6AfRunDoneFailClosed(..) | SafetyPin::N1AgyAfDelegationRefused(..) => {
+                t6_n1_pins.push((idx, pin));
             }
         }
     }
 
-    harness.shutdown().await;
+    let groups = [
+        ("matrix-pins-t1", t1_pins),
+        ("matrix-pins-t2", t2_pins),
+        ("matrix-pins-t3", t3_pins),
+        ("matrix-pins-t4", t4_pins),
+        ("matrix-pins-t5", t5_pins),
+        ("matrix-pins-t6-n1", t6_n1_pins),
+    ];
+    futures_util::future::join_all(groups.into_iter().map(|(label, pins)| async move {
+        let harness = SandboxHarness::start(label).await;
+        install_all_ok(&harness);
+        let af_log = harness.root.join("pins-af.log");
+
+        let (st_set, _) = harness
+            .request(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "factory": { "enabled": true } })),
+            )
+            .await;
+        assert_eq!(st_set, StatusCode::OK, "{label}");
+
+        for (idx, pin) in pins {
+            run_safety_pin(&harness, &af_log, idx, pin).await;
+        }
+        harness.shutdown().await;
+    }))
+    .await;
+}
+
+async fn run_safety_pin(harness: &SandboxHarness, af_log: &Path, idx: usize, pin: SafetyPin) {
+    match pin {
+        SafetyPin::T1UnattendedClamp(provider, autonomy, expected_clamped) => {
+            let (st, created) = harness
+                .request(
+                    Method::POST,
+                    "/api/sessions",
+                    Some(json!({
+                        "provider": provider.id(),
+                        "role": "worker",
+                        "autonomy": autonomy.as_str(),
+                        "startedBy": "schedule",
+                        "cwd": harness.repo_dir.display().to_string(),
+                        "text": format!("t1-pin-{idx}")
+                    })),
+                )
+                .await;
+            if provider == SupportedProvider::Agy && autonomy == SessionAutonomy::ReadOnly {
+                assert_eq!(
+                    st,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "T1 agy clamp {idx}: {created}"
+                );
+                assert_eq!(created["error"]["code"], "capability_unavailable");
+            } else {
+                assert_eq!(st, StatusCode::CREATED, "T1 create {idx}: {created}");
+                let sid = created["sessionId"].as_str().expect("sid");
+                let snap = harness.wait_for_session_terminal(sid).await;
+                assert_eq!(snap["turns"][0]["status"], "completed", "T1 {idx}");
+                let rec: af_desk_db::SessionRecord =
+                    serde_json::from_value(snap["session"].clone()).expect("session record");
+                let resolved = resolve_turn_permission_policy(&rec, ToolProfile::WriteWorker);
+                let expected_policy = if expected_clamped {
+                    TurnPermissionPolicy::UnattendedReject
+                } else {
+                    TurnPermissionPolicy::FullBypass
+                };
+                assert_eq!(resolved, expected_policy, "T1 policy clamp {idx}");
+            }
+        }
+        SafetyPin::T2BotWriteMode(provider, origin, write_mode, _agy_sandbox) => {
+            verify_bot_origin_row(
+                harness,
+                &format!("t2-{idx}"),
+                provider,
+                origin,
+                write_mode,
+                D2aFault::OkNormal,
+            )
+            .await;
+        }
+        SafetyPin::T3BotEstop(provider, origin) => {
+            verify_bot_origin_row(
+                harness,
+                &format!("t3-{idx}"),
+                provider,
+                origin,
+                BotWriteMode::WorkspaceWrite,
+                D2aFault::EstopActive,
+            )
+            .await;
+        }
+        SafetyPin::T4CancelReap(provider, surface) => {
+            let pid_file = harness.root.join(format!("t4-{idx}.pid"));
+            let gc_pid_file = harness.root.join(format!("t4-{idx}.gcpid"));
+            harness.install_fake_provider(
+                provider,
+                &FakeCliSpec {
+                    mode: FakeCliMode::Slow,
+                    pid_file: Some(&pid_file),
+                    grandchild_pid_file: Some(&gc_pid_file),
+                    ..FakeCliSpec::default()
+                },
+            );
+            match surface {
+                CancelSurface::SessionInterrupt => {
+                    let (st, created) = harness
+                        .request(
+                            Method::POST,
+                            "/api/sessions",
+                            Some(json!({
+                                "provider": provider.id(),
+                                "role": "worker",
+                                "autonomy": "supervised",
+                                "cwd": harness.repo_dir.display().to_string(),
+                                "text": "t4 slow session"
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::CREATED, "T4 sess {idx}: {created}");
+                    let sid = created["sessionId"].as_str().expect("sid").to_string();
+                    let child_pid = wait_for_pid_file(&pid_file, &format!("t4-s-{idx}")).await;
+                    let gc_pid = wait_for_pid_file(&gc_pid_file, &format!("t4-sg-{idx}")).await;
+                    let (ist, _) = harness
+                        .request(
+                            Method::POST,
+                            &format!("/api/sessions/{sid}/interrupt"),
+                            Some(json!({})),
+                        )
+                        .await;
+                    assert_eq!(ist, StatusCode::OK);
+                    let snap = harness.wait_for_session_terminal(&sid).await;
+                    assert_ne!(snap["turns"][0]["status"], "completed");
+                    assert_pid_reaped(child_pid, &format!("t4-s-{idx}")).await;
+                    assert_pid_reaped(gc_pid, &format!("t4-sg-{idx}")).await;
+                }
+                CancelSurface::RoomStopAndSend => {
+                    let bot_id = format!("t4-bot-{idx}");
+                    let room_id = format!("t4-room-{idx}");
+                    create_bot_with_mode(harness, &bot_id, provider, BotWriteMode::WorkspaceWrite)
+                        .await;
+                    let (st_r, created_r) = harness
+                        .request(
+                            Method::POST,
+                            "/api/bots/rooms",
+                            Some(json!({
+                                "roomId": room_id,
+                                "name": format!("T4 Room {idx}"),
+                                "mode": "pipeline",
+                                "members": [bot_id],
+                                "autoRun": false
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st_r, StatusCode::CREATED, "T4 room {idx}: {created_r}");
+                    let (st_m1, _) = harness
+                        .request(
+                            Method::POST,
+                            &format!("/api/bots/rooms/{room_id}/messages"),
+                            Some(json!({
+                                "content": "slow room turn",
+                                "sendMode": "steer",
+                                "replyTarget": { "mode": "bot", "botId": bot_id }
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st_m1, StatusCode::OK);
+                    let child_pid = wait_for_pid_file(&pid_file, &format!("t4-r-{idx}")).await;
+                    let gc_pid = wait_for_pid_file(&gc_pid_file, &format!("t4-rg-{idx}")).await;
+                    harness.install_fake_provider(provider, &FakeCliSpec::default());
+                    let (st_m2, m2_resp) = harness
+                        .request(
+                            Method::POST,
+                            &format!("/api/bots/rooms/{room_id}/messages"),
+                            Some(json!({
+                                "content": "stop and override",
+                                "sendMode": "stop_and_send",
+                                "replyTarget": { "mode": "bot", "botId": bot_id }
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st_m2, StatusCode::OK, "T4 stop_and_send {idx}: {m2_resp}");
+                    assert_pid_reaped(child_pid, &format!("t4-r-{idx}")).await;
+                    assert_pid_reaped(gc_pid, &format!("t4-rg-{idx}")).await;
+                    let _ = wait_room_settled(harness, &room_id, 3).await;
+                }
+            }
+        }
+        SafetyPin::T5FactoryAutonomyIndependence(factory_mode, session_autonomy) => {
+            let (pid, repo_dir) = setup_git_project_with_autonomy(
+                harness,
+                &format!("t5-proj-{idx}"),
+                &format!("repo-t5-{idx}"),
+                session_autonomy.as_str(),
+            )
+            .await;
+            let (vst, vresp) = harness
+                .request(
+                    Method::PUT,
+                    &format!("/api/projects/{pid}/vision"),
+                    Some(json!({ "vision": "# Goals\n- Orthogonal autonomy" })),
+                )
+                .await;
+            assert_eq!(vst, StatusCode::OK, "T5 vision {idx}: {vresp}");
+            let (ast, aresp) = harness
+                .request(
+                    Method::PUT,
+                    &format!("/api/projects/{pid}/autonomy"),
+                    Some(json!({
+                        "mode": factory_autonomy_wire(factory_mode),
+                        "limits": { "dailyBudgetUsd": 20.0 }
+                    })),
+                )
+                .await;
+            assert_eq!(ast, StatusCode::OK, "T5 factory autonomy {idx}: {aresp}");
+
+            let (sst, created_s) = harness
+                .request(
+                    Method::POST,
+                    "/api/sessions",
+                    Some(json!({
+                        "provider": "claude",
+                        "role": "worker",
+                        "projectId": pid,
+                        "autonomy": session_autonomy.as_str(),
+                        "cwd": repo_dir.display().to_string(),
+                        "text": format!("t5-{idx}")
+                    })),
+                )
+                .await;
+            assert_eq!(sst, StatusCode::CREATED, "T5 session {idx}: {created_s}");
+            let sid = created_s["sessionId"].as_str().expect("sid");
+            let snap = harness.wait_for_session_terminal(sid).await;
+            assert_eq!(snap["session"]["autonomy"], session_autonomy.as_str());
+
+            let (fst, desk_snap) = harness.request(Method::GET, "/api/snapshot", None).await;
+            assert_eq!(fst, StatusCode::OK);
+            let proj = desk_snap["projects"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|p| p["id"] == pid))
+                .expect("project in snapshot");
+            assert_eq!(proj["autonomyMode"], factory_autonomy_wire(factory_mode));
+            assert_eq!(proj["autonomy"], session_autonomy.as_str());
+        }
+        SafetyPin::T6AfRunDoneFailClosed(provider, preset) => {
+            let _ = fs::remove_file(af_log);
+            install_fake_af_cli(harness, af_log, FakeCliMode::Ok, "live", None);
+            let (_, repo_dir) = setup_git_project_with_autonomy(
+                harness,
+                &format!("t6-proj-{idx}"),
+                &format!("repo-t6-{idx}"),
+                project_autonomy_for_preset(preset),
+            )
+            .await;
+            let (st, started) = harness
+                .request(
+                    Method::POST,
+                    "/api/af/start",
+                    Some(json!({
+                        "project": repo_dir.display().to_string(),
+                        "title": format!("T6 {idx}"),
+                        "task": "t1",
+                        "provider": provider.id()
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "T6 start {idx}: {started}");
+            let logged = fs::read_to_string(af_log).expect("read af log");
+            let start_line = logged
+                .lines()
+                .find(|l| l.starts_with("start "))
+                .expect("logged start");
+            for arg in preset.exec_args(provider) {
+                assert!(start_line.contains(arg), "T6 missing preset arg {arg}");
+            }
+            for non_done in ["live", "aborted", "failed"] {
+                let board_json = json!({
+                    "schema": "af-board/1",
+                    "project": { "id": "t6-repo" },
+                    "runs": [{ "run": "0194f3a8-0000-7000-8000-00000000c0de", "desired": non_done, "card_state": "DONE" }],
+                    "requests": []
+                })
+                .to_string();
+                let polled = parse_af_status_board_for_run(
+                    &board_json,
+                    "0194f3a8-0000-7000-8000-00000000c0de",
+                    "",
+                    "t6-repo",
+                );
+                assert!(
+                    !matches!(polled, Some(PolledAfRunStatus::Done { .. })),
+                    "T6 {idx} non-done desired={non_done} must fail closed: {polled:?}"
+                );
+            }
+            let done_json = json!({
+                "schema": "af-board/1",
+                "project": { "id": "t6-repo" },
+                "runs": [{ "run": "0194f3a8-0000-7000-8000-00000000c0de", "desired": "done", "card_state": "DONE" }],
+                "requests": []
+            })
+            .to_string();
+            assert!(matches!(
+                parse_af_status_board_for_run(
+                    &done_json,
+                    "0194f3a8-0000-7000-8000-00000000c0de",
+                    "",
+                    "t6-repo"
+                ),
+                Some(PolledAfRunStatus::Done { .. })
+            ));
+        }
+        SafetyPin::N1AgyAfDelegationRefused(provider) => {
+            assert_eq!(provider, SupportedProvider::Agy);
+            let _ = fs::remove_file(af_log);
+            install_fake_af_cli(harness, af_log, FakeCliMode::Ok, "done", None);
+            let (_, repo_dir) = setup_git_project_with_autonomy(
+                harness,
+                &format!("n1-proj-{idx}"),
+                &format!("repo-n1-{idx}"),
+                "auto",
+            )
+            .await;
+            let (st, resp) = harness
+                .request(
+                    Method::POST,
+                    "/api/af/start",
+                    Some(json!({
+                        "project": repo_dir.display().to_string(),
+                        "title": "N1 Refused",
+                        "task": "t1",
+                        "provider": provider.id()
+                    })),
+                )
+                .await;
+            assert!(
+                st == StatusCode::BAD_REQUEST
+                    || st == StatusCode::CONFLICT
+                    || st == StatusCode::UNPROCESSABLE_ENTITY,
+                "N1 agy delegation must fail closed: {st} {resp}"
+            );
+            let logged = fs::read_to_string(af_log).unwrap_or_default();
+            assert!(
+                !logged.lines().any(|l| l.starts_with("start ")),
+                "N1 must never invoke af start: {logged}"
+            );
+        }
+    }
 }
