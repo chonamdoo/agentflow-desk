@@ -17,6 +17,7 @@ setup_fixture() {
   mkdir -p \
     "$fixture_dir/experiments/desk-gpui/scripts" \
     "$fixture_dir/experiments/desk-gpui/target/release" \
+    "$fixture_dir/experiments/desk-gpui/target/debug" \
     "$fixture_dir/server-rs/target/release"
   cp "$SOURCE_LAUNCHER" "$fixture_dir/experiments/desk-gpui/scripts/launch-real-desk.sh"
   chmod +x "$fixture_dir/experiments/desk-gpui/scripts/launch-real-desk.sh"
@@ -35,6 +36,13 @@ printf 'EXECUTED AFDESK_HOME=%s AFDESK_WORKTREE_ISOLATED=%s ARGS=%s\n' \
   "${AFDESK_HOME:-}" "${AFDESK_WORKTREE_ISOLATED:-}" "$*"
 EOF
   chmod +x "$fixture_dir/experiments/desk-gpui/target/release/desk-gpui"
+
+  cat > "$fixture_dir/experiments/desk-gpui/target/debug/desk-gpui" <<'EOF'
+#!/usr/bin/env sh
+printf 'EXECUTED_DEBUG AFDESK_HOME=%s AFDESK_WORKTREE_ISOLATED=%s ARGS=%s\n' \
+  "${AFDESK_HOME:-}" "${AFDESK_WORKTREE_ISOLATED:-}" "$*"
+EOF
+  chmod +x "$fixture_dir/experiments/desk-gpui/target/debug/desk-gpui"
 
   cat > "$fixture_dir/server-rs/target/release/af-desk-server" <<'EOF'
 #!/usr/bin/env sh
@@ -222,5 +230,21 @@ assert_contains "$LAST_STDOUT" "data_dir=default port=default" "keeps default no
 run_case "$NORMAL_DIR" "$NORMAL_LAUNCHER" --no-autostart
 assert_eq "$LAST_STATUS" "0" "normal .git directory exec forwards args unchanged"
 assert_contains "$LAST_STDOUT" "EXECUTED AFDESK_HOME= AFDESK_WORKTREE_ISOLATED= ARGS=--no-autostart" "normal checkout leaves env and args untouched"
+
+run_case "$NORMAL_DIR" "$NORMAL_LAUNCHER" --dry-run
+assert_eq "$LAST_STATUS" "0" "default profile is release in dry-run"
+assert_contains "$LAST_STDOUT" "profile=release" "default dry-run reports profile=release"
+
+run_case "$NORMAL_DIR" "$NORMAL_LAUNCHER" --debug --dry-run
+assert_eq "$LAST_STATUS" "0" "--debug profile in dry-run exits 0"
+assert_contains "$LAST_STDOUT" "profile=debug" "--debug dry-run reports profile=debug"
+
+run_case "$NORMAL_DIR" "$NORMAL_LAUNCHER" --debug --no-autostart
+assert_eq "$LAST_STATUS" "0" "--debug exec uses debug binary"
+assert_contains "$LAST_STDOUT" "EXECUTED_DEBUG AFDESK_HOME= AFDESK_WORKTREE_ISOLATED= ARGS=--no-autostart" "--debug executes debug binary without forwarding --debug"
+
+run_case "$WT_DIR" "$WT_LAUNCHER" --worktree --debug
+assert_eq "$LAST_STATUS" "0" "linked worktree exec with --worktree --debug succeeds"
+assert_contains "$LAST_STDOUT" "EXECUTED_DEBUG AFDESK_HOME= AFDESK_WORKTREE_ISOLATED= ARGS=--data-dir $FAKE_TMP/agentflow-desk-worktrees/" "--worktree --debug keeps worktree isolation"
 
 printf 'PASS: all launch-real-desk.sh worktree guard checks passed\n'

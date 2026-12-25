@@ -9,6 +9,10 @@ if [ -n "${GALLERY_CACHE_DIR:-}" ]; then
   CACHE_ROOT="$GALLERY_CACHE_DIR"
 elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
   CACHE_ROOT="$CARGO_TARGET_DIR/gallery-cache"
+elif [ -n "${XDG_CACHE_HOME:-}" ]; then
+  CACHE_ROOT="$XDG_CACHE_HOME/agentflow-gallery"
+elif [ -n "${HOME:-}" ]; then
+  CACHE_ROOT="$HOME/.cache/agentflow-gallery"
 else
   CACHE_ROOT="$PRODUCT/target/gallery-cache"
 fi
@@ -24,7 +28,7 @@ BASE_BUILD_DIR="$TARGET/base-observe-target"
 BIN="$BUILD_DIR/debug/desk-gpui"
 BASE_BIN="$BASE_BUILD_DIR/debug/desk-gpui"
 OUT="$TARGET/gallery-gate"
-CACHE_SCHEMA_SALT="tree-v4"
+CACHE_SCHEMA_SALT="tree-v5"
 DESIGN_INPUTS="design/tokens design/ui/agentflow/assets/brands design/ui/agentflow/assets/profiles design/ui/agentflow/icons/web"
 SOURCE_INPUTS="experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy $DESIGN_INPUTS"
 TRACKED_INPUTS="$SOURCE_INPUTS tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh"
@@ -93,6 +97,7 @@ if [ -z "$BASE_SHA" ]; then
   echo "gallery-gate: FAIL could not compute merge-base for '$BASE_REF'" >&2
   exit 1
 fi
+REPO_ROOT_COMMIT=$(git -C "$ROOT" rev-list --max-parents=0 "$BASE_SHA" 2>/dev/null | head -n 1)
 BASE_GPUI_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:experiments/desk-gpui" 2>/dev/null || true)
 if [ -z "$BASE_GPUI_TREE_HASH" ]; then
   echo "gallery-gate: FAIL baseline commit $BASE_SHA has no experiments/desk-gpui tree" >&2
@@ -294,6 +299,8 @@ ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/check.log")
 ITEMS2=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/check-2.log")
 SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/check.log")
 MACOS_VER=$(sw_vers -productVersion)
+HOST_ARCH=$(uname -m 2>/dev/null || echo unknown)
+RUSTC_VER=$(rustc -V 2>/dev/null || echo unknown)
 
 if [ "$CHECK_RC" -eq 2 ]; then
   cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" | grep '^gallery '
@@ -325,41 +332,53 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
     BASE_RC=1
   else
     SAFE_MACOS=$(printf '%s' "$MACOS_VER" | tr -cs 'A-Za-z0-9._-' '_')
+    SAFE_ARCH=$(printf '%s' "$HOST_ARCH" | tr -cs 'A-Za-z0-9._-' '_')
+    SAFE_RUSTC=$(printf '%s' "$RUSTC_VER" | tr -cs 'A-Za-z0-9._-' '_')
     SAFE_SCALE=$(printf '%s' "$SCALE" | tr -cs 'A-Za-z0-9._-' '_')
-    CACHE_KEY_RAW="${CACHE_SCHEMA_SALT}-${BASE_TREE_HASH}-macos-${SAFE_MACOS}-scale-${SAFE_SCALE}-patch-${BASE_PATCH_BLOB}-apply-${BASE_APPLY_BLOB}"
+    CACHE_KEY_RAW="${CACHE_SCHEMA_SALT}-repo-${REPO_ROOT_COMMIT:-none}-${BASE_TREE_HASH}-macos-${SAFE_MACOS}-arch-${SAFE_ARCH}-rustc-${SAFE_RUSTC}-scale-${SAFE_SCALE}-patch-${BASE_PATCH_BLOB}-apply-${BASE_APPLY_BLOB}"
     CACHE_KEY="${CACHE_SCHEMA_SALT}-$(printf '%s' "$CACHE_KEY_RAW" | shasum -a 256 | cut -d' ' -f1)"
     CACHE_FILE="$CACHE_ROOT/${CACHE_KEY}.json"
-    CACHE_TMP="$CACHE_ROOT/${CACHE_KEY}.tmp.$$"
+    CACHE_TMP=""
 
     if [ -s "$CACHE_FILE" ]; then
       CACHE_STATUS="hit"
       BASE_TREE_JSON="$CACHE_FILE"
     elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$ONLY" = '*' ] && [ -z "$VIEWPORT" ] && [ -z "$THEME" ] && [ "$CHECK_RC" -eq 0 ]; then
-      if cp "$OUT/tree-1.json" "$CACHE_TMP" && mv "$CACHE_TMP" "$CACHE_FILE"; then
+      CACHE_TMP=$(mktemp "$CACHE_ROOT/${CACHE_KEY}.tmp.XXXXXX" 2>/dev/null || true)
+      if [ -n "$CACHE_TMP" ] && cp "$OUT/tree-1.json" "$CACHE_TMP" && mv "$CACHE_TMP" "$CACHE_FILE"; then
+        CACHE_TMP=""
         CACHE_STATUS="seeded"
         BASE_TREE_JSON="$CACHE_FILE"
       else
         rm -f "$CACHE_TMP"
+        CACHE_TMP=""
         echo "gallery-gate: FAIL could not write baseline cache $CACHE_FILE" >&2
         BASE_RC=1
       fi
     elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$CHECK_RC" -eq 0 ]; then
       CACHE_STATUS="miss"
-      rm -f "$CACHE_TMP" "$OUT/base-check.log"
-      "$BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
-      BASE_CHECK_RC=$?
-      BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log")
-      BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log")
+      rm -f "$OUT/base-check.log"
+      CACHE_TMP=$(mktemp "$CACHE_ROOT/${CACHE_KEY}.tmp.XXXXXX" 2>/dev/null || true)
+      if [ -n "$CACHE_TMP" ]; then
+        "$BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
+        BASE_CHECK_RC=$?
+      else
+        BASE_CHECK_RC=1
+      fi
+      BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
+      BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
       if [ "$BASE_CHECK_RC" -eq 0 ] && [ "${BASE_ITEMS:-0}" -gt 0 ] && [ "$BASE_SCALE" = "$SCALE" ] && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
+        CACHE_TMP=""
         BASE_TREE_JSON="$CACHE_FILE"
       else
         rm -f "$CACHE_TMP"
+        CACHE_TMP=""
         echo "gallery-gate: FAIL baseline full render failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none})" >&2
         BASE_RC=1
       fi
     else
       CACHE_STATUS="miss"
-      rm -rf "$BASE_STAGE" "$CACHE_TMP" "$OUT/base.tar" "$OUT/base-archive.log" "$OUT/base-build.log" "$OUT/base-check.log"
+      rm -rf "$BASE_STAGE" "$OUT/base.tar" "$OUT/base-archive.log" "$OUT/base-build.log" "$OUT/base-check.log"
       mkdir -p "$BASE_STAGE"
       : > "$OUT/base-archive.log"
       if ! extract_baseline_copy; then
@@ -404,14 +423,21 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
         fi
       fi
       if [ "$BASE_RC" -eq 0 ]; then
-        "$BASE_BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
-        BASE_CHECK_RC=$?
-        BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log")
-        BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log")
+        CACHE_TMP=$(mktemp "$CACHE_ROOT/${CACHE_KEY}.tmp.XXXXXX" 2>/dev/null || true)
+        if [ -n "$CACHE_TMP" ]; then
+          "$BASE_BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
+          BASE_CHECK_RC=$?
+        else
+          BASE_CHECK_RC=1
+        fi
+        BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
+        BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
         if [ "$BASE_CHECK_RC" -eq 0 ] && [ "${BASE_ITEMS:-0}" -gt 0 ] && [ "$BASE_SCALE" = "$SCALE" ] && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
+          CACHE_TMP=""
           BASE_TREE_JSON="$CACHE_FILE"
         else
           rm -f "$CACHE_TMP"
+          CACHE_TMP=""
           echo "gallery-gate: FAIL baseline render at $BASE_SHA failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none}, see $OUT/base-check.log)" >&2
           BASE_RC=1
         fi
