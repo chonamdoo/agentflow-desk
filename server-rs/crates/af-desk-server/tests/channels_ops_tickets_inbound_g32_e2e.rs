@@ -6960,9 +6960,17 @@ fn write_scope_checking_provider(path: &std::path::Path) {
     let script = r#"#!/bin/sh
 input=$(cat)
 case "$input $*" in
-  *scope-marker*) printf '{"type":"result","subtype":"success","result":"reply from claude"}\n' ;;
+  *scope-marker*) ;;
   *) exit 1 ;;
 esac
+pwd -P >> "$0.calls"
+waited=0
+while [ -e "$0.hold" ] && [ "$waited" -lt 400 ]; do
+  waited=$((waited + 1))
+  sleep 0.05
+done
+[ -e "$0.hold" ] && exit 1
+printf '{"type":"result","subtype":"success","result":"reply from claude"}\n'
 "#;
     fs::write(path, script).expect("write fake provider");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake provider");
@@ -7031,6 +7039,18 @@ fn queue_again(db: &DeskDb, bot_id: &str) {
         Ok(())
     })
     .expect("queue job again");
+}
+
+#[cfg(unix)]
+fn reply_card_bots(db: &DeskDb) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT bot_id FROM bot_approvals")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .expect("reply cards")
 }
 
 #[cfg(unix)]
@@ -7129,7 +7149,7 @@ async fn queued_channel_text_is_checked_again_before_it_runs() {
     fx.h.server.set_test_webhook_wake_runner(None);
     let fake = fx.h.data_dir.join("fake-claude");
     write_scope_checking_provider(&fake);
-    fx.h.server.set_test_provider_bin(Some(fake));
+    fx.h.server.set_test_provider_bin(Some(fake.clone()));
     fx.h.db()
         .update_bot("bot-open", &json!({ "projectId": "proj-hidden" }))
         .expect("move bot");
@@ -7154,16 +7174,40 @@ async fn queued_channel_text_is_checked_again_before_it_runs() {
             refused_job("bot-open", "insufficient_channel_scope"),
         ]
     );
-    let reply_cards: Vec<String> =
-        fx.h.db()
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare("SELECT bot_id FROM bot_approvals")?;
-                let rows = stmt
-                    .query_map([], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .expect("reply cards");
-    assert_eq!(reply_cards, ["bot-free"]);
+    assert_eq!(reply_card_bots(&fx.h.db()), ["bot-free"]);
+    let calls = fs::read_to_string(fake.with_extension("calls")).expect("model calls");
+    assert!(!calls.contains("proj-hidden"), "{calls}");
+    fx.h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reply_card_is_not_created_when_the_pairing_ends_during_the_answer() {
+    let fx = ChannelFixture::start("ch-midturn").await;
+    let guest = pair_telegram_sender(
+        fx.h.port(),
+        CHANNEL_GUEST,
+        true,
+        json!(["board:read"]),
+        Value::Null,
+    )
+    .await;
+    create_project_bot(&fx, "bot-channel", None).await;
+    fx.h.server.set_test_webhook_wake_runner(None);
+    let fake = fx.h.data_dir.join("fake-claude");
+    write_scope_checking_provider(&fake);
+    fs::write(fake.with_extension("hold"), "").expect("hold the answer");
+    fx.h.server.set_test_provider_bin(Some(fake.clone()));
+    let (st, _, sent) = fx.inbound(CHANNEL_GUEST, Some("1"), "scope-marker").await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    wait_until("the model call", || fake.with_extension("calls").exists()).await;
+    assert!(fx.h.db().revoke_channel_pairing(&guest).expect("revoke"));
+    fs::remove_file(fake.with_extension("hold")).expect("release the answer");
+    wait_for_settled_jobs(&fx.h.db(), 1).await;
+    assert_eq!(
+        channel_job_outcomes(&fx.h.db()),
+        [refused_job("bot-channel", "sender_not_paired")]
+    );
+    assert!(reply_card_bots(&fx.h.db()).is_empty());
     fx.h.shutdown().await;
 }

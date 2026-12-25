@@ -220,6 +220,12 @@ pub(crate) fn queued_sender_may_still_reach(
             "Inbound sender does not have an active channel pairing",
         )));
     };
+    let Some(connector) = db.get_connector_runtime_record(&job.connector_id)? else {
+        return Ok(Err((
+            "connector_not_found",
+            "Channel connector no longer exists",
+        )));
+    };
     let Some(binding) = db
         .list_bot_channel_bindings(&job.bot_id)?
         .into_iter()
@@ -244,6 +250,9 @@ pub(crate) fn queued_sender_may_still_reach(
         sender,
         sender_name: payload.sender_name.clone(),
     };
+    if let Err(refusal) = allowlist_admits(&connector.allowlist, &message) {
+        return Ok(Err(refusal));
+    }
     sender_may_reach(db, &binding, &job.bot_id, &message, &scope, &aliases)
 }
 
@@ -499,7 +508,12 @@ pub(crate) fn hand_channel_message_to_bots(
     let payload_json = serde_json::to_string(&ChannelJobPayload {
         provider: message.provider.clone(),
         sender_id: message.sender.sender_id.clone(),
-        sender_name: message.sender_name.clone(),
+        sender_name: message.sender_name.clone().filter(|name| {
+            matches!(
+                af_redact::inspect_text_for_persistence(name),
+                SecretVerdict::Clean
+            )
+        }),
         channel_id: message.channel_id.clone(),
         ask: message.ask.clone(),
     })?;
@@ -678,8 +692,13 @@ pub(crate) async fn request_channel_reply(
     let job = job.clone();
     let reply = reply.to_string();
     run_db(db, move |db| {
-        create_reply_approval(db, &job, &payload, &reply)
+        if let Err(refusal) = queued_sender_may_still_reach(db, &job, &payload)? {
+            return Ok(Err(refusal));
+        }
+        create_reply_approval(db, &job, &payload, &reply)?;
+        Ok(Ok(()))
     })
     .await
-    .map_err(|err| ("channel_reply_approval_failed".to_string(), err.to_string()))
+    .map_err(|err| ("channel_reply_approval_failed".to_string(), err.to_string()))?
+    .map_err(|(code, reason)| (code.to_string(), reason.to_string()))
 }
