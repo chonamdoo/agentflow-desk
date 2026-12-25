@@ -117,6 +117,11 @@ export function useSideChatClosedNote() {
   };
 }
 
+export function keepOpenOnToast(event: { target: EventTarget | null; preventDefault: () => void }) {
+  const target = event.target;
+  if (target instanceof Element && target.closest("[data-sonner-toaster]")) event.preventDefault();
+}
+
 export function useToggleRightPanel() {
   const noteClosed = useSideChatClosedNote();
   const sideChatId = useLayoutStore((s) => s.sideChat?.sessionId);
