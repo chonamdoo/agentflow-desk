@@ -529,11 +529,29 @@ impl DeskDb {
         status: Option<&str>,
         include_archived: bool,
     ) -> Result<Vec<SessionRecord>, DbError> {
+        self.select_sessions(None, project_id, role, status, include_archived)
+    }
+
+    fn select_sessions(
+        &self,
+        ids: Option<&[String]>,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
         self.with_conn(|conn| {
             let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
             if !include_archived {
                 clauses.push("archived_at IS NULL".to_string());
+            }
+            if let Some(ids) = ids {
+                args.push(SqlValue::Text(json!(ids).to_string()));
+                clauses.push(format!(
+                    "id IN (SELECT value FROM json_each(?{}))",
+                    args.len()
+                ));
             }
             if let Some(pid) = project_id {
                 args.push(SqlValue::Text(pid.to_string()));
@@ -570,11 +588,32 @@ impl DeskDb {
         status: Option<&str>,
         include_archived: bool,
     ) -> Result<Vec<SessionRecord>, DbError> {
+        self.select_visible_sessions(None, project_id, role, status, include_archived)
+    }
+
+    pub fn list_visible_sessions_by_ids(
+        &self,
+        ids: &[String],
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        self.select_visible_sessions(Some(ids), project_id, role, status, true)
+    }
+
+    fn select_visible_sessions(
+        &self,
+        ids: Option<&[String]>,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
         let expected_role = match role.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(crate::models::validate_session_role(raw)?),
             None => None,
         };
-        let sessions = self.list_sessions(project_id, None, status, include_archived)?;
+        let sessions = self.select_sessions(ids, project_id, None, status, include_archived)?;
         Ok(sessions
             .into_iter()
             .filter(|session| {
