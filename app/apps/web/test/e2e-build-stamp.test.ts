@@ -26,8 +26,21 @@ function seedFixture(root: string) {
     webRoot,
     distDir,
     externalDir,
+    stampPath: join(webRoot, BUILD_STAMP_FILENAME),
     inputPaths: ["src", "external"],
+    optionalInputPaths: ["web/.env.local", "node_modules/.pnpm/lock.yaml"],
   };
+}
+
+function writeDist(distDir: string) {
+  rmSync(distDir, { recursive: true, force: true });
+  mkdirSync(join(distDir, "assets"), { recursive: true });
+  writeFileSync(join(distDir, "assets", "app.js"), "console.log('ok');\n", "utf8");
+  writeFileSync(
+    join(distDir, "index.html"),
+    '<!doctype html><html><head><script type="module" src="/assets/app.js"></script></head><body><a href="/">home</a></body></html>',
+    "utf8",
+  );
 }
 
 describe("resolvePlaywrightWorkers", () => {
@@ -64,36 +77,85 @@ describe("build stamp hashing and caching", () => {
 
   it("is deterministic and sensitive to content, additions, deletions, renames, and env", () => {
     const fx = seedFixture(root);
-    const base = computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: {} });
-    expect(computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: {} })).toBe(base);
+    const hashOpts = {
+      inputPaths: fx.inputPaths,
+      optionalInputPaths: fx.optionalInputPaths,
+      env: {},
+    };
+    const base = computeWebBuildHash(root, hashOpts);
+    expect(computeWebBuildHash(root, hashOpts)).toBe(base);
 
     writeFileSync(join(fx.srcDir, "index.ts"), "export const a = 2;\n", "utf8");
-    const edited = computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: {} });
+    const edited = computeWebBuildHash(root, hashOpts);
     expect(edited).not.toBe(base);
 
     writeFileSync(join(fx.srcDir, "extra.ts"), "export const b = 1;\n", "utf8");
-    const added = computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: {} });
+    const added = computeWebBuildHash(root, hashOpts);
     expect(added).not.toBe(edited);
 
     renameSync(join(fx.srcDir, "extra.ts"), join(fx.srcDir, "renamed.ts"));
-    const renamed = computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: {} });
+    const renamed = computeWebBuildHash(root, hashOpts);
     expect(renamed).not.toBe(added);
 
     rmSync(join(fx.srcDir, "renamed.ts"));
-    expect(computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: {} })).toBe(edited);
+    expect(computeWebBuildHash(root, hashOpts)).toBe(edited);
 
     expect(
       computeWebBuildHash(root, {
-        inputPaths: fx.inputPaths,
+        ...hashOpts,
         env: { VITE_API_BASE: "https://example.test" },
       }),
     ).not.toBe(edited);
-    expect(
-      computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: { NODE_ENV: "production" } }),
-    ).not.toBe(edited);
-    expect(
-      computeWebBuildHash(root, { inputPaths: fx.inputPaths, env: { UNRELATED_VAR: "1" } }),
-    ).toBe(edited);
+    expect(computeWebBuildHash(root, { ...hashOpts, env: { NODE_ENV: "production" } })).toBe(
+      edited,
+    );
+    expect(computeWebBuildHash(root, { ...hashOpts, env: { NODE_ENV: "development" } })).not.toBe(
+      edited,
+    );
+    expect(computeWebBuildHash(root, { ...hashOpts, env: { UNRELATED_VAR: "1" } })).toBe(edited);
+  });
+
+  it("invalidates when optional .env.local or pnpm lockfile changes", () => {
+    const fx = seedFixture(root);
+    const envLocalPath = join(fx.webRoot, ".env.local");
+    const lockDir = join(root, "node_modules", ".pnpm");
+    const lockPath = join(lockDir, "lock.yaml");
+    let builds = 0;
+    const runBuild = () => {
+      builds += 1;
+      writeDist(fx.distDir);
+    };
+    const ensure = () =>
+      ensureWebDistBuilt({
+        repoRoot: root,
+        webRoot: fx.webRoot,
+        inputPaths: fx.inputPaths,
+        optionalInputPaths: fx.optionalInputPaths,
+        env: {},
+        runBuild,
+      });
+
+    expect(ensure()).toMatchObject({ built: true, reason: "missing-dist" });
+    expect(ensure()).toMatchObject({ built: false, reason: "hash-match" });
+
+    writeFileSync(envLocalPath, "VITE_FLAG=1\n", "utf8");
+    expect(ensure()).toMatchObject({ built: true, reason: "hash-mismatch" });
+
+    writeFileSync(envLocalPath, "VITE_FLAG=2\n", "utf8");
+    expect(ensure()).toMatchObject({ built: true, reason: "hash-mismatch" });
+
+    rmSync(envLocalPath);
+    expect(ensure()).toMatchObject({ built: true, reason: "hash-mismatch" });
+
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(lockPath, "lockfileVersion: '9.0'\n", "utf8");
+    expect(ensure()).toMatchObject({ built: true, reason: "hash-mismatch" });
+
+    writeFileSync(lockPath, "lockfileVersion: '9.1'\n", "utf8");
+    expect(ensure()).toMatchObject({ built: true, reason: "hash-mismatch" });
+
+    expect(ensure()).toMatchObject({ built: false, reason: "hash-match" });
+    expect(builds).toBe(6);
   });
 
   it("follows symlinked input directories and fails closed on missing or empty inputs", () => {
@@ -102,34 +164,53 @@ describe("build stamp hashing and caching", () => {
     try {
       writeFileSync(join(targetDir, "asset.svg"), "<svg/>", "utf8");
       symlinkSync(targetDir, join(root, "linked"));
-      const hash = computeWebBuildHash(root, { inputPaths: ["src", "linked"], env: {} });
+      const hash = computeWebBuildHash(root, {
+        inputPaths: ["src", "linked"],
+        optionalInputPaths: [],
+        env: {},
+      });
       expect(hash).toMatch(/^[0-9a-f]{64}$/);
     } finally {
       rmSync(targetDir, { recursive: true, force: true });
     }
 
-    expect(() => computeWebBuildHash(root, { inputPaths: ["src", "linked"], env: {} })).toThrow();
-    expect(() => computeWebBuildHash(root, { inputPaths: ["does-not-exist"], env: {} })).toThrow();
+    expect(() =>
+      computeWebBuildHash(root, {
+        inputPaths: ["src", "linked"],
+        optionalInputPaths: [],
+        env: {},
+      }),
+    ).toThrow();
+    expect(() =>
+      computeWebBuildHash(root, {
+        inputPaths: ["does-not-exist"],
+        optionalInputPaths: [],
+        env: {},
+      }),
+    ).toThrow();
     mkdirSync(join(root, "empty-dir"));
-    expect(() => computeWebBuildHash(root, { inputPaths: ["empty-dir"], env: {} })).toThrow(
-      "empty",
-    );
+    expect(() =>
+      computeWebBuildHash(root, {
+        inputPaths: ["empty-dir"],
+        optionalInputPaths: [],
+        env: {},
+      }),
+    ).toThrow("empty");
   });
 
-  it("builds once, skips unchanged runs, and rebuilds on change, force flag, or bad stamp", () => {
+  it("builds once, skips unchanged runs, and rebuilds on change, asset loss, force flag, or bad stamp", () => {
     const fx = seedFixture(root);
     let builds = 0;
     const runBuild = () => {
       builds += 1;
-      rmSync(fx.distDir, { recursive: true, force: true });
-      mkdirSync(fx.distDir, { recursive: true });
-      writeFileSync(join(fx.distDir, "index.html"), "<!doctype html><html></html>", "utf8");
+      writeDist(fx.distDir);
     };
 
     const first = ensureWebDistBuilt({
       repoRoot: root,
       webRoot: fx.webRoot,
       inputPaths: fx.inputPaths,
+      optionalInputPaths: fx.optionalInputPaths,
       env: {},
       runBuild,
     });
@@ -140,33 +221,48 @@ describe("build stamp hashing and caching", () => {
       repoRoot: root,
       webRoot: fx.webRoot,
       inputPaths: fx.inputPaths,
+      optionalInputPaths: fx.optionalInputPaths,
       env: {},
       runBuild,
     });
     expect(second).toMatchObject({ built: false, reason: "hash-match", hash: first.hash });
     expect(builds).toBe(1);
 
+    rmSync(join(fx.distDir, "assets"), { recursive: true, force: true });
+    const missingAsset = ensureWebDistBuilt({
+      repoRoot: root,
+      webRoot: fx.webRoot,
+      inputPaths: fx.inputPaths,
+      optionalInputPaths: fx.optionalInputPaths,
+      env: {},
+      runBuild,
+    });
+    expect(missingAsset).toMatchObject({ built: true, reason: "missing-asset" });
+    expect(builds).toBe(2);
+
     const forced = ensureWebDistBuilt({
       repoRoot: root,
       webRoot: fx.webRoot,
       inputPaths: fx.inputPaths,
+      optionalInputPaths: fx.optionalInputPaths,
       env: { [FORCE_BUILD_ENV]: "1" },
       runBuild,
     });
     expect(forced).toMatchObject({ built: true, reason: "force-build" });
-    expect(builds).toBe(2);
+    expect(builds).toBe(3);
 
-    writeFileSync(join(fx.distDir, BUILD_STAMP_FILENAME), "{broken", "utf8");
+    writeFileSync(fx.stampPath, "{broken", "utf8");
     expect(
       checkWebBuildStamp(root, {
         distDir: fx.distDir,
         inputPaths: fx.inputPaths,
+        optionalInputPaths: fx.optionalInputPaths,
         env: {},
       }),
     ).toMatchObject({ status: "stale", reason: "invalid-stamp" });
 
     writeFileSync(
-      join(fx.distDir, BUILD_STAMP_FILENAME),
+      fx.stampPath,
       JSON.stringify({ schema: 99, hash: first.hash, builtAt: "2026-01-01T00:00:00.000Z" }),
       "utf8",
     );
@@ -174,6 +270,7 @@ describe("build stamp hashing and caching", () => {
       checkWebBuildStamp(root, {
         distDir: fx.distDir,
         inputPaths: fx.inputPaths,
+        optionalInputPaths: fx.optionalInputPaths,
         env: {},
       }),
     ).toMatchObject({ status: "stale", reason: "invalid-stamp" });
@@ -182,31 +279,34 @@ describe("build stamp hashing and caching", () => {
       repoRoot: root,
       webRoot: fx.webRoot,
       inputPaths: fx.inputPaths,
+      optionalInputPaths: fx.optionalInputPaths,
       env: {},
       runBuild,
     });
     expect(repaired).toMatchObject({ built: true, reason: "invalid-stamp" });
-    expect(builds).toBe(3);
+    expect(builds).toBe(4);
 
     writeFileSync(join(fx.externalDir, "tokens.json"), '{"color":"green"}\n', "utf8");
     const changed = ensureWebDistBuilt({
       repoRoot: root,
       webRoot: fx.webRoot,
       inputPaths: fx.inputPaths,
+      optionalInputPaths: fx.optionalInputPaths,
       env: {},
       runBuild,
     });
     expect(changed).toMatchObject({ built: true, reason: "hash-mismatch" });
-    expect(builds).toBe(4);
+    expect(builds).toBe(5);
   });
 
-  it("does not write a stamp when build fails or omits dist/index.html", () => {
+  it("does not write a stamp when build fails or omits dist/index.html or referenced assets", () => {
     const fx = seedFixture(root);
     expect(() =>
       ensureWebDistBuilt({
         repoRoot: root,
         webRoot: fx.webRoot,
         inputPaths: fx.inputPaths,
+        optionalInputPaths: fx.optionalInputPaths,
         env: {},
         runBuild: () => {
           throw new Error("boom");
@@ -219,6 +319,7 @@ describe("build stamp hashing and caching", () => {
         repoRoot: root,
         webRoot: fx.webRoot,
         inputPaths: fx.inputPaths,
+        optionalInputPaths: fx.optionalInputPaths,
         env: {},
         runBuild: () => {
           mkdirSync(fx.distDir, { recursive: true });
@@ -226,12 +327,31 @@ describe("build stamp hashing and caching", () => {
       }),
     ).toThrow("index.html");
 
+    expect(() =>
+      ensureWebDistBuilt({
+        repoRoot: root,
+        webRoot: fx.webRoot,
+        inputPaths: fx.inputPaths,
+        optionalInputPaths: fx.optionalInputPaths,
+        env: {},
+        runBuild: () => {
+          mkdirSync(fx.distDir, { recursive: true });
+          writeFileSync(
+            join(fx.distDir, "index.html"),
+            '<script type="module" src="/assets/missing.js"></script>',
+            "utf8",
+          );
+        },
+      }),
+    ).toThrow("missing referenced asset");
+
     expect(
       checkWebBuildStamp(root, {
         distDir: fx.distDir,
         inputPaths: fx.inputPaths,
+        optionalInputPaths: fx.optionalInputPaths,
         env: {},
       }),
-    ).toMatchObject({ status: "stale", reason: "missing-dist" });
+    ).toMatchObject({ status: "stale", reason: "missing-asset" });
   });
 });

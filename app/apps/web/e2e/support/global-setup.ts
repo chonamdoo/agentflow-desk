@@ -10,7 +10,7 @@ export default async function globalSetup() {
   const webRoot = resolve(import.meta.dirname, "../..");
   const repoRoot = resolve(import.meta.dirname, "../../../../..");
   const build = ensureWebDistBuilt({ repoRoot, webRoot });
-  console.log(
+  console.error(
     build.built
       ? `[e2e] web build completed in ${build.durationMs}ms (${build.reason})`
       : `[e2e] web build skipped in ${build.durationMs}ms (${build.reason})`,

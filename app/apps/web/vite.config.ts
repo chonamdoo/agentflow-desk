@@ -2,7 +2,13 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type ProxyOptions } from "vite";
+import { defineConfig, type Plugin, type ProxyOptions } from "vite";
+import {
+  BUILD_STAMP_FILENAME,
+  computeWebBuildHash,
+  verifyWebDist,
+  writeWebBuildStamp,
+} from "./e2e/support/build-stamp";
 
 const serverUrl = process.env.CODEDEN_SERVER_URL ?? "http://127.0.0.1:4318";
 const devHome = process.env.CODEDEN_HOME ?? resolve(import.meta.dirname, "../../.codeden-dev");
@@ -21,8 +27,50 @@ const withToken: ProxyOptions["configure"] = (proxy) => {
   proxy.on("proxyReqWs", (req) => req.setHeader("authorization", `Bearer ${devToken()}`));
 };
 
+function e2eBuildStampPlugin(): Plugin {
+  const webRoot = import.meta.dirname;
+  const repoRoot = resolve(webRoot, "../../..");
+  const defaultDistDir = resolve(webRoot, "dist");
+  const stampPath = resolve(webRoot, BUILD_STAMP_FILENAME);
+  let resolvedOutDir = defaultDistDir;
+  let pendingHash: string | null = null;
+  return {
+    name: "e2e-build-stamp",
+    apply: "build",
+    configResolved(config) {
+      resolvedOutDir = resolve(config.root, config.build.outDir);
+    },
+    buildStart() {
+      if (resolvedOutDir !== defaultDistDir) {
+        pendingHash = null;
+        return;
+      }
+      try {
+        pendingHash = computeWebBuildHash(repoRoot, { env: process.env });
+      } catch {
+        pendingHash = null;
+      }
+    },
+    closeBundle(error?: Error) {
+      const hash = pendingHash;
+      pendingHash = null;
+      if (error || !hash || resolvedOutDir !== defaultDistDir) {
+        return;
+      }
+      try {
+        if (verifyWebDist(resolvedOutDir).ok) {
+          writeWebBuildStamp(stampPath, hash);
+        }
+      } catch (writeError) {
+        const message = writeError instanceof Error ? writeError.message : String(writeError);
+        process.stderr.write(`[e2e-build-stamp] skipped stamp write: ${message}\n`);
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), e2eBuildStampPlugin()],
   resolve: {
     alias: { "@": resolve(import.meta.dirname, "src") },
   },
