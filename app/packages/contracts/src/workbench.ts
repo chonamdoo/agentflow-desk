@@ -61,9 +61,8 @@ export const EditQueuedMessageRequest = z.object({ text: z.string().max(200_000)
 export type EditQueuedMessageRequest = z.infer<typeof EditQueuedMessageRequest>;
 
 /**
- * `POST /api/sessions/:id/queue/:messageId/send-now`: steer the running turn with a queued
- * message (needs `capabilities.steer`). Answers 409 `no_turn` when no turn is running (the
- * queue sends it next) and 409 `unsupported` when the provider cannot steer.
+ * `POST /api/sessions/:id/queue/:messageId/send-now`: stop the running turn, if any, and send
+ * this queued message next, for every provider. The other queued messages keep their order.
  * `DELETE /api/sessions/:id/queue/:messageId` answers `{ ok: true }`; both answer 409
  * `already_sent` once delivery has taken the message.
  */

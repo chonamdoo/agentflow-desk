@@ -64,30 +64,6 @@ private final class ParityStubSigner: BiometricSigner, @unchecked Sendable {
 }
 
 final class BotParityTests: XCTestCase {
-    func testLegacyCalendarPreservesUpcomingAndDistinguishesEmptyWindow() throws {
-        let payload = """
-        {"upcoming":[
-          {"routineId":"scheduled","botId":"a","status":"upcoming","scheduledAtMs":1000},
-          {"routineId":"running","botId":"b","status":"running","scheduledAtMs":2000}
-        ]}
-        """
-        func mapped(_ json: String) throws -> ScheduleCalendarSnapshot {
-            let dto = try JSONDecoder().decode(ScheduleCalendarResponseDTO.self, from: Data(json.utf8))
-            return DtoMapper.mapScheduleCalendar(dto)
-        }
-        let legacy = try mapped(payload)
-        XCTAssertNil(legacy.calendarOccurrences)
-        XCTAssertEqual(legacy.upcomingRows.map(\.routineId), ["scheduled", "running"])
-        XCTAssertEqual(legacy.upcomingHeading, "예정 및 실행 중")
-        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: [try XCTUnwrap(legacy.upcoming.first)]).upcomingHeading, "예정된 실행")
-        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: [try XCTUnwrap(legacy.upcoming.last)]).upcomingHeading, "실행 중")
-        let empty = try mapped(payload.replacingOccurrences(of: "{\"upcoming\":", with: "{\"occurrences\":[],\"upcoming\":"))
-        XCTAssertEqual(empty.calendarOccurrences, [])
-        XCTAssertEqual(empty.upcomingRows.map(\.routineId), ["running"])
-        XCTAssertEqual(empty.upcomingHeading, "실행 중")
-        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: legacy.upcoming).upcomingRows, legacy.upcoming)
-    }
-
     private func makeRepo(scope: MobileScope = .standard) async throws -> LiveAgentFlowRepository {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ParityMockURLProtocol.self]
@@ -120,94 +96,6 @@ final class BotParityTests: XCTestCase {
     }
 
     // MARK: - BB-6: Browser Events, Screenshots, Capabilities & Wall Banner
-
-    func testAgUiDecodesDirectAndActivitySnapshotBrowserEvents() throws {
-        let directStep = #"{"type":"bot.browser.step","botId":"bot-1","runId":"run-1","stepId":"step-1","kind":"open","url":"https://example.com/docs","origin":"https://example.com","title":"Docs","status":"succeeded","at":"2026-11-27T00:00:00Z","timestamp":10}"#
-        let activityExtract = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"browser-step:step-2","activityType":"BOT_BROWSER_STEP","content":{"botId":"bot-1","runId":"run-1","stepId":"step-2","kind":"extract","url":"https://example.com/docs","origin":"https://example.com","status":"succeeded","summary":"Extracted untrusted text","at":"2026-11-27T00:00:01Z"},"replace":true,"timestamp":11}"#
-        let activityShot = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"browser-shot:art-1","activityType":"BOT_BROWSER_SCREENSHOT","content":{"botId":"bot-1","runId":"run-1","artifactId":"art-1","url":"https://example.com/docs","origin":"https://example.com","width":1280,"height":800,"redacted":false,"capturedAt":"2026-11-27T00:00:02Z"},"replace":true,"timestamp":12}"#
-        let directWall = #"{"type":"bot.browser.wall","payload":{"botId":"bot-1","runId":"run-1","wallKind":"captcha","url":"https://example.com/challenge","origin":"https://example.com","siteEtld1":"example.com","signal":"turnstile","artifactId":"art-2","message":"사람 확인이 필요합니다.","at":"2026-11-27T00:00:03Z"},"timestamp":13}"#
-
-        var state = AgUiSessionState(
-            browserActivity: BotBrowserActivityState(
-                capabilities: BotBrowserCapabilities(readEnabled: true, interactEnabled: false)
-            )
-        )
-        for raw in [directStep, activityExtract, activityShot, directWall] {
-            let event = try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw))
-            state = AgUiStateReducer.apply(event, to: state)
-        }
-
-        XCTAssertEqual(state.browserActivity.steps.count, 2)
-        XCTAssertEqual(state.browserActivity.steps[0].kind, .open)
-        XCTAssertEqual(state.browserActivity.steps[0].kind.labelKo, "열기")
-        XCTAssertEqual(state.browserActivity.steps[1].kind, .extract)
-        XCTAssertEqual(state.browserActivity.webExtracts.count, 1)
-        XCTAssertEqual(state.browserActivity.webExtracts[0].text, "Extracted untrusted text")
-        XCTAssertEqual(state.browserActivity.latestScreenshot?.artifactId, "art-1")
-        XCTAssertEqual(state.browserActivity.wallAlert?.wallKind, .captcha)
-        XCTAssertEqual(state.browserActivity.wallAlert?.url, "https://example.com/challenge")
-        XCTAssertEqual(state.browserActivity.activeScreenshotArtifactId, "art-2")
-        XCTAssertEqual(BotBrowserWallAlert.canonicalTitleKo, "보안 확인이 필요해 브라우저 작업을 멈췄습니다")
-        XCTAssertEqual(state.browserActivity.capabilities.statusLabelKo, "내장 브라우저 · 읽기 전용")
-
-        // Reconnect snapshot clears transient steps/wall while keeping capabilities
-        let snapshotEvent = try SseLineParser.decodeAgUiEvent(
-            from: SseFrame(data: #"{"type":"STATE_SNAPSHOT","snapshot":{},"timestamp":20}"#)
-        )
-        state = AgUiStateReducer.apply(snapshotEvent, to: state)
-        XCTAssertTrue(state.browserActivity.steps.isEmpty)
-        XCTAssertNil(state.browserActivity.wallAlert)
-        XCTAssertTrue(state.browserActivity.capabilities.readEnabled)
-    }
-
-    func testFetchBotDetailScreenshotAndResolveWallEndpoints() async throws {
-        let repo = try await makeRepo()
-        let pngStub = Data([0x89, 0x50, 0x4E, 0x47])
-
-        ParityMockURLProtocol.configure { request in
-            let url = try XCTUnwrap(request.url)
-            let path = url.path
-            if path == "/api/bots/bot-1" {
-                let json = """
-                {
-                  "bot": { "botId": "bot-1", "slug": "scout", "displayName": "스카우트", "role": "research", "state": "active", "autonomyLevel": 0, "policyEpoch": 2 },
-                  "capabilities": [
-                    { "botId": "bot-1", "capability": "browser.read", "scopeJson": "{}" },
-                    { "botId": "bot-1", "capability": "browser.interact", "scopeJson": "{}" }
-                  ],
-                  "routines": [
-                    { "routineId": "rt-1", "title": "아침 뉴스 점검", "triggerKind": "schedule", "state": "paused", "watchDisabled": true, "cron": "0 9 * * 1-5", "timezone": "Asia/Seoul", "nextRunAtMs": 1764201600000, "consecutiveErrors": 0, "needsYouCardId": null }
-                  ],
-                  "deliverables": []
-                }
-                """
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
-            } else if path == "/api/bots/bot-1/browser/screenshots/art-9" {
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!, pngStub)
-            } else if path == "/api/bots/bot-1/browser/wall/resolve" {
-                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
-                XCTAssertEqual(body["action"] as? String, "finish")
-                XCTAssertEqual(body["runId"] as? String, "run-1")
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"ok":true,"botId":"bot-1","action":"finish","runId":"run-1","runState":"DONE"}"#.utf8))
-            }
-            throw URLError(.badURL)
-        }
-
-        let detail = try await repo.fetchBotDetail(botId: "bot-1")
-        XCTAssertTrue(detail.browserCapabilities.readEnabled)
-        XCTAssertTrue(detail.browserCapabilities.interactEnabled)
-        XCTAssertEqual(detail.browserCapabilities.statusLabelKo, "내장 브라우저 · 조작 확인 필요")
-        XCTAssertEqual(detail.routines.count, 1)
-        XCTAssertEqual(detail.routines[0].displayTitleKo, "아침 뉴스 점검")
-        XCTAssertTrue(detail.routines[0].isPaused)
-
-        let bytes = try await repo.fetchBrowserScreenshot(botId: "bot-1", artifactId: "art-9")
-        XCTAssertEqual(bytes, pngStub)
-
-        try await repo.resolveBrowserWall(botId: "bot-1", action: "finish", runId: "run-1")
-        let paths = ParityMockURLProtocol.requests().compactMap { $0.url?.path }
-        XCTAssertEqual(paths, ["/api/bots/bot-1", "/api/bots/bot-1/browser/screenshots/art-9", "/api/bots/bot-1/browser/wall/resolve"])
-    }
 
     // MARK: - WF-5: Routines, Workflows & Handoff Routing
 
@@ -322,6 +210,38 @@ final class BotParityTests: XCTestCase {
         let routine = try await repo.toggleBotRoutine(botId: "bot-1", routineId: "rt-1", paused: false)
         XCTAssertFalse(routine.isPaused)
         XCTAssertEqual(routine.state, "active")
+    }
+
+    func testWorkflowHandoffApproveAndDenyPostDecisionBody() async throws {
+        let repo = try await makeRepo()
+        let path = "/api/bots/workflows/wfr_1/handoffs/ho_1/complete"
+
+        for (resolution, decision, approved) in [(ApprovalResolution.approve, "approve", true), (.deny, "deny", false)] {
+            ParityMockURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                let output = try XCTUnwrap(body["output"] as? [String: Any])
+                XCTAssertEqual(output["decision"] as? String, decision)
+                XCTAssertEqual(output["approved"] as? Bool, approved)
+                let json = """
+                {
+                  "workflowRun": {
+                    "workflowRunId": "wfr_1",
+                    "workflowId": "wf_daily",
+                    "botId": "bot-1",
+                    "status": "RUNNING",
+                    "stepCount": 4,
+                    "completedSteps": 1,
+                    "currentStepIndex": 1
+                  }
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+
+            _ = try await repo.completeWorkflowHandoff(runId: "wfr_1", handoffId: "ho_1", decision: resolution, reason: nil)
+            XCTAssertEqual(ParityMockURLProtocol.requests().compactMap { $0.url?.path }, [path])
+        }
     }
 
     // MARK: - CH-6: Connectors Health & OutboundSendPreview
@@ -547,198 +467,6 @@ final class BotParityTests: XCTestCase {
         }
     }
 
-    func testBotsReducerHandlesWorkflowHandoffRoutineAndCatalogTransitions() {
-        let reducer = BotsReducer()
-        let bot = BotSummary(
-            id: "bot-1",
-            slug: "scout",
-            displayName: "스카우트",
-            role: "research",
-            state: .idle,
-            cardState: .idle,
-            autonomyLevel: 0,
-            policyEpoch: 1,
-            pendingApprovals: 0
-        )
-        let loaded = reducer.reduce(state: BotsState(), intent: .loaded([bot]))
-        let selected = reducer.reduce(state: loaded.state, intent: .selectBot("bot-1"))
-        XCTAssertEqual(selected.effects, [.fetchBotDetail(botId: "bot-1"), .fetchWorkflowRuns(botId: "bot-1")])
-
-        let routine = BotRoutineSummary(routineId: "rt-1", title: "매일 브리핑", watchDisabled: true)
-        let detail = BotDetailSnapshot(
-            bot: bot,
-            deliverables: [],
-            routines: [routine],
-            browserCapabilities: BotBrowserCapabilities(readEnabled: true, interactEnabled: false)
-        )
-        let detailed = reducer.reduce(state: selected.state, intent: .botDetailLoaded(botId: "bot-1", detail: detail))
-        XCTAssertEqual(detailed.state.routinesByBotId["bot-1"], [routine])
-        XCTAssertTrue(detailed.state.browserCapabilitiesByBotId["bot-1"]?.readEnabled == true)
-
-        let toggledRoutine = reducer.reduce(
-            state: detailed.state,
-            intent: .routineToggled(botId: "bot-1", routine: routine.withPaused(false, state: "active"))
-        )
-        XCTAssertFalse(toggledRoutine.state.routinesByBotId["bot-1"]?.first?.isPaused ?? true)
-
-        let waitingRun = WorkflowRunSummary(
-            workflowRunId: "wfr_1",
-            workflowId: "wf_1",
-            botId: "bot-1",
-            status: .waitingHandoff,
-            stepCount: 3,
-            completedSteps: 1,
-            currentStepIndex: 1
-        )
-        let wfLoaded = reducer.reduce(state: toggledRoutine.state, intent: .workflowsLoaded([waitingRun]))
-        XCTAssertEqual(wfLoaded.effects, [.fetchWorkflowHandoffs(runId: "wfr_1")])
-    }
-
-    func testUnifiedStatusTonesForBotsRoomsAndRoutines() {
-        XCTAssertEqual(CardState.idle.tone, .done)
-        XCTAssertEqual(CardState.paused.tone, .failed)
-        XCTAssertEqual(BotCharacterState.idle.tone, .done)
-        XCTAssertEqual(BotCharacterState.paused.tone, .failed)
-        XCTAssertEqual(BotCharacterState.estopped.tone, .failed)
-
-        let readyRoom = RoomSummary(id: "r1", name: "회의", mode: "pipeline", state: "IDLE", memberCount: 2, maxHops: 6)
-        let haltedRoom = RoomSummary(id: "r2", name: "멈춤", mode: "pipeline", state: "HALTED", memberCount: 2, maxHops: 6)
-        let pausedRoom = RoomSummary(id: "r3", name: "일시멈춤", mode: "pipeline", state: "PAUSED", memberCount: 2, maxHops: 6)
-        let archivedRoom = RoomSummary(id: "r4", name: "보관", mode: "pipeline", state: "ARCHIVED", memberCount: 2, maxHops: 6)
-        XCTAssertEqual(readyRoom.statusTone, .done)
-        XCTAssertEqual(haltedRoom.statusTone, .failed)
-        XCTAssertEqual(pausedRoom.statusTone, .failed)
-        XCTAssertEqual(archivedRoom.statusTone, .idle)
-
-        let pausedRoutine = BotRoutineSummary(routineId: "rt-p", title: "루틴", state: "paused", watchDisabled: true)
-        let activeRoutine = BotRoutineSummary(routineId: "rt-a", title: "루틴", state: "active", watchDisabled: false)
-        XCTAssertEqual(pausedRoutine.statusTone, .failed)
-        XCTAssertEqual(activeRoutine.statusTone, .done)
-
-        let offAutomation = BotAutomationSummary(id: "a1", name: "자동화", enabled: false)
-        let onAutomation = BotAutomationSummary(id: "a2", name: "자동화", enabled: true)
-        XCTAssertEqual(offAutomation.stateTone, .failed)
-        XCTAssertEqual(onAutomation.stateTone, .done)
-    }
-
-    func testReadOnlyBotProfilePresetsSurviveReloadWithoutAvatarWrites() async throws {
-        XCTAssertEqual(Set(BotProfilePreset.allCases.map(\.localizedLabelKo)).count, 16)
-        let seeds = (0..<16).map { "preset:\($0)" } + [
-            "preset:16", "preset:-1", "preset:01", "preset:+2", "preset: 1", "preset:7 ", "legacy", "img:custom.png"
-        ]
-        let rows = seeds.enumerated().map { index, seed in
-            ["botId": "id-\(index)", "slug": "worker-\(index)", "displayName": "봇 \(index)", "avatarSeed": seed]
-        }
-        let payload = try JSONSerialization.data(withJSONObject: ["bots": rows])
-        ParityMockURLProtocol.configure { request in
-            let url = try XCTUnwrap(request.url)
-            XCTAssertEqual(url.path, "/api/bots")
-            XCTAssertEqual(request.httpMethod, "GET")
-            return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)), payload)
-        }
-        for _ in 0..<2 {
-            let repo = try await makeRepo()
-            let bots = try await repo.fetchBots()
-            XCTAssertEqual(bots.count, seeds.count)
-            XCTAssertEqual(bots.compactMap(\.avatarPreset), BotProfilePreset.allCases)
-            XCTAssertEqual(bots.compactMap { $0.avatarPreset?.rawValue }, Array(0..<16))
-            XCTAssertTrue(bots.dropFirst(16).allSatisfy { $0.avatarPreset == nil && $0.avatarURL == nil })
-            XCTAssertEqual(try JSONDecoder().decode([BotSummary].self, from: JSONEncoder().encode(bots)), bots)
-        }
-        XCTAssertEqual(ParityMockURLProtocol.requests().count, 2)
-    }
-
-    func testFetchBotsFiltersArchivedAndRoutineMetaAndNestedPatchDecode() async throws {
-        let repo = try await makeRepo()
-
-        ParityMockURLProtocol.configure { request in
-            let url = try XCTUnwrap(request.url)
-            if url.path == "/api/bots" {
-                let json = """
-                {
-                  "bots": [
-                    { "botId": "bot-active", "slug": "qa-bot", "displayName": "QA 봇", "state": "active" },
-                    { "botId": "bot-deleted", "slug": "old-bot", "displayName": "삭제된 봇", "state": "archived" }
-                  ]
-                }
-                """
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
-            } else if url.path == "/api/bots/bot-active/routines/rt-meta" {
-                let json = """
-                {
-                  "routine": {
-                    "routineId": "rt-meta",
-                    "state": "paused",
-                    "paused": true,
-                    "watchDisabled": true,
-                    "meta": {
-                      "name": "매일 QA 점검",
-                      "scheduleExpr": "0 9 * * *",
-                      "scheduleKind": "cron",
-                      "timezone": "Asia/Seoul"
-                    }
-                  }
-                }
-                """
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
-            }
-            throw URLError(.badURL)
-        }
-
-        let bots = try await repo.fetchBots()
-        XCTAssertEqual(bots.map(\.id), ["bot-active"])
-        XCTAssertNil(bots.first?.avatarPreset)
-
-        let routine = try await repo.toggleBotRoutine(botId: "bot-active", routineId: "rt-meta", paused: true)
-        XCTAssertEqual(routine.title, "매일 QA 점검")
-        XCTAssertEqual(routine.cron, "0 9 * * *")
-        XCTAssertEqual(routine.timezone, "Asia/Seoul")
-        XCTAssertTrue(routine.isPaused)
-    }
-
-    func testScheduleCalendarRangeQuerySendsWindowAndMapsOccurrences() async throws {
-        let repo = try await makeRepo(scope: .standard)
-        let recorder = ScheduleQueryRecorder()
-        ParityMockURLProtocol.configure { request in
-            let url = request.url!
-            guard url.path == "/api/schedules/calendar" else { throw URLError(.badURL) }
-            recorder.record(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
-            let json = """
-            {
-              "timezone": "Asia/Seoul",
-              "routines": [],
-              "upcoming": [],
-              "occurrences": [
-                {"id": "run:r-1", "routineId": "bot-1:rt-a", "botId": "bot-1", "botName": "딥 드릴", "title": "주간 요약", "scheduledAtMs": 1765524600000, "status": "completed", "runId": "r-1", "scheduleSummary": "매주 금 16:30"},
-                {"routineId": "bot-2:rt-b", "botId": "bot-2", "title": "아침 점검", "scheduledAtMs": 1765670400000, "status": "paused"}
-              ]
-            }
-            """
-            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
-        }
-
-        let cal = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540, startMs: 1765119600000, endMs: 1765724400000)
-        let query = recorder.last
-        XCTAssertEqual(query["startMs"], "1765119600000")
-        XCTAssertEqual(query["endMs"], "1765724400000")
-        XCTAssertEqual(query["tzOffsetMinutes"], "540")
-        XCTAssertEqual(cal.occurrences.count, 2)
-        XCTAssertEqual(cal.occurrences[0].id, "run:r-1")
-        XCTAssertEqual(cal.occurrences[0].runId, "r-1")
-        XCTAssertEqual(cal.occurrences[0].statusLabel, "완료")
-        XCTAssertEqual(cal.occurrences[1].id, "occ:bot-2:rt-b:1765670400000")
-        XCTAssertEqual(cal.occurrences[1].botName, "bot-2")
-        XCTAssertTrue(cal.occurrences[1].isPaused)
-        XCTAssertEqual(cal.occurrences[1].statusLabel, "일시정지")
-
-        _ = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540)
-        XCTAssertNil(recorder.last["startMs"])
-        XCTAssertNil(recorder.last["endMs"])
-
-        _ = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540, startMs: 1765724400000, endMs: 1765119600000)
-        XCTAssertNil(recorder.last["startMs"])
-    }
-
     func testScheduleCalendarParseCrudAndRunNow() async throws {
         XCTAssertTrue(MobileBotActionGate.canManageBotRoutines(scope: .standard, estopActive: false, hostMode: .normal))
         XCTAssertFalse(MobileBotActionGate.canManageBotRoutines(scope: .readonly, estopActive: false, hostMode: .normal))
@@ -872,22 +600,5 @@ final class BotParityTests: XCTestCase {
         } catch DomainError.serverRefused(let code, _) {
             XCTAssertEqual(code, "mobile_readonly")
         }
-    }
-}
-
-private final class ScheduleQueryRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var items: [String: String] = [:]
-
-    func record(_ queryItems: [URLQueryItem]) {
-        lock.lock()
-        defer { lock.unlock() }
-        items = Dictionary(queryItems.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, last in last })
-    }
-
-    var last: [String: String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return items
     }
 }

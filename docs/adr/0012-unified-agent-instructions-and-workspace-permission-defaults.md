@@ -52,6 +52,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 ### 계약·불변식 (Contracts & Invariants)
 
 - `INSTRUCTIONS.md` 읽기 및 `/sync-cli` 쓰기는 심볼릭 링크 경로나 심볼릭 링크 파일을 절대 따라가지 않는다.
+  - 등록한 프로젝트 폴더 자체는 예외다. 그 폴더나 윗폴더가 링크면 세션을 실행할 때 먼저 실제 위치로 바꾼다. 프로젝트 안에서는 링크를 계속 따라가지 않는다. 등록한 경로에 `..`이 있으면 바꾸지 않는다(소유자 승인 2026-12-23, `#2585`).
 - 턴 실행 중 DB `items` 테이블의 사용자 입력 원문과 봇 설정 원문은 수정되지 않는다.
 - `/sync-cli` 외의 경로(서버 기동, 스냅샷 조회, 턴 실행)는 `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`를 자동으로 수정하지 않는다.
 

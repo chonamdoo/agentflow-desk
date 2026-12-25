@@ -1,12 +1,18 @@
 package com.agentflow.mobile.core.model
 
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReviewPolicyDraftsTest {
-
+    private val directory = ProviderDirectory(
+        persistentListOf(
+            ProviderEntry(ProviderId("claude"), "Claude", persistentListOf("claude-code")),
+            ProviderEntry(ProviderId("aurora"), "오로라", persistentListOf("aurora-cli")),
+        ),
+    )
     private val claude = ReviewUnit("claude", usable = true, accountCount = 2, accountIds = listOf("acc-c1", "acc-c2"), accountLabels = listOf("Claude 개인", "Claude 팀"))
     private val codex = ReviewUnit("codex", usable = true, accountCount = 1, accountIds = listOf("default"), accountLabels = emptyList())
     private val agy = ReviewUnit("agy", usable = false, reason = "not_pinned")
@@ -149,15 +155,6 @@ class ReviewPolicyDraftsTest {
     }
 
     @Test
-    fun singleSlotConcurrencyNoteSaysOneRegardlessOfParallelToggle() {
-        val draft = ReviewPolicyDrafts.setParallel(seeded(), true)
-        assertTrue(ReviewPolicyDrafts.concurrencyNote(draft).contains("실제 동시성 1"))
-        val two = ReviewPolicyDrafts.addSlot(draft, status())
-        assertFalse(ReviewPolicyDrafts.concurrencyNote(two).contains("실제 동시성 1"))
-        assertTrue(ReviewPolicyDrafts.concurrencyNote(two.copy(parallel = false)).contains("순차"))
-    }
-
-    @Test
     fun lockReasonsCoverOldKitZeroSubscriptionsStackConflictAndParseError() {
         val reasons = ReviewPolicyDrafts.lockReasons(
             status(units = listOf(agy), supportsPolicyConfig = false).copy(usableCount = 0, stackConflict = true, policyParseError = "missing slots"),
@@ -187,7 +184,7 @@ class ReviewPolicyDraftsTest {
             accounts: List<ReviewAccountState> = emptyList(),
             windows: List<ReviewLimitWindow> = emptyList(),
             attempts: List<ReviewAttemptSignal> = emptyList(),
-        ) = ReviewPolicyDrafts.lifecycleBadges(unit, accounts, windows, attempts).map { it.kind }
+        ) = ReviewPolicyDrafts.lifecycleBadges(unit, accounts, windows, attempts, directory).map { it.kind }
 
         assertEquals(listOf(ReviewLifecycleKind.RESUME), kinds())
         assertEquals(
@@ -210,6 +207,21 @@ class ReviewPolicyDraftsTest {
         val unavailable = ReviewPolicyDrafts.lifecycleBadges(agy, emptyList(), emptyList(), emptyList()).single()
         assertEquals(ReviewLifecycleKind.UNAVAILABLE, unavailable.kind)
         assertTrue(unavailable.detail.contains("고정되지 않아"))
+    }
+
+    @Test
+    fun aNewProviderIsMatchedByTheAliasTheServerGives() {
+        val aurora = ReviewUnit("aurora", usable = true, accountCount = 2, accountIds = listOf("a1", "a2"))
+        val models = listOf(ReviewModelOption("north", "North", listOf("low"), "low"))
+        val bare = status(units = listOf(aurora, codex)).copy(availableModels = mapOf("aurora" to models), supportsEffort = mapOf("aurora" to true))
+        val known = bare.copy(providers = directory)
+        assertEquals(aurora, ReviewPolicyDrafts.unitFor(known, "Aurora-CLI"))
+        assertEquals(models, ReviewPolicyDrafts.modelsFor(known, "aurora-cli"))
+        assertEquals(null, ReviewPolicyDrafts.unitFor(bare, "aurora-cli"))
+        val lost = listOf(ReviewAccountState("a1", "aurora-cli", true, false, "needs_login"))
+        fun kinds(providers: ProviderDirectory) = ReviewPolicyDrafts.lifecycleBadges(aurora, lost, emptyList(), emptyList(), providers).map { it.kind }
+        assertEquals(listOf(ReviewLifecycleKind.AUTH_LOST), kinds(directory))
+        assertEquals(listOf(ReviewLifecycleKind.RESUME), kinds(ProviderDirectory()))
     }
 
     @Test

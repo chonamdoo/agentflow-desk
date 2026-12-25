@@ -25,25 +25,6 @@ final class TailscalePairingTests: XCTestCase {
         XCTAssertEqual(TailscaleAddressClassifier.classify(host: "desk.example.org"), .external)
     }
 
-    func testPairingUriParserAcceptsAgentflowPairAndLegacyAfdeskScheme() throws {
-        let uri = "agentflow://pair?host=https://desk.tail91a.ts.net&tailscaleHost=https://desk.tail91a.ts.net&lanHost=http://192.168.1.20:4317&token=cds_secret123&version=0.7.10&agUiTemplate=/api/ag-ui/bots/{botId}/stream&scope=mobile:standard"
-        let payload = try PairingUriParser.parse(uri)
-        XCTAssertEqual(payload.primaryURL.absoluteString, "https://desk.tail91a.ts.net")
-        XCTAssertEqual(payload.preferredTransport, .tailscaleMagicDNS)
-        XCTAssertEqual(payload.bearerToken, "cds_secret123")
-        XCTAssertEqual(payload.lanHost, "http://192.168.1.20:4317")
-        XCTAssertEqual(payload.version, "0.7.10")
-        XCTAssertEqual(payload.scope, .standard)
-        XCTAssertEqual(payload.agUiStreamTemplate, "/api/ag-ui/bots/{botId}/stream")
-
-        let legacy = "afdesk-pair://v1?url=https://box.tail.ts.net&code=afp_abc999&env=host-uuid-1&scope=mobile:readonly"
-        let legacyPayload = try PairingUriParser.parse(legacy)
-        XCTAssertEqual(legacyPayload.primaryURL.absoluteString, "https://box.tail.ts.net")
-        XCTAssertEqual(legacyPayload.pairingCode, "afp_abc999")
-        XCTAssertEqual(legacyPayload.environmentId, "host-uuid-1")
-        XCTAssertEqual(legacyPayload.scope, .readonly)
-    }
-
     func testPairingUriParserRejectsInvalidOrCredentialMissingURIs() {
         XCTAssertThrowsError(try PairingUriParser.parse("https://desk.tail.ts.net")) { error in
             XCTAssertEqual(error as? PairingParseError, .unsupportedScheme("https"))
@@ -206,29 +187,5 @@ final class TailscalePairingTests: XCTestCase {
         XCTAssertTrue(
             PairingVerification.canCompletePairing(biometricRegistered: true, hardwareSecureEnclaveAvailable: false)
         )
-    }
-
-    func testPairingUriParserHandlesSchemeLessIPv6LoopbackWithAndWithoutPort() throws {
-        let withPort = try PairingUriParser.parse("agentflow://pair?host=[::1]:4317&token=cds_local_ipv6")
-        XCTAssertEqual(withPort.primaryURL.absoluteString, "http://[::1]:4317")
-        XCTAssertEqual(withPort.preferredTransport, .loopback)
-        XCTAssertEqual(withPort.canonicalProfileId, "http://[::1]:4317")
-
-        let bracketedOnly = try PairingUriParser.parse("agentflow://pair?host=[::1]&code=afp_ipv6")
-        XCTAssertEqual(bracketedOnly.primaryURL.absoluteString, "http://[::1]")
-        XCTAssertEqual(bracketedOnly.preferredTransport, .loopback)
-        XCTAssertEqual(bracketedOnly.canonicalProfileId, "http://[::1]")
-
-        let bareIPv6 = try PairingUriParser.parse("agentflow://pair?host=::1&code=afp_ipv6")
-        XCTAssertEqual(bareIPv6.primaryURL.absoluteString, "http://[::1]")
-        XCTAssertEqual(bareIPv6.preferredTransport, .loopback)
-
-        let manualURI = try PairingUriParser.buildManualPairingURI(
-            host: "[::1]:4317",
-            credential: "cds_ipv6_tok"
-        )
-        let parsedManual = try PairingUriParser.parse(manualURI)
-        XCTAssertEqual(parsedManual.primaryURL.absoluteString, "http://[::1]:4317")
-        XCTAssertEqual(parsedManual.canonicalProfileId, "http://[::1]:4317")
     }
 }

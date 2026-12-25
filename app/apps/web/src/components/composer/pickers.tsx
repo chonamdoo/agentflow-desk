@@ -124,6 +124,7 @@ export function AutonomyPicker({
   readOnlySupported = true,
   heading,
   disabled,
+  lockedReason,
 }: {
   value: AutonomyLevel;
   onChange: (v: AutonomyLevel) => void;
@@ -131,6 +132,7 @@ export function AutonomyPicker({
   readOnlySupported?: boolean;
   heading?: string;
   disabled?: boolean;
+  lockedReason?: string;
 }) {
   const { t } = useI18n();
   const cap = useOwnerCap();
@@ -156,6 +158,9 @@ export function AutonomyPicker({
         <DropdownMenuLabel className="text-2xs">
           {heading ?? t("composer.sessionPermissions")}
         </DropdownMenuLabel>
+        {lockedReason && (
+          <p className="px-(--s2u) pb-(--s1u) text-2xs text-muted-foreground">{lockedReason}</p>
+        )}
         {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
@@ -163,13 +168,15 @@ export function AutonomyPicker({
           return (
             <DropdownMenuItem
               key={level}
-              disabled={unavailable}
+              disabled={unavailable || (lockedReason !== undefined && level !== "read_only")}
               onSelect={() => onChange(level)}
               className="items-start py-1.5"
             >
               <o.icon className={cn("mt-0.5 size-4", o.tone)} />
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px]">{t(`composer.level.${level}`)}</span>
+                <span className="block text-[length:var(--t-ui)]">
+                  {t(`composer.level.${level}`)}
+                </span>
                 <span className="block text-2xs text-muted-foreground">
                   {unavailable ? t("composer.noReadOnly") : t(`composer.levelHint.${level}`)}
                 </span>
