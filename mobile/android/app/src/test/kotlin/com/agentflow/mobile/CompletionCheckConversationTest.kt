@@ -385,7 +385,7 @@ class CompletionCheckConversationTest {
         val layouts = mutableListOf<TextLayoutResult>()
         composeRule.onNode(hasText(words), useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-        assertFalse(words, layouts.single().hasVisualOverflow)
+        val l = layouts.single(); assertFalse("$words w=${l.size.width}/${l.multiParagraph.width}/${l.didOverflowWidth} h=${l.size.height}/${l.multiParagraph.height}/${l.didOverflowHeight} lines=${l.lineCount} max=${l.layoutInput.maxLines} c=${l.layoutInput.constraints}", l.hasVisualOverflow)
     }
 
     private fun show(

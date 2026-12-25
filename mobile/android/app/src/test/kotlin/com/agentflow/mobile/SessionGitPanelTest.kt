@@ -488,7 +488,7 @@ class SessionGitPanelTest {
         listOf("abc1234", "4개 모두 통과", "3개 · +38 −12").forEach { value ->
             val layout = layoutOf(value)
             assertEquals(value, 1, layout.lineCount)
-            assertFalse(value, layout.hasVisualOverflow)
+            assertFalse("$value w=${layout.size.width}/${layout.multiParagraph.width}/${layout.didOverflowWidth} h=${layout.size.height}/${layout.multiParagraph.height}/${layout.didOverflowHeight} lines=${layout.lineCount} max=${layout.layoutInput.maxLines} c=${layout.layoutInput.constraints}", layout.hasVisualOverflow)
         }
     }
 
