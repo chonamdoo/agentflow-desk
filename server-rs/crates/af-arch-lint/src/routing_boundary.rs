@@ -269,9 +269,15 @@ pub fn run_routing_boundary_check(
 ) -> Result<CheckPayload, String> {
     let mut em = Emitter::new(rule_id);
     for (rel, full) in collect_crate_rs_files(target_dir)? {
-        let raw = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-        let ast = syn::parse_file(&raw).map_err(|e| format!("parse Rust file '{rel}': {e}"))?;
         let is_agy_provider = rel == AGY_PROVIDER_PATH;
+        let raw = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+        if !is_agy_provider
+            && !raw.contains("parse_room_response")
+            && !raw.contains("parse_subagent_plan")
+        {
+            continue;
+        }
+        let ast = syn::parse_file(&raw).map_err(|e| format!("parse Rust file '{rel}': {e}"))?;
         let mut visitor = RoutingBoundaryVisitor {
             rel: &rel,
             is_agy_provider,
