@@ -16,11 +16,9 @@ COMPLETION_REPORT=""
 STAGE10_TMP_REPORT=""
 FULL_RUN=1
 FULL_RUN_REASON=""
-CHANGED_FILES_RAW=""
+CHANGED_CATEGORIES=" "
 SELECTED_STAGES=" "
 SELECTED_STAGE10_SUBSTEPS=" "
-MODEL_COVERAGE_FILES=""
-MODEL_COVERAGE_LOADED=0
 
 if [ "${CI:-}" = "true" ]; then
   STRICT_MODE=1
@@ -554,202 +552,82 @@ CI_STAGE_INVENTORY=(
 
 TOTAL_STAGES="${#CI_STAGE_INVENTORY[@]}"
 
-CI_KNOWN_TOP_LEVEL_ENTRIES=(
-  "app/"
-  "deploy/"
-  "design/"
-  "docs/"
-  "evidence/"
-  "experiments/"
-  "mobile/"
-  "native/"
-  "server-rs/"
-  "skills/"
-  "tests/"
-  "tools/"
-  ".agents/"
-  ".claude/"
-  ".codex/"
-  "AGENTS.md"
-  "CLAUDE.md"
-  "README.md"
-  "REVIEW.md"
-  "THIRD_PARTY_NOTICES.md"
-)
+CODE_REF_SEARCH_DIRS=("server-rs/" "experiments/" "tools/" "tests/" ".agent-flow/" "design/model/")
 
-CI_GLOBAL_FULL_RUN_PATTERNS=(
-  "tools/check-adr-ci.sh"
-  "tools/test-check-adr-ci-ssot.sh"
-  "tools/lint-diff.sh"
-  ".github/workflows/"
-  ".agent-flow/"
-  "Cargo.lock"
-  "*/Cargo.lock"
-)
-
-CI_STAGE_INPUT_RULES=(
-  "1|af_adr_lint|server-rs/crates/af-adr-lint/,server-rs/Cargo.toml"
-  "2|adr_diff_lint|always"
-  "3|rustfmt_changed|*.rs"
-  "4|clippy_server_rs|server-rs/"
-  "5|clippy_desk_protocol|experiments/desk-gpui/crates/desk-protocol/,experiments/desk-gpui/Cargo.toml,server-rs/crates/af-protocol/"
-  "6|gate_g1|server-rs/,app/packages/contracts/src/evidence-sha256.ts"
-  "7|repo_guards|always"
-  "8|provider_conformance|server-rs/"
-  "9|af_arch_lint|server-rs/,experiments/desk-gpui/,app/apps/,skills/skills.lock.json,skills/desk/control-desk/,skills/desk/codebase-gardener/,docs/qa/desk-feature-map.md"
-  "10|desk_tools_and_zero_python|substeps"
-  "11|release_wiring_ratchet|server-rs/,experiments/desk-gpui/crates/desk-protocol/,experiments/desk-gpui/Cargo.toml,tools/g1-wiring-pending.txt,tools/g2-contract-pending.txt,tools/g3-settings-pending.txt,tools/g3-settings-registry.json,tools/g5-release-pending.txt,tools/g5-release-audit.json"
-  "12|journeys_and_redlist|server-rs/,tests/journeys/,tests/journeys-redlist/"
-)
-
-CI_STAGE10_SUBSTEP_RULES=(
-  "zero_python|always"
-  "server_crates|server-rs/"
-  "desk_protocol_unit|experiments/desk-gpui/crates/desk-protocol/,experiments/desk-gpui/Cargo.toml,server-rs/crates/af-protocol/,server-rs/crates/af-policy/"
-  "web_unit|app/"
-  "web_build|app/"
-  "web_server_e2e|server-rs/,app/apps/web/e2e/,app/packages/contracts/"
-  "server_e2e|server-rs/,tests/journeys/"
-  "gen_ts_contracts|server-rs/crates/af-protocol/,server-rs/crates/af-policy/,server-rs/crates/af-desk-tools/,server-rs/Cargo.toml,app/apps/web/src/generated/contracts/"
-  "gen_spacing_tokens|design/tokens/spacing.json,app/apps/web/src/styles/generated-spacing.css,app/apps/web/src/index.css,experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs,experiments/desk-gpui/crates/desk-gpui/src/theme.rs,mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowSpacing.kt,mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt,mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowSpace.swift,mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift,server-rs/crates/af-desk-tools/,server-rs/Cargo.toml"
-  "gen_design_tokens|design/tokens/colors.json,design/tokens/primitives.json,app/apps/web/src/styles/generated-tokens.css,app/apps/web/src/index.css,experiments/desk-gpui/crates/desk-gpui/src/generated_tokens.rs,experiments/desk-gpui/crates/desk-gpui/src/theme.rs,mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowTokens.kt,mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt,mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowTokens.swift,mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift,server-rs/crates/af-desk-tools/,server-rs/Cargo.toml"
-  "gallery_tokens|design/tokens/,design/ui/agentflow/,docs/design/agentflow-1215/,mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedMobileDepth.kt,mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedMobileDepth.swift,mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowShell.swift"
-  "fixture_list|app/,design/,experiments/,mobile/,native/,server-rs/,tools/local-verification/,tools/verify-property-mutations.sh"
-  "contract_parity|server-rs/crates/af-protocol/,server-rs/crates/af-policy/,server-rs/crates/af-desk-tools/,server-rs/Cargo.toml,app/apps/web/src/generated/contracts/,app/packages/contracts/src/,tools/g2-contract-pending.txt"
-  "feature_map|docs/qa/desk-feature-map.md,skills/desk/control-desk/,app/apps/web/src/,experiments/desk-gpui/crates/desk-gpui/src/,mobile/ios/,mobile/android/,server-rs/crates/af-desk-server/src/,server-rs/crates/af-desk-tools/,server-rs/Cargo.toml,tools/feature-map-unmapped-web-controls-pending.txt,tools/ci-unrun-tests-pending.txt,tests/journeys/,tests/journeys-redlist/"
-  "model_drift|design/model/,coverage-tsv"
-)
-
-path_matches_entry() {
-  local path="$1" entry="$2"
-  case "$entry" in
-    always)
-      return 0
-      ;;
-    \**)
-      case "$path" in
-        $entry) return 0 ;;
-      esac
-      ;;
-    */)
-      case "$path" in
-        "${entry}"*) return 0 ;;
-      esac
-      ;;
-    *)
-      if [ "$path" = "$entry" ]; then
-        return 0
-      fi
-      ;;
+has_token() {
+  case "$1" in
+    *" $2 "*) return 0 ;;
   esac
   return 1
-}
-
-path_is_known_top_level() {
-  local path="$1" entry
-  for entry in "${CI_KNOWN_TOP_LEVEL_ENTRIES[@]}"; do
-    if path_matches_entry "$path" "$entry"; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-path_matches_rule_csv() {
-  local path="$1" csv="$2" entry
-  local old_ifs="$IFS"
-  IFS=','
-  for entry in $csv; do
-    IFS="$old_ifs"
-    if [ "$entry" = "coverage-tsv" ]; then
-      if path_in_model_coverage "$path"; then
-        return 0
-      fi
-    elif path_matches_entry "$path" "$entry"; then
-      return 0
-    fi
-    IFS=','
-  done
-  IFS="$old_ifs"
-  return 1
-}
-
-load_model_coverage_files() {
-  if [ "$MODEL_COVERAGE_LOADED" -eq 1 ]; then
-    return 0
-  fi
-  if [ "$MODEL_COVERAGE_LOADED" -eq 2 ]; then
-    return 1
-  fi
-  local cov_path="$REPO_ROOT/design/model/coverage.tsv"
-  if [ ! -f "$cov_path" ]; then
-    MODEL_COVERAGE_LOADED=2
-    return 1
-  fi
-  MODEL_COVERAGE_FILES="$(awk -F'\t' 'NR>1 && $3!="-" && $3!="" { n=split($3, a, ","); for (i=1; i<=n; i++) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", a[i]); if (a[i] != "") print a[i] } }' "$cov_path")"
-  MODEL_COVERAGE_LOADED=1
-  return 0
-}
-
-path_in_model_coverage() {
-  local path="$1"
-  if ! load_model_coverage_files; then
-    return 0
-  fi
-  grep -Fxq -- "$path" <<< "$MODEL_COVERAGE_FILES"
 }
 
 stage_is_selected() {
-  local stage_num="$1"
-  [ "$FULL_RUN" -eq 1 ] && return 0
-  case "$SELECTED_STAGES" in
-    *" ${stage_num} "*) return 0 ;;
-  esac
-  return 1
+  [ "$FULL_RUN" -eq 1 ] || has_token "$SELECTED_STAGES" "$1"
 }
 
 stage10_substep_is_selected() {
-  local substep_id="$1"
-  [ "$FULL_RUN" -eq 1 ] && return 0
-  case "$SELECTED_STAGE10_SUBSTEPS" in
-    *" ${substep_id} "*) return 0 ;;
+  [ "$FULL_RUN" -eq 1 ] || has_token "$SELECTED_STAGE10_SUBSTEPS" "$1"
+}
+
+select_stages() {
+  local s
+  for s in "$@"; do
+    has_token "$SELECTED_STAGES" "$s" || SELECTED_STAGES="${SELECTED_STAGES}${s} "
+  done
+}
+
+select_stage10_substeps() {
+  local sub
+  for sub in "$@"; do
+    has_token "$SELECTED_STAGE10_SUBSTEPS" "$sub" || SELECTED_STAGE10_SUBSTEPS="${SELECTED_STAGE10_SUBSTEPS}${sub} "
+  done
+}
+
+classify_changed_path() {
+  case "$1" in
+    *.rs|*/generated|*/generated/*|*/generated-*|*/Generated*) return 1 ;;
+    docs/*|evidence/*) printf 'docs' ;;
+    app/apps/web/src/*|app/apps/web/e2e/*) printf 'web' ;;
+    mobile/android/*|mobile/ios/*) printf 'mobile' ;;
+    */*) return 1 ;;
+    *.md) printf 'docs' ;;
+    *) return 1 ;;
   esac
+}
+
+check_code_refs() {
+  local scope="$1"
+  shift
+  local -a grep_args=()
+  local -a search_dirs=("${CODE_REF_SEARCH_DIRS[@]}")
+  local pat
+  for pat in "$@"; do
+    grep_args+=(-e "$pat")
+  done
+  [ "$scope" != "docs" ] || search_dirs+=("app/")
+  local match_out="" rc=0
+  if match_out="$(git -C "$REPO_ROOT" grep -F -l "${grep_args[@]}" -- "${search_dirs[@]}" 2>/dev/null)"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="${scope} file referenced in code: ${match_out%%$'\n'*}"
+    return 0
+  fi
+  if [ "$rc" -ne 1 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="git grep failed (rc=${rc})"
+    return 0
+  fi
   return 1
-}
-
-changed_files_match_rule() {
-  local csv="$1" rel_path
-  while IFS= read -r rel_path; do
-    [ -n "$rel_path" ] || continue
-    if path_matches_rule_csv "$rel_path" "$csv"; then
-      printf '%s' "$rel_path"
-      return 0
-    fi
-  done <<EOF
-$CHANGED_FILES_RAW
-EOF
-  return 1
-}
-
-select_stage() {
-  local stage_num="$1"
-  case "$SELECTED_STAGES" in
-    *" ${stage_num} "*) return 0 ;;
-  esac
-  SELECTED_STAGES="${SELECTED_STAGES}${stage_num} "
-}
-
-select_stage10_substep() {
-  local substep_id="$1"
-  case "$SELECTED_STAGE10_SUBSTEPS" in
-    *" ${substep_id} "*) return 0 ;;
-  esac
-  SELECTED_STAGE10_SUBSTEPS="${SELECTED_STAGE10_SUBSTEPS}${substep_id} "
 }
 
 compute_changed_plan() {
   FULL_RUN=0
   FULL_RUN_REASON=""
+  CHANGED_CATEGORIES=" "
   SELECTED_STAGES=" "
   SELECTED_STAGE10_SUBSTEPS=" "
 
@@ -760,110 +638,134 @@ compute_changed_plan() {
     return 0
   fi
 
-  if ! CHANGED_FILES_RAW="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only "$merge_base" 2>/dev/null)"; then
+  local changed_files_raw
+  if ! changed_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --no-renames "$merge_base" 2>/dev/null)"; then
     FULL_RUN=1
     FULL_RUN_REASON="git diff failed from merge-base $merge_base"
     return 0
   fi
 
-  local rel_path trigger
+  local -a doc_patterns=() other_patterns=()
+  local doc_seen=$'\n' other_seen=$'\n'
+  local changed_count=0 rel_path cat base parent pat
   while IFS= read -r rel_path; do
     [ -n "$rel_path" ] || continue
-    for trigger in "${CI_GLOBAL_FULL_RUN_PATTERNS[@]}"; do
-      if path_matches_entry "$rel_path" "$trigger"; then
-        FULL_RUN=1
-        FULL_RUN_REASON="global trigger changed: $rel_path"
-        return 0
-      fi
-    done
-    if ! path_is_known_top_level "$rel_path"; then
+    changed_count=$((changed_count + 1))
+    if ! cat="$(classify_changed_path "$rel_path")"; then
       FULL_RUN=1
-      FULL_RUN_REASON="unknown path or top-level entry: $rel_path"
+      FULL_RUN_REASON="outside safe categories: ${rel_path}"
       return 0
     fi
+    has_token "$CHANGED_CATEGORIES" "$cat" || CHANGED_CATEGORIES="${CHANGED_CATEGORIES}${cat} "
+    base="${rel_path##*/}"
+    parent=""
+    case "$rel_path" in
+      */*) parent="${rel_path%/*}" ;;
+    esac
+    for pat in "$rel_path" "$base" "$parent"; do
+      [ -n "$pat" ] || continue
+      if [ "$cat" = "docs" ]; then
+        case "$doc_seen" in
+          *$'\n'"$pat"$'\n'*) ;;
+          *) doc_seen="${doc_seen}${pat}"$'\n'; doc_patterns+=("$pat") ;;
+        esac
+      else
+        case "$other_seen" in
+          *$'\n'"$pat"$'\n'*) ;;
+          *) other_seen="${other_seen}${pat}"$'\n'; other_patterns+=("$pat") ;;
+        esac
+      fi
+    done
   done <<EOF
-$CHANGED_FILES_RAW
+$changed_files_raw
 EOF
 
-  local rule substep_id csv
-  for rule in "${CI_STAGE10_SUBSTEP_RULES[@]}"; do
-    IFS='|' read -r substep_id csv <<< "$rule"
-    if [ "$csv" = "always" ] || changed_files_match_rule "$csv" >/dev/null; then
-      select_stage10_substep "$substep_id"
-    fi
-  done
-
-  local stage_num stage_id
-  for rule in "${CI_STAGE_INPUT_RULES[@]}"; do
-    IFS='|' read -r stage_num stage_id csv <<< "$rule"
-    if [ "$csv" = "always" ]; then
-      select_stage "$stage_num"
-    elif [ "$csv" = "substeps" ]; then
-      if [ "$SELECTED_STAGE10_SUBSTEPS" != " " ]; then
-        select_stage "$stage_num"
-      fi
-    elif changed_files_match_rule "$csv" >/dev/null; then
-      select_stage "$stage_num"
-    fi
-  done
-
-  if stage_is_selected 11 && ! stage_is_selected 6; then
-    select_stage 6
+  if [ "$changed_count" -eq 0 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="no changed files detected"
+    return 0
   fi
-  if stage_is_selected 12 && ! stage_is_selected 6; then
-    select_stage 6
+  if [ "$(( ${#doc_patterns[@]} + ${#other_patterns[@]} ))" -gt 200 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="too many reference patterns to scan safely"
+    return 0
+  fi
+  if [ "${#doc_patterns[@]}" -gt 0 ] && check_code_refs docs "${doc_patterns[@]}"; then
+    return 0
+  fi
+  if [ "${#other_patterns[@]}" -gt 0 ] && check_code_refs non_docs "${other_patterns[@]}"; then
+    return 0
+  fi
+
+  select_stages 2 7 10
+  select_stage10_substeps zero_python fixture_list feature_map
+  if has_token "$CHANGED_CATEGORIES" web; then
+    select_stages 1 9 11
+    select_stage10_substeps web_unit web_build web_server_e2e contract_parity
+  fi
+  if has_token "$CHANGED_CATEGORIES" mobile; then
+    select_stages 9 11
+    select_stage10_substeps gen_spacing_tokens gen_design_tokens gallery_tokens
+  fi
+  if stage10_substep_is_selected web_server_e2e; then
+    select_stage10_substeps web_build
+  fi
+  if stage_is_selected 11; then
+    select_stages 6
   fi
 }
 
 print_changed_plan() {
-  local need_rust_cache=0 need_gpui_cache=0 need_node=0 need_pnpm=0 need_bun=0
+  local full_run_str="false" need_rust_cache="false" need_gpui_cache="false"
+  local need_node="false" need_pnpm="false" need_bun="false"
+  local categories_out="all" stages_out="1,2,3,4,5,6,7,8,9,10,11,12" substeps_out="all"
+
   if [ "$FULL_RUN" -eq 1 ]; then
-    need_rust_cache=1
-    need_gpui_cache=1
-    need_node=1
-    need_pnpm=1
-    need_bun=1
+    full_run_str="true"
+    need_rust_cache="true"
+    need_gpui_cache="true"
+    need_node="true"
+    need_pnpm="true"
+    need_bun="true"
   else
-    local s
-    for s in 1 4 6 8 9 11 12; do
-      if stage_is_selected "$s"; then
-        need_rust_cache=1
-        break
-      fi
+    local -a cats=() sel_stages=() sel_substeps=()
+    local cat s sub
+    for cat in docs web mobile; do
+      if has_token "$CHANGED_CATEGORIES" "$cat"; then cats+=("$cat"); fi
     done
-    local sub
+    categories_out="$(join_by ',' ${cats[@]+"${cats[@]}"})"
+    for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if stage_is_selected "$s"; then sel_stages+=("$s"); fi
+    done
+    stages_out="$(join_by ',' ${sel_stages[@]+"${sel_stages[@]}"})"
+    for sub in zero_python server_crates desk_protocol_unit web_unit web_build web_server_e2e server_e2e gen_ts_contracts gen_spacing_tokens gen_design_tokens gallery_tokens fixture_list contract_parity feature_map model_drift; do
+      if stage10_substep_is_selected "$sub"; then sel_substeps+=("$sub"); fi
+    done
+    substeps_out="$(join_by ',' ${sel_substeps[@]+"${sel_substeps[@]}"})"
+
+    for s in 1 2 4 6 7 8 9 11 12; do
+      if stage_is_selected "$s"; then need_rust_cache="true"; break; fi
+    done
     for sub in server_crates web_server_e2e server_e2e gen_ts_contracts gen_spacing_tokens gen_design_tokens contract_parity feature_map model_drift; do
-      if stage10_substep_is_selected "$sub"; then
-        need_rust_cache=1
-        break
-      fi
+      if stage10_substep_is_selected "$sub"; then need_rust_cache="true"; break; fi
     done
     if stage_is_selected 5 || stage_is_selected 11 || stage10_substep_is_selected desk_protocol_unit; then
-      need_gpui_cache=1
+      need_gpui_cache="true"
     fi
     if stage_is_selected 6; then
-      need_node=1
-      need_bun=1
+      need_node="true"
+      need_bun="true"
     fi
     for sub in web_unit web_build web_server_e2e gallery_tokens fixture_list; do
-      if stage10_substep_is_selected "$sub"; then
-        need_node=1
-        break
-      fi
+      if stage10_substep_is_selected "$sub"; then need_node="true"; break; fi
     done
     for sub in web_unit web_build web_server_e2e; do
-      if stage10_substep_is_selected "$sub"; then
-        need_pnpm=1
-        break
-      fi
+      if stage10_substep_is_selected "$sub"; then need_pnpm="true"; break; fi
     done
   fi
-  echo "full_run=${FULL_RUN}"
-  echo "need_rust_cache=${need_rust_cache}"
-  echo "need_gpui_cache=${need_gpui_cache}"
-  echo "need_node=${need_node}"
-  echo "need_pnpm=${need_pnpm}"
-  echo "need_bun=${need_bun}"
+  printf 'full_run=%s\ncategories=%s\nstages=%s\nstage10_substeps=%s\nneed_rust_cache=%s\nneed_gpui_cache=%s\nneed_node=%s\nneed_pnpm=%s\nneed_bun=%s\n' \
+    "$full_run_str" "$categories_out" "$stages_out" "$substeps_out" \
+    "$need_rust_cache" "$need_gpui_cache" "$need_node" "$need_pnpm" "$need_bun"
 }
 
 require_nonempty_unique_list() {
@@ -923,7 +825,7 @@ run_stage_3() {
     exit 2
   fi
   local changed_files_raw
-  changed_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --diff-filter=ACMR "$merge_base")"
+  changed_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --no-renames --diff-filter=ACMR "$merge_base")"
   local -a changed_rs=()
   local rel_path
   while IFS= read -r rel_path; do
@@ -1133,13 +1035,23 @@ run_stage_10() {
     echo "[stage 10/${TOTAL_STAGES}] skip substep web_unit (no changed files match inputs)"
   fi
 
+  local need_web_build=0
   local need_web_server_e2e=0
   local need_server_e2e=0
   if [ "$run_all" -eq 1 ] || stage10_substep_is_selected web_server_e2e; then
     need_web_server_e2e=1
   fi
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected web_build || [ "$need_web_server_e2e" -eq 1 ]; then
+    need_web_build=1
+  fi
   if [ "$run_all" -eq 1 ] || stage10_substep_is_selected server_e2e; then
     need_server_e2e=1
+  fi
+
+  if [ "$need_web_build" -eq 1 ]; then
+    pnpm --dir "$REPO_ROOT/app/apps/web" run build || return 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep web_build (no changed files match inputs)"
   fi
 
   local desk_server_bin=""
@@ -1153,22 +1065,18 @@ run_stage_10() {
   fi
 
   if [ "$need_web_server_e2e" -eq 1 ]; then
+    local web_dist_dir="$REPO_ROOT/app/apps/web/dist"
+    if [ ! -d "$web_dist_dir" ]; then
+      echo "check-adr-ci.sh: Stage 10 failed (missing web build output directory $web_dist_dir; run pnpm --dir app/apps/web run build first)" >&2
+      return 1
+    fi
     AFDESK_SERVER_BIN="$desk_server_bin" \
       pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
-  else
-    echo "[stage 10/${TOTAL_STAGES}] skip substep web_server_e2e (no changed files match inputs)"
-  fi
-
-  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected web_build; then
-    pnpm --dir "$REPO_ROOT/app/apps/web" run build || return 1
-  else
-    echo "[stage 10/${TOTAL_STAGES}] skip substep web_build (no changed files match inputs)"
-  fi
-
-  if [ "$need_web_server_e2e" -eq 1 ]; then
     pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || return 1
     AFDESK_SERVER_BIN="$desk_server_bin" \
       pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright test e2e/bots-c55-memory-live.spec.ts || return 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep web_server_e2e (no changed files match inputs)"
   fi
 
   if [ "$need_server_e2e" -eq 1 ]; then
@@ -1510,23 +1418,6 @@ validate_ssot_inventory() {
     seen_runners="${seen_runners}${runner_fn} "
     expected_num=$((expected_num + 1))
   done
-
-  if [ "${#CI_STAGE_INPUT_RULES[@]}" -ne "$TOTAL_STAGES" ]; then
-    echo "check-adr-ci.sh: SSOT validation failed (CI_STAGE_INPUT_RULES count mismatch: ${#CI_STAGE_INPUT_RULES[@]} != ${TOTAL_STAGES})" >&2
-    exit 1
-  fi
-  local rule_idx=1
-  local rule rule_num rule_id rule_csv rule_extra
-  for rule in "${CI_STAGE_INPUT_RULES[@]}"; do
-    rule_extra=""
-    IFS='|' read -r rule_num rule_id rule_csv rule_extra <<< "$rule"
-    if [ -n "$rule_extra" ] || [ "$rule_num" != "$rule_idx" ] || [ -z "$rule_id" ] || [ -z "$rule_csv" ]; then
-      echo "check-adr-ci.sh: SSOT validation failed (malformed CI_STAGE_INPUT_RULES entry: $rule)" >&2
-      exit 1
-    fi
-    rule_idx=$((rule_idx + 1))
-  done
-  require_nonempty_unique_list "CI_STAGE10_SUBSTEP_RULES" ${CI_STAGE10_SUBSTEP_RULES[@]+"${CI_STAGE10_SUBSTEP_RULES[@]}"}
 
   local declared_raw
   declared_raw="$(declare -F)"
