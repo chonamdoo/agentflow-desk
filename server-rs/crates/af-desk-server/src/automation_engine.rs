@@ -299,6 +299,80 @@ fn read_cursor_snapshot(
     .flatten()
 }
 
+fn is_active_run_status(status: &str) -> bool {
+    matches!(status, "queued" | "running")
+}
+
+fn update_active_run_state(
+    db: &DeskDb,
+    run_id: &str,
+    session_id: Option<&str>,
+    status: &str,
+    release_admission: bool,
+    error_json: Option<&Value>,
+    expected_status: Option<&str>,
+) -> Result<(AutomationRunRecord, bool), DbError> {
+    let finished_at = release_admission.then(af_desk_db::write::now_iso);
+    let err_json =
+        error_json.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+    let next_admission = release_admission.then_some(AUTOMATION_ADMISSION_RELEASED);
+    let changed = db.with_write_tx(|tx| {
+        let rows = match expected_status {
+            Some(expected) => tx.execute(
+                "UPDATE automation_runs
+                 SET status = ?1,
+                     session_id = COALESCE(?2, session_id),
+                     error = COALESCE(?3, error),
+                     finished_at = COALESCE(?4, finished_at),
+                     admission_state = COALESCE(?5, admission_state)
+                 WHERE id = ?6 AND status = ?7",
+                af_desk_db::rusqlite::params![
+                    status,
+                    session_id,
+                    err_json,
+                    finished_at,
+                    next_admission,
+                    run_id,
+                    expected,
+                ],
+            )?,
+            None => tx.execute(
+                "UPDATE automation_runs
+                 SET status = ?1,
+                     session_id = COALESCE(?2, session_id),
+                     error = COALESCE(?3, error),
+                     finished_at = COALESCE(?4, finished_at),
+                     admission_state = COALESCE(?5, admission_state)
+                 WHERE id = ?6 AND status IN ('queued', 'running')",
+                af_desk_db::rusqlite::params![
+                    status,
+                    session_id,
+                    err_json,
+                    finished_at,
+                    next_admission,
+                    run_id,
+                ],
+            )?,
+        };
+        if rows > 0 {
+            let ev = match status {
+                "completed" => "automation.run.completed",
+                "failed" => "automation.run.failed",
+                "cancelled" => "automation.run.cancelled",
+                _ => "automation.run.updated",
+            };
+            let _ = af_desk_db::write::append_event_on_conn(
+                tx,
+                session_id,
+                ev,
+                &json!({ "runId": run_id, "status": status, "sessionId": session_id }),
+            )?;
+        }
+        Ok(rows > 0)
+    })?;
+    Ok((db.get_automation_run(run_id)?, changed))
+}
+
 fn bind_admitted_run_session(
     db: &DeskDb,
     run_id: &str,
@@ -307,18 +381,16 @@ fn bind_admitted_run_session(
     release_admission: bool,
     error_json: Option<&Value>,
 ) -> Result<AutomationRunRecord, DbError> {
-    let updated =
-        db.update_automation_run_state(run_id, status, session_id, error_json, release_admission)?;
-    if release_admission {
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE automation_runs SET admission_state = ?1 WHERE id = ?2",
-                [AUTOMATION_ADMISSION_RELEASED, run_id],
-            )?;
-            Ok(())
-        })?;
-    }
-    Ok(updated)
+    Ok(update_active_run_state(
+        db,
+        run_id,
+        session_id,
+        status,
+        release_admission,
+        error_json,
+        None,
+    )?
+    .0)
 }
 
 fn resolve_project_tz(db: &DeskDb, project_id: Option<&str>) -> Option<String> {
@@ -2389,13 +2461,19 @@ async fn execute_automation_run_inner(
             };
             (Some(session), "running")
         };
+        let update_err = update_in_progress.then(|| {
+            json!({
+                "code": crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                "message": crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+            })
+        });
         let run = match bind_admitted_run_session(
             &db,
             &admitted_run_id,
             session_opt.as_ref().map(|s| s.id.as_str()),
             run_status,
             update_in_progress,
-            None,
+            update_err.as_ref(),
         ) {
             Ok(run) => run,
             Err(err) => {
@@ -2412,14 +2490,11 @@ async fn execute_automation_run_inner(
         };
         drop(admission);
         let Some(session) = session_opt else {
-            let err_val = json!({
-                "code": crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                "message": crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-            });
-            let failed_run =
-                bind_admitted_run_session(&db, &run.id, None, "failed", true, Some(&err_val))?;
-            return Ok(Err(failed_run));
+            return Ok(Err(run));
         };
+        if run.status != "running" {
+            return Ok(Err(run));
+        }
         let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
         let turn_model = effective_model.as_ref().map(|model| {
             af_desk_db::write_sessions::ChatTurnModel {
@@ -2624,47 +2699,93 @@ pub async fn cancel_automation_run_with_turn(
     db: &Arc<DeskDb>,
     run_id: &str,
 ) -> Result<AutomationRunRecord, DbError> {
-    let rid_l = run_id.to_string();
-    let existing = run_db_err(db, move |conn| conn.get_automation_run(&rid_l)).await?;
-    let session_lock = runtime
-        .zip(existing.session_id.as_deref())
-        .map(|(rt, sid)| rt.state.session_lock(sid));
-    let _guard = match session_lock.as_ref() {
-        Some(lock) => Some(lock.lock().await),
-        None => None,
-    };
-    if let (Some(rt), Some(sid)) = (runtime, existing.session_id.as_deref()) {
-        cancel_active_turn(&rt.state, sid);
-        rt.realtime.pty_sessions.kill_for_session(sid).await;
-    }
-    let rid = run_id.to_string();
-    let cancelled = run_db_err(db, move |conn| {
-        let run = conn.cancel_automation_run(&rid)?;
-        let _ = conn.with_conn(|sql_conn| {
-            sql_conn.execute(
-                "UPDATE automation_runs SET admission_state = ?1 WHERE id = ?2",
-                [AUTOMATION_ADMISSION_RELEASED, rid.as_str()],
-            )?;
-            Ok(())
-        });
-        if let Some(sid) = run.session_id.as_deref() {
-            let _ = conn.append_session_turn_with_model(
-                sid,
-                "stop",
-                &json!({}),
-                None,
-                &TurnEffortPatch::default(),
-                TurnOrigin::Host,
-            );
+    let mut locked_sid: Option<String> = None;
+    let mut session_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+    loop {
+        let rid_r = run_id.to_string();
+        let current = run_db_err(db, move |conn| conn.get_automation_run(&rid_r)).await?;
+        if !is_active_run_status(&current.status) {
+            drop(session_guard);
+            return Ok(current);
         }
-        Ok(run)
-    })
-    .await?;
-    if let Some(rt) = runtime {
-        sync_db_events_and_notify(&rt.db, &rt.realtime).await;
-        spawn_promote_next_waiting_run(rt, cancelled.automation_id.clone());
+        if runtime.is_some() && current.session_id != locked_sid {
+            drop(session_guard.take());
+            locked_sid = current.session_id.clone();
+            if let (Some(rt), Some(sid)) = (runtime, locked_sid.as_deref()) {
+                session_guard = Some(rt.state.session_lock(sid).lock_owned().await);
+            }
+            continue;
+        }
+        let was_running = current.status == "running";
+        if was_running && let (Some(rt), Some(sid)) = (runtime, current.session_id.as_deref()) {
+            cancel_active_turn(&rt.state, sid);
+            rt.realtime.pty_sessions.kill_for_session(sid).await;
+        }
+        let has_live_terminal = !was_running
+            && runtime
+                .zip(current.session_id.as_deref())
+                .is_some_and(|(rt, sid)| rt.realtime.pty_sessions.has_live_terminal(sid));
+        let rid = run_id.to_string();
+        let expected_status = current.status.clone();
+        let (cancelled, did_cancel) = run_db_err(db, move |conn| {
+            let (run, changed) = update_active_run_state(
+                conn,
+                &rid,
+                None,
+                "cancelled",
+                true,
+                None,
+                Some(expected_status.as_str()),
+            )?;
+            if changed && let Some(sid) = run.session_id.as_deref() {
+                let should_stop_session = if was_running {
+                    true
+                } else if has_live_terminal {
+                    false
+                } else {
+                    let untouched_queued = conn
+                        .get_session(sid)
+                        .is_ok_and(|sess| sess.status == "queued");
+                    let has_turns = conn
+                        .with_conn(|sql_conn| {
+                            let count: i64 = sql_conn.query_row(
+                                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                                [sid],
+                                |r| r.get(0),
+                            )?;
+                            Ok(count > 0)
+                        })
+                        .unwrap_or(true);
+                    untouched_queued && !has_turns
+                };
+                if should_stop_session {
+                    let _ = conn.append_session_turn_with_model(
+                        sid,
+                        "stop",
+                        &json!({}),
+                        None,
+                        &TurnEffortPatch::default(),
+                        TurnOrigin::Host,
+                    );
+                }
+            }
+            Ok((run, changed))
+        })
+        .await?;
+        if !did_cancel {
+            if is_active_run_status(&cancelled.status) {
+                continue;
+            }
+            drop(session_guard);
+            return Ok(cancelled);
+        }
+        drop(session_guard);
+        if let Some(rt) = runtime {
+            sync_db_events_and_notify(&rt.db, &rt.realtime).await;
+            spawn_promote_next_waiting_run(rt, cancelled.automation_id.clone());
+        }
+        return Ok(cancelled);
     }
-    Ok(cancelled)
 }
 
 fn spawn_promote_waiting_run(rt: &AutomationRuntime, wait_run_id: String) {
@@ -5767,6 +5888,575 @@ mod tests {
         assert_eq!(a_runs.len(), 1);
         assert_eq!(a_runs[0].status, "skipped");
         assert_eq!(a_runs[0].skip_reason.as_deref(), Some("overlap"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn insert_live_test_terminal(runtime: &AutomationRuntime, pty_id: &str, session_id: &str) {
+        use std::sync::Mutex;
+
+        use crate::pty_registry::{ManagedPtyEntry, PtySessionSharedState, ScrollbackBuffer};
+
+        let state = Arc::new(Mutex::new(PtySessionSharedState {
+            scrollback: ScrollbackBuffer::new(16),
+            cols: 80,
+            rows: 24,
+            active_client: None,
+            detached_at: None,
+            exited: false,
+            exit_code: None,
+            exited_at: None,
+        }));
+        let entry = ManagedPtyEntry {
+            pid: 0,
+            session_id: Some(session_id.to_string()),
+            cmd_tx: tokio::sync::mpsc::channel(1).0,
+            state,
+            detach_notify: Arc::new(tokio::sync::Notify::new()),
+            task: tokio::spawn(std::future::pending()),
+        };
+        assert!(
+            runtime
+                .realtime
+                .pty_sessions
+                .insert_entry(pty_id.to_string(), entry)
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    fn seed_active_session_work(
+        runtime: &AutomationRuntime,
+        pid: &str,
+        label: &str,
+    ) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        let (session, _) = runtime
+            .db
+            .create_session(
+                &json!({
+                    "title": label,
+                    "provider": "claude",
+                    "projectId": pid,
+                    "startedBy": { "kind": "user" }
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create session");
+        let turn_val = runtime
+            .db
+            .append_session_turn_with_model(
+                &session.id,
+                "message",
+                &json!({ "text": label }),
+                None,
+                &TurnEffortPatch::default(),
+                TurnOrigin::Owner,
+            )
+            .expect("append turn");
+        let turn_id = jstr(&turn_val, "turnId").unwrap_or("turn-1").to_string();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        runtime
+            .state
+            .active_turns
+            .lock()
+            .expect("active_turns")
+            .insert(
+                session.id.clone(),
+                crate::routes_batch3::ActiveTurnHandle {
+                    turn_id,
+                    cancel_tx,
+                    done_rx: None,
+                    af_bound: false,
+                },
+            );
+        insert_live_test_terminal(runtime, &format!("pty-{label}"), &session.id);
+        (session.id, cancel_rx)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_finished_waiting_and_running_runs_respects_active_session_work() {
+        let (root, runtime, pid) = test_db_runtime("cancel-finished-waiting-running");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Cancel Guard",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "hi", "provider": "claude" },
+                "guards": { "overlapPolicy": "run-anyway", "maxConcurrent": 8 },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        for terminal_status in ["completed", "failed", "cancelled"] {
+            let (sid, mut cancel_rx) = seed_active_session_work(&runtime, &pid, terminal_status);
+            let admitted_id = match runtime
+                .db
+                .try_admit_automation_run(&AutomationAdmissionRequest {
+                    automation_id: &auto.id,
+                    project_id: Some(&pid),
+                    triggered_by: "manual",
+                    slot_key: None,
+                    work_key_override: Some(&format!("wk:{terminal_status}")),
+                    session_id: None,
+                    now_ms: now_millis(),
+                    max_concurrent: 8,
+                    max_per_day: None,
+                    quiet_hours_active: false,
+                    overlap_policy_skip: false,
+                    force: false,
+                    allow_when_disabled: true,
+                    mode: AutomationAdmissionMode::ReserveSlot,
+                    promote_run_id: None,
+                    record_skip_run: false,
+                })
+                .expect("admit")
+            {
+                AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+                other => panic!("expected admitted run, got {other:?}"),
+            };
+            bind_admitted_run_session(
+                &runtime.db,
+                &admitted_id,
+                Some(&sid),
+                terminal_status,
+                true,
+                None,
+            )
+            .expect("finish run");
+
+            let seq_before = runtime.db.head_seq().expect("head seq");
+            let res = cancel_automation_run_with_turn(Some(&runtime), &runtime.db, &admitted_id)
+                .await
+                .expect("late cancel");
+            assert_eq!(res.status, terminal_status);
+            let contract = run_to_contract(&res);
+            assert_eq!(contract["id"], admitted_id);
+            assert_eq!(contract["status"], terminal_status);
+            assert_eq!(contract["sessionId"], sid);
+            assert!(matches!(
+                cancel_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(runtime.realtime.pty_sessions.has_live_terminal(&sid));
+            assert_eq!(
+                runtime.db.get_session(&sid).expect("session").status,
+                "running"
+            );
+            assert_eq!(
+                runtime.db.list_turns(&sid).expect("turns")[0].status,
+                "running"
+            );
+            let after_events = runtime
+                .db
+                .list_events_after(seq_before, 50)
+                .expect("after events");
+            assert!(
+                !after_events
+                    .iter()
+                    .any(|e| e.event_type == "automation.run.cancelled")
+            );
+            assert!(
+                !after_events
+                    .iter()
+                    .any(|e| e.event_type == "agent.turn.completed")
+            );
+        }
+
+        let (wait_run_id, wait_sid) = enqueue_waiting_run(&runtime, &auto.id, &pid);
+        let wait_turn = runtime
+            .db
+            .append_session_turn_with_model(
+                &wait_sid,
+                "message",
+                &json!({ "text": "waiting-session-user-work" }),
+                None,
+                &TurnEffortPatch::default(),
+                TurnOrigin::Owner,
+            )
+            .expect("append waiting turn");
+        let (wait_cancel_tx, mut wait_cancel_rx) = tokio::sync::oneshot::channel();
+        runtime
+            .state
+            .active_turns
+            .lock()
+            .expect("active_turns")
+            .insert(
+                wait_sid.clone(),
+                crate::routes_batch3::ActiveTurnHandle {
+                    turn_id: jstr(&wait_turn, "turnId").unwrap_or("turn-w").to_string(),
+                    cancel_tx: wait_cancel_tx,
+                    done_rx: None,
+                    af_bound: false,
+                },
+            );
+        insert_live_test_terminal(&runtime, "pty-waiting-work", &wait_sid);
+        let seq_before_wait = runtime.db.head_seq().expect("head seq");
+        let cancelled_wait =
+            cancel_automation_run_with_turn(Some(&runtime), &runtime.db, &wait_run_id)
+                .await
+                .expect("cancel waiting");
+        assert_eq!(cancelled_wait.status, "cancelled");
+        assert!(matches!(
+            wait_cancel_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(runtime.realtime.pty_sessions.has_live_terminal(&wait_sid));
+        assert_eq!(
+            runtime.db.get_session(&wait_sid).expect("wait sess").status,
+            "running"
+        );
+        assert_eq!(
+            runtime.db.list_turns(&wait_sid).expect("wait turns")[0].status,
+            "running"
+        );
+        let wait_events = runtime
+            .db
+            .list_events_after(seq_before_wait, 50)
+            .expect("wait events");
+        assert!(
+            wait_events
+                .iter()
+                .any(|e| e.event_type == "automation.run.cancelled")
+        );
+        assert!(
+            !wait_events
+                .iter()
+                .any(|e| e.event_type == "agent.turn.completed")
+        );
+
+        let (run_sid, mut run_cancel_rx) = seed_active_session_work(&runtime, &pid, "running");
+        let running_id = match runtime
+            .db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id: &auto.id,
+                project_id: Some(&pid),
+                triggered_by: "manual",
+                slot_key: None,
+                work_key_override: Some("wk:running"),
+                session_id: None,
+                now_ms: now_millis(),
+                max_concurrent: 8,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: true,
+                mode: AutomationAdmissionMode::ReserveSlot,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("admit running")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted run, got {other:?}"),
+        };
+        bind_admitted_run_session(
+            &runtime.db,
+            &running_id,
+            Some(&run_sid),
+            "running",
+            false,
+            None,
+        )
+        .expect("mark running");
+        let seq_before_running = runtime.db.head_seq().expect("head seq");
+        let cancelled_running =
+            cancel_automation_run_with_turn(Some(&runtime), &runtime.db, &running_id)
+                .await
+                .expect("cancel running");
+        assert_eq!(cancelled_running.status, "cancelled");
+        assert!(run_cancel_rx.try_recv().is_ok());
+        assert!(!runtime.realtime.pty_sessions.has_live_terminal(&run_sid));
+        assert_eq!(
+            runtime.db.get_session(&run_sid).expect("run sess").status,
+            "stopped"
+        );
+        assert_eq!(
+            runtime.db.list_turns(&run_sid).expect("run turns")[0].status,
+            "interrupted"
+        );
+        let running_events = runtime
+            .db
+            .list_events_after(seq_before_running, 50)
+            .expect("running events");
+        assert!(
+            running_events
+                .iter()
+                .any(|e| e.event_type == "automation.run.cancelled")
+        );
+
+        runtime.realtime.pty_sessions.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_rechecks_run_state_after_waiting_on_session_lock() {
+        let (root, runtime, pid) = test_db_runtime("cancel-lock-recheck");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Lock Recheck",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "hi", "provider": "claude" },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+        let (session, _) = runtime
+            .db
+            .create_session(
+                &json!({
+                    "title": "shared-session",
+                    "provider": "claude",
+                    "projectId": pid,
+                    "startedBy": { "kind": "user" }
+                }),
+                af_desk_db::UsageInitiatorKind::Automation,
+            )
+            .expect("create session");
+        let sid = session.id;
+        let run_id = match runtime
+            .db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id: &auto.id,
+                project_id: Some(&pid),
+                triggered_by: "manual",
+                slot_key: None,
+                work_key_override: Some("wk:lock-race"),
+                session_id: None,
+                now_ms: now_millis(),
+                max_concurrent: 1,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: true,
+                mode: AutomationAdmissionMode::ReserveSlot,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("admit")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted run, got {other:?}"),
+        };
+        bind_admitted_run_session(&runtime.db, &run_id, Some(&sid), "running", false, None)
+            .expect("mark running");
+
+        let session_lock = runtime.state.session_lock(&sid);
+        let lock_guard = Arc::clone(&session_lock).lock_owned().await;
+        let cancel_rt = runtime.clone();
+        let cancel_rid = run_id.clone();
+        let cancel_task = tokio::spawn(async move {
+            cancel_automation_run_with_turn(Some(&cancel_rt), &cancel_rt.db, &cancel_rid).await
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&session_lock) < 4 {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "cancel task did not wait on session lock"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        bind_admitted_run_session(&runtime.db, &run_id, Some(&sid), "completed", true, None)
+            .expect("complete while lock held");
+        let next_turn = runtime
+            .db
+            .append_session_turn_with_model(
+                &sid,
+                "message",
+                &json!({ "text": "follow-up turn" }),
+                None,
+                &TurnEffortPatch::default(),
+                TurnOrigin::Owner,
+            )
+            .expect("start follow-up turn");
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        runtime
+            .state
+            .active_turns
+            .lock()
+            .expect("active_turns")
+            .insert(
+                sid.clone(),
+                crate::routes_batch3::ActiveTurnHandle {
+                    turn_id: jstr(&next_turn, "turnId")
+                        .unwrap_or("turn-next")
+                        .to_string(),
+                    cancel_tx,
+                    done_rx: None,
+                    af_bound: false,
+                },
+            );
+        insert_live_test_terminal(&runtime, "pty-lock-recheck", &sid);
+        let seq_before = runtime.db.head_seq().expect("head seq");
+        drop(lock_guard);
+
+        let res = cancel_task
+            .await
+            .expect("join cancel task")
+            .expect("cancel result");
+        assert_eq!(res.status, "completed");
+        assert!(matches!(
+            cancel_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(runtime.realtime.pty_sessions.has_live_terminal(&sid));
+        assert_eq!(
+            runtime.db.get_session(&sid).expect("session").status,
+            "running"
+        );
+        assert_eq!(
+            runtime
+                .db
+                .list_turns(&sid)
+                .expect("turns")
+                .last()
+                .expect("follow-up turn")
+                .status,
+            "running"
+        );
+        let after_events = runtime
+            .db
+            .list_events_after(seq_before, 50)
+            .expect("after events");
+        assert!(
+            !after_events
+                .iter()
+                .any(|e| e.event_type == "automation.run.cancelled")
+        );
+        assert!(
+            !after_events
+                .iter()
+                .any(|e| e.event_type == "agent.turn.completed")
+        );
+
+        runtime.realtime.pty_sessions.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_before_session_bind_prevents_turn_start_while_uncancelled_starts_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, runtime, pid) = test_db_runtime("cancel-before-bind");
+        let calls_log = root.join("fake-cli-calls.log");
+        let cli = root.join("fake-automation-provider.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$*\" in *--input-format*) ;; *) /bin/cat >/dev/null ;; esac\n\
+             printf 'call\\n' >> \"{}\"\n\
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fake-auto-1\"}}\\n'\n\
+             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"fake-auto-1\",\"result\":\"ok\"}}\\n'\n",
+            calls_log.display()
+        );
+        std::fs::write(&cli, script).expect("write fake cli");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *runtime.state.test_provider_bin.lock().expect("provider") = Some(cli);
+
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Pre-bind Cancel",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "run once", "provider": "claude" },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        let trigger_sql = format!(
+            "CREATE TEMP TRIGGER cancel_before_bind AFTER INSERT ON sessions
+             BEGIN
+               UPDATE automation_runs
+               SET status = 'cancelled',
+                   admission_state = 'released',
+                   finished_at = COALESCE(finished_at, NEW.created_at)
+               WHERE automation_id = '{}'
+                 AND status = 'queued'
+                 AND admission_state = 'reserved';
+             END;",
+            auto.id
+        );
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch(&trigger_sql)?;
+                Ok(())
+            })
+            .expect("install trigger");
+
+        let cancelled =
+            execute_automation_run(&runtime, &auto.id, Some(&pid), "manual", None, None)
+                .await
+                .unwrap_or_else(|_| panic!("cancelled run must return record"));
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(
+            runtime
+                .db
+                .get_automation_run(&cancelled.id)
+                .expect("stored cancelled run")
+                .status,
+            "cancelled"
+        );
+        let turns_after_cancel: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .expect("count turns");
+        assert_eq!(turns_after_cancel, 0);
+        assert!(!calls_log.exists());
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER cancel_before_bind;")?;
+                Ok(())
+            })
+            .expect("drop trigger");
+
+        let mut rx = runtime.realtime.subscribe();
+        let started = execute_automation_run(&runtime, &auto.id, Some(&pid), "manual", None, None)
+            .await
+            .unwrap_or_else(|_| panic!("uncancelled run must start"));
+        assert_eq!(started.status, "running");
+        let sid = started.session_id.clone().expect("started session id");
+        assert_eq!(runtime.db.list_turns(&sid).expect("started turns").len(), 1);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "uncancelled turn did not complete");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev))
+                    if ev.session_id.as_deref() == Some(sid.as_str())
+                        && matches!(
+                            ev.event_type.as_str(),
+                            "agent.turn.completed" | "turn.completed"
+                        ) =>
+                {
+                    break;
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    panic!("realtime channel closed before turn completion")
+                }
+                Err(_) => panic!("timed out waiting for uncancelled turn completion"),
+            }
+        }
+        let logged_calls = std::fs::read_to_string(&calls_log)
+            .expect("calls log")
+            .lines()
+            .count();
+        assert_eq!(logged_calls, 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
