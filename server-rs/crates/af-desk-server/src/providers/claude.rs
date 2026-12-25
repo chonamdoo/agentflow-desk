@@ -327,18 +327,19 @@ mod auto_mode_fallback {
         };
         let mut args = spawn.args.clone();
         let mut replaced = false;
-        let mut idx = 0;
-        while idx < args.len() {
-            if args[idx] == "--permission-mode" && idx + 1 < args.len() && args[idx + 1] == "auto" {
-                args[idx + 1] = "acceptEdits".to_string();
+        let mut from = 0;
+        while let Some(found) = claude_option_at(&args[from..], |arg| {
+            arg == "--permission-mode" || arg == "--permission-mode=auto"
+        }) {
+            let at = from + found;
+            from = at + 1;
+            if args[at] == "--permission-mode=auto" {
+                args[at] = "--permission-mode=acceptEdits".to_string();
                 replaced = true;
-                idx += 2;
-            } else if args[idx] == "--permission-mode=auto" {
-                args[idx] = "--permission-mode=acceptEdits".to_string();
+            } else if args.get(from).is_some_and(|mode| mode == "auto") {
+                args[from] = "acceptEdits".to_string();
                 replaced = true;
-                idx += 1;
-            } else {
-                idx += 1;
+                from += 1;
             }
         }
         replaced.then(|| TurnTransport::OneShotCli {
@@ -1363,10 +1364,16 @@ impl PermissionMapping for ClaudeAdapter {
 }
 
 fn claude_option_value_at(args: &[String], option: &str) -> Option<usize> {
+    claude_option_at(args, |arg| arg == option)
+        .map(|at| at + 1)
+        .filter(|&at| at < args.len())
+}
+
+fn claude_option_at(args: &[String], is_option: impl Fn(&str) -> bool) -> Option<usize> {
     let mut at = 0;
-    while at + 1 < args.len() {
-        if args[at] == option {
-            return Some(at + 1);
+    while at < args.len() {
+        if is_option(&args[at]) {
+            return Some(at);
         }
         let skips_value = matches!(
             args[at].as_str(),
@@ -1797,9 +1804,10 @@ impl ClaudeAdapter {
                     attached_bot_mcp = true;
                 }
                 if attached_bot_mcp {
-                    let has_mode = args.iter().any(|arg| {
+                    let has_mode = claude_option_at(&args, |arg| {
                         arg == "--permission-mode" || arg.starts_with("--permission-mode=")
-                    });
+                    })
+                    .is_some();
                     if !has_mode {
                         args.push("--permission-mode".to_string());
                         args.push("dontAsk".to_string());
@@ -3512,6 +3520,102 @@ mod tests {
         assert_eq!(super::claude_option_value_at(&args, "--tools"), None);
         args.extend(["--tools".to_string(), "Read".to_string()]);
         assert_eq!(super::claude_option_value_at(&args, "--tools"), Some(9));
+    }
+
+    #[test]
+    fn accept_edits_retry_rewrites_the_permission_mode() {
+        let words =
+            |args: &[&str]| -> Vec<String> { args.iter().map(ToString::to_string).collect() };
+        let retried = |args: &[&str]| {
+            let mut transport = sample_claude_auto_transport();
+            if let TurnTransport::OneShotCli { spawn, .. } = &mut transport {
+                spawn.args = words(args);
+            }
+            super::transport_with_claude_accept_edits_fallback(&transport)
+                .map(|retry| retry.spawn_spec().args.clone())
+        };
+        assert_eq!(
+            retried(&[
+                "--append-system-prompt",
+                "--permission-mode=auto",
+                "--permission-mode",
+                "auto",
+            ]),
+            Some(words(&[
+                "--append-system-prompt",
+                "--permission-mode=auto",
+                "--permission-mode",
+                "acceptEdits",
+            ]))
+        );
+        assert_eq!(
+            retried(&["-p", "--permission-mode=auto"]),
+            Some(words(&["-p", "--permission-mode=acceptEdits"]))
+        );
+        assert_eq!(retried(&["--model", "--permission-mode=auto"]), None);
+    }
+
+    #[test]
+    fn bot_tool_turn_keeps_its_permission_mode() {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, ExternalMcpAttachment, ExternalMcpServer,
+            ExternalMcpTransport, IsolationScope, ResolvedPermission, SupportedProvider,
+            TurnInstructions, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let account_env = AccountRuntimeEnv::default();
+        for role in ["be brief", "--permission-mode", "--permission-mode=default"] {
+            let instructions = TurnInstructions::compose(
+                Some(role.to_string()),
+                EffectiveInstructions::empty_for_compat(),
+            );
+            let transport = SupportedProvider::Claude.launch(&TurnRequest {
+                prompt: "check",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::Supervised,
+                    false,
+                ),
+                isolation: IsolationScope::Bot,
+                account_env: &account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
+                skill_mcp: None,
+                external_mcp: Some(ExternalMcpAttachment {
+                    servers: vec![ExternalMcpServer {
+                        install_id: "install".to_string(),
+                        server_name: "docs".to_string(),
+                        display_name: "Docs".to_string(),
+                        risk_tier: "read_only".to_string(),
+                        discovered_tool_names: Vec::new(),
+                        transport: ExternalMcpTransport::Stdio {
+                            command: "docs".to_string(),
+                            args: Vec::new(),
+                            env: BTreeMap::new(),
+                            secret_env_keys: Vec::new(),
+                            cwd: None,
+                        },
+                    }],
+                    mcp_config_path: Some(std::path::PathBuf::from("/nonexistent/mcp.json")),
+                }),
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
+            });
+            let args = &transport.spawn_spec().args;
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--permission-mode", "dontAsk"])
+            );
+        }
     }
 
     #[test]
