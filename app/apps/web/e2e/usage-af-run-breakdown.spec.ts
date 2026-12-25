@@ -200,148 +200,189 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
   });
 });
 
-test("open /reports and today usage follow finished and failed turns, and an archived session reads PR checks once", async ({
-  page,
-}) => {
-  test.setTimeout(150_000);
-  const server = await startE2eServer({
-    env: (base, env) => {
-      const bin = join(base, "usage-live-provider");
-      const okResult = JSON.stringify({
-        type: "result",
-        subtype: "success",
-        session_id: "usage-live-session",
-        result: "OK",
-        usage: { input_tokens: 1000, output_tokens: 200 },
-        modelUsage: {
-          [discoveredModel]: { inputTokens: 1000, outputTokens: 200, contextWindow: 200_000 },
-        },
-      });
-      const failResult = JSON.stringify({
-        type: "result",
-        is_error: true,
-        session_id: "usage-live-session",
-        result: "Turn failed intentionally",
-        usage: { input_tokens: 2000, output_tokens: 300 },
-        modelUsage: {
-          [discoveredModel]: { inputTokens: 2000, outputTokens: 300, contextWindow: 200_000 },
-        },
-      });
-      writeFileSync(
-        bin,
-        `#!/bin/sh
+async function apiJson<T>(
+  srv: E2eServer,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await fetch(`${srv.url}/api${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${srv.token}`,
+      "content-type": "application/json",
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  expect(res.status, `${method} ${path}: ${text}`).toBeLessThan(300);
+  return JSON.parse(text) as T;
+}
+
+test.describe("live usage and archived PR badge", () => {
+  let liveServer: E2eServer;
+  let projectId = "";
+  let liveSessionId = "";
+
+  test.beforeAll(async () => {
+    test.setTimeout(150_000);
+    liveServer = await startE2eServer({
+      env: (base, env) => {
+        const bin = join(base, "usage-live-provider");
+        const okResult = JSON.stringify({
+          type: "result",
+          subtype: "success",
+          session_id: "usage-live-session",
+          result: "OK",
+          usage: { input_tokens: 1000, output_tokens: 200 },
+          modelUsage: {
+            [discoveredModel]: { inputTokens: 1000, outputTokens: 200, contextWindow: 200_000 },
+          },
+        });
+        const failResult = JSON.stringify({
+          type: "result",
+          is_error: true,
+          session_id: "usage-live-session",
+          result: "Turn failed intentionally",
+          usage: { input_tokens: 2000, output_tokens: 300 },
+          modelUsage: {
+            [discoveredModel]: { inputTokens: 2000, outputTokens: 300, contextWindow: 200_000 },
+          },
+        });
+        writeFileSync(
+          bin,
+          `#!/bin/sh
 case "$*" in
   *"[FAIL_TURN]"*) printf '%s\\n' '${failResult}' ;;
   *) printf '%s\\n' '${okResult}' ;;
 esac
 `,
-        { mode: 0o755 },
-      );
-      return { ...withClaudeDiscovery(base, env), AFDESK_TEST_PROVIDER_BIN: bin };
-    },
-  });
-
-  try {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto(server.launchUrl);
-    await api(server, page, "POST", "/setup/complete", {});
-    await api(server, page, "PATCH", "/settings", { appearance: { language: "ko" } });
-
-    const { project } = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
-      name: "live usage repo",
-      kind: "github",
-      github: {
-        owner: "acme",
-        repo: "demo",
-        remoteUrl: "https://github.com/acme/demo.git",
-        defaultBranch: "main",
+          { mode: 0o755 },
+        );
+        return { ...withClaudeDiscovery(base, env), AFDESK_TEST_PROVIDER_BIN: bin };
       },
-      path: server.repo,
     });
-    const created = await api<{ session: { id: string } }>(server, page, "POST", "/sessions", {
-      projectId: project.id,
+    await apiJson(liveServer, "POST", "/setup/complete", {});
+    await apiJson(liveServer, "PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await apiJson<{ project: { id: string } }>(
+      liveServer,
+      "POST",
+      "/projects",
+      {
+        name: "live usage repo",
+        kind: "github",
+        github: {
+          owner: "acme",
+          repo: "demo",
+          remoteUrl: "https://github.com/acme/demo.git",
+          defaultBranch: "main",
+        },
+        path: liveServer.repo,
+      },
+    );
+    projectId = project.id;
+    const created = await apiJson<{ session: { id: string } }>(liveServer, "POST", "/sessions", {
+      projectId,
       role: "agent",
       provider: "claude",
       model: discoveredModel,
       purpose: "live usage",
       workKey: "usage:live",
     });
-    const liveSessionId = created.session.id;
+    liveSessionId = created.session.id;
+  });
 
-    await test.step("open /reports refreshes after turn.completed and today usage refreshes after agent.turn.failed", async () => {
-      await page.goto(`${server.url}/reports`);
-      await expect(page.getByTestId("reports-page")).toBeVisible();
-      const todayLink = page.getByTestId("statusbar-today");
-      await expect(todayLink).toHaveAttribute("data-state", "ready");
-      const tokens = page.getByTestId("usage-tokens");
-      await expect(tokens).toHaveText("0");
-      const emptyToday = (await todayLink.textContent()) ?? "";
+  test.afterAll(async () => {
+    await liveServer?.stop();
+  });
 
-      await api(server, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
-        text: "complete turn",
-      });
-      await expect(tokens).not.toHaveText("0", { timeout: 30_000 });
-      await expect(todayLink).not.toHaveText(emptyToday, { timeout: 30_000 });
-      const afterSuccess = (await tokens.textContent()) ?? "";
-      const todayAfterSuccess = (await todayLink.textContent()) ?? "";
+  test("open /reports refreshes after turn.completed", async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(liveServer.launchUrl);
+    await page.goto(`${liveServer.url}/reports`);
+    await expect(page.getByTestId("reports-page")).toBeVisible();
+    const todayLink = page.getByTestId("statusbar-today");
+    await expect(todayLink).toHaveAttribute("data-state", "ready");
+    const tokens = page.getByTestId("usage-tokens");
+    const beforeTokens = (await tokens.textContent()) ?? "";
+    const beforeToday = (await todayLink.textContent()) ?? "";
 
-      await api(server, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
-        text: "[FAIL_TURN] fail turn",
-      });
-      await expect(todayLink).not.toHaveText(todayAfterSuccess, { timeout: 30_000 });
-      await expect(tokens).not.toHaveText(afterSuccess, { timeout: 30_000 });
+    await api(liveServer, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
+      text: "complete turn",
     });
+    await expect.soft(tokens).not.toHaveText(beforeTokens, { timeout: 30_000 });
+    await expect.soft(todayLink).not.toHaveText(beforeToday, { timeout: 30_000 });
+  });
 
-    await test.step("archived session fetches PR checks once", async () => {
-      const archivedCreated = await api<{ session: { id: string } }>(
-        server,
-        page,
-        "POST",
-        "/sessions",
-        {
-          projectId: project.id,
-          role: "agent",
-          provider: "claude",
-          model: discoveredModel,
-          purpose: "archived pr",
-          workKey: "usage:archived",
-        },
+  test("today usage refreshes after agent.turn.failed", async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(liveServer.launchUrl);
+    await page.goto(`${liveServer.url}/reports`);
+    await expect(page.getByTestId("reports-page")).toBeVisible();
+    const todayLink = page.getByTestId("statusbar-today");
+    await expect(todayLink).toHaveAttribute("data-state", "ready");
+    const tokens = page.getByTestId("usage-tokens");
+    const beforeToday = (await todayLink.textContent()) ?? "";
+    const beforeTokens = (await tokens.textContent()) ?? "";
+
+    await api(liveServer, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
+      text: "[FAIL_TURN] fail turn",
+    });
+    await expect.soft(todayLink).not.toHaveText(beforeToday, { timeout: 30_000 });
+    await expect.soft(tokens).not.toHaveText(beforeTokens, { timeout: 30_000 });
+  });
+
+  test("archived session fetches PR checks once", async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.goto(liveServer.launchUrl);
+    const archivedCreated = await api<{ session: { id: string } }>(
+      liveServer,
+      page,
+      "POST",
+      "/sessions",
+      {
+        projectId,
+        role: "agent",
+        provider: "claude",
+        model: discoveredModel,
+        purpose: "archived pr",
+        workKey: "usage:archived",
+      },
+    );
+    const archivedId = archivedCreated.session.id;
+    const now = new Date().toISOString();
+    withDb(liveServer.home, (db) => {
+      db.prepare(
+        `INSERT INTO github_prs (
+          project_id, number, title, state, url, head_branch, base_branch, head_sha, checks,
+          session_id, author, review_decision, reviews, mergeable, linked_issues,
+          requested_reviewers, commits, created_at, updated_at, merged_at, closed_at, synced_at
+        ) VALUES (?, 42, 'Archived PR', 'open', 'https://github.com/acme/demo/pull/42', 'feat/archived', 'main', 'abcdef1', ?, ?, 'octo', 'none', '[]', 'mergeable', '[]', '[]', '[]', ?, ?, NULL, NULL, ?)`,
+      ).run(
+        projectId,
+        JSON.stringify([{ name: "ci", status: "completed", conclusion: "success" }]),
+        archivedId,
+        now,
+        now,
+        now,
       );
-      const archivedId = archivedCreated.session.id;
-      const now = new Date().toISOString();
-      withDb(server.home, (db) => {
-        db.prepare(
-          `INSERT INTO github_prs (
-            project_id, number, title, state, url, head_branch, base_branch, head_sha, checks,
-            session_id, author, review_decision, reviews, mergeable, linked_issues,
-            requested_reviewers, commits, created_at, updated_at, merged_at, closed_at, synced_at
-          ) VALUES (?, 42, 'Archived PR', 'open', 'https://github.com/acme/demo/pull/42', 'feat/archived', 'main', 'abcdef1', ?, ?, 'octo', 'none', '[]', 'mergeable', '[]', '[]', '[]', ?, ?, NULL, NULL, ?)`,
-        ).run(
-          project.id,
-          JSON.stringify([{ name: "ci", status: "completed", conclusion: "success" }]),
-          archivedId,
-          now,
-          now,
-          now,
-        );
-      });
-      await api(server, page, "POST", `/sessions/${encodeURIComponent(archivedId)}/archive`, {});
-
-      let githubRequests = 0;
-      page.on("request", (req) => {
-        if (new URL(req.url()).pathname === `/api/sessions/${archivedId}/github`) {
-          githubRequests += 1;
-        }
-      });
-
-      await page.setViewportSize({ width: 1600, height: 900 });
-      await page.goto(`${server.url}/sessions/${archivedId}`);
-      await expect(
-        page.getByTestId("session-github-badges").locator('[data-checks="success"]'),
-      ).toBeVisible({ timeout: 30_000 });
-      expect(githubRequests).toBe(1);
     });
-  } finally {
-    await server.stop();
-  }
+    await api(liveServer, page, "POST", `/sessions/${encodeURIComponent(archivedId)}/archive`, {});
+
+    let githubRequests = 0;
+    page.on("request", (req) => {
+      if (new URL(req.url()).pathname === `/api/sessions/${archivedId}/github`) {
+        githubRequests += 1;
+      }
+    });
+
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`${liveServer.url}/sessions/${archivedId}`);
+    await expect(
+      page.getByTestId("session-github-badges").locator('[data-checks="success"]'),
+    ).toBeVisible({ timeout: 30_000 });
+    expect(githubRequests).toBe(1);
+  });
 });

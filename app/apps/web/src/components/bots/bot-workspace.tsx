@@ -603,12 +603,7 @@ const ROOM_STATE_ORDER: readonly RoomState[] = [
   "ESTOPPED",
 ];
 
-const ENDED_RUN_STATES: ReadonlySet<string> = new Set([
-  "DONE",
-  "FAILED",
-  "CANCELLED",
-  "ESTOPPED",
-]);
+const ENDED_RUN_STATES: ReadonlySet<string> = new Set(["DONE", "FAILED", "CANCELLED", "ESTOPPED"]);
 
 function mapComputerStateToFsm(state: BotRosterItem["computerState"]): BotComputerState {
   if (state === "bot_control") return "AUTONOMOUS";
@@ -1455,9 +1450,10 @@ export function BotWorkspace({
   };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
-  const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
-    [],
-  );
+  const [workflowOptionsState, setWorkflowOptionsState] = useState<{
+    readonly botId: string;
+    readonly options: readonly WorkflowDefinitionRecordWeb[];
+  }>({ botId: "", options: [] });
   const [runBusyStartedAt, setRunBusyStartedAt] = useState<number | null>(null);
   const [streamFallbackStartedAt, setStreamFallbackStartedAt] = useState<number | null>(null);
   const [roomStartedAt] = useState<number>(() => Date.now());
@@ -1511,7 +1507,7 @@ export function BotWorkspace({
     Record<string, BotWriteMode>
   >({});
   const [browserCapBusyByBotId, setBrowserCapBusyByBotId] = useState<Record<string, boolean>>({});
-  const [browserCapError, setBrowserCapError] = useState<string | null>(null);
+  const [browserCapErrorByBotId, setBrowserCapErrorByBotId] = useState<Record<string, string>>({});
   const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const [boardProjection, setBoardProjection] = useState(() =>
     boardSnapshot
@@ -1569,6 +1565,23 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
+  const [shownBotId, setShownBotId] = useState<string | null>(activeBotId);
+  if (shownBotId !== activeBotId) {
+    setShownBotId(activeBotId);
+    setLiveComputerOpen(false);
+    setRoutinesDisclosureOpen(false);
+    setWorkflowsDisclosureOpen(false);
+    setMsgContextMenu(null);
+    setSlashDismissedAt(null);
+    setSlashActive(0);
+    setMentionDismissedAt(null);
+    setMentionActive(0);
+  }
+  const browserCapError = activeBotId ? (browserCapErrorByBotId[activeBotId] ?? null) : null;
+  const workflowOptions =
+    activeBotId !== null && workflowOptionsState.botId === activeBotId
+      ? workflowOptionsState.options
+      : [];
   const sendBusy = useBotSendPending(activeBotId) || runBusy;
   useEffect(() => {
     if (sendBusy) {
@@ -1972,10 +1985,8 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const readOnlyProviders = (
-    useOptionalSnapshotData((s) => s.providers, undefined) ?? []
-  ).flatMap((p) =>
-    p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : [],
+  const readOnlyProviders = (useOptionalSnapshotData((s) => s.providers, undefined) ?? []).flatMap(
+    (p) => (p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : []),
   );
   const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
@@ -2024,7 +2035,12 @@ export function BotWorkspace({
         scopeJson: c.capability === BOT_BROWSER_READ_CAPABILITY ? '{"enabled":true}' : "{}",
       }));
 
-      setBrowserCapError(null);
+      setBrowserCapErrorByBotId((prev) => {
+        if (!(botId in prev)) return prev;
+        const next = { ...prev };
+        delete next[botId];
+        return next;
+      });
       setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: true }));
       setOptimisticCapabilitiesByBotId((prev) => ({ ...prev, [botId]: nextCapsRoster }));
 
@@ -2039,7 +2055,7 @@ export function BotWorkspace({
               delete next[botId];
               return next;
             });
-            setBrowserCapError(result.error);
+            setBrowserCapErrorByBotId((prev) => ({ ...prev, [botId]: result.error }));
             return;
           }
         }
@@ -2050,9 +2066,10 @@ export function BotWorkspace({
           delete next[botId];
           return next;
         });
-        setBrowserCapError(
-          err instanceof Error ? err.message : "브라우저 권한을 저장하지 못했습니다.",
-        );
+        setBrowserCapErrorByBotId((prev) => ({
+          ...prev,
+          [botId]: err instanceof Error ? err.message : "브라우저 권한을 저장하지 못했습니다.",
+        }));
       } finally {
         setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: false }));
       }
@@ -2255,7 +2272,10 @@ export function BotWorkspace({
   };
   const [checklistScope] = useState(() => nextChecklistScope++);
   const [checklistToggles, setChecklistToggles] = useState<readonly ChecklistToggle[]>([]);
-  const [botMaterialBlocked, setBotMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+  const [botMaterialBlockedByBotId, setBotMaterialBlockedByBotId] = useState<
+    Record<string, BlockedMaterialSend>
+  >({});
+  const botMaterialBlocked = activeBotId ? (botMaterialBlockedByBotId[activeBotId] ?? null) : null;
   const [roomMaterialBlocked, setRoomMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
   const botMaterialRefRef = useRef(botMaterialRef);
   botMaterialRefRef.current = botMaterialRef;
@@ -3530,7 +3550,12 @@ export function BotWorkspace({
         ? botModelSelectionState
         : null;
     const submittedModelSelection = submittedModelEntry?.value;
-    setBotMaterialBlocked(null);
+    setBotMaterialBlockedByBotId((prev) => {
+      if (!(submittedBotId in prev)) return prev;
+      const next = { ...prev };
+      delete next[submittedBotId];
+      return next;
+    });
     const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
     const retryKey = JSON.stringify([material, submittedModelSelection]);
     const clientMessageId =
@@ -3572,12 +3597,15 @@ export function BotWorkspace({
           restoreSubmittedDraft(res.error ?? null);
           const materialReason = attachedBotMaterial ? classifyMaterialApiError(res) : null;
           if (attachedBotMaterial && materialReason) {
-            setBotMaterialBlocked({
-              projectId: attachedBotMaterial.projectId,
-              reason: materialReason,
-              material: attachedBotMaterial,
-              serverMessage: res.error,
-            });
+            setBotMaterialBlockedByBotId((prev) => ({
+              ...prev,
+              [submittedBotId]: {
+                projectId: attachedBotMaterial.projectId,
+                reason: materialReason,
+                material: attachedBotMaterial,
+                serverMessage: res.error,
+              },
+            }));
           }
           return;
         }
@@ -3587,7 +3615,12 @@ export function BotWorkspace({
         setBotModelSelectionState((prev) => (prev === submittedModelEntry ? null : prev));
       }
       if (attachedBotMaterial) {
-        setBotMaterialBlocked(null);
+        setBotMaterialBlockedByBotId((prev) => {
+          if (!(submittedBotId in prev)) return prev;
+          const next = { ...prev };
+          delete next[submittedBotId];
+          return next;
+        });
         const liveBotMaterial = botMaterialRefRef.current;
         if (
           liveBotMaterial &&
@@ -4195,7 +4228,9 @@ export function BotWorkspace({
                         <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
                           사람 확인이 필요한 경우
                         </p>
-                        <p className="text-[length:var(--t-2xs)]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
+                        <p className="text-[length:var(--t-2xs)]">
+                          봇 실행을 멈추고 사람의 확인을 기다립니다.
+                        </p>
                       </div>
                     </div>
                   </div>
@@ -4750,7 +4785,13 @@ export function BotWorkspace({
                     blocked={botMaterialBlocked}
                     busy={sendBusy}
                     onUnlink={() => {
-                      setBotMaterialBlocked(null);
+                      const targetBotId = activeBot.botId;
+                      setBotMaterialBlockedByBotId((prev) => {
+                        if (!(targetBotId in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[targetBotId];
+                        return next;
+                      });
                       onChangeBotMaterialRef?.(null);
                     }}
                     testIdPrefix="bot-material"
@@ -6774,7 +6815,10 @@ export function BotWorkspace({
                           name: sk.name,
                         }))}
                       onDefinitionsChanged={(defs) =>
-                        setWorkflowOptions(Array.isArray(defs) ? defs : [])
+                        setWorkflowOptionsState({
+                          botId: activeBot.botId,
+                          options: Array.isArray(defs) ? defs : [],
+                        })
                       }
                     />
                   </div>

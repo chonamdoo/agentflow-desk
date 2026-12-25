@@ -119,6 +119,8 @@ import { useConnectionStore } from "@/stores/connection";
 const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
 const MAX_RECENT_BOT_EVENTS = 64;
+const botErrorScope = (botId: string) => `bot:${botId}`;
+const roomErrorScope = (roomId: string) => `room:${roomId}`;
 
 function mapRealtimeBotState(
   state: string,
@@ -292,14 +294,44 @@ function ScopedBotsPage({
   const [pendingPackFiles, setPendingPackFiles] = useState<ImportBundleFile[] | null>(null);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
-  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [dispatchErrorByScope, setDispatchErrorByScope] = useState<Record<string, string>>({});
+  const [globalDispatchError, setGlobalDispatchError] = useState<string | null>(null);
+  const setDispatchError = useCallback((message: string | null, scope: string | null = null) => {
+    if (scope === null) {
+      setGlobalDispatchError(message);
+      return;
+    }
+    setDispatchErrorByScope((prev) => {
+      if (message === null) {
+        if (!(scope in prev)) return prev;
+        const next = { ...prev };
+        delete next[scope];
+        return next;
+      }
+      return { ...prev, [scope]: message };
+    });
+  }, []);
   const dispatchErrorRef = useRef<HTMLDivElement | null>(null);
   const [dispatchErrorOverflow, setDispatchErrorOverflow] = useState(false);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const [wasViewOnly, setWasViewOnly] = useState(viewOnly);
   if (wasViewOnly !== viewOnly) {
     setWasViewOnly(viewOnly);
-    if (!viewOnly && isViewOnlyReason(dispatchError)) setDispatchError(null);
+    if (!viewOnly) {
+      if (isViewOnlyReason(globalDispatchError)) setGlobalDispatchError(null);
+      setDispatchErrorByScope((prev) => {
+        let changed = false;
+        const next: Record<string, string> = {};
+        for (const [key, msg] of Object.entries(prev)) {
+          if (isViewOnlyReason(msg)) {
+            changed = true;
+          } else {
+            next[key] = msg;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
   }
   const [dispatchErrorOpen, setDispatchErrorOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
@@ -527,7 +559,15 @@ function ScopedBotsPage({
   const settlingSendsRef = useRef(new Set<string>());
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
   const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
-  const displayedDispatchError = dispatchError ?? activeBotSendError;
+  const activeErrorScope = selectedRoomId
+    ? roomErrorScope(selectedRoomId)
+    : effectiveSelectedBotId
+      ? botErrorScope(effectiveSelectedBotId)
+      : null;
+  const scopedDispatchError = activeErrorScope
+    ? (dispatchErrorByScope[activeErrorScope] ?? null)
+    : null;
+  const displayedDispatchError = scopedDispatchError ?? globalDispatchError ?? activeBotSendError;
   const libraryEntries = effectiveSelectedBotId
     ? (scopedLibraryByBotId[effectiveSelectedBotId] ?? [])
     : unscopedLibrary;
@@ -1296,6 +1336,9 @@ function ScopedBotsPage({
     if (prevBotId && prevBotId !== effectiveSelectedBotId) {
       botScopeSeqRef.current += 1;
       closePage();
+      setLiveComputerFrame(null);
+      setLiveComputerConnected(false);
+      setDispatchErrorOpen(false);
       const leaving = botTranscriptsRef.current[prevBotId];
       if (leaving) {
         commitTranscript(prevBotId, resetBotTranscriptOnReconnect(leaving));
@@ -1317,9 +1360,10 @@ function ScopedBotsPage({
     (ticket: CardTicketDispatch) => {
       const sourceCard = needsYouCardsRef.current.find((c) => c.cardId === ticket.cardId);
       const preview = sourceCard?.sendPreview;
+      const ticketScope = sourceCard?.botId ? botErrorScope(sourceCard.botId) : null;
       if (preview && settlingSendsRef.current.has(ticket.approvalId)) return;
       if (preview) settlingSendsRef.current.add(ticket.approvalId);
-      setDispatchError(null);
+      setDispatchError(null, ticketScope);
       void dispatchCardTicket(ticket, sourceCard).then((result) => {
         if (result.ok) {
           if (preview && ticket.action === "approve") {
@@ -1337,20 +1381,21 @@ function ScopedBotsPage({
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
-        setDispatchError(sendFailureText(t, preview, result));
+        setDispatchError(sendFailureText(t, preview, result), ticketScope);
         void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
       });
     },
-    [onTicketDispatched, queryClient, t, triggerRefresh],
+    [onTicketDispatched, queryClient, setDispatchError, t, triggerRefresh],
   );
 
   const handleTakeControl = useCallback(
     (botId: string) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void postControlHandoff("take_control").then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1360,15 +1405,16 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleHandBackControl = useCallback(
     (botId: string) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void postControlHandoff("hand_back").then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1378,33 +1424,35 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleAutonomyChange = useCallback(
     (botId: string, level: 0 | 1 | 2 | 3) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, autonomyLevel: level } : b)));
       void patchBot(botId, { autonomyLevel: level }).then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           triggerRefresh();
         }
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleWriteModeChange = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       const seq = (writeModeSeqRef.current.get(botId) ?? 0) + 1;
       writeModeSeqRef.current.set(botId, seq);
       setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, writeMode } : b)));
       void patchBot(botId, { writeMode }).then((result) => {
         if (!mountedRef.current || writeModeSeqRef.current.get(botId) !== seq) return;
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           triggerRefresh();
           return;
         }
@@ -1423,15 +1471,16 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleToggleBotState = useCallback(
     (botId: string, nextState: "active" | "paused") => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void patchBot(botId, { state: nextState }).then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1442,7 +1491,7 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
@@ -1453,6 +1502,7 @@ function ScopedBotsPage({
       const trimmedBotId = botId.trim();
       const trimmedConversationId = conversationId.trim();
       if (!trimmedBotId || !trimmedConversationId) return false;
+      const scope = botErrorScope(trimmedBotId);
       const isSameScope = () => {
         if (
           selectedRoomIdRef.current !== null ||
@@ -1465,7 +1515,7 @@ function ScopedBotsPage({
         return !currentConversationId || currentConversationId === trimmedConversationId;
       };
       if (mountedRef.current && isSameScope()) {
-        setDispatchError(null);
+        setDispatchError(null, scope);
       }
       const result = await postStopBotConversation(trimmedBotId, trimmedConversationId);
       if (authEpoch !== getComposerDraftAuthEpoch()) return false;
@@ -1475,7 +1525,7 @@ function ScopedBotsPage({
           return false;
         }
         if (mountedRef.current && isSameScope()) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
         }
         return false;
       }
@@ -1484,7 +1534,7 @@ function ScopedBotsPage({
       }
       return true;
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const showWrittenRoom = useCallback(
@@ -1522,17 +1572,18 @@ function ScopedBotsPage({
 
   const handleStopRoom = useCallback(
     (roomId: string, turnSeq?: number) => {
-      setDispatchError(null);
+      const scope = roomErrorScope(roomId);
+      setDispatchError(null, scope);
       void postStopBotRoom(roomId, turnSeq).then((result) => {
         if (!mountedRef.current) return;
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         showWrittenRoom(roomId, result.room);
       });
     },
-    [showWrittenRoom],
+    [setDispatchError, showWrittenRoom],
   );
 
   const handleChangeRoom = useCallback(
@@ -1562,17 +1613,18 @@ function ScopedBotsPage({
 
   const handleDeleteBot = useCallback(
     (botId: string) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void deleteBot(botId).then((result) => {
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) => prev.filter((b) => b.botId !== botId));
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const genUiSubmitsRef = useRef(new Set<string>());
@@ -1580,13 +1632,14 @@ function ScopedBotsPage({
     async (botId: string, blockId: string, values: Record<string, string>) => {
       const submitKey = `${botId}:${blockId}`;
       if (genUiSubmitsRef.current.has(submitKey)) return;
+      const scope = botErrorScope(botId);
       genUiSubmitsRef.current.add(submitKey);
-      setDispatchError(null);
+      setDispatchError(null, scope);
       const result = await submitBotGenUiForm(botId, blockId, values);
       genUiSubmitsRef.current.delete(submitKey);
       if (!mountedRef.current) return;
       if (!result.ok) {
-        setDispatchError(result.error);
+        setDispatchError(result.error, scope);
         return;
       }
       setGenUiBlocksByBotId((prev) => ({
@@ -1595,7 +1648,7 @@ function ScopedBotsPage({
       }));
       triggerRefresh();
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const setBotRunBusy = useCallback((botId: string, busy: boolean) => {
@@ -1622,7 +1675,7 @@ function ScopedBotsPage({
       if ((!trimmed && !upload?.attachments.length) || runBusyByBotIdRef.current[botId])
         return false;
       setBotRunBusy(botId, true);
-      setDispatchError(null);
+      setDispatchError(null, botErrorScope(botId));
       const authEpoch = getComposerDraftAuthEpoch();
       const clientMessageId =
         upload?.clientMessageId ??
@@ -1703,16 +1756,17 @@ function ScopedBotsPage({
         }
       }
     },
-    [commitTranscript, setBotRunBusy, triggerRefresh],
+    [commitTranscript, setBotRunBusy, setDispatchError, triggerRefresh],
   );
 
   const handleToggleRoutine = useCallback(
     (botId: string, routineId: string, paused: boolean) => {
-      setDispatchError(null);
+      const scope = botErrorScope(botId);
+      setDispatchError(null, scope);
       void patchBotRoutine(botId, routineId, paused).then((result) => {
         if (!mountedRef.current) return;
         if (!result.ok) {
-          setDispatchError(result.error);
+          setDispatchError(result.error, scope);
           return;
         }
         setBots((prev) =>
@@ -1735,20 +1789,25 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [setDispatchError, triggerRefresh],
   );
 
   const handleSubscribeComputerFrames = useCallback(
     (botId: string) => {
       return subscribeBotComputerStream({
         botId,
-        onConnected: setLiveComputerConnected,
+        onConnected: (connected) => {
+          if (effectiveSelectedBotIdRef.current === botId) {
+            setLiveComputerConnected(connected);
+          }
+        },
         onStatus: (evt) => {
           setBots((prev) =>
             prev.map((b) =>
               b.botId === evt.botId ? { ...b, computerState: evt.computerState } : b,
             ),
           );
+          if (effectiveSelectedBotIdRef.current !== evt.botId) return;
           setLiveComputerFrame((prev) => ({
             botId: evt.botId,
             timestamp: evt.at,
@@ -1760,6 +1819,7 @@ function ScopedBotsPage({
           }));
         },
         onFrame: (frame, blob) => {
+          if (effectiveSelectedBotIdRef.current !== frame.botId) return;
           let previewUrl: string | null = null;
           if (blob) {
             previewUrl = frameBlobLru.put(`${frame.botId}:${frame.seq ?? frame.timestamp}`, blob);
@@ -2339,6 +2399,7 @@ function ScopedBotsPage({
                 .catch((err) => {
                   setDispatchError(
                     err instanceof Error ? err.message : "첫 대화 예약 추가에 실패했습니다.",
+                    botErrorScope(botId),
                   );
                 });
             }}

@@ -474,4 +474,79 @@ describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and g
     expect(screen.queryByText("첫 대화 메시지")).toBeNull();
     expect(botAMessageCalls).toBe(2);
   });
+
+  it("hides Bot A errors and live computer panel after switching to Bot B, including late Bot A failures", async () => {
+    const botALateFailure = deferred<Response>();
+    let botAPatches = 0;
+    const botALive: BotRosterItem = { ...BOT_A, status: "paused", computerState: "bot_control" };
+    const botBLive: BotRosterItem = { ...BOT_B, computerState: "bot_control" };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (path === "/api/bots/status") {
+        return Promise.resolve(
+          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
+        );
+      }
+      if (path === "/api/bots") {
+        return Promise.resolve(
+          jsonResponse({
+            bots: [
+              { ...botALive, displayName: botALive.name, state: "paused" },
+              { ...botBLive, displayName: botBLive.name, state: "active" },
+            ],
+          }),
+        );
+      }
+      if (path === "/api/bots/bot-a" && method === "PATCH") {
+        botAPatches += 1;
+        if (botAPatches === 1) {
+          return Promise.resolve(jsonResponse({ error: "Alpha first error" }, 500));
+        }
+        return botALateFailure.promise;
+      }
+      if (path.endsWith("/messages")) {
+        return Promise.resolve(jsonResponse({ messages: [], hasMore: false, nextBeforeSeq: null }));
+      }
+      if (path.endsWith("/library")) {
+        return Promise.resolve(jsonResponse({ entries: [], total: 0 }));
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return Promise.resolve(jsonResponse({ runs: [], blocks: [] }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const { rerender } = renderWithClient(
+      <BotsPage initialBots={[botALive, botBLive]} routeBotId="bot-a" />,
+    );
+
+    fireEvent.click(await screen.findByTestId("live-computer-toggle-btn"));
+    expect(screen.getByTestId("live-computer-panel")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("bot-guidance-toggle-state-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bots-dispatch-error").textContent).toContain("Alpha first error"),
+    );
+
+    fireEvent.click(screen.getByTestId("bot-guidance-toggle-state-btn"));
+    await waitFor(() => expect(botAPatches).toBe(2));
+
+    rerender(
+      <ClientWrapper>
+        <BotsPage initialBots={[botALive, botBLive]} routeBotId="bot-b" />
+      </ClientWrapper>,
+    );
+
+    await waitFor(() => expect(screen.queryByTestId("bots-dispatch-error")).toBeNull());
+    expect(screen.queryByTestId("live-computer-panel")).toBeNull();
+
+    botALateFailure.resolve(jsonResponse({ error: "Alpha late error" }, 500));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+  });
 });
