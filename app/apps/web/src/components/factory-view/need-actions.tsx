@@ -1,3 +1,4 @@
+import { stoppedRetry } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ExternalLink, FileCheck, MessageCircleQuestion, RotateCcw, X } from "lucide-react";
@@ -42,6 +43,10 @@ export function NeedActions({
   if (!need) return null;
   const busy = retry.isPending || dismiss.isPending;
   const prUrl = card.pr?.pr.url ?? card.item.ownedPr?.url ?? card.item.pr?.url ?? null;
+  const canRetry =
+    need.kind === "retry" ||
+    need.kind === "retry_or_dismiss" ||
+    (need.kind === "merge" && stoppedRetry(card.item) !== null);
   return (
     <div
       className={cn("flex flex-wrap items-center gap-1", className)}
@@ -56,10 +61,10 @@ export function NeedActions({
           <ExternalLink /> Open PR
         </Button>
       )}
-      {(need.kind === "retry" || need.kind === "retry_or_dismiss") && (
+      {canRetry && (
         <Button
           size="xs"
-          variant="action"
+          variant={need.kind === "merge" && prUrl ? "ghost" : "action"}
           onClick={() => retry.mutate()}
           disabled={busy}
           aria-label={`Retry ${name}`}
