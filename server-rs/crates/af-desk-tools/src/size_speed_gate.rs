@@ -114,6 +114,7 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
             "--server-profile" => {
                 let raw = next_arg_value(args, &mut i, f)?;
                 if raw.is_empty()
+                    || raw.starts_with('-')
                     || !raw
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -1011,6 +1012,23 @@ mod tests {
             String::from_utf8_lossy(&err3)
         );
         assert!(String::from_utf8_lossy(&out3).contains("64 B"));
+
+        for bad in ["", "../dist", "--size-only"] {
+            let bad_args = vec![
+                "--repo-root".to_string(),
+                root.display().to_string(),
+                "--server-profile".to_string(),
+                bad.to_string(),
+                "--size-only".to_string(),
+            ];
+            let (mut bo, mut be) = (Vec::new(), Vec::new());
+            assert_eq!(run_cli(&bad_args, &mut bo, &mut be), 2, "bad={bad}");
+            assert!(
+                String::from_utf8_lossy(&be).contains("invalid profile name for --server-profile"),
+                "bad={bad} stderr={}",
+                String::from_utf8_lossy(&be)
+            );
+        }
     }
 
     #[test]

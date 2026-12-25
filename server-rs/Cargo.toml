@@ -30,7 +30,7 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
 
 [profile.test]
 debug = 0
