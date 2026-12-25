@@ -544,7 +544,9 @@ impl SessionWorktreeCleanup {
         let verification = self.retirement.verify();
         let checked = async {
             let verified = verification.await?;
-            if !is_manual {
+            if is_manual {
+                published_work::ensure_history_preserved(original.path()).await?;
+            } else {
                 published_work::ensure_published(&self.db, &claim, original.path(), github).await?;
             }
             Ok::<_, WorktreeRemovalOutcome>(verified)
