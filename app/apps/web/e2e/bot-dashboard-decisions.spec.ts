@@ -79,3 +79,181 @@ test("adding a decision keeps the ones already saved", async ({ page }) => {
     await server.stop();
   }
 });
+
+test("confirming a decision keeps concurrent items and evidence links and blocks readonly sessions", async ({
+  page,
+  browser,
+}) => {
+  const server = await startE2eServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const post = async (path: string, data: object) => {
+      const response = await page.request.post(`${server.url}/api${path}`, { headers, data });
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json();
+    };
+    const patch = async (path: string, data: object) => {
+      const response = await page.request.patch(`${server.url}/api${path}`, { headers, data });
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json();
+    };
+    await post("/setup/complete", {});
+    await patch("/settings", { appearance: { language: "ko" } });
+    const { bot } = (await post("/bots", {
+      displayName: "Decision confirm helper",
+      slug: "decision-confirm-helper",
+      role: "Tracks decisions",
+    })) as { bot: { botId: string } };
+    const dashboard = `/bots/${encodeURIComponent(bot.botId)}/dashboard`;
+    const evidenceLinks = [{ kind: "work_item", targetId: "wi-1", label: "Schedule" }];
+    const baseItems = [
+      {
+        itemId: "deadline",
+        title: "Close applications on the 20th",
+        reason: "The review takes ten days",
+        status: "resolved",
+        evidenceLinks,
+      },
+      {
+        itemId: "phone",
+        title: "Answer by phone too",
+        status: "open",
+        evidenceLinks,
+      },
+      {
+        itemId: "skipped",
+        title: "Use fax",
+        status: "dismissed",
+      },
+    ];
+    await post(`${dashboard}/decisions`, { decisionItems: baseItems });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/bots`);
+    await page.getByText("Decision confirm helper").first().click();
+    await page
+      .getByRole("button", { name: /^설정( 열기)?$/ })
+      .first()
+      .click();
+    const section = page.getByTestId("bot-dashboard-decisions-section");
+    await expect(section.getByTestId("bot-dashboard-decision-status-deadline")).toHaveText("확정");
+    await expect(section.getByTestId("bot-dashboard-decision-status-skipped")).toHaveText("닫음");
+    await expect(section.getByTestId("bot-dashboard-decision-confirm-phone")).toHaveText(
+      "확정하기",
+    );
+
+    const added = {
+      itemId: "followup",
+      title: "Send a reminder first",
+      status: "open",
+    };
+    await post(`${dashboard}/decisions`, { decisionItems: [...baseItems, added] });
+    await section.getByTestId("bot-dashboard-decision-confirm-phone").click();
+    await expect(section.getByTestId("bot-dashboard-decision-status-phone")).toHaveText("확정");
+    await expect(section.getByTestId("bot-dashboard-decision-confirm-phone")).toHaveCount(0);
+    await expect(section.getByTestId("bot-dashboard-decision-confirm-followup")).toBeVisible();
+
+    const afterConfirm = (await (
+      await page.request.get(`${server.url}/api${dashboard}`, { headers })
+    ).json()) as {
+      decisionItems: Array<{
+        itemId: string;
+        status: string;
+        evidenceLinks: Array<{ kind: string; targetId: string; label: string }>;
+      }>;
+    };
+    expect(afterConfirm.decisionItems.map((item) => item.itemId)).toEqual([
+      "deadline",
+      "phone",
+      "skipped",
+      "followup",
+    ]);
+    expect(afterConfirm.decisionItems[0]?.evidenceLinks).toEqual([
+      expect.objectContaining({ kind: "work_item", targetId: "wi-1", label: "Schedule" }),
+    ]);
+    expect(afterConfirm.decisionItems[1]).toMatchObject({
+      itemId: "phone",
+      status: "resolved",
+      evidenceLinks: [
+        expect.objectContaining({ kind: "work_item", targetId: "wi-1", label: "Schedule" }),
+      ],
+    });
+
+    await post(`${dashboard}/decisions`, {
+      decisionItems: afterConfirm.decisionItems.filter((item) => item.itemId !== "followup"),
+    });
+    await section.getByTestId("bot-dashboard-decision-confirm-followup").click();
+    await expect(page.getByTestId("bot-dashboard-status")).toContainText("그 사이 없어진 항목");
+    await expect(section.getByTestId("bot-dashboard-decision-followup")).toHaveCount(0);
+
+    const afterMissing = (await (
+      await page.request.get(`${server.url}/api${dashboard}`, { headers })
+    ).json()) as { decisionItems: Array<{ itemId: string }> };
+    expect(afterMissing.decisionItems.map((item) => item.itemId)).toEqual([
+      "deadline",
+      "phone",
+      "skipped",
+    ]);
+
+    await post(`${dashboard}/decisions`, {
+      decisionItems: [
+        ...afterMissing.decisionItems,
+        { itemId: "readonly-check", title: "Reader check", status: "open" },
+      ],
+    });
+    const pairRes = await page.request.post(`${server.url}/api/network/mobile-pair`, {
+      headers,
+      data: { scope: "mobile:readonly", allowLoopback: true },
+    });
+    expect(pairRes.ok(), await pairRes.text()).toBe(true);
+    const pair = (await pairRes.json()) as { code: string; environmentId: string };
+    const exchangeRes = await page.request.post(`${server.url}/api/auth/pair/exchange`, {
+      data: {
+        code: pair.code,
+        deviceName: "Dashboard Reader",
+        scope: "mobile:readonly",
+        env: pair.environmentId,
+      },
+    });
+    expect(exchangeRes.ok(), await exchangeRes.text()).toBe(true);
+    const device = (await exchangeRes.json()) as {
+      sessionToken: string;
+      scope: string;
+      boundHost: string;
+    };
+    expect(device.scope).toBe("mobile:readonly");
+
+    const readerContext = await browser.newContext({
+      extraHTTPHeaders: { authorization: `Bearer ${device.sessionToken}` },
+    });
+    try {
+      const reader = await readerContext.newPage();
+      await reader.goto(`http://${device.boundHost}/bots`);
+      await reader.getByText("Decision confirm helper").first().click();
+      await reader
+        .getByRole("button", { name: /^설정( 열기)?$/ })
+        .first()
+        .click();
+      const readerSection = reader.getByTestId("bot-dashboard-decisions-section");
+      await readerSection.getByTestId("bot-dashboard-decision-confirm-readonly-check").click();
+      await expect(reader.getByTestId("bot-dashboard-status")).toContainText("보기만 권한");
+      await expect(
+        readerSection.getByTestId("bot-dashboard-decision-confirm-readonly-check"),
+      ).toHaveCount(0);
+      await expect(
+        readerSection.getByTestId("bot-dashboard-decision-status-readonly-check"),
+      ).toHaveText("정하기 전");
+    } finally {
+      await readerContext.close();
+    }
+
+    const finalState = (await (
+      await page.request.get(`${server.url}/api${dashboard}`, { headers })
+    ).json()) as { decisionItems: Array<{ itemId: string; status: string }> };
+    expect(finalState.decisionItems.find((item) => item.itemId === "readonly-check")?.status).toBe(
+      "open",
+    );
+  } finally {
+    await server.stop();
+  }
+});

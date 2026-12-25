@@ -8,6 +8,7 @@ pub mod completion_receipt;
 pub mod compositions;
 pub mod conflict_inbox;
 pub mod delegation;
+mod gc;
 pub mod grade_d_model_preset;
 pub mod incidents;
 pub mod js_json;

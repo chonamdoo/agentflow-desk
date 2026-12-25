@@ -160,6 +160,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.followupsTitle": "후속 프롬프트",
   "settings.general.followupsDesc": "턴이 완료되면 추천 후속 프롬프트가 칩으로 표시됩니다.",
   "settings.general.followupsShow": "후속 칩 표시",
+  "settings.general.followupsAutoHelp":
+    "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+  "settings.general.followupsAutoLink": "유틸리티 모델 설정",
   "settings.general.followupsSend": "클릭 시 바로 전송",
   "settings.general.followupsSendHelp": "끄면 클릭 시 입력창에 채워져 먼저 수정할 수 있습니다.",
   "settings.general.sessionsTitle": "에이전트 세션",

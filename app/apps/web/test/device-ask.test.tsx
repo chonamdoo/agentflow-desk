@@ -4,7 +4,11 @@ import type {
   NetworkStatus,
   Snapshot,
 } from "@codeden/contracts";
-import { CAPABILITIES_SCHEMA, DeviceQueryRequestSchema } from "@codeden/contracts";
+import {
+  CAPABILITIES_SCHEMA,
+  DeviceInsertRequestSchema,
+  DeviceQueryRequestSchema,
+} from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeviceAsk } from "@/components/channels/device-ask";
@@ -376,6 +380,161 @@ describe("asking a phone once", () => {
     expect(askDevice).not.toHaveBeenCalled();
     fireEvent.click(button(calendar, "Turn on") as HTMLElement);
     await waitFor(() => expect(setDeviceQueryPermission).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("putting an answer into the bot chat", () => {
+  const slot = { start: "2026-12-23T01:00:00Z", end: "2026-12-23T02:00:00Z" };
+  const answered = (input: Record<string, unknown>) => ({
+    ...input,
+    status: "accepted",
+    permissionVersion: 7,
+    observedAt: "2026-12-23T00:00:00Z",
+    result:
+      input.queryKind === "calendar_busy"
+        ? { timeZone: "Asia/Seoul", busy: [slot] }
+        : { contact: { displayName: "Kim", phone: "010-0000-0000" } },
+  });
+  const askFor = async (kind: string) => {
+    const question = await row(kind);
+    fireEvent.click(button(question, "Ask") as HTMLElement);
+    return screen.findByTestId(`device-ask-answer-${kind}`);
+  };
+
+  it("says where the answer goes first and sends nothing until the button is pressed", async () => {
+    const insertDeviceAnswer = vi.fn(async (_input: unknown) => ({ conversationId: "conv-1" }));
+    const askDevice = vi.fn(async (input) => answered(input));
+    show(network(), { askDevice, insertDeviceAnswer });
+    const answer = await askFor("calendar_busy");
+    const add = within(answer).getByRole("button", { name: "Add to this chat" });
+    const notice = document.getElementById(add.getAttribute("aria-describedby") ?? "");
+    expect(notice?.textContent).toContain("sent to the AI company");
+    expect(notice?.textContent).toContain("stays in the chat history");
+    expect(insertDeviceAnswer).not.toHaveBeenCalled();
+    fireEvent.click(add);
+    await within(answer).findByText(/^Added to the chat/);
+    expect(insertDeviceAnswer).toHaveBeenCalledTimes(1);
+    const sent = insertDeviceAnswer.mock.calls[0]?.[0];
+    expect(sent).toEqual({
+      deviceId: "phone-1",
+      botId: "bot-1",
+      conversationId: "conv-1",
+      requestId: askDevice.mock.calls[0]?.[0].requestId,
+      permissionVersion: 7,
+      queryKind: "calendar_busy",
+      payload: { timeZone: "Asia/Seoul", busy: [slot] },
+    });
+    expect(DeviceInsertRequestSchema.safeParse(sent).success).toBe(true);
+    expect(button(answer, "Add to this chat")).toBeNull();
+  });
+
+  it("sends only the answer whose button was pressed", async () => {
+    const insertDeviceAnswer = vi.fn(async (_input: unknown) => ({ conversationId: "conv-1" }));
+    show(network(), {
+      askDevice: async (i: Record<string, unknown>) => answered(i),
+      insertDeviceAnswer,
+    });
+    const calendar = await askFor("calendar_busy");
+    const contact = await askFor("contact_selected");
+    fireEvent.click(button(contact, "Add to this chat") as HTMLElement);
+    await within(contact).findByText(/^Added to the chat/);
+    expect(insertDeviceAnswer).toHaveBeenCalledTimes(1);
+    expect(insertDeviceAnswer.mock.calls[0]?.[0]).toMatchObject({
+      queryKind: "contact_selected",
+      payload: { contact: { displayName: "Kim", phone: "010-0000-0000" } },
+    });
+    expect(button(calendar, "Add to this chat")).not.toBeNull();
+  });
+
+  it("cannot be pressed twice while the answer is on its way", async () => {
+    const insertDeviceAnswer = vi.fn(() => new Promise(() => {}));
+    show(network(), {
+      askDevice: async (i: Record<string, unknown>) => answered(i),
+      insertDeviceAnswer,
+    });
+    const answer = await askFor("calendar_busy");
+    fireEvent.click(button(answer, "Add to this chat") as HTMLElement);
+    const adding = await within(answer).findByRole("button", { name: "Adding" });
+    fireEvent.click(adding);
+    expect(adding).toHaveProperty("disabled", true);
+    expect(insertDeviceAnswer).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["the permission changed", new ApiRequestError(409, "permission_changed", "changed")],
+    [
+      "every phone permission is off",
+      new ApiRequestError(503, "capability_unavailable", "off", {
+        capability: "personal_assist.device_query",
+        capabilityReason: "disabled",
+      }),
+    ],
+  ])("clears an answer the server no longer accepts because %s", async (_why, refusal) => {
+    const insertDeviceAnswer = async () => {
+      throw refusal;
+    };
+    show(network(), {
+      askDevice: async (i: Record<string, unknown>) => answered(i),
+      insertDeviceAnswer,
+    });
+    fireEvent.click(button(await askFor("calendar_busy"), "Add to this chat") as HTMLElement);
+    const calendar = await row("calendar_busy");
+    await within(calendar).findByText(/can no longer be added/);
+    expect(screen.queryByTestId("device-ask-answer-calendar_busy")).toBeNull();
+  });
+
+  it("says why when it is unknown whether the AI would remember the answer", async () => {
+    const insertDeviceAnswer = async () => {
+      throw new ApiRequestError(503, "capability_unavailable", "unknown memory", {
+        capability: "personal_assist.device_query",
+        capabilityReason: "missing_dependency",
+      });
+    };
+    show(network(), {
+      askDevice: async (i: Record<string, unknown>) => answered(i),
+      insertDeviceAnswer,
+    });
+    const answer = await askFor("calendar_busy");
+    fireEvent.click(button(answer, "Add to this chat") as HTMLElement);
+    const alert = await within(answer).findByRole("alert");
+    expect(alert.textContent).toContain("remembering what your phone sent");
+    expect(alert.textContent).toContain("Pick another bot");
+    expect(button(answer, "Add to this chat")).not.toBeNull();
+  });
+
+  it("tells to pick another bot when this bot cannot take the answer", async () => {
+    const insertDeviceAnswer = async () => {
+      throw new ApiRequestError(503, "capability_unavailable", "stopped", {
+        capability: "providers.direct_api",
+        capabilityReason: "disabled",
+      });
+    };
+    show(network(), {
+      askDevice: async (i: Record<string, unknown>) => answered(i),
+      insertDeviceAnswer,
+    });
+    const answer = await askFor("calendar_busy");
+    fireEvent.click(button(answer, "Add to this chat") as HTMLElement);
+    expect((await within(answer).findByRole("alert")).textContent).toContain("Pick another bot");
+    expect(button(answer, "Add to this chat")).not.toBeNull();
+  });
+
+  it("keeps the answer after a failure and counts one already in the chat as added", async () => {
+    const insertDeviceAnswer = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiRequestError(500, "internal", "broken"))
+      .mockRejectedValueOnce(new ApiRequestError(409, "duplicate_request", "already"));
+    show(network(), {
+      askDevice: async (i: Record<string, unknown>) => answered(i),
+      insertDeviceAnswer,
+    });
+    const answer = await askFor("calendar_busy");
+    fireEvent.click(button(answer, "Add to this chat") as HTMLElement);
+    expect((await within(answer).findByRole("alert")).textContent).toContain("Could not add");
+    fireEvent.click(button(answer, "Add to this chat") as HTMLElement);
+    await within(answer).findByText(/^Added to the chat/);
+    expect(within(answer).queryByRole("alert")).toBeNull();
+    expect(insertDeviceAnswer).toHaveBeenCalledTimes(2);
   });
 });
 
