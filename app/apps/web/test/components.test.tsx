@@ -310,8 +310,8 @@ describe("SubagentCard", () => {
       renderWithClient(<SubagentCard item={{ ...sub, stats }} sessionId="s1" />);
       const figures = screen.getByText("· 48.2k tokens · 23 tool calls · 1m 12s");
       await waitFor(() =>
-        expect(figures.getAttribute("title")).toContain(
-          "Not priced: no price for claude-haiku-5-5",
+        expect(figures.getAttribute("title")).toMatch(
+          /Not priced: no price for claude-haiku-5-5|미집계: claude-haiku-5-5 가격 없음/,
         ),
       );
       expect(figures.textContent).not.toContain("$");

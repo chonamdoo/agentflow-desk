@@ -5,6 +5,7 @@ import type {
   UiLanguage,
   UsageTotals,
 } from "@codeden/contracts";
+import { t } from "@/lib/i18n";
 
 /** "$3.20", "$0.042", "$1,284"; estimates read "≈ $3.20". */
 export function money(n: number, estimated = false): string {
@@ -25,9 +26,9 @@ export function nullableCostText(
 ): string {
   if (costUsd === null) {
     if (knownCostUsd > 0) {
-      return `Unpriced (${money(knownCostUsd, estimatedCostUsd > 0)} known)`;
+      return t("usage.cost.unpricedKnown", { known: money(knownCostUsd, estimatedCostUsd > 0) });
     }
-    return "Unpriced";
+    return t("ambient.todayCostUnknown");
   }
   return money(costUsd, estimatedCostUsd > 0);
 }
@@ -68,10 +69,17 @@ export function subagentCostText(cost: SubagentCost | undefined): string | null 
 /** What kind of figure a subagent's cost is, labelled like the session's (§12.6). */
 function subagentCostHeading(cost: SubagentCost, billing: BillingMode): string {
   const unpriced = cost.models.filter((m) => m.costSource === "unpriced").map((m) => m.model);
-  if (cost.costSource === "unpriced") return `Not priced: no price for ${unpriced.join(", ")}`;
-  const kind = billing === "subscription" ? "API-equivalent cost" : "Subagent cost";
-  const label = cost.costSource === "estimated" ? `${kind} (estimated from list prices)` : kind;
-  return unpriced.length > 0 ? `${label} · not priced: ${unpriced.join(", ")}` : label;
+  if (cost.costSource === "unpriced") {
+    return t("usage.cost.notPricedModels", { models: unpriced.join(", ") });
+  }
+  const kind = t(
+    billing === "subscription" ? "usage.cost.apiEquivalent" : "usage.cost.subagentCost",
+  );
+  const label =
+    cost.costSource === "estimated" ? t("usage.cost.estimatedNote", { label: kind }) : kind;
+  return unpriced.length > 0
+    ? t("usage.cost.notPricedInline", { label, models: unpriced.join(", ") })
+    : label;
 }
 
 /**
@@ -84,13 +92,15 @@ export function subagentCostLines(cost: SubagentCost | undefined, billing: Billi
     subagentCostHeading(cost, billing),
     ...cost.models.map((m) => {
       const price =
-        m.costSource === "unpriced" ? "not priced" : money(m.costUsd, m.costSource === "estimated");
+        m.costSource === "unpriced"
+          ? t("usage.cost.notPricedLower")
+          : money(m.costUsd, m.costSource === "estimated");
       return [
         `${m.label ?? m.model}: ${price}`,
-        `${tokens(m.inputTokens)} input`,
-        `${tokens(m.outputTokens)} output`,
-        `${tokens(m.cacheReadTokens)} cache reads`,
-        `${tokens(m.cacheWriteTokens)} cache writes`,
+        t("usage.cost.inputTokens", { count: tokens(m.inputTokens) }),
+        t("usage.cost.outputTokens", { count: tokens(m.outputTokens) }),
+        t("usage.cost.cacheReads", { count: tokens(m.cacheReadTokens) }),
+        t("usage.cost.cacheWrites", { count: tokens(m.cacheWriteTokens) }),
       ].join(" · ");
     }),
   ];

@@ -39,6 +39,7 @@ import { UsageLimitCard } from "./usage-limit-card";
 
 /** A proposed plan, clipped when long, with copy and expand. */
 export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const long = item.text.length > 700;
   return (
@@ -54,7 +55,7 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
           className="ml-auto text-muted-foreground"
           onClick={() => void copyWithFeedback(item.text, "Plan copied")}
         >
-          Copy
+          {t("setup.copy")}
         </Button>
       </div>
       <div className={cn("relative px-4 py-3", long && !expanded && "max-h-64 overflow-hidden")}>
