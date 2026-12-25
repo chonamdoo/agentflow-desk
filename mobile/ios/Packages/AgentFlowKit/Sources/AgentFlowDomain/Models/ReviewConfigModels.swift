@@ -1530,11 +1530,12 @@ public enum ReviewPolicyLogic {
         baseline: ReviewPolicyDraft?,
         canEditWorkspace: Bool,
         isSaving: Bool,
-        isLoadingStatus: Bool = false
+        isLoadingStatus: Bool = false,
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> Bool {
         guard let status, let draft, let baseline else { return false }
         guard canEditWorkspace, status.supportsPolicyConfig, !isSaving, !isLoadingStatus else { return false }
-        guard !draft.slots.isEmpty, accountBlockers(draft: draft, status: status).isEmpty else { return false }
+        guard !draft.slots.isEmpty, accountBlockers(draft: draft, status: status, providers: providers).isEmpty else { return false }
         return draft != baseline || status.stackConflict
     }
 
