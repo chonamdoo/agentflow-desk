@@ -88,6 +88,7 @@ impl Screen<'_> {
             .try_send(BackendMsg::OpenRoutineModal {
                 bot_id: self.bot_id.to_string(),
                 routine: None,
+                workflows: Some(Vec::new()),
             })
             .expect("open a new schedule");
         wait_for(cx, "new schedule form", WAIT, |cx| {
