@@ -1404,7 +1404,7 @@ async fn prepare_messenger_delivery_target_by_id(
     Ok(target)
 }
 
-fn is_pre_send_certain_failure(code: &str) -> bool {
+pub(crate) fn is_pre_send_certain_failure(code: &str) -> bool {
     matches!(
         code,
         "invalid_header_value"

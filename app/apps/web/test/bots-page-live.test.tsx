@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotCardItem } from "@/components/bots/bot-cards";
 import { MobileNavDrawer } from "@/components/shell/mobile-nav";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { SidebarRail } from "@/components/shell/sidebar/sidebar-rail";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
@@ -1296,6 +1297,78 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
     await waitFor(() => {
       expect(screen.queryByTestId("room-composer-stop-btn")).toBeNull();
+    });
+  });
+
+  it("invalidates sidebar bot approvals when cancelling a stopped run from /bots", async () => {
+    const dispatched: unknown[] = [];
+    const stoppedCard: BotCardItem = {
+      cardId: "needs_you:run-stopped",
+      approvalId: "needs_you:run-stopped",
+      kind: "question",
+      botId: "bot-chief",
+      botName: "Chief Bot",
+      runId: "run-stopped",
+      descriptor: { tool: "custom", actionClass: "resume_run", target: "run-stopped" },
+      payloadSha256: HEX_A,
+      policyEpoch: 1,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      actions: [
+        { id: "answer", action: "answer", label: "Answer & Resume", variant: "primary" },
+        { id: "deny", action: "deny", label: "Cancel", variant: "danger" },
+      ],
+      source: "needs_you_run",
+      questionOptions: [],
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/bots/status")) {
+        return jsonResponse({ estop: false, estopEpoch: 0, guaranteeGrade: "G1" });
+      }
+      if (url.endsWith("/api/bots")) {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-chief",
+              slug: "chief",
+              displayName: "Chief Bot",
+              kind: "primary",
+              role: "Coordinator",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/bots/approvals")) {
+        return jsonResponse({ cards: dispatched.length > 0 ? [] : [stoppedCard] });
+      }
+      if (url.endsWith("/api/bots/tickets/dispatch") && method === "POST") {
+        dispatched.push(JSON.parse(String(init?.body ?? "{}")));
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+
+    const { queryClient } = renderWithClient(<BotsPage />, createMockClient(), {
+      withRouter: true,
+    });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const cardEl = await screen.findByTestId("bot-card-needs_you:run-stopped");
+    fireEvent.click(within(cardEl).getByRole("button"));
+    await waitFor(() => {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
+    });
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({
+      kind: "answer",
+      botId: "bot-chief",
+      runId: "run-stopped",
+      selectedOption: "cancel",
     });
   });
 });

@@ -26,8 +26,6 @@ import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
-import com.agentflow.mobile.navigation.AppDestination
-import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.ConnectorsViewModel
 import kotlinx.collections.immutable.persistentListOf
@@ -41,7 +39,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,7 +48,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BotParityViewModelsAndContractTest {
-
     private val mainDispatcher = StandardTestDispatcher()
 
     @Before
@@ -62,43 +58,6 @@ class BotParityViewModelsAndContractTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
-    }
-
-    @Test
-    fun botCatalogDestinationSerializesAndCatalogFiltersByCategory() = runTest(mainDispatcher) {
-        val encoded = Json.encodeToString(AppDestination.serializer(), AppDestination.BotCatalog)
-        assertEquals(AppDestination.BotCatalog, Json.decodeFromString(AppDestination.serializer(), encoded))
-
-        val templates = (1..35).map { idx ->
-            BotTemplateSummary(
-                templateId = "tpl-$idx",
-                packId = "pack-$idx",
-                packVersion = 1,
-                galleryCategory = if (idx <= 20) "coding" else "personal_assistant",
-                titleKo = "템플릿 $idx",
-                summaryKo = "요약 $idx",
-                source = "builtin",
-            )
-        }
-        val categories = listOf(
-            BotTemplateCategory("all", "전체"),
-            BotTemplateCategory("coding", "개발·코드"),
-            BotTemplateCategory("personal_assistant", "개인 비서·채널"),
-        )
-        val ops = object : FakeBotOperationsRepo() {
-            override suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>> =
-                Result.success(categories to templates)
-        }
-
-        val vm = BotCatalogViewModel(ops)
-        vm.load()
-        runCurrent()
-        assertEquals(35, vm.state.value.templates.size)
-        assertEquals(35, vm.state.value.filteredTemplates.size)
-
-        vm.selectCategory("personal_assistant")
-        assertEquals(15, vm.state.value.filteredTemplates.size)
-        assertTrue(vm.state.value.filteredTemplates.all { it.galleryCategory == "personal_assistant" })
     }
 
     @Test

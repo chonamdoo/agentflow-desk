@@ -1359,10 +1359,14 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 )
                 .await;
                 assert_eq!(st_ev, StatusCode::OK);
-                if snap_ev["items"]
-                    .to_string()
-                    .contains("src/interrupted_work.rs")
-                {
+                let evidence_saved = snap_ev["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry["item"]["fileEvidence"]
+                            .to_string()
+                            .contains("src/interrupted_work.rs")
+                    })
+                });
+                if evidence_saved {
                     break;
                 }
                 assert!(

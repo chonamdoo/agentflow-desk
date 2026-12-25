@@ -741,6 +741,24 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
     };
   }
 
+  if (env.type === "bot_run.needs_you.cancelled") {
+    const { actor, ...rest } = body;
+    const runId = nonEmptyString(rest.runId);
+    const resolvedBy = nonEmptyString(actor);
+    if (runId) {
+      return {
+        ...env,
+        type: "bot.approval_resolved",
+        payload: {
+          ...rest,
+          approvalId: nonEmptyString(rest.approvalId) ?? `needs_you:${runId}`.slice(0, 128),
+          status: rest.status ?? "void",
+          ...(resolvedBy !== undefined ? { resolvedBy } : {}),
+        },
+      };
+    }
+  }
+
   return raw;
 }
 

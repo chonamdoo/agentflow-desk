@@ -1043,6 +1043,15 @@ pub(crate) fn direct_api_selection_gate_with_probe(
             stored_disabled.as_slice()
         }
     };
+    direct_api_runtime_gate(db, &selection, disabled, probe)
+}
+
+fn direct_api_runtime_gate(
+    db: &DeskDb,
+    selection: &af_desk_db::direct_api_binding::DirectApiSelection,
+    disabled: &[String],
+    probe: &crate::capability::ProbeCtx<'_>,
+) -> Result<BotSelectionGate, DbError> {
     af_protocol::policy::provider_decision(&selection.harness, disabled)
         .map_err(crate::policy_shadow::stop_deny_db_error)?;
     if let Some((capability, reason)) =
@@ -1072,6 +1081,25 @@ pub(crate) fn direct_api_selection_gate_with_probe(
             selection.harness
         ),
     })
+}
+
+pub(crate) fn ensure_direct_api_can_answer(
+    db: &DeskDb,
+    selection: &af_desk_db::direct_api_binding::DirectApiSelection,
+    disabled: &[String],
+    direct_api: &crate::direct_api::DirectApiRuntimeState,
+) -> Result<(), DbError> {
+    let probe_data =
+        direct_api.probe_snapshot(Some(db), db.data_dir(), Some(direct_api.keystore()));
+    let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+    match direct_api_runtime_gate(db, selection, disabled, &probe)? {
+        BotSelectionGate::Unavailable(capability, reason) => {
+            Err(direct_api_unavailable_db_error(capability, reason))
+        }
+        BotSelectionGate::Unchanged
+        | BotSelectionGate::InstalledConflict
+        | BotSelectionGate::DirectApi(_) => Ok(()),
+    }
 }
 
 pub(crate) fn direct_api_unavailable_db_error(
@@ -1120,7 +1148,7 @@ pub fn resolve_bot_provider(
         .map(read_disabled_providers)
         .unwrap_or_default();
     gated_bot_provider(db, bot_id, Some(disabled.as_slice()), || {
-        let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+        let pref = db.bot_answer_selection(bot_id)?.into_installed_preference();
         resolve_bot_provider_with(db, pref, &disabled)
     })
 }
@@ -1130,12 +1158,12 @@ pub fn resolve_bot_provider_target(
     bot_id: &str,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
     gated_bot_provider(db, bot_id, None, || {
-        let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+        let pref = db.bot_answer_selection(bot_id)?.into_installed_preference();
         resolve_bot_provider_target_with(db, pref)
     })
 }
 
-fn resolve_bot_provider_target_with(
+pub(crate) fn resolve_bot_provider_target_with(
     db: &DeskDb,
     pref: BotProviderPreference,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
@@ -1475,6 +1503,13 @@ impl BotChatOrigin {
             Self::Session { cwd_kind, .. } if cwd.is_dir() => *cwd_kind,
             Self::Session { .. } => BotCwdKind::Unverified,
             Self::Direct | Self::Routine | Self::WorkflowStep { .. } => classify_executed_cwd(cwd),
+        }
+    }
+
+    pub(crate) fn run_project_id<'a>(&'a self, bot: &'a Value) -> Option<&'a str> {
+        match self {
+            Self::Session { project_id, .. } => project_id.as_deref(),
+            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => bot["projectId"].as_str(),
         }
     }
 
@@ -3311,34 +3346,13 @@ pub(crate) async fn resolve_account_runtime_env_with_generation(
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
         .map_err(bot_db_error)?;
-    let Some(acc) = accounts
-        .iter()
-        .find(|a| a.get("id").and_then(Value::as_str) == Some(aid))
-    else {
-        return Err(CliTurnError::new(
-            "account_unavailable",
-            format!("선택한 계정({aid})을 찾을 수 없습니다."),
-        ));
-    };
-    if acc.get("enabled").and_then(Value::as_bool) != Some(true)
-        || acc.get("archivedAt").is_some_and(|v| !v.is_null())
-    {
-        return Err(CliTurnError::new(
-            "account_unavailable",
-            format!("선택한 계정({aid})이 비활성화되었거나 보관되었습니다."),
-        ));
-    }
-    let acc_kind = acc
-        .get("providerKind")
-        .and_then(Value::as_str)
-        .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
-        .unwrap_or_default();
-    if acc_kind != norm_provider {
-        return Err(CliTurnError::new(
-            "account_unavailable",
-            format!("선택한 계정({aid})의 프로바이더가 '{norm_provider}'와 일치하지 않습니다."),
-        ));
-    }
+    let acc = crate::bot_account_gate::usable_account(
+        accounts
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(aid)),
+        aid,
+        &norm_provider,
+    )?;
     let is_isolated_dir =
         acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
     if is_isolated_dir {
@@ -3431,6 +3445,7 @@ struct BotCliSpec<'a> {
     cwd_kind: BotCwdKind,
     project_read_dir: Option<&'a Path>,
     is_bound_project: bool,
+    run_project_id: Option<&'a str>,
     provider: String,
     model: Option<String>,
     account_id: Option<String>,
@@ -3489,6 +3504,9 @@ impl BotCliTurn {
                 )?
             }
         };
+        let cli = cli
+            .with_project_ci_env(&runtime.db, spec.run_project_id)
+            .await;
         let resolved_runtime_env = resolve_account_runtime_env_with_generation(
             &runtime.db,
             &runtime.data_dir,
@@ -3729,6 +3747,7 @@ impl BotCliTurn {
                 cwd_kind: origin.executed_cwd_kind(cwd),
                 project_read_dir: origin.project_read_dir(),
                 is_bound_project,
+                run_project_id: origin.run_project_id(bot),
                 provider,
                 model,
                 account_id,
@@ -6585,6 +6604,7 @@ async fn resolve_cli_for_slot(
             cwd_kind: turn.origin.executed_cwd_kind(&cwd),
             project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
+            run_project_id: turn.origin.run_project_id(&turn.bot),
             provider: slot.harness.clone(),
             model: slot.model.clone(),
             account_id: slot.account_id.clone(),
@@ -10807,6 +10827,13 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         );
     }
 
+    fn wait_until_next_write_is_newer() {
+        let written = chrono::Utc::now().timestamp_millis();
+        while chrono::Utc::now().timestamp_millis() <= written + 1 {
+            std::thread::yield_now();
+        }
+    }
+
     #[tokio::test]
     async fn implicit_primary_bot_rate_limit_uses_pool_generation_and_rejects_stale() {
         let dir = std::env::temp_dir().join(format!("bot-imp-gen-{}", uuid::Uuid::new_v4()));
@@ -10869,6 +10896,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             .expect("limited pool");
         assert!(limited_pool.primary_limited);
 
+        wait_until_next_write_is_newer();
         set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, None, false).await;
         let cleared_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
             .expect("cleared pool");
@@ -11032,7 +11060,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some(future),
-            observed_at: None,
+            observed_at: Some((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339()),
             session_id: None,
         })
         .expect("rate limit claude");
@@ -11049,7 +11077,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some(past),
-            observed_at: None,
+            observed_at: Some(chrono::Utc::now().to_rfc3339()),
             session_id: None,
         })
         .expect("expired limit");
@@ -12956,6 +12984,7 @@ done
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {

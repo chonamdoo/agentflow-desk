@@ -99,6 +99,7 @@ import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotP
 import { StoredPageNotice } from "@/components/bots/p45-pages/StoredPageNotice";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
@@ -653,6 +654,8 @@ function ScopedBotsPage({
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
                     effectiveWriteScope: nextItem.effectiveWriteScope,
+                    answer: nextItem.answer,
+                    modelLabel: nextItem.answer ? nextItem.modelLabel : existing.modelLabel,
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;
@@ -1279,15 +1282,17 @@ function ScopedBotsPage({
           }
           setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
           onTicketDispatched?.(ticket);
+          void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
           triggerRefresh();
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
         setDispatchError(sendFailureText(t, preview, result));
+        void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
       });
     },
-    [onTicketDispatched, t, triggerRefresh],
+    [onTicketDispatched, queryClient, t, triggerRefresh],
   );
 
   const handleTakeControl = useCallback(
