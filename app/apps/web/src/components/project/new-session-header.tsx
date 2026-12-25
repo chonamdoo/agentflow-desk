@@ -54,7 +54,9 @@ export function NewSessionHeader({
             </span>
           </Link>
         )}
-        <h1 className="t min-w-0 shrink-0 truncate text-[var(--fg2)]">{t("newSession.title")}</h1>
+        <h1 className="t min-w-0 shrink-0 truncate text-[var(--fg2)] @max-[24rem]:sr-only">
+          {t("newSession.title")}
+        </h1>
         <span className="m hidden shrink-0 @[30rem]:inline">{t("role.notStarted")}</span>
       </div>
       {key && (
