@@ -48,8 +48,8 @@ import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
-import { EverydayPromoteMenu } from "./promote-everyday";
 import { DeleteSessionDialog } from "./delete-session-dialog";
+import { EverydayPromoteMenu } from "./promote-everyday";
 import { SessionGithubBadges } from "./session-github-badges";
 
 function Chip({
