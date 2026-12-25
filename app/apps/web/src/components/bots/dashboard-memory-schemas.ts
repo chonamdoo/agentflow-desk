@@ -290,10 +290,6 @@ export const BotMemoryReceiptSchema = z.object({
   memoryGeneration: I,
 });
 
-export const BotMemoryProposeResponseSchema = z.object({
-  note: BotMemoryNoteSchema,
-});
-
 export const BotMemoryForgetResponseSchema = z.object({
   ok: B,
   botId: S,

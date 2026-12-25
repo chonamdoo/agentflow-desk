@@ -472,6 +472,7 @@ export interface BotWorkspaceProps {
   studios: WorkspaceLinkItem[];
   afProjects: WorkspaceLinkItem[];
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
+  readonly settlingApprovalIds?: readonly string[];
   onTakeControl?: (botId: string) => void;
   onHandBackControl?: (botId: string) => void;
   onAutonomyChange?: (botId: string, level: 0 | 1 | 2 | 3) => void;
@@ -1315,6 +1316,7 @@ export function BotWorkspace({
   needsYouCards,
   afProjects,
   onDispatchTicket,
+  settlingApprovalIds,
   onTakeControl,
   onHandBackControl,
   onAutonomyChange,
@@ -3831,6 +3833,7 @@ export function BotWorkspace({
                     key={card.cardId}
                     card={card}
                     gateBlocked={estopActive}
+                    submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                     onDispatchTicket={onDispatchTicket}
                   />
                 ))}
@@ -4781,6 +4784,7 @@ export function BotWorkspace({
                       key={card.cardId}
                       card={card}
                       gateBlocked={estopActive}
+                      submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                       onDispatchTicket={onDispatchTicket}
                     />
                   ))}
