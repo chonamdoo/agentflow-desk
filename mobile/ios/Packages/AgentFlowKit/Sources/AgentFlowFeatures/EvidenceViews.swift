@@ -31,7 +31,6 @@ public struct EvidenceListView: View {
     @State private var searching = false
     @State private var searchQuery = ""
     @State private var archiveNotice: String?
-    @State private var attachStops = AttachStopState()
     @FocusState private var searchFocused: Bool
 
     public init(
@@ -339,8 +338,9 @@ public struct EvidenceListView: View {
                         }
                         if let project = selectedProject {
                             let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
-                            let stopRequest = AttachStopRequest(scope: DirectoryScope(connection.state), projectID: project.id, active: page == .tasks, reloading: board.state.isLoading)
-                            let stops = page == .tasks ? attachStops.visible(projectID: project.id, scope: stopRequest.scope) : []
+                            let stops = page == .tasks && board.state.errorMessage == nil ? (board.state.attachStopsByProject[project.id] ?? []) : []
+                            let stopsEmpty = page == .tasks && board.state.hasLoaded && !board.state.isLoading && board.state.errorMessage == nil && stops.isEmpty
+                            let stopsFailed = page == .tasks && board.state.errorMessage != nil
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                                 Label(project.githubRepository?.split(separator: "/").first.map(String.init) ?? "미확인", systemImage: "book.closed")
                                     .font(AgentFlowFont.ui)
@@ -373,7 +373,7 @@ public struct EvidenceListView: View {
                                         .keyboardShortcut("k")
                                         .frame(minHeight: AgentFlowComponentSize.composerButton)
                                 }
-                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty && attachStops.hasNone(projectID: project.id, scope: stopRequest.scope) {
+                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty && stopsEmpty {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
                                 }
                                 if page == .overview && project.sessions.isEmpty {
@@ -433,10 +433,9 @@ public struct EvidenceListView: View {
                                 }
                                 AttachStopSection(
                                     stops: stops,
-                                    failed: page == .tasks && attachStops.hasFailed(projectID: project.id, scope: stopRequest.scope)
+                                    failed: stopsFailed
                                 )
                             }
-                            .modifier(AttachStopLoader(request: stopRequest, connection: connection, state: $attachStops))
                             .id("workspace-detail-\(project.id)")
                         }
 
@@ -667,7 +666,7 @@ public struct EvidenceDetailView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = evidence.state
         ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if state.isLoading && state.evidence == nil {
                     ProgressView().frame(maxWidth: .infinity)
                 }
@@ -781,7 +780,7 @@ public struct EvidenceDetailView: View {
     }
 
     private func unified(_ lines: [DiffHunkLine], palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(lines) { line in
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Text(line.newLine.map(String.init) ?? line.oldLine.map(String.init) ?? "")
@@ -810,7 +809,7 @@ public struct EvidenceDetailView: View {
     private enum Side { case old, new }
 
     private func column(_ lines: [DiffHunkLine], side: Side, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(lines) { line in
                 let shown = line.kind == .context || (side == .old ? line.kind == .deletion : line.kind == .addition)
                 HStack(spacing: AgentFlowSpace.u1_5) {

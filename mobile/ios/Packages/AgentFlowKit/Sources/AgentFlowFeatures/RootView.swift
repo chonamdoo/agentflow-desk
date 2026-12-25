@@ -1072,7 +1072,6 @@ public struct RootView: View {
                 router: router,
                 initialPage: route.initialPreference
             )
-                .onAppear { stores.bots.send(.loadConnectors) }
         case .personalDevice:
             SettingsPersonalDeviceGate(
                 connection: stores.connection,

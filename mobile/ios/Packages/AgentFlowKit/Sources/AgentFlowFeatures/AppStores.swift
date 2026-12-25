@@ -891,12 +891,17 @@ public final class AppStores {
                 case .fetchRoom(let roomId):
                     let revision = deliveryChanges[roomId, default: 0]
                     do {
-                        let (incoming, context) = try await roomRepo.loadRoom(roomId: roomId)
-                        let page = try? await botRepo.fetchRoomMessagesPage(
-                            roomId: roomId,
-                            beforeSeq: nil,
-                            limit: RoomDetailState.defaultMessagePageSize
-                        )
+                        func fetchFirstPage() async -> RoomMessagesPage? {
+                            try? await botRepo.fetchRoomMessagesPage(
+                                roomId: roomId,
+                                beforeSeq: nil,
+                                limit: RoomDetailState.defaultMessagePageSize
+                            )
+                        }
+                        async let roomTask = roomRepo.loadRoom(roomId: roomId)
+                        async let pageTask = fetchFirstPage()
+                        let (incoming, context) = try await roomTask
+                        let page = await pageTask
                         var pending: PendingRoomDelivery?
                         if let context { pending = try await roomRepo.pendingRoomMessage(context) }
                         guard connection == selfRoomConnection.current else { return }
@@ -1343,12 +1348,22 @@ public final class AppStores {
             }
         }
 
+        @MainActor final class UsageFetchBox { var activeFetch: Task<Void, Never>? }
+        let usageFetchBox = UsageFetchBox()
         self.usage = UsageStore(initialState: UsageState(), reducer: UsageReducer()) { effect, send in
             let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchUsage:
-                    do { dispatch(.loaded(try await usageRepo.fetchUsage(now: Date()))) } catch { dispatch(.loadFailed(Self.errorMessage(error))) }
+            switch effect {
+            case .fetchUsage:
+                usageFetchBox.activeFetch?.cancel()
+                usageFetchBox.activeFetch = Task {
+                    do {
+                        let overview = try await usageRepo.fetchUsage(now: Date())
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loaded(overview))
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loadFailed(Self.errorMessage(error)))
+                    }
                 }
             }
         }

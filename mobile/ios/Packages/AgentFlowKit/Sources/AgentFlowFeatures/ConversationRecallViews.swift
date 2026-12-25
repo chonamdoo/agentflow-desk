@@ -634,32 +634,22 @@ public final class NewSessionRecallController {
                 quoteVerificationError = .recallBudgetExceeded
                 return .failure(.recallBudgetExceeded)
             }
-            for draft in attachedQuotes {
-                if draft.hostId != hostId {
-                    quoteVerificationError = .hostContextChanged
-                    return .failure(.hostContextChanged)
-                }
-                do {
-                    let source = try await client.fetchItemSource(
-                        sessionId: draft.ref.sessionId,
-                        itemId: draft.ref.itemId
-                    )
-                    guard seq == verifySeq else { return .failure(.hostContextChanged) }
-                    if !source.matchesRevision(of: draft.ref) {
-                        quoteVerificationError = .revisionChanged
-                        return .failure(.revisionChanged)
-                    }
-                    if source.isSharedRoom || source.projectId != projectId {
-                        quoteVerificationError = .crossScopeRecallForbidden
-                        return .failure(.crossScopeRecallForbidden)
-                    }
-                    verifiedQuoteRefs.append(source.quoteRef)
-                } catch {
-                    let reason = ConversationRecallPolicy.classifyError(error)
-                    if reason == .unauthorized { onUnauthorized?() }
-                    quoteVerificationError = reason
-                    return .failure(reason)
-                }
+            let verification = await Self.fetchAndVerifyQuoteSources(
+                quotes: attachedQuotes,
+                targetProjectId: projectId,
+                requireMatchingProject: true,
+                hostId: hostId,
+                client: client,
+                isCurrent: { seq == self.verifySeq },
+                onUnauthorized: onUnauthorized
+            )
+            guard seq == verifySeq else { return .failure(.hostContextChanged) }
+            switch verification {
+            case .success(let refs):
+                verifiedQuoteRefs = refs
+            case .failure(let reason):
+                quoteVerificationError = reason
+                return .failure(reason)
             }
         }
 
@@ -709,33 +699,88 @@ public final class NewSessionRecallController {
             return .failure(reason)
         }
 
-        var verified: [QuoteRef] = []
-        for draft in quotes {
-            if draft.hostId != hostId {
-                return .failure(.hostContextChanged)
-            }
-            do {
-                let source = try await client.fetchItemSource(
-                    sessionId: draft.ref.sessionId,
-                    itemId: draft.ref.itemId
-                )
-                if !source.matchesRevision(of: draft.ref) {
-                    return .failure(.revisionChanged)
-                }
-                if source.isSharedRoom {
-                    return .failure(.crossScopeRecallForbidden)
-                }
-                if let targetProjectId, !targetProjectId.isEmpty, source.projectId != targetProjectId {
-                    return .failure(.crossScopeRecallForbidden)
-                }
-                verified.append(source.quoteRef)
-            } catch {
-                let reason = ConversationRecallPolicy.classifyError(error)
-                if reason == .unauthorized { onUnauthorized?() }
-                return .failure(reason)
-            }
+        return await fetchAndVerifyQuoteSources(
+            quotes: quotes,
+            targetProjectId: targetProjectId,
+            requireMatchingProject: false,
+            hostId: hostId,
+            client: client,
+            onUnauthorized: onUnauthorized
+        )
+    }
+
+    private enum QuoteVerificationFailure: Error, Sendable {
+        case blocked(ConversationRecallBlockReason)
+    }
+
+    private static func fetchAndVerifyQuoteSources(
+        quotes: [AttachedQuoteDraft],
+        targetProjectId: String?,
+        requireMatchingProject: Bool,
+        hostId: String,
+        client: any ConversationRecallClientProtocol,
+        isCurrent: @MainActor () -> Bool = { true },
+        onUnauthorized: (@MainActor () -> Void)?
+    ) async -> Result<[QuoteRef], ConversationRecallBlockReason> {
+        for draft in quotes where draft.hostId != hostId {
+            return .failure(.hostContextChanged)
         }
-        return .success(ConversationRecallPolicy.canonicalizeQuoteRefs(verified))
+        let normalizedTarget = targetProjectId.flatMap { $0.isEmpty ? nil : $0 }
+        do {
+            let verified = try await withThrowingTaskGroup(of: QuoteRef.self) { group in
+                for draft in quotes {
+                    group.addTask {
+                        let source: OwnerItemSource
+                        do {
+                            source = try await client.fetchItemSource(
+                                sessionId: draft.ref.sessionId,
+                                itemId: draft.ref.itemId
+                            )
+                        } catch {
+                            if Task.isCancelled || error is CancellationError {
+                                throw CancellationError()
+                            }
+                            throw QuoteVerificationFailure.blocked(ConversationRecallPolicy.classifyError(error))
+                        }
+                        if !source.matchesRevision(of: draft.ref) {
+                            throw QuoteVerificationFailure.blocked(.revisionChanged)
+                        }
+                        if source.isSharedRoom {
+                            throw QuoteVerificationFailure.blocked(.crossScopeRecallForbidden)
+                        }
+                        if requireMatchingProject {
+                            if source.projectId != targetProjectId {
+                                throw QuoteVerificationFailure.blocked(.crossScopeRecallForbidden)
+                            }
+                        } else if let normalizedTarget, source.projectId != normalizedTarget {
+                            throw QuoteVerificationFailure.blocked(.crossScopeRecallForbidden)
+                        }
+                        return source.quoteRef
+                    }
+                }
+                var collected: [QuoteRef] = []
+                collected.reserveCapacity(quotes.count)
+                for try await ref in group {
+                    guard isCurrent() else {
+                        group.cancelAll()
+                        throw QuoteVerificationFailure.blocked(.hostContextChanged)
+                    }
+                    collected.append(ref)
+                }
+                return collected
+            }
+            guard isCurrent() else { return .failure(.hostContextChanged) }
+            return .success(ConversationRecallPolicy.canonicalizeQuoteRefs(verified))
+        } catch QuoteVerificationFailure.blocked(let reason) {
+            guard isCurrent() else { return .failure(.hostContextChanged) }
+            if reason == .unauthorized { onUnauthorized?() }
+            return .failure(reason)
+        } catch {
+            guard isCurrent() else { return .failure(.hostContextChanged) }
+            let reason = ConversationRecallPolicy.classifyError(error)
+            if reason == .unauthorized { onUnauthorized?() }
+            return .failure(reason)
+        }
     }
 }
 

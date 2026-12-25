@@ -90,6 +90,20 @@ struct ComposerDirectorySuggestions: View {
     @State private var names: [String] = []
     @State private var failed = false
     @State private var retry = 0
+    @State private var cache: [CacheKey: [String]] = [:]
+    @State private var cacheScope: CacheScope?
+
+    private struct CacheScope: Equatable {
+        let profile: RemoteHostProfile
+        let generation: UInt64
+    }
+
+    private struct CacheKey: Hashable {
+        let target: WorkspaceClient.ComposerDestination
+        let profile: RemoteHostProfile
+        let generation: UInt64
+        let skills: Bool
+    }
 
     private struct Request: Equatable {
         let target: WorkspaceClient.ComposerDestination
@@ -101,6 +115,7 @@ struct ComposerDirectorySuggestions: View {
 
     var body: some View {
         let query = ComposerDirectoryQuery.active(in: text, choosingSkill: choosingSkill)
+        let sourceScope = source.map { CacheScope(profile: $0.profile, generation: $0.generation) }
         let request = request(for: query)
         Group {
             if let query {
@@ -110,14 +125,44 @@ struct ComposerDirectorySuggestions: View {
             }
         }
         .onChange(of: text) { _, _ in choosingSkill = false }
+        .onChange(of: sourceScope) { _, next in
+            if cacheScope != next {
+                cache = [:]
+                cacheScope = next
+                loaded = nil
+                names = []
+                failed = false
+            }
+        }
         .task(id: request) {
+            if cacheScope != sourceScope {
+                cache = [:]
+                cacheScope = sourceScope
+            }
+            failed = false
+            guard let request, let workspace = source?.workspace else {
+                loaded = nil
+                names = []
+                return
+            }
+            let key = CacheKey(
+                target: request.target,
+                profile: request.profile,
+                generation: request.generation,
+                skills: request.skills
+            )
+            if let cached = cache[key] {
+                names = cached
+                loaded = request
+                return
+            }
             loaded = nil
             names = []
-            failed = false
-            guard let request, let workspace = source?.workspace else { return }
             do {
                 let fetched = try await workspace.composerNames(for: request.target, skills: request.skills)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      cacheScope == CacheScope(profile: request.profile, generation: request.generation) else { return }
+                cache[key] = fetched
                 names = fetched
             } catch {
                 guard !Task.isCancelled else { return }

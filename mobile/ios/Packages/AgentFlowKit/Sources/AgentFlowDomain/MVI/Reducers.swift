@@ -716,13 +716,10 @@ public struct BotsReducer: MviReducer {
             next.routineError = nil
             next.botToggleError = nil
             next.workflowError = nil
-            var effects: [BotsEffect] = [
+            let effects: [BotsEffect] = [
                 .fetchBotDetail(botId: botId),
                 .fetchWorkflowRuns(botId: botId)
             ]
-            if let runId = next.bots.first(where: { $0.id == botId })?.activeRunId {
-                effects.append(.fetchRunDiff(runId: runId))
-            }
             return ReduceResult(state: next, effects: effects)
 
         case .stageHandoffDraft(let botId, let prompt):
@@ -2019,7 +2016,7 @@ public struct OrchestratorReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.fetchSession(knownSessionId: next.sessionId, resolveSession: true, generation: next.loadGeneration)]
+                effects: [.fetchSession(knownSessionId: next.sessionId, resolveSession: next.sessionId == nil, generation: next.loadGeneration)]
             )
 
         case .refresh:

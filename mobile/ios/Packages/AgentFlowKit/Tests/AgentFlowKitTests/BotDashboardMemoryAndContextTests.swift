@@ -1619,4 +1619,40 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         }
         #endif
     }
+
+    @MainActor
+    func testParallelLoadAllKeepsOtherResultsWhenDashboardFails() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let sampleTone = BotToneFile(fileName: "tone.md", content: "간결하게 답합니다.", sha256: "1234567890", bytes: 24, updatedAt: 1)
+        let samplePage = BotPageSummary(pageId: "pg-1", botId: "bot-1", title: "리포트", sourceKind: "markdown")
+        let sampleNote = BotMemoryNote(botId: "bot-1", noteId: "n-1", title: "메모", body: "본문", status: .active)
+        let samplePack = BotMemoryPackSnapshot(botId: "bot-1", memoryGeneration: 3)
+
+        await fakeClient.setDashboard(.failure(DomainError.networkFailure("dashboard failed")))
+        await fakeClient.setTone(.success(sampleTone))
+        await fakeClient.setPages(.success([samplePage]))
+        await fakeClient.setNotes(.success([sampleNote]))
+        await fakeClient.setPack(.success(samplePack))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNotNil(vm.dashboardError)
+        XCTAssertNil(vm.dashboard)
+        XCTAssertEqual(vm.tone, sampleTone)
+        XCTAssertNil(vm.toneError)
+        XCTAssertEqual(vm.pages, [samplePage])
+        XCTAssertNil(vm.pagesError)
+        XCTAssertEqual(vm.memoryNotes, [sampleNote])
+        XCTAssertNil(vm.memoryError)
+        XCTAssertEqual(vm.memoryPack, samplePack)
+    }
 }

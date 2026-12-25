@@ -78,28 +78,52 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
+    private static func dayString(from date: Date, calendar: Calendar) -> String {
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(
+            format: "%04d-%02d-%02d",
+            components.year ?? 1970,
+            components.month ?? 1,
+            components.day ?? 1
+        )
+    }
+
     public func fetchUsage(now: Date) async throws -> UsageOverview {
         try await profileStore.executeIsolated { context in
-            let formatter = DateFormatter()
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "yyyy-MM-dd"
-            let from = Calendar(identifier: .gregorian).date(byAdding: .day, value: -29, to: now) ?? now
-            let report: UsageReportDTO = try await apiClient.get(
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            let from = calendar.date(byAdding: .day, value: -29, to: now) ?? now
+            let fromString = Self.dayString(from: from, calendar: calendar)
+            let toString = Self.dayString(from: now, calendar: calendar)
+            async let reportTask: UsageReportDTO = apiClient.get(
                 baseURL: context.profile.baseURL,
                 path: "/api/usage/report",
                 queryItems: [
-                    URLQueryItem(name: "from", value: formatter.string(from: from)),
-                    URLQueryItem(name: "to", value: formatter.string(from: now))
+                    URLQueryItem(name: "from", value: fromString),
+                    URLQueryItem(name: "to", value: toString)
                 ],
                 bearerToken: context.token
             )
+            async let limitsTask: UsageLimitsDTO = apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/usage/limits",
+                bearerToken: context.token
+            )
+            async let budgetsTask: UsageBudgetsDTO = apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/usage/budgets",
+                bearerToken: context.token
+            )
+            async let snapshotTask: SnapshotResponseDTO = apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/snapshot",
+                bearerToken: context.token
+            )
+            let report = try await reportTask
+            let limits = try await limitsTask
+            let budgets = try await budgetsTask
+            let snapshot = try await snapshotTask
             try await profileStore.verifyContextActive(context)
-            let limits: UsageLimitsDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/usage/limits", bearerToken: context.token)
-            try await profileStore.verifyContextActive(context)
-            let budgets: UsageBudgetsDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/usage/budgets", bearerToken: context.token)
-            try await profileStore.verifyContextActive(context)
-            let snapshot: SnapshotResponseDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token)
             let names = Dictionary(uniqueKeysWithValues: (snapshot.projects ?? []).map { ($0.id, $0.name) })
             return SurfaceMapper.usage(report: report, limits: limits, budgets: budgets, projectNames: names)
         }
