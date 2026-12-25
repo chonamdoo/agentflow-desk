@@ -120,6 +120,7 @@ import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
+import com.agentflow.mobile.viewmodel.ProjectOverviewViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
@@ -175,6 +176,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val projectOverviewViewModel: ProjectOverviewViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -795,6 +797,7 @@ fun AgentFlowAppShell(
                             online = homeState.errorMessage == null,
                             scope = actionScope,
                             workspace = workspace,
+                            readProjectNames = afParityViewModel::projectNamesAwait,
                             onRefresh = homeViewModel::refresh,
                             onSearch = { push(AppDestination.Search) },
                             onRequest = { id ->
@@ -812,6 +815,7 @@ fun AgentFlowAppShell(
                                 emptyMap()
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
+                            overview = projectOverviewViewModel,
                         )
                     }
                 }

@@ -105,5 +105,6 @@ interface AfParityRepository {
         floor: ReviewFloorValue,
         confirm: Boolean,
     ): Result<ReviewFloorOutcome>
+    suspend fun projectNames(host: HostProfile): Result<Map<String, String>>
     suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt>
 }

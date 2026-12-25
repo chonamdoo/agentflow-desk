@@ -18,7 +18,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,6 +59,7 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.viewmodel.ProjectOverviewViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,8 +97,12 @@ internal fun WorkspaceScreen(
     onBack: () -> Unit,
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
+    readProjectNames: suspend () -> Result<Map<String, String>> = {
+        Result.failure(IllegalStateException("이 화면에 목록 읽기가 연결되지 않았습니다."))
+    },
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    overview: ProjectOverviewViewModel? = null,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -111,6 +115,7 @@ internal fun WorkspaceScreen(
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var nameNotice by rememberSaveable(host.id) { mutableStateOf<String?>(null) }
     var revision by remember { mutableStateOf(0) }
     var kept by remember(host.id, selected) { mutableStateOf<String?>(null) }
     val coroutine = rememberCoroutineScope()
@@ -120,6 +125,7 @@ internal fun WorkspaceScreen(
         tab = ProjectTab.OVERVIEW
         managing = false
         error = null
+        nameNotice = null
     }
     fun show(next: ProjectForm?, session: ProjectSessionSummary? = null) {
         target = session
@@ -134,11 +140,16 @@ internal fun WorkspaceScreen(
         coroutine.launch {
             try {
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
-                    onAddProjectAf(change.path)
+                    val names = readProjectNames()
+                    workspace.outliveScreen {
+                        addNamedProject(change.name, { names }, { onAddProjectAf(change.path) }) { id, name ->
+                            workspace.apply(host, WorkspaceEdit.Name(id, name))
+                        }
+                    }
                 } else {
-                    workspace.apply(host, change) { kept = it.folder?.let(::keptFolderNotice) }
+                    workspace.apply(host, change) { kept = it.folder?.let(::keptFolderNotice) }.map { NamedProject(it, null) }
                 }
-                result.onSuccess { id ->
+                result.onSuccess { (id, notice) ->
                     show(null)
                     revision++
                     onRefresh()
@@ -147,6 +158,7 @@ internal fun WorkspaceScreen(
                         is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
                         else -> Unit
                     }
+                    if (change is WorkspaceEdit.Add) nameNotice = notice
                 }.onFailure { error = it.message }
             } finally {
                 busy = false
@@ -234,6 +246,7 @@ internal fun WorkspaceScreen(
                     }
                     val detailState = rememberLazyListState()
                     LaunchedEffect(kept) { if (kept != null) detailState.animateScrollToItem(0) }
+                    val figures = rememberProjectOverview(overview, host, project)
                     ScreenList(Modifier.weight(1f).testTag("project-detail-list"), state = detailState) {
                         item {
                             ProjectDetailHeader(
@@ -242,6 +255,7 @@ internal fun WorkspaceScreen(
                                 onAllWork = onAllWork,
                             )
                         }
+                        nameNotice?.let { item { NoticeBox("이름이 저장되지 않았습니다", it) } }
                         if (project == null) {
                             item { SettingsRow("프로젝트를 확인할 수 없습니다", subtitle = "목록 새로 고침", onClick = onRefresh) }
                             return@ScreenList
@@ -260,16 +274,7 @@ internal fun WorkspaceScreen(
                             if (form == null) kept?.let { NoticeBox("보관 결과", it, tone = NoticeTone.WARN, icon = DsIcons.Folder) }
                         }
                         if (tab == ProjectTab.OVERVIEW) {
-                            item {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
-                                    listOf("열린 이슈", "열린 PR").forEach { label ->
-                                        DsCard(Modifier.weight(1f).semantics { stateDescription = "정보 미제공" }) {
-                                            Text(label, style = MaterialTheme.typography.labelMedium)
-                                            Text("—", style = MaterialTheme.typography.titleLarge)
-                                        }
-                                    }
-                                }
-                            }
+                            item { ProjectOverviewCounts(figures) }
                         }
                         if (selectedTab == ProjectTab.OVERVIEW) {
                             item {
@@ -312,7 +317,7 @@ internal fun WorkspaceScreen(
                                 val sessions = active.filter { tab != ProjectTab.BOTS || it.role == "pm" }.sortedByDescending { it.sessionId in pins }
                                 if (tab == ProjectTab.BOTS) {
                                     item {
-                                        SettingsRow("담당 봇 목록", subtitle = "—", modifier = Modifier.semantics { stateDescription = "정보 미제공" })
+                                        ProjectBotRows(figures)
                                         SectionLabel("담당 PM 대화")
                                     }
                                 } else item { SectionLabel("활성 대화") }

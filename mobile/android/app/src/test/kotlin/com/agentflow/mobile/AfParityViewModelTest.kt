@@ -56,6 +56,7 @@ class AfParityViewModelTest {
                         ReviewFloorOutcome.Rejected("kit_too_old", "upgrade kit")
                     },
                 )
+            override suspend fun projectNames(host: HostProfile): Result<Map<String, String>> = error("unused")
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "p1", path, "Repo", true))
         }
@@ -78,6 +79,7 @@ class AfParityViewModelTest {
         val repo = object : AfParityRepository {
             override suspend fun setReviewFloor(host: HostProfile, projectId: String, floor: ReviewFloorValue, confirm: Boolean): Result<ReviewFloorOutcome> =
                 error("unused")
+            override suspend fun projectNames(host: HostProfile): Result<Map<String, String>> = error("unused")
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "proj-42", path, "App", true))
         }
@@ -87,5 +89,29 @@ class AfParityViewModelTest {
         assertTrue(result.isSuccess)
         assertEquals("proj-42", result.getOrThrow())
         assertEquals("proj-42", vm.state.value.lastAddedProject?.projectId)
+    }
+
+    @Test
+    fun projectNamesAwaitRequiresBoundHostAndDelegates() = runTest {
+        var seenHost: HostProfile? = null
+        val repo = object : AfParityRepository {
+            override suspend fun setReviewFloor(host: HostProfile, projectId: String, floor: ReviewFloorValue, confirm: Boolean): Result<ReviewFloorOutcome> =
+                error("unused")
+            override suspend fun projectNames(host: HostProfile): Result<Map<String, String>> {
+                seenHost = host
+                return Result.success(mapOf("p1" to "책방"))
+            }
+            override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
+                error("unused")
+        }
+        val vm = AfParityViewModel(repo)
+        val unbound = vm.projectNamesAwait()
+        assertTrue(unbound.isFailure)
+        assertEquals("연결된 호스트가 없습니다.", unbound.exceptionOrNull()?.message)
+
+        vm.bind(host)
+        val loaded = vm.projectNamesAwait()
+        assertEquals(host, seenHost)
+        assertEquals(mapOf("p1" to "책방"), loaded.getOrThrow())
     }
 }

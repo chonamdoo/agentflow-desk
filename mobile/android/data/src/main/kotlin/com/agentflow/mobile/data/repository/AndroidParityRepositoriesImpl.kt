@@ -61,7 +61,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import retrofit2.Response
 
-private class ParityRequestGuard(
+internal class ParityRequestGuard(
     private val profiles: HostConnectionRepository,
     private val registry: ActiveHostRegistry,
     private val sessionExpiry: SessionExpiry,
@@ -736,6 +736,17 @@ class AfParityRepositoryImpl @Inject constructor(
             }
         }
     }
+
+    override suspend fun projectNames(host: HostProfile): Result<Map<String, String>> =
+        guard.execute(host) { binding ->
+            guard.unwrap(api.projectsWithArchived(binding), "프로젝트 목록을 받지 못했습니다")
+                .associate { project ->
+                    project.id to (
+                        project.name?.takeIf { it.isNotBlank() }
+                            ?: project.path.trimEnd('/').substringAfterLast('/').ifBlank { project.id }
+                        )
+                }
+        }
 
     override suspend fun addProject(
         host: HostProfile,
