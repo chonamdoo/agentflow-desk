@@ -292,3 +292,29 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     await server.stop();
   }
 });
+
+test("cancelling a stopped run on /bots clears the sidebar confirm badge without a reload", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const api = apiFor(page, server);
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    await botWithRun(server, api);
+    writeDb(server, (db) => db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU'"));
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/bots`);
+    const badge = page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge");
+    await expect(badge).toHaveText("1");
+    const cards = page.getByTestId("bot-inline-approvals").getByRole("article");
+    await expect(cards).toHaveCount(1);
+    await cards.getByRole("button", { name: "실행 취소", exact: true }).click();
+    await expect(badge).toHaveCount(0);
+    expect((await api("GET", "/bots/approvals")).cards).toHaveLength(0);
+  } finally {
+    await server.stop();
+  }
+});
