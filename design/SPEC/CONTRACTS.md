@@ -4617,6 +4617,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
+### 2026-12-25 · #3409 저절로 나가는 줄 선 말의 권한 (§7.4)
+
+§7.4에 저절로 나가는 줄 선 말의 권한 항목을 더했다. 까닭: `#671`에서 정한 규칙(`§30.5`: 출처를 모르는 턴은 가장 좁은 값(`Absent`·무인)으로 판정한다)이 줄 선 말에도 적용되는데 §7.4에는 적혀 있지 않았다. 코드와 동작은 바꾸지 않았다. 닿는 패키지는 `af-desk-server`다.
+
 ### 2026-12-23 · #2586 새 프로바이더의 봇 연결
 
 새로 등록한 프로바이더를 봇에 연결할 수 없던 문제를 막는다. §26.6의 하네스 이름을 고정 13종에서 등록부 이름, 등록부 밖 고정 7종, 직접 API 3종의 세 묶음으로 바꿨다. DB CHECK `provider_bindings_harness_chk`와 `HarnessIdSchema`는 이름의 모양만 검사하고, 목록 판정은 서버의 쓰기 함수가 맡는다. 거절 코드 `400 unsupported_harness`와 제외 대상(`opencode`·`omp`·`pi`)은 그대로다. 적용 대상은 `af-policy`(등록부), `af-desk-db`(`bot_turn_context.rs`, 이관 `20261223020000_bot_binding_harness_registry`), `@codeden/contracts/bots`, 웹의 봇 연결 화면이다. 소유자 결정(2026-12-23)은 `#2586`에 있다.
