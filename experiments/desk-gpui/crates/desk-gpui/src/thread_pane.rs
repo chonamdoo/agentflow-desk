@@ -1666,7 +1666,7 @@ fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
 }
 
-pub(crate) struct WorkItemOpError {
+pub struct WorkItemOpError {
     pub message: String,
     pub code: Option<String>,
     pub is_revision_conflict: bool,
@@ -1674,7 +1674,7 @@ pub(crate) struct WorkItemOpError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkItemsUpdateKind {
+pub enum WorkItemsUpdateKind {
     Load,
     ConflictRefresh,
     Create,
@@ -1703,6 +1703,8 @@ struct WorkItemMenuTarget {
     position: Point<Pixels>,
 }
 
+type WorkItemsApply = (WorkItemsOrderMarker, Option<Vec<SessionWorkItem>>);
+
 struct WorkItemsUpdateEffect {
     needs_conflict_refresh: bool,
     applied: bool,
@@ -1722,10 +1724,7 @@ fn evaluate_work_items_update(
     request_seq: u64,
     target_item_id: Option<&str>,
     result: Result<(Vec<SessionWorkItem>, Option<u64>), WorkItemOpError>,
-) -> (
-    WorkItemsUpdateEffect,
-    Option<(WorkItemsOrderMarker, Option<Vec<SessionWorkItem>>)>,
-) {
+) -> (WorkItemsUpdateEffect, Option<WorkItemsApply>) {
     let remove_pending_id = target_item_id.map(ToString::to_string);
     match result {
         Ok((items, seq)) => {
@@ -2774,32 +2773,6 @@ impl ThreadPane {
         );
         *slot = merged;
         self.set_work_items(session_id, items);
-        true
-    }
-
-    /// Returns true if a failed work-item request is not superseded by a newer request for the same session.
-    pub fn accepts_work_items_error(&mut self, session_id: &str, request_seq: u64) -> bool {
-        let last = self.work_items_order.get(session_id).copied();
-        if last
-            .and_then(|m| m.request_seq)
-            .is_some_and(|prev| request_seq < prev)
-        {
-            return false;
-        }
-        let merged = merge_work_items_order(
-            last,
-            WorkItemsOrderMarker {
-                ledger_seq: None,
-                request_seq: Some(request_seq),
-            },
-        );
-        let slot = touch_bounded_session_map_with_cap(
-            &mut self.work_items_order,
-            &mut self.work_items_order_sessions,
-            session_id,
-            MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS,
-        );
-        *slot = merged;
         true
     }
 
@@ -6853,10 +6826,7 @@ impl ThreadPane {
                     cx.stop_propagation();
                     return;
                 }
-                if self.work_item_menu.take().is_some() {
-                    cx.stop_propagation();
-                    cx.notify();
-                } else if self.context_menu.take().is_some() {
+                if self.work_item_menu.take().is_some() || self.context_menu.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
                 } else if self.search_open {
