@@ -2,8 +2,15 @@ import { type Project, Session, type Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
+import { usageKeys } from "@/components/usage/api";
 import { setupKey, snapshotKey } from "@/lib/queries";
-import { startRealtime } from "@/lib/realtime";
+import {
+  onChannelEvent,
+  onLiveEvent,
+  onRoomProgressEvent,
+  onWorkflowLifecycleEvent,
+  startRealtime,
+} from "@/lib/realtime";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
@@ -702,5 +709,197 @@ describe("realtime runner status", () => {
         JSON.stringify(["session", sid]),
     );
     expect(sessionInvalidations).toHaveLength(2);
+  });
+
+  it("handles session.deleted, session.archived, agent.turn.cancelled, settings/usage invalidations, workflow/channel/room/dashboard events", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const agent = snapshot.sessions.find((s) => s.role === "agent" && !s.archivedAt);
+    if (!agent) throw new Error("Missing active agent session");
+    const archivedAgent = Session.parse({
+      ...agent,
+      id: "sess-del-arch",
+      archivedAt: snapshot.generatedAt,
+    });
+    const seedSnap: Snapshot = {
+      ...snapshot,
+      sessions: [...snapshot.sessions, archivedAgent],
+      archivedSessionCounts: agent.projectId
+        ? {
+            ...snapshot.archivedSessionCounts,
+            [agent.projectId]: (snapshot.archivedSessionCounts[agent.projectId] ?? 0) + 1,
+          }
+        : snapshot.archivedSessionCounts,
+    };
+    client.getSnapshot = async () => seedSnap;
+    useTranscriptsStore.getState().load({
+      seq: seedSnap.seq,
+      session: agent,
+      threads: [{ id: "th-arch", sessionId: agent.id, createdAt: seedSnap.generatedAt }],
+      turns: [
+        {
+          id: "turn-arch-1",
+          sessionId: agent.id,
+          threadId: "th-arch",
+          status: "running",
+          startedAt: seedSnap.generatedAt,
+          completedAt: null,
+          error: null,
+        },
+      ],
+      items: [],
+      earlierTurns: 0,
+    });
+
+    const workflowEvents: Array<{ type: string; workflowRunId?: string; workflowId?: string }> = [];
+    const channelEvents: Array<{ type: string; connectorId?: string }> = [];
+    const roomEvents: string[] = [];
+    const roomProgressEvents: string[] = [];
+    const offWf = onWorkflowLifecycleEvent((e) => workflowEvents.push(e));
+    const offCh = onChannelEvent((e) => channelEvents.push(e));
+    const offLive = onLiveEvent((e) => {
+      if (e.type.startsWith("room.")) roomEvents.push(e.type);
+    });
+    const offRp = onRoomProgressEvent((e) => roomProgressEvents.push(e.payload.roomId));
+
+    try {
+      stop = startRealtime(client, queryClient);
+      await expect
+        .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+        .toBe(seedSnap.seq);
+
+      const beforeArchivedCount = agent.projectId
+        ? (queryClient.getQueryData<Snapshot>(snapshotKey)?.archivedSessionCounts[
+            agent.projectId
+          ] ?? 0)
+        : 0;
+      const now = seedSnap.generatedAt;
+      push({
+        type: "events",
+        events: [
+          {
+            seq: seedSnap.seq + 1,
+            sessionId: null,
+            ts: now,
+            type: "session.deleted",
+            payload: { sessionId: archivedAgent.id, projectId: archivedAgent.projectId },
+          },
+          {
+            seq: seedSnap.seq + 2,
+            sessionId: agent.id,
+            ts: now,
+            type: "agent.turn.cancelled",
+            payload: {
+              type: "turn.cancelled",
+              sessionId: agent.id,
+              threadId: "th-arch",
+              turnId: "turn-arch-1",
+              turn: {
+                id: "turn-arch-1",
+                sessionId: agent.id,
+                threadId: "th-arch",
+                status: "interrupted",
+                completedAt: 1764057600000,
+              },
+            },
+          },
+          {
+            seq: seedSnap.seq + 3,
+            sessionId: null,
+            ts: now,
+            type: "settings.updated",
+            payload: { settings: seedSnap.settings },
+          },
+          {
+            seq: seedSnap.seq + 4,
+            sessionId: null,
+            ts: now,
+            type: "workflow.definition.updated",
+            payload: { workflowId: "wf-1", botId: "bot-1" },
+          },
+          {
+            seq: seedSnap.seq + 5,
+            sessionId: null,
+            ts: now,
+            type: "workflow.run.completed",
+            payload: { workflowRunId: "wfr-1", workflowId: "wf-1", botId: "bot-1" },
+          },
+          {
+            seq: seedSnap.seq + 6,
+            sessionId: null,
+            ts: now,
+            type: "bot.dashboard.confirmed",
+            payload: {
+              botId: "bot-1",
+              confirmedVersion: 1,
+              layoutSha256: "a".repeat(64),
+              requestId: "req-1",
+              codingComplete: false,
+            },
+          },
+          {
+            seq: seedSnap.seq + 7,
+            sessionId: null,
+            ts: now,
+            type: "connector.upserted",
+            payload: { id: "slack", kind: "slack", state: "connected" },
+          },
+          {
+            seq: seedSnap.seq + 8,
+            sessionId: null,
+            ts: now,
+            type: "room.halted_loop",
+            payload: { roomId: "room-1", chainId: "chain-1", reason: "loop", haltReason: "loop" },
+          },
+          {
+            seq: 0,
+            sessionId: null,
+            ts: now,
+            type: "room.progress",
+            payload: {
+              roomId: "room-1",
+              chainId: "chain-1",
+              botId: "bot-1",
+              phase: "working",
+              label: "Drafting",
+              heartbeat: false,
+              hasOutput: false,
+            },
+          },
+        ],
+      });
+
+      await expect
+        .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+        .toBe(seedSnap.seq + 8);
+      const after = queryClient.getQueryData<Snapshot>(snapshotKey);
+      expect(after?.sessions.some((s) => s.id === archivedAgent.id)).toBe(false);
+      if (agent.projectId) {
+        expect(after?.archivedSessionCounts[agent.projectId]).toBe(beforeArchivedCount - 1);
+      }
+      expect(useTranscriptsStore.getState().byId[agent.id]?.turns["turn-arch-1"]?.status).toBe(
+        "interrupted",
+      );
+      expect(workflowEvents.map((e) => e.type)).toEqual([
+        "workflow.definition.updated",
+        "workflow.run.completed",
+      ]);
+      expect(channelEvents).toEqual([{ type: "connector.upserted", connectorId: "slack" }]);
+      expect(roomEvents).toEqual(["room.halted_loop"]);
+      expect(roomProgressEvents).toEqual(["room-1"]);
+      expect(useConnectionStore.getState().seq).toBe(seedSnap.seq + 8);
+
+      const invalidatedKeys = invalidateSpy.mock.calls.map((args) =>
+        JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
+      );
+      expect(invalidatedKeys).toContain(JSON.stringify(usageKeys.sessions));
+      expect(invalidatedKeys).toContain(JSON.stringify(["bot-dashboard", "bot-1"]));
+    } finally {
+      offWf();
+      offCh();
+      offLive();
+      offRp();
+    }
   });
 });

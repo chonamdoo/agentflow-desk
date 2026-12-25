@@ -2240,4 +2240,13 @@ export const enPages = {
   "sessionMenu.stop": "Stop",
   "sessionMenu.archive": "Archive",
   "sessionMenu.unarchive": "Unarchive",
+  "sessionMenu.delete": "Delete permanently",
+  "sessionMenu.deleteTitle": "Delete this conversation?",
+  "sessionMenu.deleteBody":
+    "This removes the conversation and its history from AgentFlow. This cannot be undone.",
+  "sessionMenu.deleteConfirm": "Delete permanently",
+  "sessionMenu.deleteDone": "Conversation deleted",
+  "sessionMenu.deleteFailed": "Couldn't delete the conversation",
+  "sessionMenu.deletedElsewhere": "This conversation was deleted on another device",
+  "sessionMenu.deleting": "Deleting…",
 } as const;

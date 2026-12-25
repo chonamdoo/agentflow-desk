@@ -1298,4 +1298,92 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(screen.queryByTestId("room-composer-stop-btn")).toBeNull();
     });
   });
+
+  it("refreshes the room list when room.updated arrives for a non-selected room", async () => {
+    const rooms = [
+      {
+        roomId: "room-selected",
+        name: "현재 방",
+        memberCount: 1,
+        members: ["bot-chief"],
+        activeChainStatus: "idle",
+        state: "IDLE",
+      },
+    ];
+    let roomListFetches = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/bots/status")) {
+        return jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true });
+      }
+      if (url.endsWith("/api/bots")) {
+        return jsonResponse({
+          bots: [{ botId: "bot-chief", displayName: "Chief", state: "active", role: "chief" }],
+        });
+      }
+      if (url.endsWith("/api/bots/rooms")) {
+        roomListFetches += 1;
+        return jsonResponse({ rooms: [...rooms] });
+      }
+      if (url.endsWith("/api/bots/rooms/room-selected")) {
+        return jsonResponse({
+          room: {
+            roomId: "room-selected",
+            name: "현재 방",
+            memberCount: 1,
+            members: ["bot-chief"],
+            activeChainStatus: "idle",
+            state: "IDLE",
+            messages: [],
+            ownerCards: [],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const { snapshot, client, push } = await (async () => {
+      const { liveClient } = await import("./support/realtime");
+      return liveClient();
+    })();
+    const { queryClient } = renderWithClient(<BotsPage routeRoomId="room-selected" />, client, {
+      withRouter: true,
+    });
+    const stop = startRealtime(client, queryClient);
+    try {
+      await waitFor(() => expect(roomListFetches).toBeGreaterThanOrEqual(1));
+      const before = roomListFetches;
+
+      rooms.push({
+        roomId: "room-other",
+        name: "다른 기기 새 방",
+        memberCount: 1,
+        members: ["bot-chief"],
+        activeChainStatus: "idle",
+        state: "IDLE",
+      });
+
+      await act(async () => {
+        push({
+          type: "events",
+          events: [
+            {
+              seq: snapshot.seq + 1,
+              sessionId: null,
+              ts: snapshot.generatedAt,
+              type: "room.updated",
+              payload: { roomId: "room-other", turnSeq: 1 },
+            },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        expect(roomListFetches).toBeGreaterThan(before);
+      });
+    } finally {
+      stop();
+    }
+  });
 });

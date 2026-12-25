@@ -401,7 +401,7 @@ export function ComposerContextToolsButton({
                 />
               ),
               content: <ContextPanel usage={usage} />,
-              onOpen: !usage.session ? () => void usage.refetch() : undefined,
+              onOpen: () => void usage.refetch(),
             }
           : undefined
       }

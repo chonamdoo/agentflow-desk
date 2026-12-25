@@ -10,8 +10,12 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useRef } from "react";
 import { toast } from "sonner";
+import { usageKeys } from "@/components/usage/api";
+import { useConnectionStore } from "@/stores/connection";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
+import { isCapabilityAvailable } from "./capabilities";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
 import { t } from "./i18n";
@@ -19,9 +23,10 @@ import {
   createOfflineApiError,
   isClientDisconnected,
   offlineActionErrorMessage,
+  useClientDisconnected,
 } from "./offline-guard";
 import { platform } from "./platform";
-import { snapshotKey, useProject, useSnapshotData } from "./queries";
+import { sessionRecordKey, snapshotKey, useProject, useSnapshotData } from "./queries";
 import {
   canReview,
   canStop,
@@ -31,7 +36,8 @@ import {
   useHandoffBlocked,
   useReviewBlocked,
 } from "./session-availability";
-import { withArchivedSession } from "./snapshot-reducer";
+import { withArchivedSession, withDeletedSession } from "./snapshot-reducer";
+import { VIEW_ONLY_CHANGE_REASON } from "./view-only";
 import {
   canReviewPreservedWorktree,
   describeWorktreePreservationReason,
@@ -233,6 +239,10 @@ export function useSessionActions(session: Session) {
   const onError = (error: unknown) => toast.error(message(error));
 
   const stopInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
   const stop = useMutation({
     networkMode: "always",
     retry: false,
@@ -291,6 +301,46 @@ export function useSessionActions(session: Session) {
     mutationFn: (force: boolean) => client.archiveSession(session.id, { force }),
     onSuccess: announce,
     onError,
+  });
+  const deleteMutation = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: () => {
+      if (useConnectionStore.getState().viewOnly) {
+        return Promise.reject(new Error(VIEW_ONLY_CHANGE_REASON));
+      }
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError());
+      }
+      return client.deleteSession(session.id);
+    },
+    onSuccess: () => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+        s ? withDeletedSession(s, session.id) : s,
+      );
+      useTranscriptsStore.getState().removeSession(session.id);
+      queryClient.removeQueries({ queryKey: sessionRecordKey(session.id) });
+      queryClient.removeQueries({ queryKey: ["session", session.id] });
+      queryClient.removeQueries({ queryKey: ["session-detail", session.id] });
+      queryClient.removeQueries({ queryKey: usageKeys.session(session.id) });
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.resetQueries({ queryKey: ["search", "transcripts"] });
+      toast.success(t("sessionMenu.deleteDone"));
+      const pathname = router?.state.location.pathname;
+      if (pathname && isViewingSession(pathname, session.id)) {
+        if (session.projectId) {
+          void navigate({ to: "/projects/$projectId", params: { projectId: session.projectId } });
+        } else {
+          void navigate({ to: "/" });
+        }
+      }
+    },
+    onError: (error) => {
+      toast.error(t("sessionMenu.deleteFailed"), { description: message(error) });
+    },
+    onSettled: () => {
+      deleteInFlightRef.current = false;
+    },
   });
   // A container kept for unpushed commits (#337): push its branch (with the brokered GitHub
   // credential), then archive again, which removes the container when nothing else is left.
@@ -400,6 +450,27 @@ export function useSessionActions(session: Session) {
     archived: Boolean(session.archivedAt),
     archive: () => archive.mutate(false),
     unarchive: () => unarchive.mutate(),
+    canDelete: isCapabilityAvailable(capabilities, "sessions.delete"),
+    deleteBlocked: viewOnly
+      ? VIEW_ONLY_CHANGE_REASON
+      : disconnected
+        ? offlineActionErrorMessage()
+        : deleteMutation.isPending
+          ? t("sessionMenu.deleting")
+          : null,
+    deleting: deleteMutation.isPending,
+    deleteSession: async (): Promise<string | null> => {
+      if (deleteInFlightRef.current || deleteMutation.isPending) return null;
+      if (useConnectionStore.getState().viewOnly) return VIEW_ONLY_CHANGE_REASON;
+      if (isClientDisconnected()) return offlineActionErrorMessage();
+      deleteInFlightRef.current = true;
+      try {
+        await deleteMutation.mutateAsync();
+        return null;
+      } catch (error) {
+        return message(error);
+      }
+    },
     reviewWorktreeRemoval: () => setWorktreeRemovalSessionId(session.id),
     /** The provider can fork this session's conversation: show the Fork action. */
     canFork: fork.canFork,

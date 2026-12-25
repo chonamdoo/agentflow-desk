@@ -37,14 +37,35 @@ export function syncSessionQueries(
     void queryClient.invalidateQueries({ queryKey: archivedSessionsKey(env.payload.toId) });
     return;
   }
-  if (env.type !== "session.created" && env.type !== "session.updated") return;
+  if (env.type === "session.deleted") {
+    const { sessionId } = env.payload;
+    queryClient.removeQueries({ queryKey: sessionRecordKey(sessionId) });
+    queryClient.removeQueries({ queryKey: ["session", sessionId] });
+    queryClient.removeQueries({ queryKey: ["session-detail", sessionId] });
+    void queryClient.resetQueries({ queryKey: ["search", "transcripts"] });
+    const projectId = env.payload.projectId ?? prevSession?.projectId;
+    if (projectId) {
+      const key = archivedSessionsKey(projectId);
+      if (queryClient.getQueryData<InfiniteData<ArchivedSessionsPage>>(key)) {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
+    }
+    return;
+  }
+  if (
+    env.type !== "session.created" &&
+    env.type !== "session.updated" &&
+    env.type !== "session.archived"
+  ) {
+    return;
+  }
   const { session } = env.payload;
   const record = sessionRecordKey(session.id);
   const existingRecord = queryClient.getQueryData<Session>(record);
   const previous = prevSession ?? existingRecord;
   if (existingRecord) queryClient.setQueryData(record, session);
   if (
-    env.type === "session.updated" &&
+    (env.type === "session.updated" || env.type === "session.archived") &&
     (!previous ||
       previous.archivedAt !== session.archivedAt ||
       previous.projectId !== session.projectId ||
@@ -53,7 +74,7 @@ export function syncSessionQueries(
     void queryClient.resetQueries({ queryKey: ["search", "transcripts"] });
   }
   if (
-    env.type === "session.updated" &&
+    (env.type === "session.updated" || env.type === "session.archived") &&
     (!previous ||
       previous.status !== session.status ||
       previous.archivedAt !== session.archivedAt ||

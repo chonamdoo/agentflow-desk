@@ -172,21 +172,36 @@ export function upsertBotDashboardDecisions(
   });
 }
 
+const DECISION_ADD_MAX_ATTEMPTS = 3;
+
 export async function addBotDashboardDecision(
   botId: string,
   decision: { title: string; reason?: string | undefined },
 ): Promise<BotDashboardDecisionsResponse> {
-  const latest = await fetchBotDashboard(botId);
-  const saved = latest.state === "deleted" ? [] : latest.decisionItems;
-  if (saved.length >= DECISION_LIMIT) {
-    throw new BotDashboardMemoryError(400, "decision_limit", "Decision limit reached");
+  const newItem = { ...decision, itemId: crypto.randomUUID(), status: "open" as const };
+  for (let attempt = 1; ; attempt += 1) {
+    const latest = await fetchBotDashboard(botId);
+    const saved = latest.state === "deleted" ? [] : latest.decisionItems;
+    if (saved.length >= DECISION_LIMIT) {
+      throw new BotDashboardMemoryError(400, "decision_limit", "Decision limit reached");
+    }
+    try {
+      return await upsertBotDashboardDecisions(botId, {
+        decisionItems: [...saved.map(({ updatedAt: _updatedAt, ...item }) => item), newItem],
+        ...(latest.decisionsVersion !== undefined
+          ? { expectedDecisionsVersion: latest.decisionsVersion }
+          : {}),
+      });
+    } catch (error) {
+      const isDecisionsConflict =
+        error instanceof BotDashboardMemoryError &&
+        error.status === 409 &&
+        error.code === "dashboard_decisions_conflict";
+      if (!isDecisionsConflict || attempt >= DECISION_ADD_MAX_ATTEMPTS) {
+        throw error;
+      }
+    }
   }
-  return upsertBotDashboardDecisions(botId, {
-    decisionItems: [
-      ...saved.map(({ updatedAt: _updatedAt, ...item }) => item),
-      { ...decision, itemId: crypto.randomUUID(), status: "open" },
-    ],
-  });
 }
 
 export type BotDashboardDecisionBlockReason =

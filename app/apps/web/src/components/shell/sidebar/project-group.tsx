@@ -208,14 +208,23 @@ function SessionTaskMenuRow({
   const actions = useSessionActions(session);
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const renameDoneRef = useRef(false);
   const renameFocusedRef = useRef(false);
   const rowRef = useRef<HTMLDivElement>(null);
-  const entries = sessionMenuEntries(actions, () => {
-    renameDoneRef.current = false;
-    renameFocusedRef.current = false;
-    setRenaming(true);
-  });
+  const entries = sessionMenuEntries(
+    actions,
+    () => {
+      renameDoneRef.current = false;
+      renameFocusedRef.current = false;
+      setRenaming(true);
+    },
+    () => {
+      setDeleteError(null);
+      setDeleteOpen(true);
+    },
+  );
 
   const finishRename = (next: string | null, byKey: boolean) => {
     if (renameDoneRef.current) return;
@@ -305,9 +314,59 @@ function SessionTaskMenuRow({
   );
 
   return (
-    <RowMenu menu={menu} entries={entries}>
-      {content}
-    </RowMenu>
+    <>
+      <RowMenu menu={menu} entries={entries}>
+        {content}
+      </RowMenu>
+      <AlertDialog
+        open={deleteOpen}
+        onOpenChange={(nextOpen) => {
+          if (!actions.deleting) {
+            setDeleteOpen(nextOpen);
+            if (!nextOpen) setDeleteError(null);
+          }
+        }}
+      >
+        <AlertDialogContent data-testid={`permanent-delete-dialog-${session.id}`}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("sessionMenu.deleteTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              <strong className="line-clamp-2 wrap-anywhere font-semibold text-foreground">
+                {task.title}
+              </strong>
+              {" — "}
+              {t("sessionMenu.deleteBody")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {deleteError ? (
+            <p role="alert" className="text-xs text-[var(--failed)]">
+              {deleteError}
+            </p>
+          ) : null}
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={actions.deleting}>
+              {t("project.modeCancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="confirm-permanent-delete-btn"
+              disabled={actions.deleteBlocked !== null}
+              onClick={(event) => {
+                event.preventDefault();
+                void actions.deleteSession().then((err) => {
+                  if (err) {
+                    setDeleteError(err);
+                  } else {
+                    setDeleteOpen(false);
+                  }
+                });
+              }}
+            >
+              {actions.deleting ? t("sessionMenu.deleting") : t("sessionMenu.deleteConfirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }
 

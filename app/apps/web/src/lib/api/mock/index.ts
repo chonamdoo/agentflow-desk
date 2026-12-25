@@ -579,6 +579,21 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       if (!session) throw new Error("Session not found");
       return session;
     },
+    async deleteSession(sessionId) {
+      running.get(sessionId)?.cancel();
+      const deleted = world.deleteSession(sessionId);
+      if (!deleted) throw new ApiRequestError(404, "session_not_found", "Session not found");
+      return {
+        ok: true,
+        sessionId: deleted.id,
+        purgeQueued: true,
+        worktree: {
+          removed: false,
+          reason: deleted.worktreePath ? "kept_on_delete" : null,
+          path: deleted.worktreePath ?? null,
+        },
+      };
+    },
     async getSessionWorktreeRemoval(sessionId) {
       const session = world.snapshot.sessions.find((s) => s.id === sessionId);
       if (!session) {

@@ -17,14 +17,26 @@ import {
   PanelRight,
   RotateCcw,
   ScanSearch,
+  Trash2,
   Workflow,
   X,
 } from "lucide-react";
+import { useState } from "react";
 import { StatusDot } from "@/components/common/status-dot";
 import { RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -140,6 +152,8 @@ export function ThreadHeader({
   const actions = useSessionActions(session);
   // The orchestrator and the PMs start over instead of being archived (§8.1).
   const fresh = useStartFresh(session, running);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const everyday = isEverydaySession(session);
   const projectMenu =
@@ -388,8 +402,81 @@ export function ThreadHeader({
                 )}
               </>
             )}
+            {actions.canDelete && (
+              <>
+                {session.role !== "agent" && <DropdownMenuSeparator />}
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={actions.deleteBlocked !== null}
+                  title={actions.deleteBlocked ?? undefined}
+                  data-testid="thread-delete-session"
+                  onSelect={() => {
+                    setDeleteError(null);
+                    setDeleteOpen(true);
+                  }}
+                >
+                  <Trash2 />
+                  <span className="flex min-w-0 flex-col">
+                    {t("sessionMenu.delete")}
+                    {actions.deleteBlocked && (
+                      <span className="text-2xs text-muted-foreground">
+                        {actions.deleteBlocked}
+                      </span>
+                    )}
+                  </span>
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
+        <AlertDialog
+          open={deleteOpen}
+          onOpenChange={(nextOpen) => {
+            if (!actions.deleting) {
+              setDeleteOpen(nextOpen);
+              if (!nextOpen) setDeleteError(null);
+            }
+          }}
+        >
+          <AlertDialogContent data-testid={`thread-permanent-delete-dialog-${session.id}`}>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t("sessionMenu.deleteTitle")}</AlertDialogTitle>
+              <AlertDialogDescription>
+                <strong className="line-clamp-2 wrap-anywhere font-semibold text-foreground">
+                  {session.title ?? session.purpose}
+                </strong>
+                {" — "}
+                {t("sessionMenu.deleteBody")}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            {deleteError ? (
+              <p role="alert" className="text-xs text-[var(--failed)]">
+                {deleteError}
+              </p>
+            ) : null}
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={actions.deleting}>
+                {t("ambient.cancel")}
+              </AlertDialogCancel>
+              <AlertDialogAction
+                data-testid="thread-confirm-permanent-delete-btn"
+                disabled={actions.deleteBlocked !== null}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void actions.deleteSession().then((err) => {
+                    if (err) {
+                      setDeleteError(err);
+                    } else {
+                      setDeleteOpen(false);
+                    }
+                  });
+                }}
+              >
+                {actions.deleting ? t("sessionMenu.deleting") : t("sessionMenu.deleteConfirm")}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
         {fresh.dialog}
       </div>
     </header>

@@ -537,6 +537,10 @@ describe("session row menu", () => {
     archived: false,
     archive: vi.fn(),
     unarchive: vi.fn(),
+    canDelete: false,
+    deleteBlocked: null,
+    deleting: false,
+    deleteSession: vi.fn(async () => null),
     reviewWorktreeRemoval: vi.fn(),
     canFork: false,
     forkBlocked: null,
@@ -603,6 +607,24 @@ describe("session row menu", () => {
     expect(action(entries, "Rename")?.keepFocus).toBe(true);
     action(entries, "Rename")?.onSelect();
     expect(rename).toHaveBeenCalled();
+  });
+
+  it("adds Delete permanently only when supported and shows block reason when disabled", () => {
+    const onDelete = vi.fn();
+    const enabled = sessionMenuEntries(fake({ canDelete: true }), vi.fn(), onDelete);
+    const deleteAction = action(enabled, "Delete permanently");
+    expect(deleteAction?.disabled).toBe(false);
+    deleteAction?.onSelect();
+    expect(onDelete).toHaveBeenCalledTimes(1);
+
+    const blocked = sessionMenuEntries(
+      fake({ canDelete: true, deleteBlocked: "보기만 권한에서는 변경할 수 없습니다." }),
+      vi.fn(),
+      onDelete,
+    );
+    const blockedAction = action(blocked, "Delete permanently");
+    expect(blockedAction?.disabled).toBe(true);
+    expect(blockedAction?.hint).toBe("보기만 권한에서는 변경할 수 없습니다.");
   });
 });
 
