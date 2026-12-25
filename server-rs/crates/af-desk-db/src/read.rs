@@ -44,6 +44,7 @@ const HISTORY_FILES_MAX: usize = 64;
 const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
 const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
+const PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL: &str = "COALESCE(CASE WHEN forked_from IS NOT NULL AND json_valid(forked_from) THEN json_extract(forked_from, '$.kind') END, '') != 'side_chat'";
 
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
 
@@ -641,7 +642,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND {PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
                  GROUP BY project_id"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -697,7 +698,7 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND {PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;

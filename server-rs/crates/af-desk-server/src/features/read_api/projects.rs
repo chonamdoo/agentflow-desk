@@ -1027,6 +1027,40 @@ mod tests {
             "agent",
             Some("2026-12-13T07:00:00.000Z"),
         );
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-agent-side-chat-archived",
+            "agent",
+            Some("2026-12-13T08:45:00.000Z"),
+        );
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-agent-fork-archived",
+            "agent",
+            Some("2026-12-13T07:30:00.000Z"),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET forked_from = ?1 WHERE id = ?2",
+                params![
+                    r#"{"sessionId":"s-p1-agent-archived","kind":"side_chat"}"#,
+                    "s-p1-agent-side-chat-archived"
+                ],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET forked_from = ?1 WHERE id = ?2",
+                params![
+                    r#"{"sessionId":"s-p1-agent-archived","kind":"fork"}"#,
+                    "s-p1-agent-fork-archived"
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("set forked_from");
         seed_project_and_session(&db, "p1", &p1_dir, "s-p1-worker-active", "worker", None);
         seed_project_and_session(
             &db,
@@ -1080,22 +1114,42 @@ mod tests {
             .expect("p2 coder before");
 
         let counts = db.archived_session_counts().expect("counts");
-        assert_eq!(counts.get("p1").copied(), Some(3));
+        assert_eq!(counts.get("p1").copied(), Some(4));
         assert_eq!(counts.get("p2").copied(), Some(1));
 
         let full = db
             .archived_sessions_page("p1", 50, None)
             .expect("full page");
         let ids: Vec<&str> = full.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert!(!ids.contains(&"s-p1-agent-side-chat-archived"));
         assert_eq!(
             ids,
             vec![
                 "s-p1-worker-archived",
                 "s-p1-pm-archived",
+                "s-p1-agent-fork-archived",
                 "s-p1-agent-archived"
             ]
         );
         assert_eq!(full.sessions[0].role, "worker");
+        assert_eq!(
+            full.sessions[2]
+                .forked_from
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str),
+            Some("fork")
+        );
+        assert!(full.sessions[3].forked_from.is_none());
+        assert_eq!(
+            db.get_session("s-p1-agent-side-chat-archived")
+                .expect("side chat exists")
+                .forked_from
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str),
+            Some("side_chat")
+        );
         assert!(full.sessions.iter().all(|s| s.validate_wire_role().is_ok()));
         assert_eq!(full.next_cursor, None);
 
@@ -1108,7 +1162,10 @@ mod tests {
             .archived_sessions_page("p1", 2, Some(cursor))
             .expect("page 2");
         let page2_ids: Vec<&str> = page2.sessions.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(page2_ids, vec!["s-p1-agent-archived"]);
+        assert_eq!(
+            page2_ids,
+            vec!["s-p1-agent-fork-archived", "s-p1-agent-archived"]
+        );
         assert_eq!(page2.next_cursor, None);
 
         let mut p1_limit1_ids = Vec::new();
@@ -1129,6 +1186,7 @@ mod tests {
             vec![
                 "s-p1-worker-archived",
                 "s-p1-pm-archived",
+                "s-p1-agent-fork-archived",
                 "s-p1-agent-archived"
             ]
         );
