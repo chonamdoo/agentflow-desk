@@ -677,6 +677,144 @@ class ChangeSelection(unittest.TestCase):
             self.assertNotIn("tools/dev-check.py changed main", text)
             self.assertIn("tools/dev-check.py changed-full main", text)
 
+    def test_changed_tracks_module_features_and_checks_each_filter(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = Path(temp) / "locks"
+            folder.mkdir()
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-desk-server"]\n')
+            srv = root / "server-rs/crates/af-desk-server"
+            (srv / "src/gated_parent").mkdir(parents=True)
+            (srv / "tests").mkdir(parents=True)
+            (srv / "Cargo.toml").write_text('[package]\nname = "af-desk-server"\n')
+            (srv / "src/lib.rs").write_text(
+                'pub mod setup_status;\n'
+                '#[cfg(feature = "skills-sync")]\npub mod skills_sync;\n'
+                '#[cfg(all(test, feature = "alpha"))]\npub mod gated_parent;\n'
+                '#[cfg(any(test, feature = "test-support"))]\npub mod ambiguous;\n'
+            )
+            (srv / "src/setup_status.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "src/skills_sync.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "src/gated_parent/mod.rs").write_text("pub mod child;\n")
+            (srv / "src/gated_parent/child.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "src/ambiguous.rs").write_text("#[test]\nfn ok() {}\n")
+            (srv / "tests/beta_it.rs").write_text('#![cfg(feature = "beta")]\n#[test]\nfn ok() {}\n')
+            (srv / "tests/macos_only.rs").write_text('#![cfg(target_os = "macos")]\n#[test]\nfn ok() {}\n')
+            with patch.dict(API, ROOT=root):
+                steps, _ = API["select_changed"]([
+                    "server-rs/crates/af-desk-server/src/setup_status.rs",
+                    "server-rs/crates/af-desk-server/src/skills_sync.rs",
+                    "server-rs/crates/af-desk-server/src/gated_parent/child.rs",
+                    "server-rs/crates/af-desk-server/tests/beta_it.rs",
+                ])
+                self.assertEqual(steps, [
+                    ("server-check", ["-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--", "setup_status::"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--features", "alpha", "--", "gated_parent::child::"]),
+                    ("server", ["-p", "af-desk-server", "--lib", "--features", "skills-sync", "--", "skills_sync::"]),
+                    ("server", ["-p", "af-desk-server", "--test", "beta_it", "--features", "beta"]),
+                ])
+                amb_files = [
+                    "server-rs/crates/af-desk-server/src/ambiguous.rs",
+                    "server-rs/crates/af-desk-server/tests/macos_only.rs",
+                ]
+                amb_steps, amb_info = API["select_changed"](amb_files)
+                self.assertEqual(amb_steps, [("server-check", ["-p", "af-desk-server"])])
+                self.assertEqual(amb_info["unmatched"], amb_files)
+                self.assertEqual(amb_info["full_reasons"], amb_files)
+            partial = [
+                sys.executable, "-c",
+                "print('test setup_status::ok ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;')",
+            ]
+            both = [
+                sys.executable, "-c",
+                "print('test setup_status::ok ... ok\\ntest skills_sync::ok ... ok\\n"
+                "test result: ok. 2 passed; 0 failed; 0 ignored;')",
+            ]
+            flt_args = ["-p", "af-desk-server", "--lib", "--", "setup_status::", "skills_sync::"]
+            for command, expected in ((partial, 1), (both, 0)):
+                out, err = io.StringIO(), io.StringIO()
+                with patch.dict(API, TASKS={"server": ("rust", None, command)}, READS={}, pressure=lambda: 1), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(RUN("server", flt_args, 0, False, folder, require_passed=True), expected)
+                if expected:
+                    self.assertIn("skills_sync::", err.getvalue())
+
+    def test_changed_maps_suite_submodules_and_keeps_shared_unmatched(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["crates/af-desk-server"]\n')
+            srv = root / "server-rs/crates/af-desk-server"
+            (srv / "src").mkdir(parents=True)
+            (srv / "tests/suite").mkdir(parents=True)
+            (srv / "tests/property").mkdir(parents=True)
+            (srv / "tests/root_instruction_fallback").mkdir(parents=True)
+            (srv / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-server"\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
+            )
+            (srv / "src/lib.rs").write_text("")
+            (srv / "tests/suite/all.rs").write_text(
+                '#[path = "../property_suite.rs"]\nmod property_suite;\n'
+                '#[path = "../provider_conformance.rs"]\nmod provider_conformance;\n'
+                '#[path = "../c48_e2e.rs"]\nmod c48_e2e;\n'
+            )
+            (srv / "tests/property_suite.rs").write_text(
+                '#[path = "property/cache.rs"]\nmod cache;\n#[path = "property/shared.rs"]\nmod shared;\n'
+            )
+            (srv / "tests/provider_conformance.rs").write_text(
+                '#[path = "property/routes.rs"]\nmod routes;\n#[path = "property/shared.rs"]\nmod shared;\n'
+            )
+            (srv / "tests/c48_e2e.rs").write_text("mod root_instruction_fallback;\n")
+            for rel in (
+                "tests/property/cache.rs",
+                "tests/property/routes.rs",
+                "tests/property/shared.rs",
+                "tests/root_instruction_fallback/mod.rs",
+            ):
+                (srv / rel).write_text("#[test]\nfn ok() {}\n")
+            with patch.dict(API, ROOT=root):
+                for rel, flt in (
+                    ("tests/property/cache.rs", "property_suite::"),
+                    ("tests/property/routes.rs", "provider_conformance::"),
+                    ("tests/root_instruction_fallback/mod.rs", "c48_e2e::"),
+                ):
+                    steps, info = API["select_changed"]([f"server-rs/crates/af-desk-server/{rel}"])
+                    self.assertEqual(steps, [
+                        ("server-check", ["-p", "af-desk-server"]),
+                        ("server", ["-p", "af-desk-server", "--test", "all", "--", flt]),
+                    ])
+                    self.assertFalse(info["check_only"])
+                shared_path = "server-rs/crates/af-desk-server/tests/property/shared.rs"
+                sh_steps, sh_info = API["select_changed"]([shared_path])
+                self.assertEqual(sh_steps, [("server-check", ["-p", "af-desk-server"])])
+                self.assertTrue(sh_info["check_only"])
+                self.assertEqual(sh_info["unmatched"], [shared_path])
+
+    def test_relay_output_drains_large_child_when_stdout_pipe_breaks(self):
+        writes = []
+
+        class BrokenStdout:
+            def write(self, data):
+                writes.append(data)
+                raise BrokenPipeError()
+
+            def flush(self):
+                pass
+
+        child = (
+            "for _ in range(5000): print('x' * 100)\n"
+            "print('test m::ok ... ok')\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored;')\n"
+        )
+        with patch.object(sys, "stdout", BrokenStdout()):
+            code, _, _, out = API["execute"]([sys.executable, "-c", child], None, dict(os.environ), capture_stdout=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(API["passed_test_count"](out), 1)
+        self.assertEqual(API["missing_passed_filters"](out, ["--", "m::"]), [])
+
     def test_changed_mode_rejects_option_like_base(self):
         for argv in [["changed", "--force"], ["changed", "-x"]]:
             with patch.object(sys, "argv", ["dev-check", *argv]), patch.dict(API, changed_files=None):
