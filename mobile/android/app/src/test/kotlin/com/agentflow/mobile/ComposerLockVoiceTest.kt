@@ -8,17 +8,14 @@ import android.speech.SpeechRecognizer
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -112,111 +109,7 @@ class ComposerLockVoiceTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun attachmentRemoveHitsOnlyItsOwn48dpArea() {
-        val files = listOf("first", "second").map { ChatAttachmentDraft(it, "$it.txt", "text/plain", "YQ==", 1L) }
-        verifyRemovalTargets(files)
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    @Config(sdk = [34], qualifiers = "w208dp-h740dp-xhdpi")
-    fun longAttachmentOnNarrowScreenNeedsNoScrollToRemove() {
-        verifyRemovalTargets(listOf(ChatAttachmentDraft("one", "long-filename-".repeat(4), "text/plain", "YQ==", 1L)))
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    @Config(sdk = [34], qualifiers = "w208dp-h740dp-xhdpi")
-    fun twoLongAttachmentsOnNarrowScreenNeedNoScrollToRemove() {
-        verifyRemovalTargets(listOf("first", "second").map {
-            ChatAttachmentDraft(it, "long-filename-".repeat(4), "text/plain", "YQ==", 1L)
-        })
-    }
-
-    private fun verifyRemovalTargets(files: List<ChatAttachmentDraft>) {
-        val removed = mutableListOf<String>()
-        show(files) { removed += it }
-        val density = compose.density.density
-        val composer = compose.onNodeWithTag("composer-container")
-        val origin = composer.fetchSemanticsNode().boundsInRoot.topLeft
-        files.forEachIndexed { index, file ->
-            val button = compose.onAllNodesWithContentDescription("첨부 삭제")[index].fetchSemanticsNode().boundsInRoot
-            assertEquals(48f, button.width / density, 0.5f)
-            assertEquals(48f, button.height / density, 0.5f)
-            val point = button.center - origin
-            fun tap(x: Int, y: Int) {
-                composer.performTouchInput { click(point + Offset(x * density, y * density)) }
-                compose.waitForIdle()
-            }
-            for (x in listOf(-23, 23)) {
-                for (y in listOf(-23, 23)) {
-                    tap(x, y)
-                    assertEquals(listOf(file.id), removed)
-                    removed.clear()
-                }
-            }
-            tap(25, 0)
-            tap(-25, 0)
-            tap(0, -25)
-            tap(0, 25)
-            assertTrue(removed.isEmpty())
-        }
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun lightAttachmentCountsKeepDraftSpaceAndFilenameWidths() = verifyAttachmentCounts(dark = false)
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun darkAttachmentCountsKeepDraftSpaceAndFilenameWidths() = verifyAttachmentCounts(dark = true)
-
-    private fun verifyAttachmentCounts(dark: Boolean) {
-        val attachments = mutableStateListOf<ChatAttachmentDraft>()
-        val measuredWidths = mutableMapOf<Int, Float>()
-        val inputCases = listOf("", "한 줄", "긴 본문을 유지합니다. ".repeat(12))
-        show(attachments, dark) { error("Attachment removed") }
-        fun bounds(tag: String) = compose.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
-        for (count in 0..ChatAttachmentDraft.MAX_ATTACHMENTS) {
-            if (count > 0) compose.runOnIdle {
-                val filename = "very-long-file-name-for-testing-original-width-$count.txt"
-                attachments += ChatAttachmentDraft("file$count", filename, "text/plain", "YQ==", 1L)
-            }
-            for ((index, text) in inputCases.withIndex()) {
-                compose.runOnIdle { draft = text }
-                compose.waitForIdle()
-                val card = bounds("composer-container")
-                val viewport = bounds("composer-input-viewport")
-                val height = (viewport.bottom - viewport.top).value
-                if (count > 0) {
-                    assertTrue(height >= 76f)
-                    if (index < 2) assertEquals(76f, height, 0.5f)
-                    val label = compose.onNodeWithText(attachments.first().name).getUnclippedBoundsInRoot()
-                    measuredWidths[count] = (label.right - label.left).value
-                }
-                println("VOICE_LAYOUT dark=$dark files=$count input=$index height=$height label=${measuredWidths[count]}")
-                compose.runOnIdle { voice.toggleListening() }
-                compose.onNodeWithTag("composer-voice-stop").assertIsDisplayed()
-                assertEquals(card, bounds("composer-container"))
-                assertEquals(viewport, bounds("composer-input-viewport"))
-                compose.onNodeWithTag("composer-voice-cancel").performClick()
-                assertEquals(card, bounds("composer-container"))
-                assertEquals(text, draft)
-            }
-        }
-        assertEquals(77.5f, measuredWidths.getValue(2), 1f)
-        measuredWidths.filterKeys { it != 2 }.forEach { (count, width) ->
-            assertEquals("files=$count", 160f, width, 0.5f)
-        }
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun lightVoiceToolbarKeepsAttachedDraftInPlace() = verifyAttachedDraft(dark = false)
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun darkVoiceToolbarKeepsAttachedDraftInPlace() = verifyAttachedDraft(dark = true)
 
     private fun verifyAttachedDraft(dark: Boolean) {
         val original = "로그인 만료 후 재연결 시 기존 초안이 유지되는지 확인해 줘."

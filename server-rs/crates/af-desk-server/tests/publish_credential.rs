@@ -1768,7 +1768,43 @@ esac
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
 
-    let seen = fs::read_to_string(capture_dir.join("gh-by-verb.txt")).expect("gh capture");
+    let kit_dir = repo_dir.join(".git").join("agent-flow").join("kit");
+    fs::create_dir_all(&kit_dir).expect("mkdir kit");
+    fs::write(
+        kit_dir.join("kit.json"),
+        json!({ "version": "2.9.0", "capabilities": ["afdesk/6", "afdesk/9"] }).to_string(),
+    )
+    .expect("write kit.json");
+    let capture = capture_dir.join("gh-by-verb.txt");
+    let calls_before_review = fs::read_to_string(&capture)
+        .expect("gh capture")
+        .lines()
+        .count();
+    let (st, project) = send_json_request(
+        server.port(),
+        "POST",
+        "/api/projects",
+        &json!({ "name": "demo", "path": repo_dir.display().to_string() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let (st, body) = send_json_request(
+        server.port(),
+        "PUT",
+        "/api/af/review/config",
+        &json!({ "projectId": project["project"]["id"], "parallel": 2 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["capability"], "af.parallel_review", "{body}");
+
+    let seen = fs::read_to_string(&capture).expect("gh capture");
+    assert!(
+        seen.lines()
+            .skip(calls_before_review)
+            .any(|line| line.starts_with("state-root ")),
+        "review config did not resolve af: {seen}"
+    );
     let verbs: Vec<&str> = seen.lines().filter_map(|l| l.split(' ').next()).collect();
     assert!(verbs.contains(&"host"), "host id probe did not run: {seen}");
     assert!(verbs.contains(&"start"), "start did not run: {seen}");

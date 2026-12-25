@@ -59,6 +59,9 @@ impl BotsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        if !self.voice_kept() {
+            return None;
+        }
         let session = self.dictation.as_ref()?;
         Some(dictation::toolbar(self, session, layout, palette, cx))
     }
@@ -135,7 +138,12 @@ impl DictationHost for BotsPane {
     }
 
     fn can_stop_work(&self) -> bool {
-        self.connected && !self.read_only_send && self.composer_target_is_working()
+        self.connected
+            && !self.read_only_send
+            && !self.estop_active
+            && self.host_mode == HostMode::Normal
+            && !self.scope_is_unverified()
+            && self.composer_target_is_working()
     }
 
     fn prepare_voice(&mut self, cx: &mut Context<Self>) {

@@ -496,6 +496,7 @@ async fn batch2_af_project_add_remove_install_argv_and_registration_sync() {
            echo '{{\"resolved\":\"{}\"}}'\n\
            exit 0\n\
          fi\n\
+         case \"$1\" in --version|capabilities) exit 0 ;; esac\n\
          printf '%s\\n' \"$*\" >> \"{}\"\n\
          if [ \"$1\" = \"project\" ] && [ \"$2\" = \"add\" ]; then\n\
            printf '{{\"added\":true,\"kit\":{{\"action\":\"installed\",\"capabilities\":[\"afdesk/5\"],\"differs_from_machine\":false,\"digest\":\"{sha}\",\"version\":\"2.0.0\"}},\"project\":{{\"id\":\"proj-added-1\",\"path\":\"%s\"}}}}\\n' \"$3\"\n\
@@ -716,6 +717,7 @@ async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_pat
            echo '{{\"resolved\":\"{}\"}}'\n\
            exit 0\n\
          fi\n\
+         case \"$1\" in --version|capabilities) exit 0 ;; esac\n\
          printf '%s\\n' \"$*\" >> \"{}\"\n\
          if [ \"$1\" = \"reconcile\" ]; then\n\
            touch \"{}\"\n\

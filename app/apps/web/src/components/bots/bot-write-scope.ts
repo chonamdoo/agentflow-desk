@@ -22,11 +22,11 @@ const UNAVAILABLE_LABEL = "사용할 수 없음";
 export const WRITE_SCOPE_NOTICE_REPO_TREE =
   "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
 export const WRITE_SCOPE_NOTICE_UNAVAILABLE =
-  "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
+  "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. 읽기 전용을 지원하는 프로바이더를 고르세요.";
 export const WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE =
-  "프로젝트 저장소에 연결된 봇은 1:1 대화를 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
+  "프로젝트 저장소에 연결된 봇은 1:1 대화를 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. 읽기 전용을 지원하는 프로바이더로 바꾸세요.";
 export const WRITE_SCOPE_NOTICE_UNAVAILABLE_UNVERIFIED =
-  "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
+  "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. 읽기 전용을 지원하는 프로바이더로 바꾸세요.";
 export const WRITE_SCOPE_NOTICE_UNVERIFIED =
   "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로 동작합니다.";
 export const WRITE_SCOPE_NOTICE_UNRECOGNIZED =
@@ -109,6 +109,7 @@ function unavailableNotice(reason: BotWriteScopeReason): string {
 
 export function describeWriteScope(
   view: BotEffectiveWriteScopeView | undefined,
+  readOnlyProviders: readonly string[] = [],
 ): BotWriteScopeLine | null {
   if (!view) return null;
   if (view.kind === "unrecognized") {
@@ -123,8 +124,16 @@ export function describeWriteScope(
       };
     case "read_only":
       return { label: READ_ONLY_LABEL, notice: readOnlyNotice(direct.reason, view.configured) };
-    case "unavailable":
-      return { label: UNAVAILABLE_LABEL, notice: unavailableNotice(direct.reason) };
+    case "unavailable": {
+      const notice = unavailableNotice(direct.reason);
+      return {
+        label: UNAVAILABLE_LABEL,
+        notice:
+          readOnlyProviders.length > 0
+            ? `${notice} 지원하는 프로바이더: ${readOnlyProviders.join(", ")}`
+            : notice,
+      };
+    }
     default:
       return unreachable(direct);
   }

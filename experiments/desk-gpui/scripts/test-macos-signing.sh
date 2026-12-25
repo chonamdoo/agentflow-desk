@@ -235,6 +235,24 @@ if [ "$(uname -s)" = "Darwin" ]; then
   run_capture sh "$SCRIPT_DIR/check-mac-signature.sh" --mode adhoc "$UNSIGNED_BEFORE_APP"
   assert_eq "$RUN_STATUS" "1" "unsigned Mach-O nested in Resources fails per-Mach-O verification"
 
+  PYTHON_APP="$TMP_ROOT/PythonInside.app"
+  ditto "$TEST_APP" "$PYTHON_APP"
+  printf 'print("dev only")\n' > "$PYTHON_APP/Contents/Resources/bin/rogue.py"
+  codesign --force --sign - --entitlements "$APP_ENT" "$PYTHON_APP" >/dev/null 2>&1
+  run_capture sh "$SCRIPT_DIR/check-mac-signature.sh" --mode adhoc "$PYTHON_APP"
+  assert_eq "$RUN_STATUS" "1" "Python file inside the bundle fails check-mac-signature.sh"
+  assert_contains "$RUN_ERR" "Python files are not allowed inside the app bundle" "check-mac-signature reports the Python file"
+
+  for python_name in rogue.PY rogue.pyc; do
+    PYTHON_VARIANT_APP="$TMP_ROOT/PythonVariant-$python_name.app"
+    ditto "$TEST_APP" "$PYTHON_VARIANT_APP"
+    printf 'dev only\n' > "$PYTHON_VARIANT_APP/Contents/Resources/bin/$python_name"
+    codesign --force --sign - --entitlements "$APP_ENT" "$PYTHON_VARIANT_APP" >/dev/null 2>&1
+    run_capture sh "$SCRIPT_DIR/check-mac-signature.sh" --mode adhoc "$PYTHON_VARIANT_APP"
+    assert_eq "$RUN_STATUS" "1" "$python_name inside the bundle fails check-mac-signature.sh"
+    assert_contains "$RUN_ERR" "Python files are not allowed inside the app bundle" "check-mac-signature reports $python_name"
+  done
+
   BAD_ENT_FILE="$TMP_ROOT/bad-ent.entitlements"
   cat > "$BAD_ENT_FILE" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

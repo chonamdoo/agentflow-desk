@@ -106,10 +106,13 @@ pub(super) fn analyze_web_sources(
         );
     }
 
-    for (rel, pf) in &mut parsed {
-        if rel.ends_with("/api/http-client.ts") {
-            client_methods(pf, web_fns);
-        }
+    let clients: Vec<String> = parsed
+        .keys()
+        .filter(|rel| rel.ends_with("/api/http-client.ts"))
+        .cloned()
+        .collect();
+    for rel in clients {
+        client_methods(&mut parsed, rel, &all_paths, &exports, web_fns);
     }
     for (file, name) in web_fns.keys() {
         if file == "<http-client>"
@@ -311,65 +314,119 @@ fn collect_file_exports(
     }
 }
 
-fn client_methods(pf: &mut ParsedWebFile, web_fns: &mut BTreeMap<FnKey, Vec<Site>>) {
+fn client_methods(
+    parsed: &mut BTreeMap<String, ParsedWebFile>,
+    client_file: String,
+    all_paths: &BTreeSet<String>,
+    exports: &ExportGraph,
+    web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
+) {
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<(String, String, Option<String>)> =
+        vec![(client_file, "createHttpClient".into(), None)];
+    while let Some((file, factory, group)) = pending.pop() {
+        if !seen.insert((file.clone(), factory.clone(), group.clone())) {
+            continue;
+        }
+        let Some(pf) = parsed.get_mut(&file) else {
+            continue;
+        };
+        let (imports, _) = parse_ts_imports(&pf.toks, &file, all_paths, exports);
+        for field in returned_fields(&pf.toks, &factory) {
+            if let Some(group) = &group
+                && is_method_field(field)
+            {
+                take_method_calls(&mut pf.calls, field, group, web_fns);
+                continue;
+            }
+            let (Some(name), true) = (tok_ident(field, 0), tok_punct(field, 1, b':')) else {
+                continue;
+            };
+            if tok_punct(field, 2, b'{') {
+                let Some(last) = matching_delim(field, 2, b'{', b'}') else {
+                    continue;
+                };
+                for method in split_top_level(&field[3..last], b',', false) {
+                    if is_method_field(method) {
+                        take_method_calls(&mut pf.calls, method, name, web_fns);
+                    }
+                }
+            } else if let Some(callee) = tok_ident(field, 2)
+                && let Some(open) = call_open_after_callee(field, 2)
+                && matching_delim(field, open, b'(', b')') == Some(field.len() - 1)
+            {
+                let (file, factory) = imports
+                    .get(callee)
+                    .cloned()
+                    .unwrap_or_else(|| (file.clone(), callee.into()));
+                pending.push((file, factory, Some(name.to_string())));
+            }
+        }
+    }
+}
+
+fn returned_fields<'a>(toks: &'a [WebTok], factory: &str) -> Vec<&'a [WebTok]> {
+    let mut fields = vec![];
     let mut i = 0;
-    while i < pf.toks.len() {
-        let Some((name, start, end, next, _)) = parse_top_web_fn(&pf.toks, i) else {
+    while i < toks.len() {
+        let Some((name, start, end, next, _)) = parse_top_web_fn(toks, i) else {
             i += 1;
             continue;
         };
         i = next;
-        if name != "createHttpClient" {
+        if name != factory {
             continue;
         }
-        let body = &pf.toks[start..end];
-        for stmt in split_top_level(body, b';', false) {
-            if tok_ident(stmt, 0) != Some("return") || !tok_punct(stmt, 1, b'{') {
-                continue;
-            }
-            let Some(close) = matching_delim(stmt, 1, b'{', b'}') else {
-                continue;
-            };
-            for section in split_top_level(&stmt[2..close], b',', false) {
-                let Some(group) = tok_ident(section, 0) else {
-                    continue;
-                };
-                if !tok_punct(section, 1, b':') || !tok_punct(section, 2, b'{') {
-                    continue;
-                }
-                let Some(last) = matching_delim(section, 2, b'{', b'}') else {
-                    continue;
-                };
-                for field in split_top_level(&section[3..last], b',', false) {
-                    let Some(method) = tok_ident(field, 0) else {
-                        continue;
-                    };
-                    if !tok_punct(field, 1, b':')
-                        || parse_arrow_fn_span(field, 2, field.len()).is_none()
-                    {
-                        continue;
-                    }
-                    let range = field[0].offset..=field[field.len() - 1].offset;
-                    pf.calls.retain(|(c, off)| {
-                        if !range.contains(off) {
-                            return true;
-                        }
-                        add_sites(
-                            web_fns,
-                            "<http-client>",
-                            format!("{group}.{method}"),
-                            vec![(
-                                c.line,
-                                CallTarget::Http(c.method.clone(), c.path.clone()),
-                                vec![],
-                            )],
-                        );
-                        false
-                    });
-                }
+        for stmt in split_top_level(&toks[start..end], b';', false) {
+            if tok_ident(stmt, 0) == Some("return")
+                && let Some(close) = matching_delim(stmt, 1, b'{', b'}')
+            {
+                fields.extend(split_top_level(&stmt[2..close], b',', false));
             }
         }
     }
+    fields
+}
+
+fn is_method_field(field: &[WebTok]) -> bool {
+    if tok_punct(field, 1, b':') {
+        return parse_arrow_fn_span(field, 2, field.len()).is_some();
+    }
+    let name = usize::from(tok_ident(field, 0) == Some("async"));
+    tok_ident(field, name).is_some()
+        && tok_punct(field, name + 1, b'(')
+        && find_fn_body_brace(field, name + 1)
+            .and_then(|open| matching_delim(field, open, b'{', b'}'))
+            == Some(field.len() - 1)
+}
+
+fn take_method_calls(
+    calls: &mut Vec<(ClientHttpCall, usize)>,
+    field: &[WebTok],
+    group: &str,
+    web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
+) {
+    let shorthand_async = !tok_punct(field, 1, b':') && tok_ident(field, 0) == Some("async");
+    let Some(method) = tok_ident(field, usize::from(shorthand_async)) else {
+        return;
+    };
+    let range = field[0].offset..=field[field.len() - 1].offset;
+    calls.retain(|(c, off)| {
+        if !range.contains(off) {
+            return true;
+        }
+        add_sites(
+            web_fns,
+            "<http-client>",
+            format!("{group}.{method}"),
+            vec![(
+                c.line,
+                CallTarget::Http(c.method.clone(), c.path.clone()),
+                vec![],
+            )],
+        );
+        false
+    });
 }
 
 fn analyze_web_file(
