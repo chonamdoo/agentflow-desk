@@ -29,34 +29,62 @@ test("project settings → code review shows a disconnected project without mode
   const path = `/projects/${project.id}`;
   await page.goto(`${url + path}?tab=settings`);
   const originalViewport = page.viewportSize();
+  const expectSegsFitCard = async (label: string) => {
+    const layout = await page.locator(".seg").evaluateAll(async (segs) => {
+      await document.fonts.ready;
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+      return {
+        innerWidth: window.innerWidth,
+        segments: segs.map((seg) => {
+          let card = seg.parentElement;
+          while (card && getComputedStyle(card).overflowX !== "hidden") card = card.parentElement;
+          const cardRight = card
+            ? card.getBoundingClientRect().left + card.clientLeft + card.clientWidth
+            : null;
+          const buttons = [...seg.querySelectorAll<HTMLElement>(":scope > button")];
+          return {
+            right: seg.getBoundingClientRect().right,
+            cardRight,
+            buttonRights: buttons.map((b) => b.getBoundingClientRect().right),
+          };
+        }),
+      };
+    });
+    expect(layout.innerWidth).toBe(320);
+    expect(layout.segments.length, `${label}: missing segmented controls`).toBeGreaterThan(0);
+    for (const [index, seg] of layout.segments.entries()) {
+      if (seg.cardRight === null || seg.buttonRights.length === 0) {
+        throw new Error(`${label}: missing segmented control buttons or card at index ${index}`);
+      }
+      expect(seg.right, `${label}: seg[${index}] right`).toBeLessThanOrEqual(seg.cardRight + 0.5);
+      for (const [btnIndex, right] of seg.buttonRights.entries()) {
+        expect(right, `${label}: seg[${index}] button[${btnIndex}] viewport`).toBeLessThanOrEqual(
+          320,
+        );
+        expect(right, `${label}: seg[${index}] button[${btnIndex}] card`).toBeLessThanOrEqual(
+          seg.cardRight + 0.5,
+        );
+      }
+    }
+  };
   await page.setViewportSize({ width: 320, height: 812 });
   const permissionsSeg = page
     .locator(".set-option", { has: page.locator(".set-label", { hasText: /^Permissions$/ }) })
     .locator(".seg");
   await expect(permissionsSeg).toBeVisible();
-  const permissionsLayout = await permissionsSeg.evaluate(async (seg) => {
-    await document.fonts.ready;
-    await new Promise<void>((done) =>
-      requestAnimationFrame(() => requestAnimationFrame(() => done())),
-    );
-    let card = seg.parentElement;
-    while (card && getComputedStyle(card).overflowX !== "hidden") card = card.parentElement;
-    const buttons = [...seg.querySelectorAll<HTMLElement>(":scope > button")];
-    return {
-      innerWidth: window.innerWidth,
-      cardRight: card ? card.getBoundingClientRect().right : null,
-      buttonRights: buttons.map((b) => b.getBoundingClientRect().right),
-    };
-  });
-  expect(permissionsLayout.innerWidth).toBe(320);
-  const lastRight = permissionsLayout.buttonRights.at(-1);
-  if (permissionsLayout.cardRight === null || lastRight === undefined) {
-    throw new Error("Missing Permissions segmented control or card");
-  }
-  for (const right of permissionsLayout.buttonRights) {
-    expect(right).toBeLessThanOrEqual(320);
-  }
-  expect(lastRight).toBeLessThanOrEqual(permissionsLayout.cardRight);
+  await expectSegsFitCard("project-settings");
+  await page.goto(`${url}/settings/notifications`);
+  const dictationEngineSeg = page
+    .locator("section.set-g", {
+      has: page.getByRole("heading", { level: 2, name: /^(Dictation|음성 입력)$/ }),
+    })
+    .locator(".set-option", { has: page.locator(".set-label", { hasText: /^(Engine|엔진)$/ }) })
+    .locator(".seg");
+  await expect(dictationEngineSeg).toBeVisible();
+  await expectSegsFitCard("notifications");
+  await page.goto(`${url + path}?tab=settings`);
   if (originalViewport) await page.setViewportSize(originalViewport);
   const calls: string[] = [];
   page.on("request", (r) => {
