@@ -1193,7 +1193,6 @@ private fun HomeIdleCanvas(
 @Composable
 private fun ProjectWelcome(name: String, stacked: Boolean) {
     val colors = AgentFlowTokens.colors
-    val opened = remember { java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) }
     val body = MaterialTheme.typography.bodyLarge.copy(lineHeight = AgentFlowTypeScale.h2LineHeight)
     Column(
         Modifier.fillMaxWidth().testTag("home-welcome-header"),
@@ -1222,7 +1221,6 @@ private fun ProjectWelcome(name: String, stacked: Boolean) {
                 }
             }
         }
-        Text(opened, Modifier.padding(bottom = AgentFlowSpacing.s0_5u), style = MaterialTheme.typography.labelMedium, color = colors.fg3)
     }
 }
 
