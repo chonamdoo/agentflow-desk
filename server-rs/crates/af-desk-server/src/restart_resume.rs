@@ -11,6 +11,12 @@ const NOTICE: &str = "The server stopped before the previous turn finished. Some
 
 pub(crate) type ResumeInput = (String, Vec<SavedChatAttachment>, TurnProvenance);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecoverySource {
+    Unchanged,
+    Turn(Option<String>),
+}
+
 pub(crate) fn enabled() -> bool {
     !crate::mcp_schema_compat::is_class_b_off()
 }
@@ -21,9 +27,9 @@ pub(crate) fn input_after_restart(
     data_dir: &Path,
     last_message: ResumeInput,
     text_of: fn(&Value) -> Option<String>,
-) -> Result<ResumeInput, DbError> {
+) -> Result<(ResumeInput, RecoverySource), DbError> {
     if !enabled() || !db.session_cut_by_restart(session_id)? {
-        return Ok(last_message);
+        return Ok((last_message, RecoverySource::Unchanged));
     }
     let sender = last_message.2;
     let mut messages = db.list_items(session_id)?;
@@ -32,7 +38,10 @@ pub(crate) fn input_after_restart(
     let dropped = db.turns_dropped_while_waiting(session_id)?;
     messages.retain(|rec| !dropped.contains(&rec.turn_id));
     let Some((asked, text)) = last_request(&messages, text_of) else {
-        return Ok((NOTICE.to_string(), Vec::new(), sender));
+        return Ok((
+            (NOTICE.to_string(), Vec::new(), sender),
+            RecoverySource::Turn(None),
+        ));
     };
     let asked_by = crate::policy_shadow::message_sender_db(
         db,
@@ -41,9 +50,12 @@ pub(crate) fn input_after_restart(
         received_last.as_ref() == Some(&asked.created_at),
     );
     Ok((
-        format!("{NOTICE}\n\nLast request:\n{text}"),
-        rehydrate_saved_attachments_from_body(&asked.item, data_dir, Some(db)),
-        crate::policy_shadow::narrow_turn_provenance(sender, asked_by),
+        (
+            format!("{NOTICE}\n\nLast request:\n{text}"),
+            rehydrate_saved_attachments_from_body(&asked.item, data_dir, Some(db)),
+            crate::policy_shadow::narrow_turn_provenance(sender, asked_by),
+        ),
+        RecoverySource::Turn(Some(asked.turn_id.clone())),
     ))
 }
 
@@ -145,6 +157,7 @@ mod tests {
         let last = (text.to_string(), Vec::new(), sent_by);
         super::input_after_restart(db, sid, Path::new("/nonexistent"), last, text_of)
             .expect("resume input")
+            .0
     }
 
     #[test]

@@ -5328,6 +5328,22 @@ impl DeskDb {
     }
 
     pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, None)
+    }
+
+    pub fn resume_session_recovery_for_turn(
+        &self,
+        session_id: &str,
+        source_turn_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, Some(source_turn_id))
+    }
+
+    fn resume_session_recovery_inner(
+        &self,
+        session_id: &str,
+        source_turn: Option<Option<&str>>,
+    ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
@@ -5371,6 +5387,14 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, 'queued', ?4, 'resume_recovery')",
                     params![sid, turn_id, thread_id, now],
                 )?;
+                if let Some(source_turn_id) = source_turn {
+                    crate::material_refs::save_recovery_source_tx(
+                        tx,
+                        &sid,
+                        &turn_id,
+                        source_turn_id,
+                    )?;
+                }
                 tx.execute(
                     "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
                     params![sid, now],

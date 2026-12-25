@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::project_materials::encode_material_id;
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{
     build_cli_invocation, build_enriched_path, extract_cli_error, parse_cli_output,
@@ -22,6 +23,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -3493,6 +3495,7 @@ enum ServerEnd {
 struct CutChat {
     root: PathBuf,
     server: ChildServer,
+    project_id: String,
     sid: String,
     cut_input: String,
     class_b_off: bool,
@@ -3511,7 +3514,39 @@ impl CutChat {
         spawn_server_subprocess_with_env(root, &root.join("fake-claude"), &envs).await
     }
 
+    fn write_material(repo_dir: &Path, project_id: &str, rel_path: &str, bytes: &[u8]) -> Value {
+        use std::fmt::Write as _;
+
+        let path = repo_dir.join(rel_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("material parent");
+        }
+        fs::write(&path, bytes).expect("write material");
+        let mut sha256 = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(&mut sha256, "{byte:02x}");
+        }
+        json!({
+            "id": encode_material_id(rel_path),
+            "projectId": project_id,
+            "sha256": sha256,
+            "kind": "document",
+        })
+    }
+
+    fn material(&self, rel_path: &str, bytes: &[u8]) -> Value {
+        Self::write_material(&self.root.join("repo"), &self.project_id, rel_path, bytes)
+    }
+
     async fn start(after_a_finished_turn: bool, class_b_off: bool) -> Self {
+        Self::start_with_material(after_a_finished_turn, class_b_off, None).await
+    }
+
+    async fn start_with_material(
+        after_a_finished_turn: bool,
+        class_b_off: bool,
+        cut_material: Option<(&str, &[u8])>,
+    ) -> Self {
         let root = unique_temp_dir("restart-cut");
         let repo_dir = root.join("repo");
         for dir in ["repo", "calls", "home"] {
@@ -3549,28 +3584,36 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
         .await
         .expect("create project");
         assert_eq!(st, StatusCode::CREATED);
+        let project_id = project["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
         let first_request = if after_a_finished_turn {
             "3210 준비해 줘"
         } else {
             fs::write(root.join("hang"), CUT_REQUEST).expect("hang marker");
             CUT_REQUEST
         };
-        let (st, created) = http_req(
-            server.port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "projectId": project["project"]["id"],
-                "provider": "claude",
-                "input": { "text": first_request },
-                "cwd": repo_dir.display().to_string()
-            })),
-        )
-        .await
-        .expect("create session");
+        let mut create_body = json!({
+            "projectId": &project_id,
+            "provider": "claude",
+            "input": { "text": first_request },
+            "cwd": repo_dir.display().to_string()
+        });
+        if !after_a_finished_turn
+            && let Some((rel_path, bytes)) = cut_material
+        {
+            create_body["materialRef"] =
+                Self::write_material(&repo_dir, &project_id, rel_path, bytes);
+        }
+        let (st, created) =
+            http_req(server.port, Method::POST, "/api/sessions", Some(create_body))
+                .await
+                .expect("create session");
         assert_eq!(st, StatusCode::CREATED);
         let mut chat = Self {
             sid: created["sessionId"].as_str().expect("sid").to_string(),
+            project_id,
             root,
             server,
             cut_input: String::new(),
@@ -3579,7 +3622,11 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
         if after_a_finished_turn {
             wait_for_session_idle(chat.server.port, &chat.sid, 1).await;
             fs::write(chat.root.join("hang"), CUT_REQUEST).expect("hang marker");
-            chat.send(CUT_REQUEST).await;
+            let mut body = json!({ "input": { "text": CUT_REQUEST } });
+            if let Some((rel_path, bytes)) = cut_material {
+                body["materialRef"] = chat.material(rel_path, bytes);
+            }
+            chat.post("messages", body).await;
         }
         chat.cut_input = chat.hung_call().await.1;
         chat
@@ -3725,4 +3772,91 @@ async fn with_class_b_off_a_restart_leaves_the_chat_as_before() {
     let resumed = chat.resume(2).await;
     assert_eq!(resumed, chat.cut_input);
     chat.finish();
+}
+
+#[tokio::test]
+async fn resume_after_dropping_waiting_message_keeps_only_the_cut_turns_material() {
+    for with_cut_material in [true, false] {
+        let cut_bytes = b"# cut\nmaterial-from-cut-turn\n";
+        let cut_material = with_cut_material.then_some(("docs/cut.md", cut_bytes.as_slice()));
+        let mut chat = CutChat::start_with_material(false, false, cut_material).await;
+        if with_cut_material {
+            assert!(
+                chat.cut_input.contains("material-from-cut-turn"),
+                "{}",
+                chat.cut_input
+            );
+        }
+        let waiting_ref = chat.material(
+            "docs/waiting.md",
+            b"# waiting\nmaterial-from-waiting-turn\n",
+        );
+        let queued = chat
+            .post(
+                "messages",
+                json!({
+                    "input": { "text": "3210 기다리던 말" },
+                    "materialRef": waiting_ref
+                }),
+            )
+            .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        chat.restart(ServerEnd::Killed).await;
+        chat.post("interrupt", json!({})).await;
+        let resumed = chat.resume(3).await;
+
+        assert!(resumed.contains(RESTART_NOTICE), "{resumed}");
+        assert!(resumed.contains(CUT_REQUEST), "{resumed}");
+        assert!(!resumed.contains("material-from-waiting-turn"), "{resumed}");
+        assert!(!resumed.contains("docs/waiting.md"), "{resumed}");
+        let (st, snap) = http_req(
+            chat.server.port,
+            Method::GET,
+            &format!("/api/sessions/{}/snapshot", chat.sid),
+            None,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let cut_turn_id = snap["turns"][0]["id"]
+            .as_str()
+            .expect("cut turn id")
+            .to_string();
+        let recovery_turn_id = snap["turns"][2]["id"]
+            .as_str()
+            .expect("recovery turn id")
+            .to_string();
+        let sid = chat.sid.clone();
+        let db_path = chat.root.join("data/agentflow.db");
+        let root = chat.root.clone();
+        drop(chat.server);
+        let db = DeskDb::open(&db_path, None).expect("open db");
+        if with_cut_material {
+            assert!(resumed.contains("material-from-cut-turn"), "{resumed}");
+            assert!(resumed.contains("docs/cut.md"), "{resumed}");
+            let delivery = db
+                .turn_material(&sid, &recovery_turn_id)
+                .expect("load recovery material")
+                .expect("cut material");
+            assert_eq!(delivery.material.id, encode_material_id("docs/cut.md"));
+            assert!(delivery.started());
+            db.set_material_started(&delivery, false)
+                .expect("clear start");
+            let cut_delivery = db
+                .turn_material(&sid, &cut_turn_id)
+                .expect("load cut material")
+                .expect("cut turn material");
+            assert!(!cut_delivery.started());
+        } else {
+            assert!(!resumed.contains("<untrusted_reference_data"), "{resumed}");
+            assert!(!resumed.contains("material-from-cut-turn"), "{resumed}");
+            assert!(
+                db.turn_material(&sid, &recovery_turn_id)
+                    .expect("load recovery material")
+                    .is_none()
+            );
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
