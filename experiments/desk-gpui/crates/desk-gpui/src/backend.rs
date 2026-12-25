@@ -14314,10 +14314,22 @@ fn clean_non_json_inline(raw: &str) -> Option<String> {
     first_meaningful_line(trimmed)
 }
 
+const REDACTED_OUTPUT_NOTICE: &str = "비밀 값이 있을 수 있어 출력을 가렸어요.";
+
+fn is_exact_redacted_output_marker(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix("[REDACTED sha256:")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|hex| hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn summarize_output_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if is_exact_redacted_output_marker(trimmed) {
+        return Some(REDACTED_OUTPUT_NOTICE.to_string());
     }
     if looks_like_json_blob(trimmed) {
         return serde_json::from_str::<serde_json::Value>(trimmed)
@@ -20083,6 +20095,186 @@ Idle: 2
         )
         .expect("ok cmd view");
         assert_eq!(ok_cmd.error_summary, None);
+    }
+
+    #[test]
+    fn summarize_output_text_explains_only_exact_redacted_marker() {
+        for whole in [
+            "[REDACTED sha256:0123456789ab]",
+            "[REDACTED sha256:0123456789AB]",
+            "  \n[REDACTED sha256:abcdef012345]\r\n ",
+        ] {
+            assert_eq!(
+                summarize_output_text(whole).as_deref(),
+                Some(REDACTED_OUTPUT_NOTICE)
+            );
+            assert_ne!(
+                summarize_output_text(whole).as_deref(),
+                Some("결과 수신 완료")
+            );
+        }
+
+        assert_eq!(
+            summarize_output_text("before [REDACTED sha256:0123456789ab] after").as_deref(),
+            Some("before [REDACTED sha256:0123456789ab] after")
+        );
+        assert_eq!(
+            summarize_output_text("[REDACTED sha256:0123456789ab] after").as_deref(),
+            Some("[REDACTED sha256:0123456789ab] after")
+        );
+        assert_eq!(
+            summarize_output_text(r#"{"token":"[REDACTED sha256:0123456789ab]","message":"ok"}"#)
+                .as_deref(),
+            Some("ok")
+        );
+
+        for not_whole_marker in [
+            "[REDACTED sha256:0123456789a]",
+            "[REDACTED sha256:0123456789abc]",
+            "[REDACTED sha256:0123456789zz]",
+            "[REDACTED]",
+            "[REDACTED sha256:0123456789ab] [REDACTED sha256:abcdef012345]",
+        ] {
+            assert_eq!(
+                summarize_output_text(not_whole_marker).as_deref(),
+                Some("결과 수신 완료")
+            );
+        }
+    }
+
+    #[test]
+    fn item_to_view_shows_redacted_output_notice_with_status_for_unknown_provider() {
+        let mk_record = |item: Item| ItemRecord {
+            session_id: "s1".to_string(),
+            thread_id: "th1".to_string(),
+            turn_id: "t1".to_string(),
+            position: 0,
+            created_at: "2026-12-08T01:00:00Z".to_string(),
+            updated_at: "2026-12-08T01:00:00Z".to_string(),
+            item,
+        };
+        let mk_tool = |id: &str,
+                       status: ItemStatus,
+                       tool_name: &str,
+                       tool_kind: ToolKind,
+                       duration_ms: Option<u64>,
+                       exit_code: Option<i32>,
+                       text: &str| {
+            Item::ToolCall(Box::new(ToolCallItemFields {
+                id: id.to_string(),
+                status,
+                tool_name: tool_name.to_string(),
+                tool_kind,
+                title: None,
+                input: None,
+                output: Some(ToolOutput {
+                    text: text.to_string(),
+                    truncated: false,
+                    total_bytes: None,
+                    artifact_id: None,
+                }),
+                error: None,
+                duration_ms,
+                command: None,
+                cwd: None,
+                exit_code,
+                path: None,
+                query: None,
+                url: None,
+                server: None,
+                tool: None,
+                action: None,
+                changes: None,
+            }))
+        };
+        let mut days = HashSet::new();
+
+        let completed = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-ok",
+                ItemStatus::Completed,
+                "unknown-provider:mystery_tool",
+                ToolKind::Unknown,
+                Some(12),
+                None,
+                "  [REDACTED sha256:0123456789ab]\n",
+            )),
+            None,
+            &mut days,
+        )
+        .expect("completed redacted view");
+        assert_eq!(completed.body, REDACTED_OUTPUT_NOTICE);
+        assert_ne!(completed.body, "결과 수신 완료");
+        assert_eq!(completed.meta.as_deref(), Some("12ms"));
+        assert_eq!(completed.error_summary, None);
+
+        let failed_exit = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-fail-exit",
+                ItemStatus::Failed,
+                "unknown-provider:secret_dump",
+                ToolKind::Other,
+                Some(20),
+                Some(1),
+                "[REDACTED sha256:0123456789AB]",
+            )),
+            None,
+            &mut days,
+        )
+        .expect("failed exit redacted view");
+        assert_eq!(failed_exit.body, REDACTED_OUTPUT_NOTICE);
+        assert_ne!(failed_exit.body, "결과 수신 완료");
+        assert_eq!(failed_exit.meta.as_deref(), Some("실패 (exit 1)"));
+
+        let failed = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-fail",
+                ItemStatus::Failed,
+                "unknown-provider:secret_dump",
+                ToolKind::Other,
+                None,
+                None,
+                "[REDACTED sha256:0123456789ab]",
+            )),
+            None,
+            &mut days,
+        )
+        .expect("failed redacted view");
+        assert_eq!(failed.body, REDACTED_OUTPUT_NOTICE);
+        assert_eq!(failed.meta.as_deref(), Some("실패"));
+
+        let running = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-running",
+                ItemStatus::InProgress,
+                "unknown-provider:running_tool",
+                ToolKind::Unknown,
+                None,
+                None,
+                "[REDACTED sha256:0123456789ab]",
+            )),
+            None,
+            &mut days,
+        )
+        .expect("running redacted view");
+        assert_eq!(running.body, REDACTED_OUTPUT_NOTICE);
+        assert_eq!(running.meta.as_deref(), Some("실행 중"));
+
+        let tool_result_err = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "tr-redacted-err",
+                "type": "tool_result",
+                "toolName": "unknown-provider:result",
+                "isError": true,
+                "output": "[REDACTED sha256:0123456789ab]"
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("tool_result redacted error view");
+        assert_eq!(tool_result_err.body, REDACTED_OUTPUT_NOTICE);
+        assert_ne!(tool_result_err.body, "결과 수신 완료");
+        assert_eq!(tool_result_err.meta.as_deref(), Some("실패"));
     }
 
     #[test]
