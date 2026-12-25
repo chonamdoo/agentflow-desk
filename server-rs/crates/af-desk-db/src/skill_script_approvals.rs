@@ -84,6 +84,18 @@ impl SkillScripts<'_> {
             .optional()?)
     }
 
+    pub(crate) fn pending_approval_on_tx(
+        &self,
+        tx: &Connection,
+        now: i64,
+    ) -> Result<Option<Value>, DbError> {
+        let Some(mut approval) = self.pending_request_on_tx(tx, now)? else {
+            return Ok(None);
+        };
+        approval["skillScript"] = self.details_on_tx(tx)?;
+        Ok(Some(approval))
+    }
+
     pub(crate) fn request_approval_on_tx(
         &self,
         tx: &Connection,

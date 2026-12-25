@@ -8107,13 +8107,22 @@ async fn handle_bot_subroute(
     }
 
     if tail == "skills/activate" && *method == Method::POST {
-        let mut body = match ctx.parse_json() {
+        let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+        let is_mobile_standard = ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
+        if !is_owner && !is_mobile_standard {
+            return Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only a desktop owner, ssh-attach, or mobile:standard session may activate bot skills.",
+            ));
+        }
+        let body = match ctx.parse_json() {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let Some(raw_skill_dir) = body
-            .get("skillDir")
-            .or_else(|| body.get("skill_dir"))
+        let Some(skill_id) = body
+            .get("skillId")
+            .or_else(|| body.get("skill_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -8121,40 +8130,63 @@ async fn handle_bot_subroute(
         else {
             return Some(ctx.err(
                 StatusCode::BAD_REQUEST,
-                "invalid_skill_dir",
-                "skillDir is required",
+                "invalid_skill_id",
+                "skillId is required",
             ));
         };
-        let (lex_root, canon_root) = match desk_storage_root(ctx) {
-            Ok(pair) => pair,
-            Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+        let run_id = match body.get("runId").or_else(|| body.get("run_id")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_run_id",
+                        "runId must be a non-empty string",
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_run_id",
+                    "runId must be a string",
+                ));
+            }
         };
-        let resolved_skill_dir = match resolve_strict_dir_under(
-            &lex_root,
-            &canon_root,
-            &raw_skill_dir,
-            "invalid_skill_dir",
-            false,
-            true,
-        ) {
-            Ok(p) => p,
-            Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
-        };
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("skill_dir");
-            obj.insert(
-                "skillDir".to_string(),
-                Value::String(resolved_skill_dir.to_string_lossy().into_owned()),
-            );
-        }
+        let script_approval_id = body
+            .get("scriptApprovalId")
+            .or_else(|| body.get("script_approval_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let scope = skill_script_approvals::list_scope(ctx);
+        let data_dir = ctx.db.data_dir().unwrap_or(ctx.data_dir).to_path_buf();
         let res = run_db(ctx.db, move |db| {
             let in_scope = skill_script_approvals::scripts_in_scope(db, scope, &bot_id)?;
-            db.activate_bot_skill_for_session(&bot_id, &body, in_scope)
+            db.activate_bot_skill_for_session(
+                &af_desk_db::bot_home_skills::ActivateBotSkillForSessionInput {
+                    data_dir: &data_dir,
+                    bot_id: &bot_id,
+                    skill_id: &skill_id,
+                    run_id: run_id.as_deref(),
+                    script_approval_id: script_approval_id.as_deref(),
+                    scripts_in_scope: in_scope,
+                },
+            )
         })
         .await;
         return Some(match res {
             Ok(activation) => skill_script_approvals::activation_response(activation, ctx).await,
+            Err(af_desk_db::DbError::Io(_))
+            | Err(af_desk_db::DbError::Sqlite(_))
+            | Err(af_desk_db::DbError::Json(_)) => ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                "Failed to activate skill",
+            ),
             Err(err) => db_error_response(err, &b1),
         });
     }
