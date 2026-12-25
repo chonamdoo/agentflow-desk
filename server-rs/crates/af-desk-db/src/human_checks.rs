@@ -11,7 +11,9 @@ use crate::models::serialize_session_record_value;
 use crate::read::get_session_on_conn;
 use crate::validation::truncate_utf8_chars;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
-use crate::write_sessions::{RegisterArtifactParams, ensure_session_mutable, register_artifact_on_conn};
+use crate::write_sessions::{
+    RegisterArtifactParams, ensure_session_mutable, register_artifact_on_conn,
+};
 
 pub const MIN_HUMAN_CHECK_ITEMS: usize = 1;
 pub const MAX_HUMAN_CHECK_ITEMS: usize = 10;
@@ -231,7 +233,10 @@ pub enum ReserveHumanCheckAskFixOutcome {
 }
 
 pub fn compute_human_check_counts(items: &[HumanCheckItemView]) -> HumanCheckCounts {
-    let mut counts = HumanCheckCounts { total: items.len(), ..HumanCheckCounts::default() };
+    let mut counts = HumanCheckCounts {
+        total: items.len(),
+        ..HumanCheckCounts::default()
+    };
     for view in items {
         match view.result.as_ref().map(|r| r.result) {
             None => counts.remaining += 1,
@@ -247,20 +252,32 @@ fn sql_invalid<T>(col: usize, label: &'static str, detail: String) -> rusqlite::
     Err(rusqlite::Error::FromSqlConversionFailure(
         col,
         Type::Text,
-        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid {label}: {detail}"))),
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid {label}: {detail}"),
+        )),
     ))
 }
 
 fn invalid(code: &'static str, msg: impl Into<String>) -> DbError {
-    DbError::InvalidInput { code, message: msg.into() }
+    DbError::InvalidInput {
+        code,
+        message: msg.into(),
+    }
 }
 
 fn conflict(code: &'static str, msg: &str) -> DbError {
-    DbError::Conflict { code, message: msg.to_string() }
+    DbError::Conflict {
+        code,
+        message: msg.to_string(),
+    }
 }
 
 fn not_found(code: &'static str, msg: &str) -> DbError {
-    DbError::NotFound { code, message: msg.to_string() }
+    DbError::NotFound {
+        code,
+        message: msg.to_string(),
+    }
 }
 
 fn row_to_request(row: &Row<'_>) -> rusqlite::Result<HumanCheckRequestRecord> {
@@ -337,33 +354,61 @@ fn row_to_result(row: &Row<'_>) -> rusqlite::Result<HumanCheckResultRecord> {
 
 fn ensure_session_exists(conn: &Connection, session_id: &str) -> Result<(), DbError> {
     let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL LIMIT 1", [session_id], |r| r.get(0))
+        .query_row(
+            "SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
+            [session_id],
+            |r| r.get(0),
+        )
         .optional()?;
-    exists.map(|_| ()).ok_or_else(|| not_found("session_not_found", &format!("Session {session_id} not found")))
+    exists.map(|_| ()).ok_or_else(|| {
+        not_found(
+            "session_not_found",
+            &format!("Session {session_id} not found"),
+        )
+    })
 }
 
 fn ensure_session_writable_on_conn(conn: &Connection, session_id: &str) -> Result<(), DbError> {
     let session = ensure_session_mutable(conn, session_id)?;
     if session.archived_at.is_some() || session.status == "archived" {
-        return Err(conflict("session_archived", &format!("Session {session_id} is archived")));
+        return Err(conflict(
+            "session_archived",
+            &format!("Session {session_id} is archived"),
+        ));
     }
     Ok(())
 }
 
 fn emit_session_updated(conn: &Connection, session_id: &str) -> Result<i64, DbError> {
     let session = serialize_session_record_value(&get_session_on_conn(conn, session_id)?)?;
-    append_event_on_conn(conn, Some(session_id), "session.updated", &json!({ "session": session }))
+    append_event_on_conn(
+        conn,
+        Some(session_id),
+        "session.updated",
+        &json!({ "session": session }),
+    )
 }
 
 fn normalize_request_id(raw: &str) -> Result<String, DbError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_HUMAN_CHECK_REQUEST_ID_CHARS || trimmed.chars().any(char::is_control) {
-        return Err(invalid("invalid_request_id", "요청 식별자가 올바르지 않아요"));
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_HUMAN_CHECK_REQUEST_ID_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(invalid(
+            "invalid_request_id",
+            "요청 식별자가 올바르지 않아요",
+        ));
     }
     Ok(trimmed.to_string())
 }
 
-fn normalize_opt_field(raw: Option<&str>, max_chars: usize, code: &'static str, msg: &str) -> Result<Option<String>, DbError> {
+fn normalize_opt_field(
+    raw: Option<&str>,
+    max_chars: usize,
+    code: &'static str,
+    msg: &str,
+) -> Result<Option<String>, DbError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -373,89 +418,202 @@ fn normalize_opt_field(raw: Option<&str>, max_chars: usize, code: &'static str, 
     Ok(Some(trimmed.to_string()))
 }
 
-fn validate_items(items: &[NewHumanCheckItem]) -> Result<Vec<(String, Option<String>, Option<String>)>, DbError> {
+fn validate_items(
+    items: &[NewHumanCheckItem],
+) -> Result<Vec<(String, Option<String>, Option<String>)>, DbError> {
     if !(MIN_HUMAN_CHECK_ITEMS..=MAX_HUMAN_CHECK_ITEMS).contains(&items.len()) {
-        return Err(invalid("invalid_human_check_items", "확인 항목은 1개에서 10개 사이여야 해요"));
+        return Err(invalid(
+            "invalid_human_check_items",
+            "확인 항목은 1개에서 10개 사이여야 해요",
+        ));
     }
     items
         .iter()
         .map(|item| {
             let q = item.question.trim();
-            if q.is_empty() || q.contains('\0') || q.chars().count() > MAX_HUMAN_CHECK_QUESTION_CHARS {
-                return Err(invalid("invalid_human_check_items", "질문 항목은 1자에서 200자 사이여야 해요"));
+            if q.is_empty()
+                || q.contains('\0')
+                || q.chars().count() > MAX_HUMAN_CHECK_QUESTION_CHARS
+            {
+                return Err(invalid(
+                    "invalid_human_check_items",
+                    "질문 항목은 1자에서 200자 사이여야 해요",
+                ));
             }
-            let how = normalize_opt_field(item.how.as_deref(), MAX_HUMAN_CHECK_HOW_CHARS, "invalid_human_check_items", "해 볼 것 항목은 200자 이내여야 해요")?;
-            let dev = normalize_opt_field(item.device.as_deref(), MAX_HUMAN_CHECK_DEVICE_CHARS, "invalid_human_check_items", "기기 항목은 64자 이내여야 해요")?;
+            let how = normalize_opt_field(
+                item.how.as_deref(),
+                MAX_HUMAN_CHECK_HOW_CHARS,
+                "invalid_human_check_items",
+                "해 볼 것 항목은 200자 이내여야 해요",
+            )?;
+            let dev = normalize_opt_field(
+                item.device.as_deref(),
+                MAX_HUMAN_CHECK_DEVICE_CHARS,
+                "invalid_human_check_items",
+                "기기 항목은 64자 이내여야 해요",
+            )?;
             Ok((q.to_string(), how, dev))
         })
         .collect()
 }
 
-fn validate_result(input: &AppendHumanCheckResultInput<'_>) -> Result<(Option<String>, Vec<String>, Option<String>, Option<String>, String), DbError> {
+fn validate_result(
+    input: &AppendHumanCheckResultInput<'_>,
+) -> Result<
+    (
+        Option<String>,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ),
+    DbError,
+> {
     if let Some(raw) = input.note
         && (raw.contains('\r') || raw.contains('\n') || raw.contains('\0'))
     {
-        return Err(invalid("invalid_human_check_result", "메모는 한 줄로 입력해 주세요"));
+        return Err(invalid(
+            "invalid_human_check_result",
+            "메모는 한 줄로 입력해 주세요",
+        ));
     }
-    let note = normalize_opt_field(input.note, MAX_HUMAN_CHECK_NOTE_CHARS, "invalid_human_check_result", "메모는 400자 이내로 입력해 주세요")?;
+    let note = normalize_opt_field(
+        input.note,
+        MAX_HUMAN_CHECK_NOTE_CHARS,
+        "invalid_human_check_result",
+        "메모는 400자 이내로 입력해 주세요",
+    )?;
     if input.attachment_ids.len() > MAX_HUMAN_CHECK_ATTACHMENTS {
-        return Err(invalid("invalid_human_check_result", "사진은 최대 4장까지 첨부할 수 있어요"));
+        return Err(invalid(
+            "invalid_human_check_result",
+            "사진은 최대 4장까지 첨부할 수 있어요",
+        ));
     }
     let mut seen = HashSet::with_capacity(input.attachment_ids.len());
     let mut attachment_ids = Vec::with_capacity(input.attachment_ids.len());
     for raw_id in input.attachment_ids {
         let trimmed = raw_id.trim();
         if trimmed.is_empty() || trimmed.contains('\0') || !seen.insert(trimmed) {
-            return Err(invalid("invalid_human_check_result", "첨부 사진 식별자가 올바르지 않거나 중복됐어요"));
+            return Err(invalid(
+                "invalid_human_check_result",
+                "첨부 사진 식별자가 올바르지 않거나 중복됐어요",
+            ));
         }
         attachment_ids.push(trimmed.to_string());
     }
-    let commit_sha = normalize_opt_field(input.commit_sha, 0, "invalid_human_check_result", "커밋 값이 올바르지 않아요")?;
-    let code_state = normalize_opt_field(input.code_state, 0, "invalid_human_check_result", "코드 상태 값이 올바르지 않아요")?;
+    let commit_sha = normalize_opt_field(
+        input.commit_sha,
+        0,
+        "invalid_human_check_result",
+        "커밋 값이 올바르지 않아요",
+    )?;
+    let code_state = normalize_opt_field(
+        input.code_state,
+        0,
+        "invalid_human_check_result",
+        "코드 상태 값이 올바르지 않아요",
+    )?;
     let approved_by = input.approved_by.trim();
     if approved_by.is_empty() || approved_by.contains('\0') {
-        return Err(invalid("invalid_human_check_result", "확인한 사람 정보가 비어 있어요"));
+        return Err(invalid(
+            "invalid_human_check_result",
+            "확인한 사람 정보가 비어 있어요",
+        ));
     }
-    Ok((note, attachment_ids, commit_sha, code_state, approved_by.to_string()))
+    Ok((
+        note,
+        attachment_ids,
+        commit_sha,
+        code_state,
+        approved_by.to_string(),
+    ))
 }
 
-fn require_request_by_id(conn: &Connection, session_id: &str, id: &str) -> Result<HumanCheckRequestRecord, DbError> {
+fn require_request_by_id(
+    conn: &Connection,
+    session_id: &str,
+    id: &str,
+) -> Result<HumanCheckRequestRecord, DbError> {
     conn.query_row(&format!("SELECT {REQUEST_COLS} FROM session_human_check_requests WHERE session_id = ?1 AND id = ?2 LIMIT 1"), params![session_id, id], row_to_request)
         .optional()?
         .ok_or_else(|| not_found("human_check_request_not_found", "직접 확인 요청을 찾을 수 없어요"))
 }
 
-fn request_by_key(conn: &Connection, session_id: &str, kind: HumanCheckRequestKind, req_id: &str) -> Result<Option<HumanCheckRequestRecord>, DbError> {
+fn request_by_key(
+    conn: &Connection,
+    session_id: &str,
+    kind: HumanCheckRequestKind,
+    req_id: &str,
+) -> Result<Option<HumanCheckRequestRecord>, DbError> {
     Ok(conn.query_row(&format!("SELECT {REQUEST_COLS} FROM session_human_check_requests WHERE session_id = ?1 AND kind = ?2 AND request_id = ?3 LIMIT 1"), params![session_id, kind.as_str(), req_id], row_to_request).optional()?)
 }
 
-fn require_item_by_id(conn: &Connection, session_id: &str, check_id: &str) -> Result<HumanCheckItemRecord, DbError> {
-    conn.query_row(&format!("SELECT {ITEM_COLS} FROM session_human_checks WHERE session_id = ?1 AND id = ?2 LIMIT 1"), params![session_id, check_id], row_to_item)
-        .optional()?
-        .ok_or_else(|| not_found("human_check_not_found", "직접 확인 항목을 찾을 수 없어요"))
+fn require_item_by_id(
+    conn: &Connection,
+    session_id: &str,
+    check_id: &str,
+) -> Result<HumanCheckItemRecord, DbError> {
+    conn.query_row(
+        &format!(
+            "SELECT {ITEM_COLS} FROM session_human_checks WHERE session_id = ?1 AND id = ?2 LIMIT 1"
+        ),
+        params![session_id, check_id],
+        row_to_item,
+    )
+    .optional()?
+    .ok_or_else(|| not_found("human_check_not_found", "직접 확인 항목을 찾을 수 없어요"))
 }
 
-fn latest_result_for_check(conn: &Connection, session_id: &str, check_id: &str) -> Result<Option<HumanCheckResultRecord>, DbError> {
+fn latest_result_for_check(
+    conn: &Connection,
+    session_id: &str,
+    check_id: &str,
+) -> Result<Option<HumanCheckResultRecord>, DbError> {
     Ok(conn.query_row(&format!("SELECT {RESULT_COLS} FROM session_human_check_results r WHERE r.session_id = ?1 AND r.check_id = ?2 ORDER BY r.seq DESC LIMIT 1"), params![session_id, check_id], row_to_result).optional()?)
 }
 
-fn load_list_by_id(conn: &Connection, session_id: &str, list_id: &str) -> Result<HumanCheckListView, DbError> {
+fn load_list_by_id(
+    conn: &Connection,
+    session_id: &str,
+    list_id: &str,
+) -> Result<HumanCheckListView, DbError> {
     let mut stmt = conn.prepare(&format!("SELECT {ITEM_COLS} FROM session_human_checks WHERE session_id = ?1 AND list_id = ?2 ORDER BY position ASC"))?;
-    let items: Vec<HumanCheckItemRecord> = stmt.query_map(params![session_id, list_id], row_to_item)?.collect::<Result<_, _>>()?;
+    let items: Vec<HumanCheckItemRecord> = stmt
+        .query_map(params![session_id, list_id], row_to_item)?
+        .collect::<Result<_, _>>()?;
     let Some(first) = items.first() else {
-        return Err(not_found("human_check_list_not_found", "직접 확인 목록을 찾을 수 없어요"));
+        return Err(not_found(
+            "human_check_list_not_found",
+            "직접 확인 목록을 찾을 수 없어요",
+        ));
     };
-    let (list_id, list_seq, request_row_id, created_at) = (first.list_id.clone(), first.list_seq, first.request_row_id.clone(), first.created_at.clone());
+    let (list_id, list_seq, request_row_id, created_at) = (
+        first.list_id.clone(),
+        first.list_seq,
+        first.request_row_id.clone(),
+        first.created_at.clone(),
+    );
     let mut views = Vec::with_capacity(items.len());
     for item in items {
         let result = latest_result_for_check(conn, session_id, &item.id)?;
         views.push(HumanCheckItemView { item, result });
     }
     let counts = compute_human_check_counts(&views);
-    Ok(HumanCheckListView { list_id, list_seq, request_row_id, created_at, counts, items: views })
+    Ok(HumanCheckListView {
+        list_id,
+        list_seq,
+        request_row_id,
+        created_at,
+        counts,
+        items: views,
+    })
 }
 
-fn lookup_item_turn_state(conn: &Connection, session_id: &str, cmid: &str) -> Result<Option<(Option<String>, Option<String>)>, DbError> {
+fn lookup_item_turn_state(
+    conn: &Connection,
+    session_id: &str,
+    cmid: &str,
+) -> Result<Option<(Option<String>, Option<String>)>, DbError> {
     Ok(conn
         .query_row(
             "SELECT t.status, t.completed_at FROM items i \
@@ -484,7 +642,11 @@ impl DeskDb {
         self.with_conn(|conn| ensure_session_writable_on_conn(conn, session_id))
     }
 
-    pub fn reserve_human_check_list_request(&self, session_id: &str, request_id: &str) -> Result<ReserveHumanCheckListOutcome, DbError> {
+    pub fn reserve_human_check_list_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<ReserveHumanCheckListOutcome, DbError> {
         let req_id = normalize_request_id(request_id)?;
         self.with_conn(|conn| with_write_tx(conn, |tx| {
             ensure_session_writable_on_conn(tx, session_id)?;
@@ -497,7 +659,12 @@ impl DeskDb {
         }))
     }
 
-    pub fn store_human_check_list(&self, session_id: &str, request_row_id: &str, items: &[NewHumanCheckItem]) -> Result<StoreHumanCheckListOutcome, DbError> {
+    pub fn store_human_check_list(
+        &self,
+        session_id: &str,
+        request_row_id: &str,
+        items: &[NewHumanCheckItem],
+    ) -> Result<StoreHumanCheckListOutcome, DbError> {
         self.with_conn(|conn| with_write_tx(conn, |tx| {
             ensure_session_exists(tx, session_id)?;
             let existing = require_request_by_id(tx, session_id, request_row_id)?;
@@ -529,10 +696,18 @@ impl DeskDb {
         }))
     }
 
-    pub fn fail_human_check_request(&self, session_id: &str, request_row_id: &str, reason: &str) -> Result<HumanCheckRequestUpdate, DbError> {
+    pub fn fail_human_check_request(
+        &self,
+        session_id: &str,
+        request_row_id: &str,
+        reason: &str,
+    ) -> Result<HumanCheckRequestUpdate, DbError> {
         let trimmed = reason.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err(invalid("invalid_human_check_reason", "실패 이유가 비어 있거나 올바르지 않아요"));
+            return Err(invalid(
+                "invalid_human_check_reason",
+                "실패 이유가 비어 있거나 올바르지 않아요",
+            ));
         }
         let reason_text = truncate_utf8_chars(trimmed, MAX_HUMAN_CHECK_REASON_CHARS);
         self.with_conn(|conn| with_write_tx(conn, |tx| {
@@ -549,7 +724,11 @@ impl DeskDb {
         }))
     }
 
-    pub fn sweep_waiting_human_check_requests(&self, session_id: &str, grace_ms: i64) -> Result<Option<i64>, DbError> {
+    pub fn sweep_waiting_human_check_requests(
+        &self,
+        session_id: &str,
+        grace_ms: i64,
+    ) -> Result<Option<i64>, DbError> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         self.with_conn(|conn| with_write_tx(conn, |tx| {
@@ -581,10 +760,20 @@ impl DeskDb {
         }))
     }
 
-    pub fn append_human_check_result_with_artifacts(&self, input: &AppendHumanCheckResultInput<'_>, artifacts: &[RegisterArtifactParams<'_>]) -> Result<AppendHumanCheckResultOutcome, DbError> {
+    pub fn append_human_check_result_with_artifacts(
+        &self,
+        input: &AppendHumanCheckResultInput<'_>,
+        artifacts: &[RegisterArtifactParams<'_>],
+    ) -> Result<AppendHumanCheckResultOutcome, DbError> {
         let (note, attachment_ids, commit_sha, code_state, approved_by) = validate_result(input)?;
-        if artifacts.iter().any(|a| a.session_id != Some(input.session_id)) {
-            return Err(invalid("invalid_human_check_result", "첨부 사진의 대화 정보가 올바르지 않아요"));
+        if artifacts
+            .iter()
+            .any(|a| a.session_id != Some(input.session_id))
+        {
+            return Err(invalid(
+                "invalid_human_check_result",
+                "첨부 사진의 대화 정보가 올바르지 않아요",
+            ));
         }
         let att_json = serde_json::to_string(&attachment_ids).map_err(DbError::Json)?;
         self.with_conn(|conn| with_write_tx(conn, |tx| {
@@ -611,7 +800,12 @@ impl DeskDb {
         }))
     }
 
-    pub fn reserve_human_check_ask_fix(&self, session_id: &str, check_id: &str, request_id: &str) -> Result<ReserveHumanCheckAskFixOutcome, DbError> {
+    pub fn reserve_human_check_ask_fix(
+        &self,
+        session_id: &str,
+        check_id: &str,
+        request_id: &str,
+    ) -> Result<ReserveHumanCheckAskFixOutcome, DbError> {
         let req_id = normalize_request_id(request_id)?;
         self.with_conn(|conn| with_write_tx(conn, |tx| {
             ensure_session_writable_on_conn(tx, session_id)?;
@@ -631,7 +825,11 @@ impl DeskDb {
         }))
     }
 
-    pub fn complete_human_check_ask_fix(&self, session_id: &str, request_row_id: &str) -> Result<HumanCheckRequestUpdate, DbError> {
+    pub fn complete_human_check_ask_fix(
+        &self,
+        session_id: &str,
+        request_row_id: &str,
+    ) -> Result<HumanCheckRequestUpdate, DbError> {
         self.with_conn(|conn| with_write_tx(conn, |tx| {
             ensure_session_exists(tx, session_id)?;
             let existing = require_request_by_id(tx, session_id, request_row_id)?;
@@ -672,14 +870,25 @@ impl DeskDb {
         })
     }
 
-    pub fn get_human_check_item(&self, session_id: &str, check_id: &str) -> Result<HumanCheckItemView, DbError> {
+    pub fn get_human_check_item(
+        &self,
+        session_id: &str,
+        check_id: &str,
+    ) -> Result<HumanCheckItemView, DbError> {
         self.with_conn(|conn| {
             ensure_session_exists(conn, session_id)?;
-            Ok(HumanCheckItemView { item: require_item_by_id(conn, session_id, check_id)?, result: latest_result_for_check(conn, session_id, check_id)? })
+            Ok(HumanCheckItemView {
+                item: require_item_by_id(conn, session_id, check_id)?,
+                result: latest_result_for_check(conn, session_id, check_id)?,
+            })
         })
     }
 
-    pub fn list_human_check_results(&self, session_id: &str, check_id: &str) -> Result<Vec<HumanCheckResultRecord>, DbError> {
+    pub fn list_human_check_results(
+        &self,
+        session_id: &str,
+        check_id: &str,
+    ) -> Result<Vec<HumanCheckResultRecord>, DbError> {
         self.with_conn(|conn| {
             ensure_session_exists(conn, session_id)?;
             require_item_by_id(conn, session_id, check_id)?;
@@ -688,7 +897,11 @@ impl DeskDb {
         })
     }
 
-    pub fn find_waiting_human_check_list_request_by_turn(&self, session_id: &str, turn_id: &str) -> Result<Option<HumanCheckRequestRecord>, DbError> {
+    pub fn find_waiting_human_check_list_request_by_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<HumanCheckRequestRecord>, DbError> {
         self.with_conn(|conn| Ok(conn.query_row(
             &format!("SELECT {REQUEST_COLS} FROM session_human_check_requests WHERE session_id = ?1 AND kind = 'list' AND status = 'waiting' AND EXISTS (SELECT 1 FROM items i WHERE i.session_id = ?1 AND i.turn_id = ?2 AND i.kind = 'user_message' AND CASE WHEN json_valid(i.data) THEN json_extract(i.data, '$.clientMessageId') END = (?3 || session_human_check_requests.id)) ORDER BY seq DESC LIMIT 1"),
             params![session_id, turn_id, HUMAN_CHECK_CLIENT_MESSAGE_ID_PREFIX_LIST],
@@ -714,7 +927,14 @@ mod tests {
     }
 
     fn count_rows(db: &DeskDb, table: &str, sid: &str) -> i64 {
-        db.with_conn(|conn| Ok(conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE session_id = ?1"), [sid], |r| r.get(0))?)).expect("count rows")
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE session_id = ?1"),
+                [sid],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("count rows")
     }
 
     #[test]
@@ -724,48 +944,191 @@ mod tests {
         let mig = migrations_dir();
         let db = DeskDb::open(&db_path, Some(&mig)).expect("open db");
         seed_session(&db, "s-hc");
-        let req = match db.reserve_human_check_list_request("s-hc", "req-1").expect("reserve") {
+        let req = match db
+            .reserve_human_check_list_request("s-hc", "req-1")
+            .expect("reserve")
+        {
             ReserveHumanCheckListOutcome::Reserved(r) => r,
             other => panic!("expected reserved, got {other:?}"),
         };
         let items = vec![
-            NewHumanCheckItem { question: "화면 확인".into(), how: Some("열어 보기".into()), device: Some("iPhone".into()) },
-            NewHumanCheckItem { question: "저장 확인".into(), how: None, device: None },
+            NewHumanCheckItem {
+                question: "화면 확인".into(),
+                how: Some("열어 보기".into()),
+                device: Some("iPhone".into()),
+            },
+            NewHumanCheckItem {
+                question: "저장 확인".into(),
+                how: None,
+                device: None,
+            },
         ];
-        let list = match db.store_human_check_list("s-hc", &req.id, &items).expect("store") {
+        let list = match db
+            .store_human_check_list("s-hc", &req.id, &items)
+            .expect("store")
+        {
             StoreHumanCheckListOutcome::Stored { list, .. } => list,
             other => panic!("expected stored, got {other:?}"),
         };
         let (c0, c1) = (list.items[0].item.id.clone(), list.items[1].item.id.clone());
-        let art = RegisterArtifactParams { id: "art-1", kind: "image", name: "a.png", media_type: "image/png", rel_path: "chat-attachments/a.png", size_bytes: 10, sha256: None, project_id: None, session_id: Some("s-hc") };
+        let art = RegisterArtifactParams {
+            id: "art-1",
+            kind: "image",
+            name: "a.png",
+            media_type: "image/png",
+            rel_path: "chat-attachments/a.png",
+            size_bytes: 10,
+            sha256: None,
+            project_id: None,
+            session_id: Some("s-hc"),
+        };
         let att_ids = vec!["art-1".to_string()];
-        assert!(db.append_human_check_result_with_artifacts(&AppendHumanCheckResultInput { session_id: "s-hc", check_id: "missing", result: HumanCheckVerdict::Differs, note: None, attachment_ids: &att_ids, commit_sha: None, code_state: None, approved_by: "local-human", approved_by_kind: HumanCheckApprovedByKind::DesktopOwner }, &[art]).is_err());
+        assert!(
+            db.append_human_check_result_with_artifacts(
+                &AppendHumanCheckResultInput {
+                    session_id: "s-hc",
+                    check_id: "missing",
+                    result: HumanCheckVerdict::Differs,
+                    note: None,
+                    attachment_ids: &att_ids,
+                    commit_sha: None,
+                    code_state: None,
+                    approved_by: "local-human",
+                    approved_by_kind: HumanCheckApprovedByKind::DesktopOwner
+                },
+                &[art]
+            )
+            .is_err()
+        );
         assert_eq!(count_rows(&db, "artifacts", "s-hc"), 0);
-        let art = RegisterArtifactParams { id: "art-1", kind: "image", name: "a.png", media_type: "image/png", rel_path: "chat-attachments/a.png", size_bytes: 10, sha256: None, project_id: None, session_id: Some("s-hc") };
-        db.append_human_check_result_with_artifacts(&AppendHumanCheckResultInput { session_id: "s-hc", check_id: &c0, result: HumanCheckVerdict::Matches, note: Some("처음"), attachment_ids: &[], commit_sha: Some("c1"), code_state: Some("s1"), approved_by: "local-human", approved_by_kind: HumanCheckApprovedByKind::DesktopOwner }, &[]).expect("append matches");
-        assert!(matches!(db.reserve_human_check_ask_fix("s-hc", &c0, "fix-bad"), Err(DbError::Conflict { code: "check_not_differs", .. })));
-        db.append_human_check_result_with_artifacts(&AppendHumanCheckResultInput { session_id: "s-hc", check_id: &c0, result: HumanCheckVerdict::Differs, note: Some("깨짐"), attachment_ids: &att_ids, commit_sha: Some("c1"), code_state: Some("s1"), approved_by: "phone", approved_by_kind: HumanCheckApprovedByKind::MobileStandard }, &[art]).expect("append differs");
-        let fix = match db.reserve_human_check_ask_fix("s-hc", &c0, "fix-1").expect("reserve fix") {
+        let art = RegisterArtifactParams {
+            id: "art-1",
+            kind: "image",
+            name: "a.png",
+            media_type: "image/png",
+            rel_path: "chat-attachments/a.png",
+            size_bytes: 10,
+            sha256: None,
+            project_id: None,
+            session_id: Some("s-hc"),
+        };
+        db.append_human_check_result_with_artifacts(
+            &AppendHumanCheckResultInput {
+                session_id: "s-hc",
+                check_id: &c0,
+                result: HumanCheckVerdict::Matches,
+                note: Some("처음"),
+                attachment_ids: &[],
+                commit_sha: Some("c1"),
+                code_state: Some("s1"),
+                approved_by: "local-human",
+                approved_by_kind: HumanCheckApprovedByKind::DesktopOwner,
+            },
+            &[],
+        )
+        .expect("append matches");
+        assert!(matches!(
+            db.reserve_human_check_ask_fix("s-hc", &c0, "fix-bad"),
+            Err(DbError::Conflict {
+                code: "check_not_differs",
+                ..
+            })
+        ));
+        db.append_human_check_result_with_artifacts(
+            &AppendHumanCheckResultInput {
+                session_id: "s-hc",
+                check_id: &c0,
+                result: HumanCheckVerdict::Differs,
+                note: Some("깨짐"),
+                attachment_ids: &att_ids,
+                commit_sha: Some("c1"),
+                code_state: Some("s1"),
+                approved_by: "phone",
+                approved_by_kind: HumanCheckApprovedByKind::MobileStandard,
+            },
+            &[art],
+        )
+        .expect("append differs");
+        let fix = match db
+            .reserve_human_check_ask_fix("s-hc", &c0, "fix-1")
+            .expect("reserve fix")
+        {
             ReserveHumanCheckAskFixOutcome::Reserved { request, .. } => request,
             other => panic!("expected reserved, got {other:?}"),
         };
-        assert!(db.complete_human_check_ask_fix("s-hc", &fix.id).expect("complete fix").changed);
-        db.append_human_check_result_with_artifacts(&AppendHumanCheckResultInput { session_id: "s-hc", check_id: &c1, result: HumanCheckVerdict::Skipped, note: None, attachment_ids: &[], commit_sha: None, code_state: None, approved_by: "ssh", approved_by_kind: HumanCheckApprovedByKind::SshAttach }, &[]).expect("append skipped");
+        assert!(
+            db.complete_human_check_ask_fix("s-hc", &fix.id)
+                .expect("complete fix")
+                .changed
+        );
+        db.append_human_check_result_with_artifacts(
+            &AppendHumanCheckResultInput {
+                session_id: "s-hc",
+                check_id: &c1,
+                result: HumanCheckVerdict::Skipped,
+                note: None,
+                attachment_ids: &[],
+                commit_sha: None,
+                code_state: None,
+                approved_by: "ssh",
+                approved_by_kind: HumanCheckApprovedByKind::SshAttach,
+            },
+            &[],
+        )
+        .expect("append skipped");
         db.close().expect("close db");
         drop(db);
 
         let reopened = DeskDb::open(&db_path, Some(&mig)).expect("reopen db");
-        assert!(matches!(reopened.reserve_human_check_list_request("s-hc", "req-1").expect("replay list"), ReserveHumanCheckListOutcome::Existing(_)));
-        assert!(matches!(reopened.reserve_human_check_ask_fix("s-hc", &c0, "fix-1").expect("replay fix"), ReserveHumanCheckAskFixOutcome::Existing(_)));
-        let hist = reopened.list_human_check_results("s-hc", &c0).expect("history");
-        assert_eq!((hist.len(), hist[0].result, hist[1].result), (2, HumanCheckVerdict::Differs, HumanCheckVerdict::Matches));
-        assert_eq!(reopened.get_human_checks("s-hc").expect("state").lists[0].counts, HumanCheckCounts { total: 2, remaining: 0, matches: 0, differs: 1, skipped: 1 });
-        reopened.delete_session("s-hc", |_| None).expect("delete session");
-        reopened.with_conn(|conn| purge_session_batch_on_conn(conn, "s-hc", 50, 1)).expect("purge");
-        for tbl in ["session_human_check_results", "session_human_checks", "session_human_check_requests"] {
+        assert!(matches!(
+            reopened
+                .reserve_human_check_list_request("s-hc", "req-1")
+                .expect("replay list"),
+            ReserveHumanCheckListOutcome::Existing(_)
+        ));
+        assert!(matches!(
+            reopened
+                .reserve_human_check_ask_fix("s-hc", &c0, "fix-1")
+                .expect("replay fix"),
+            ReserveHumanCheckAskFixOutcome::Existing(_)
+        ));
+        let hist = reopened
+            .list_human_check_results("s-hc", &c0)
+            .expect("history");
+        assert_eq!(
+            (hist.len(), hist[0].result, hist[1].result),
+            (2, HumanCheckVerdict::Differs, HumanCheckVerdict::Matches)
+        );
+        assert_eq!(
+            reopened.get_human_checks("s-hc").expect("state").lists[0].counts,
+            HumanCheckCounts {
+                total: 2,
+                remaining: 0,
+                matches: 0,
+                differs: 1,
+                skipped: 1
+            }
+        );
+        reopened
+            .delete_session("s-hc", |_| None)
+            .expect("delete session");
+        reopened
+            .with_conn(|conn| purge_session_batch_on_conn(conn, "s-hc", 50, 1))
+            .expect("purge");
+        for tbl in [
+            "session_human_check_results",
+            "session_human_checks",
+            "session_human_check_requests",
+        ] {
             assert_eq!(count_rows(&reopened, tbl, "s-hc"), 0, "{tbl}");
         }
-        assert!(matches!(reopened.get_human_checks("s-hc"), Err(DbError::NotFound { code: "session_not_found", .. })));
+        assert!(matches!(
+            reopened.get_human_checks("s-hc"),
+            Err(DbError::NotFound {
+                code: "session_not_found",
+                ..
+            })
+        ));
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -774,11 +1137,15 @@ mod tests {
     fn sweep_fails_missing_and_ended_keeps_queued_and_inflight() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         seed_session(&db, "s-sw");
-        let reserve = |rid: &str| match db.reserve_human_check_list_request("s-sw", rid).expect("reserve") {
+        let reserve = |rid: &str| match db
+            .reserve_human_check_list_request("s-sw", rid)
+            .expect("reserve")
+        {
             ReserveHumanCheckListOutcome::Reserved(r) => r,
             other => panic!("expected reserved, got {other:?}"),
         };
-        let (r_missing, r_ended, r_queued, r_fresh) = (reserve("m"), reserve("e"), reserve("q"), reserve("f"));
+        let (r_missing, r_ended, r_queued, r_fresh) =
+            (reserve("m"), reserve("e"), reserve("q"), reserve("f"));
         db.with_conn(|conn| {
             conn.execute("UPDATE session_human_check_requests SET created_at = '2020-01-01T00:00:00Z' WHERE id = ?1", [&r_missing.id])?;
             conn.execute("INSERT INTO threads (session_id, id, created_at) VALUES ('s-sw', 'th', 't')", [])?;
@@ -787,9 +1154,26 @@ mod tests {
             conn.execute("INSERT INTO queued_messages (id, session_id, input, created_at) VALUES ('qm', 's-sw', ?1, 't')", [json!({ "clientMessageId": r_queued.client_message_id() }).to_string()])?;
             Ok(())
         }).expect("seed sweep fixtures");
-        assert!(db.sweep_waiting_human_check_requests("s-sw", HUMAN_CHECK_DISPATCH_GRACE_MS).expect("sweep 1").is_some());
-        assert!(db.sweep_waiting_human_check_requests("s-sw", HUMAN_CHECK_DISPATCH_GRACE_MS).expect("sweep 2").is_none());
-        let status_of = |id: &str| db.with_conn(|conn| Ok(conn.query_row("SELECT status FROM session_human_check_requests WHERE id = ?1", [id], |r| r.get::<_, String>(0))?)).expect("status");
+        assert!(
+            db.sweep_waiting_human_check_requests("s-sw", HUMAN_CHECK_DISPATCH_GRACE_MS)
+                .expect("sweep 1")
+                .is_some()
+        );
+        assert!(
+            db.sweep_waiting_human_check_requests("s-sw", HUMAN_CHECK_DISPATCH_GRACE_MS)
+                .expect("sweep 2")
+                .is_none()
+        );
+        let status_of = |id: &str| {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM session_human_check_requests WHERE id = ?1",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .expect("status")
+        };
         assert_eq!(status_of(&r_missing.id), "failed");
         assert_eq!(status_of(&r_ended.id), "failed");
         assert_eq!(status_of(&r_queued.id), "waiting");

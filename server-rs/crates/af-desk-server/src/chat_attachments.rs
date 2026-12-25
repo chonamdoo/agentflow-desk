@@ -2035,7 +2035,10 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     }
 }
 
-pub(crate) fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_contained_attachment_file(
+    data_dir: &Path,
+    candidate: &Path,
+) -> Option<PathBuf> {
     let canon_data = fs::canonicalize(data_dir).ok()?;
     let attachments_root = canon_data.join("chat-attachments");
     let meta = fs::symlink_metadata(candidate).ok()?;

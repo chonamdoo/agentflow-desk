@@ -11410,8 +11410,9 @@ pub fn spawn_session_turn_with_provenance(
                         .await;
                     } else {
                         let reply_preview: String = output.parsed.text.chars().take(512).collect();
-                        let human_check_reply =
-                            human_check_turn.as_ref().map(|_| output.parsed.text.clone());
+                        let human_check_reply = human_check_turn
+                            .as_ref()
+                            .map(|_| output.parsed.text.clone());
                         let (committed, identity_matches) = complete_turn_and_notify(
                             &db,
                             &realtime,

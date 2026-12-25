@@ -142,11 +142,30 @@ pub fn parse_human_check_block(reply_text: &str) -> Result<Vec<ParsedHumanCheckI
     raw.items
         .into_iter()
         .map(|it| {
-            let q = clean_opt(Some(&it.question), 200, true, "확인 질문이 200자를 넘어 목록을 만들지 못했어요.")?
-                .ok_or_else(|| "확인 질문이 비어 있어서 목록을 만들지 못했어요.".to_string())?;
-            let how = clean_opt(it.how.as_deref(), 200, true, "해 볼 것 설명이 200자를 넘어 목록을 만들지 못했어요.")?;
-            let device = clean_opt(it.device.as_deref(), 64, false, "기기 이름이 64자를 넘어 목록을 만들지 못했어요.")?;
-            Ok(ParsedHumanCheckItem { question: q, how, device })
+            let q = clean_opt(
+                Some(&it.question),
+                200,
+                true,
+                "확인 질문이 200자를 넘어 목록을 만들지 못했어요.",
+            )?
+            .ok_or_else(|| "확인 질문이 비어 있어서 목록을 만들지 못했어요.".to_string())?;
+            let how = clean_opt(
+                it.how.as_deref(),
+                200,
+                true,
+                "해 볼 것 설명이 200자를 넘어 목록을 만들지 못했어요.",
+            )?;
+            let device = clean_opt(
+                it.device.as_deref(),
+                64,
+                false,
+                "기기 이름이 64자를 넘어 목록을 만들지 못했어요.",
+            )?;
+            Ok(ParsedHumanCheckItem {
+                question: q,
+                how,
+                device,
+            })
         })
         .collect()
 }
@@ -160,7 +179,12 @@ pub struct AskTurn {
 }
 
 impl AskTurn {
-    pub async fn begin(db: &Arc<DeskDb>, rt: &Arc<Batch4State>, sid: &str, tid: &str) -> Option<Self> {
+    pub async fn begin(
+        db: &Arc<DeskDb>,
+        rt: &Arc<Batch4State>,
+        sid: &str,
+        tid: &str,
+    ) -> Option<Self> {
         if is_class_b_off() {
             return None;
         }
@@ -172,7 +196,13 @@ impl AskTurn {
                 return None;
             }
         };
-        Some(Self { db: Arc::clone(db), realtime: Arc::clone(rt), session_id: sid.to_string(), request_row_id, done: false })
+        Some(Self {
+            db: Arc::clone(db),
+            realtime: Arc::clone(rt),
+            session_id: sid.to_string(),
+            request_row_id,
+            done: false,
+        })
     }
 
     pub async fn complete(mut self, reply_text: &str) {
@@ -181,11 +211,32 @@ impl AskTurn {
             return;
         }
         let res = match parse_human_check_block(reply_text) {
-            Ok(items) => save_list_and_notify(&self.db, &self.realtime, &self.session_id, &self.request_row_id, &items).await,
-            Err(reason) => fail_request_and_notify(&self.db, &self.realtime, &self.session_id, &self.request_row_id, &reason).await,
+            Ok(items) => {
+                save_list_and_notify(
+                    &self.db,
+                    &self.realtime,
+                    &self.session_id,
+                    &self.request_row_id,
+                    &items,
+                )
+                .await
+            }
+            Err(reason) => {
+                fail_request_and_notify(
+                    &self.db,
+                    &self.realtime,
+                    &self.session_id,
+                    &self.request_row_id,
+                    &reason,
+                )
+                .await
+            }
         };
         if let Err(err) = res {
-            eprintln!("human_checks finalize failed for {}/{}: {err}", self.session_id, self.request_row_id);
+            eprintln!(
+                "human_checks finalize failed for {}/{}: {err}",
+                self.session_id, self.request_row_id
+            );
         }
     }
 }
@@ -199,9 +250,14 @@ impl Drop for AskTurn {
             return;
         };
         let (db, rt) = (Arc::clone(&self.db), Arc::clone(&self.realtime));
-        let (sid, rid) = (std::mem::take(&mut self.session_id), std::mem::take(&mut self.request_row_id));
+        let (sid, rid) = (
+            std::mem::take(&mut self.session_id),
+            std::mem::take(&mut self.request_row_id),
+        );
         handle.spawn(async move {
-            if let Err(err) = fail_request_and_notify(&db, &rt, &sid, &rid, DEFAULT_FAILURE_REASON).await {
+            if let Err(err) =
+                fail_request_and_notify(&db, &rt, &sid, &rid, DEFAULT_FAILURE_REASON).await
+            {
                 eprintln!("human_checks drop fail failed for {sid}/{rid}: {err}");
             }
         });
@@ -216,7 +272,10 @@ mod tests {
     fn parse_human_check_block_cases() {
         let (q200, q201) = ("가".repeat(200), "가".repeat(201));
         let (h201, d65) = ("나".repeat(201), "다".repeat(65));
-        let eleven = (1..=11).map(|i| format!("{{\"question\":\"항목 {i}\"}}")).collect::<Vec<_>>().join(",");
+        let eleven = (1..=11)
+            .map(|i| format!("{{\"question\":\"항목 {i}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",");
         let cases = [
             ("valid", "```human-check\n{\"x\":1,\"items\":[{\"question\":\"열리나요?\",\"how\":\"눌러요\",\"device\":\"iPhone\",\"y\":true}]}\n```".to_string(), true),
             ("nested_tilde_200", format!("````md\n```human-check\n{{\"items\":[]}}\n```\n````\n~~~HUMAN-CHECK\n{{\"items\":[{{\"question\":\"{q200}\",\"how\":null,\"device\":\" \"}}]}}\n~~~"), true),

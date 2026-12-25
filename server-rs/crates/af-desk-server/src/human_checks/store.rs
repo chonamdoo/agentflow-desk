@@ -44,7 +44,11 @@ impl StoreError {
             "unsupported_attachment_type" => "직접 확인 결과에는 사진만 첨부할 수 있어요",
             _ => "첨부 사진을 확인하지 못했어요",
         };
-        Self { status: err.status, code: err.code, message }
+        Self {
+            status: err.status,
+            code: err.code,
+            message,
+        }
     }
 }
 
@@ -56,9 +60,15 @@ pub async fn read_workspace_code_state(session: &SessionRecord) -> WorkspaceCode
             snapshot_tree(&top, &session.id).await.ok(),
         )
     {
-        return WorkspaceCodeState { commit_sha: Some(commit), code_state: Some(tree) };
+        return WorkspaceCodeState {
+            commit_sha: Some(commit),
+            code_state: Some(tree),
+        };
     }
-    WorkspaceCodeState { commit_sha: None, code_state: None }
+    WorkspaceCodeState {
+        commit_sha: None,
+        code_state: None,
+    }
 }
 
 pub fn compute_stale(saved: Option<&str>, current: Option<&str>) -> Option<bool> {
@@ -83,19 +93,28 @@ pub fn format_result_json(r: &HumanCheckResultRecord, current_code_state: Option
     })
 }
 
-pub fn format_state_json(session_id: &str, code: &WorkspaceCodeState, state: &HumanCheckStateRecord) -> Value {
+pub fn format_state_json(
+    session_id: &str,
+    code: &WorkspaceCodeState,
+    state: &HumanCheckStateRecord,
+) -> Value {
     let cur = code.code_state.as_deref();
-    let lists: Vec<Value> = state.lists.iter().map(|list| {
-        let items: Vec<Value> = list.items.iter().map(|v| json!({
+    let lists: Vec<Value> =
+        state
+            .lists
+            .iter()
+            .map(|list| {
+                let items: Vec<Value> = list.items.iter().map(|v| json!({
             "id": v.item.id, "position": v.item.position, "question": v.item.question,
             "how": v.item.how, "device": v.item.device, "createdAt": v.item.created_at,
             "result": v.result.as_ref().map(|r| format_result_json(r, cur)),
         })).collect();
-        json!({
-            "listId": list.list_id, "listSeq": list.list_seq, "createdAt": list.created_at,
-            "counts": list.counts, "items": items,
-        })
-    }).collect();
+                json!({
+                    "listId": list.list_id, "listSeq": list.list_seq, "createdAt": list.created_at,
+                    "counts": list.counts, "items": items,
+                })
+            })
+            .collect();
     json!({
         "sessionId": session_id, "commitSha": code.commit_sha, "codeState": code.code_state,
         "lastRequest": state.last_request.as_ref().map(format_request_json),
@@ -104,9 +123,18 @@ pub fn format_state_json(session_id: &str, code: &WorkspaceCodeState, state: &Hu
     })
 }
 
-pub async fn find_waiting_request_for_turn(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) -> Result<Option<String>, DbError> {
+pub async fn find_waiting_request_for_turn(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, DbError> {
     let (sid, tid) = (session_id.to_string(), turn_id.to_string());
-    run_db(db, move |db| Ok(db.find_waiting_human_check_list_request_by_turn(&sid, &tid)?.map(|r| r.id))).await
+    run_db(db, move |db| {
+        Ok(db
+            .find_waiting_human_check_list_request_by_turn(&sid, &tid)?
+            .map(|r| r.id))
+    })
+    .await
 }
 
 pub async fn save_list_and_notify(
@@ -118,10 +146,17 @@ pub async fn save_list_and_notify(
 ) -> Result<bool, DbError> {
     let db_items: Vec<NewHumanCheckItem> = items
         .iter()
-        .map(|i| NewHumanCheckItem { question: i.question.clone(), how: i.how.clone(), device: i.device.clone() })
+        .map(|i| NewHumanCheckItem {
+            question: i.question.clone(),
+            how: i.how.clone(),
+            device: i.device.clone(),
+        })
         .collect();
     let (sid, rid) = (session_id.to_string(), request_row_id.to_string());
-    let outcome = run_db(db, move |db| db.store_human_check_list(&sid, &rid, &db_items)).await?;
+    let outcome = run_db(db, move |db| {
+        db.store_human_check_list(&sid, &rid, &db_items)
+    })
+    .await?;
     let stored = matches!(outcome, StoreHumanCheckListOutcome::Stored { .. });
     if stored {
         sync_db_events_and_notify(db, realtime).await;
@@ -136,17 +171,31 @@ pub async fn fail_request_and_notify(
     request_row_id: &str,
     reason: &str,
 ) -> Result<bool, DbError> {
-    let (sid, rid, reason) = (session_id.to_string(), request_row_id.to_string(), reason.to_string());
-    let update = run_db(db, move |db| db.fail_human_check_request(&sid, &rid, &reason)).await?;
+    let (sid, rid, reason) = (
+        session_id.to_string(),
+        request_row_id.to_string(),
+        reason.to_string(),
+    );
+    let update = run_db(db, move |db| {
+        db.fail_human_check_request(&sid, &rid, &reason)
+    })
+    .await?;
     if update.event_seq.is_some() {
         sync_db_events_and_notify(db, realtime).await;
     }
     Ok(update.changed)
 }
 
-pub async fn sweep_waiting_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4State>, session_id: &str) -> Result<(), DbError> {
+pub async fn sweep_waiting_and_notify(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    session_id: &str,
+) -> Result<(), DbError> {
     let sid = session_id.to_string();
-    let seq = run_db(db, move |db| db.sweep_waiting_human_check_requests(&sid, HUMAN_CHECK_DISPATCH_GRACE_MS)).await?;
+    let seq = run_db(db, move |db| {
+        db.sweep_waiting_human_check_requests(&sid, HUMAN_CHECK_DISPATCH_GRACE_MS)
+    })
+    .await?;
     if seq.is_some() {
         sync_db_events_and_notify(db, realtime).await;
     }
@@ -162,22 +211,43 @@ pub async fn stage_photo_uploads(
         return Ok((PendingUploads::default(), Vec::new()));
     };
     let Some(items) = raw_val.as_array() else {
-        return Err(StoreError { status: StatusCode::BAD_REQUEST, code: "invalid_human_check_result", message: "첨부 사진은 배열 형식이어야 해요" });
+        return Err(StoreError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_human_check_result",
+            message: "첨부 사진은 배열 형식이어야 해요",
+        });
     };
     if items.is_empty() {
         return Ok((PendingUploads::default(), Vec::new()));
     }
     let body = json!({ "attachments": items });
     let (dir, sid) = (data_dir.to_path_buf(), session_id.to_string());
-    let (_, pending) = tokio::task::spawn_blocking(move || stage_session_uploads(&dir, &sid, &body))
-        .await
-        .map_err(|_| StoreError { status: StatusCode::INTERNAL_SERVER_ERROR, code: "attachment_storage_failed", message: "첨부 사진을 저장하는 중 문제가 생겼어요" })?
-        .map_err(StoreError::from_attachment)?;
+    let (_, pending) =
+        tokio::task::spawn_blocking(move || stage_session_uploads(&dir, &sid, &body))
+            .await
+            .map_err(|_| StoreError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "attachment_storage_failed",
+                message: "첨부 사진을 저장하는 중 문제가 생겼어요",
+            })?
+            .map_err(StoreError::from_attachment)?;
     if pending.files().len() != items.len() {
-        return Err(StoreError { status: StatusCode::BAD_REQUEST, code: "invalid_human_check_result", message: "사진은 새로 올려서 첨부해 주세요" });
+        return Err(StoreError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_human_check_result",
+            message: "사진은 새로 올려서 첨부해 주세요",
+        });
     }
-    if pending.files().iter().any(|f| !f.is_image || !is_vision_safe_image_mime(&f.mime_type)) {
-        return Err(StoreError { status: StatusCode::UNSUPPORTED_MEDIA_TYPE, code: "unsupported_attachment_type", message: "직접 확인 결과에는 사진만 첨부할 수 있어요" });
+    if pending
+        .files()
+        .iter()
+        .any(|f| !f.is_image || !is_vision_safe_image_mime(&f.mime_type))
+    {
+        return Err(StoreError {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: "unsupported_attachment_type",
+            message: "직접 확인 결과에는 사진만 첨부할 수 있어요",
+        });
     }
     let ids = pending.files().iter().map(|f| f.id.clone()).collect();
     Ok((pending, ids))
@@ -197,17 +267,39 @@ pub fn persist_result_and_artifacts(
     }
     let mut owned = Vec::with_capacity(pending.files().len());
     for att in pending.files() {
-        let rel = relative_attachment_path(data_dir, &att.path)
-            .ok_or_else(|| DbError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid human check attachment path")))?;
-        let size = i64::try_from(att.size_bytes)
-            .map_err(|_| DbError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "human check attachment size overflow")))?;
-        owned.push((att.id.clone(), att.name.clone(), att.mime_type.clone(), rel, size, sha256_hex_file(&att.path)));
+        let rel = relative_attachment_path(data_dir, &att.path).ok_or_else(|| {
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid human check attachment path",
+            ))
+        })?;
+        let size = i64::try_from(att.size_bytes).map_err(|_| {
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "human check attachment size overflow",
+            ))
+        })?;
+        owned.push((
+            att.id.clone(),
+            att.name.clone(),
+            att.mime_type.clone(),
+            rel,
+            size,
+            sha256_hex_file(&att.path),
+        ));
     }
     let params: Vec<RegisterArtifactParams<'_>> = owned
         .iter()
         .map(|(id, name, mime, rel, size, sha)| RegisterArtifactParams {
-            id, kind: "image", name, media_type: mime, rel_path: rel,
-            size_bytes: *size, sha256: sha.as_deref(), project_id, session_id: Some(input.session_id),
+            id,
+            kind: "image",
+            name,
+            media_type: mime,
+            rel_path: rel,
+            size_bytes: *size,
+            sha256: sha.as_deref(),
+            project_id,
+            session_id: Some(input.session_id),
         })
         .collect();
     let outcome = db.append_human_check_result_with_artifacts(input, &params)?;
@@ -215,7 +307,12 @@ pub fn persist_result_and_artifacts(
     Ok(outcome)
 }
 
-pub fn build_ask_fix_attachments_json(db: &DeskDb, data_dir: &Path, session_id: &str, ids: &[String]) -> Vec<Value> {
+pub fn build_ask_fix_attachments_json(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    ids: &[String],
+) -> Vec<Value> {
     ids.iter().filter_map(|aid| {
         let art = db.get_artifact(aid).ok()?;
         if art.session_id.as_deref() != Some(session_id) || art.kind != "image" || !is_vision_safe_image_mime(&art.media_type) {
@@ -231,7 +328,11 @@ pub fn build_ask_fix_attachments_json(db: &DeskDb, data_dir: &Path, session_id: 
     }).collect()
 }
 
-pub fn format_ask_fix_prompt(check: &HumanCheckItemRecord, result: &HumanCheckResultRecord, photos: usize) -> String {
+pub fn format_ask_fix_prompt(
+    check: &HumanCheckItemRecord,
+    result: &HumanCheckResultRecord,
+    photos: usize,
+) -> String {
     let mut lines = vec![
         "직접 확인에서 다르게 나온 항목을 고쳐 주세요.".to_string(),
         format!("- 볼 것: {}", check.question),
@@ -240,7 +341,14 @@ pub fn format_ask_fix_prompt(check: &HumanCheckItemRecord, result: &HumanCheckRe
         ("해 볼 것", check.how.as_deref()),
         ("적은 글", result.note.as_deref()),
         ("확인한 커밋", result.commit_sha.as_deref()),
-        ("코드 상태", result.commit_sha.is_none().then_some(result.code_state.as_deref()).flatten()),
+        (
+            "코드 상태",
+            result
+                .commit_sha
+                .is_none()
+                .then_some(result.code_state.as_deref())
+                .flatten(),
+        ),
     ] {
         if let Some(text) = value.filter(|s| !s.trim().is_empty()) {
             lines.push(format!("- {label}: {text}"));
