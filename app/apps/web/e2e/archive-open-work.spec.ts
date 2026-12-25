@@ -85,7 +85,11 @@ for (const registered of [false, true]) {
       await page.goto(server.url);
       const all = page.getByRole("alertdialog", { name: /이 프로젝트에 끝나지 않은 작업이 \d개/ });
       const remove = async () => {
-        await page.locator(`div[data-project-id="${projectId}"]`).hover();
+        await page
+          .getByTestId(`sidebar-project-delete-${projectId}`)
+          .locator("xpath=ancestor::div[@data-project-id]")
+          .first()
+          .hover();
         await page.getByTestId(`sidebar-project-delete-${projectId}`).click();
         await page.getByTestId(`archive-project-confirm-${projectId}`).click();
       };
