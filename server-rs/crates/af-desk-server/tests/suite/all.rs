@@ -183,6 +183,8 @@ mod history_paging;
 mod host_boot_hold_and_adopt;
 #[path = "../host_cli.rs"]
 mod host_cli;
+#[path = "../idle_compaction_e2e.rs"]
+mod idle_compaction_e2e;
 #[path = "../incidents_c36_e2e.rs"]
 mod incidents_c36_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]

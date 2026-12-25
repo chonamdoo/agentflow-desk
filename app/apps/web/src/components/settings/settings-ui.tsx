@@ -195,7 +195,7 @@ export function SettingRow({
           </div>
         )}
       </div>
-      <div className={cn(!stacked && "shrink-0")}>{children}</div>
+      <div className={cn(!stacked && "max-w-full shrink-0")}>{children}</div>
     </div>
   );
 }

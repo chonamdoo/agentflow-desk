@@ -18,9 +18,10 @@ export const enSettings = {
   "settings.cap.desc":
     "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
   "settings.cap.coding":
-    "This limit does not apply to coding tasks yet. They follow the project's permissions.",
+    "Coding tasks also never start above this limit. When you lower it, queued tasks start lowered, and tasks that already started stay as they are.",
+  "settings.cap.codingReadOnly": "For coding tasks, Read-only works the same as Supervised.",
   "settings.cap.project":
-    "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
+    "The limit is {level}. Even if this project's permission is higher, coding tasks and sessions never start above the limit.",
   "settings.cap.lowerOnly":
     "You can still pick a higher level. It is lowered to this limit when it runs.",
   "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
@@ -159,6 +160,9 @@ export const enSettings = {
   "settings.general.followupsTitle": "Follow-up prompts",
   "settings.general.followupsDesc": "Suggested next prompts appear as chips when a turn completes.",
   "settings.general.followupsShow": "Show follow-up chips",
+  "settings.general.followupsAutoHelp":
+    "Only created when you pick a utility model. Choosing one calls that model once more after each reply.",
+  "settings.general.followupsAutoLink": "Utility model settings",
   "settings.general.followupsSend": "Send on click",
   "settings.general.followupsSendHelp": "Off: a click fills the composer so you can edit first.",
   "settings.general.sessionsTitle": "Agent sessions",
