@@ -16,6 +16,7 @@ use af_desk_server::disk_guard::{DiskGuard, MIN_FREE_DISK_BYTES};
 use af_desk_server::lock::interpret_kill_probe;
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::publish_credential::strip_publish_credential_env;
+use af_desk_server::setup_status::is_executable_file;
 use af_desk_server::tailscale_serve::TAILSCALE_DESIRED_FILE;
 use af_redact::redact_sensitive_text;
 use af_skill_bundle::registry::reviewed_releases;
@@ -1409,24 +1410,6 @@ fn find_executable_in_path(
         }
     }
     None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 async fn check_server_health(target: &LoopbackTarget, timeout: Duration) -> DoctorCheck {

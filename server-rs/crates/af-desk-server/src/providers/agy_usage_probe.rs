@@ -1047,27 +1047,30 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
             .ok()
             .map(|delta| (now + delta).to_rfc3339())
     };
-    if timed_out {
+    let unavailable = |reason, failure_kind, wait_dur| {
         let mut report = AgyUsageProbeReport::unavailable(
             account_id,
             auth_generation,
-            AgyUsageUnavailableReason::FetchFailed,
-            Some(AgyUsageFailureKind::TimedOut),
+            reason,
+            Some(failure_kind),
         );
-        report.fetched_at = fetched_at;
-        report.next_fetch_allowed_at = default_next(min_interval);
-        return report;
+        report.fetched_at = fetched_at.clone();
+        report.next_fetch_allowed_at = default_next(wait_dur);
+        report
+    };
+    if timed_out {
+        return unavailable(
+            AgyUsageUnavailableReason::FetchFailed,
+            AgyUsageFailureKind::TimedOut,
+            min_interval,
+        );
     }
     if spawn_error.is_some() {
-        let mut report = AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
+        return unavailable(
             AgyUsageUnavailableReason::FetchFailed,
-            Some(AgyUsageFailureKind::SpawnError),
+            AgyUsageFailureKind::SpawnError,
+            min_interval,
         );
-        report.fetched_at = fetched_at;
-        report.next_fetch_allowed_at = default_next(min_interval);
-        return report;
     }
 
     let parsed_json = serde_json::from_str::<Value>(stdout.trim()).ok();
@@ -1082,42 +1085,30 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
         let wait_dur = retry_after
             .map(Duration::from_secs)
             .map_or(min_interval, |ra| ra.max(min_interval));
-        let mut report = AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
+        return unavailable(
             AgyUsageUnavailableReason::RateLimited,
-            Some(AgyUsageFailureKind::RateLimited {
+            AgyUsageFailureKind::RateLimited {
                 retry_after_secs: retry_after,
-            }),
+            },
+            wait_dur,
         );
-        report.fetched_at = fetched_at;
-        report.next_fetch_allowed_at = default_next(wait_dur);
-        return report;
     }
     if failed_probe && indicates_usage_model_or_mode_restricted(&combined) {
-        let mut report = AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
+        return unavailable(
             AgyUsageUnavailableReason::NotSupported,
-            Some(AgyUsageFailureKind::ModelOrModeRestricted),
+            AgyUsageFailureKind::ModelOrModeRestricted,
+            min_interval,
         );
-        report.fetched_at = fetched_at;
-        report.next_fetch_allowed_at = default_next(min_interval);
-        return report;
     }
     if failed_probe
         && indicates_usage_query_denied(&combined)
         && !indicates_agy_logged_out(&combined)
     {
-        let mut report = AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
+        return unavailable(
             AgyUsageUnavailableReason::FetchFailed,
-            Some(AgyUsageFailureKind::UsageQueryDenied),
+            AgyUsageFailureKind::UsageQueryDenied,
+            min_interval,
         );
-        report.fetched_at = fetched_at;
-        report.next_fetch_allowed_at = default_next(min_interval);
-        return report;
     }
 
     match parse_agy_usage_probe_output(exit_code, timed_out, spawn_error, stdout, stderr) {
@@ -1155,39 +1146,21 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
                 preserves_prior_records: true,
             }
         }
-        AgyUsageProbeOutcome::LoggedOut => {
-            let mut report = AgyUsageProbeReport::unavailable(
-                account_id,
-                auth_generation,
-                AgyUsageUnavailableReason::AuthFailed,
-                Some(AgyUsageFailureKind::AuthExpired),
-            );
-            report.fetched_at = fetched_at;
-            report.next_fetch_allowed_at = default_next(min_interval);
-            report
-        }
-        AgyUsageProbeOutcome::TimedOut => {
-            let mut report = AgyUsageProbeReport::unavailable(
-                account_id,
-                auth_generation,
-                AgyUsageUnavailableReason::FetchFailed,
-                Some(AgyUsageFailureKind::TimedOut),
-            );
-            report.fetched_at = fetched_at;
-            report.next_fetch_allowed_at = default_next(min_interval);
-            report
-        }
-        AgyUsageProbeOutcome::SpawnError => {
-            let mut report = AgyUsageProbeReport::unavailable(
-                account_id,
-                auth_generation,
-                AgyUsageUnavailableReason::FetchFailed,
-                Some(AgyUsageFailureKind::SpawnError),
-            );
-            report.fetched_at = fetched_at;
-            report.next_fetch_allowed_at = default_next(min_interval);
-            report
-        }
+        AgyUsageProbeOutcome::LoggedOut => unavailable(
+            AgyUsageUnavailableReason::AuthFailed,
+            AgyUsageFailureKind::AuthExpired,
+            min_interval,
+        ),
+        AgyUsageProbeOutcome::TimedOut => unavailable(
+            AgyUsageUnavailableReason::FetchFailed,
+            AgyUsageFailureKind::TimedOut,
+            min_interval,
+        ),
+        AgyUsageProbeOutcome::SpawnError => unavailable(
+            AgyUsageUnavailableReason::FetchFailed,
+            AgyUsageFailureKind::SpawnError,
+            min_interval,
+        ),
         AgyUsageProbeOutcome::Unknown => {
             if let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
                 && val.get("error").is_some_and(|e| !e.is_null())
@@ -1197,27 +1170,19 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
                 let wait_dur = retry_after
                     .map(Duration::from_secs)
                     .map_or(min_interval, |ra| ra.max(min_interval));
-                let mut report = AgyUsageProbeReport::unavailable(
-                    account_id,
-                    auth_generation,
+                return unavailable(
                     AgyUsageUnavailableReason::RateLimited,
-                    Some(AgyUsageFailureKind::RateLimited {
+                    AgyUsageFailureKind::RateLimited {
                         retry_after_secs: retry_after,
-                    }),
+                    },
+                    wait_dur,
                 );
-                report.fetched_at = fetched_at;
-                report.next_fetch_allowed_at = default_next(wait_dur);
-                return report;
             }
-            let mut report = AgyUsageProbeReport::unavailable(
-                account_id,
-                auth_generation,
+            unavailable(
                 AgyUsageUnavailableReason::FetchFailed,
-                Some(AgyUsageFailureKind::TransientFetchFailed),
-            );
-            report.fetched_at = fetched_at;
-            report.next_fetch_allowed_at = default_next(min_interval);
-            report
+                AgyUsageFailureKind::TransientFetchFailed,
+                min_interval,
+            )
         }
     }
 }

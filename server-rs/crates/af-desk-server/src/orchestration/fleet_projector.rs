@@ -50,17 +50,7 @@ pub const DEFAULT_IDLE_MAX_BACKOFF: Duration = Duration::from_secs(120);
 /// Retry interval for degraded (`stale` / `lock_stuck`) projects.
 pub const DEFAULT_DEGRADED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Clamps `input` to at most `max_bytes` on a valid UTF-8 character boundary without panicking.
-pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
-}
+pub use af_desk_db::validation::truncate_utf8_bytes;
 
 /// Truncates `input` to at most `max_bytes` UTF-8 bytes with a trailing `...` marker when truncated.
 pub fn truncate_utf8_with_ellipsis(input: &str, max_bytes: usize) -> String {

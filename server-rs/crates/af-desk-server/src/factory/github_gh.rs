@@ -22,6 +22,7 @@ use crate::factory::ports::{
 };
 use crate::factory::revert_port::RevertPort;
 use crate::publish_credential::strip_publish_credential_env;
+use crate::setup_status::is_executable_file;
 
 mod deployments;
 mod revert;
@@ -1094,24 +1095,6 @@ pub fn resolve_gh_binary_with_env(
     }
 
     Err(PortError::GhNotFound)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 fn summarize_gh_error(stderr: &str, stdout: &str) -> String {

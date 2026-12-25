@@ -803,19 +803,31 @@ pub fn probe_server_host(
         return unsupported_platform_report(language);
     }
 
-    if let Some(bin) = override_binary {
-        return HostDiscoveryReport {
-            installed: true,
-            binary_path: Some(bin.display().to_string()),
-            origin: Some(BinaryOrigin::ConfiguredOverride),
-            compatibility: CompatibilityState::Compatible,
-            compatibility_reason: None,
-            detected_version: None,
-            required_runtime,
-            runtime_available,
-            direct_install_supported,
-            manual_guide,
+    let make_report =
+        |installed, binary_path, origin, compatibility, compatibility_reason, detected_version| {
+            HostDiscoveryReport {
+                installed,
+                binary_path,
+                origin,
+                compatibility,
+                compatibility_reason,
+                detected_version,
+                required_runtime: required_runtime.clone(),
+                runtime_available,
+                direct_install_supported,
+                manual_guide: manual_guide.clone(),
+            }
         };
+
+    if let Some(bin) = override_binary {
+        return make_report(
+            true,
+            Some(bin.display().to_string()),
+            Some(BinaryOrigin::ConfiguredOverride),
+            CompatibilityState::Compatible,
+            None,
+            None,
+        );
     }
 
     if let Some(host_bin) = find_host_binary(language, path_override) {
@@ -825,18 +837,16 @@ pub fn probe_server_host(
             } else {
                 "missing_runtime:java"
             };
-            return HostDiscoveryReport {
-                installed: false,
-                binary_path: Some(host_bin.display().to_string()),
-                origin: Some(BinaryOrigin::HostPath),
-                compatibility: CompatibilityState::Incompatible,
-                compatibility_reason: Some(missing_rt.to_string()),
-                detected_version: None,
-                required_runtime,
-                runtime_available,
-                direct_install_supported: false,
-                manual_guide,
-            };
+            let mut report = make_report(
+                false,
+                Some(host_bin.display().to_string()),
+                Some(BinaryOrigin::HostPath),
+                CompatibilityState::Incompatible,
+                Some(missing_rt.to_string()),
+                None,
+            );
+            report.direct_install_supported = false;
+            return report;
         }
         match probe_binary_compatibility(language, &host_bin, path_override) {
             Ok(version) => {
@@ -856,46 +866,34 @@ pub fn probe_server_host(
                             .and_then(|p| p.file_name())
                             .and_then(|s| s.to_str())
                             .map(ToString::to_string);
-                        return HostDiscoveryReport {
-                            installed: true,
-                            binary_path: Some(managed.display().to_string()),
-                            origin: Some(BinaryOrigin::ManagedToolDir),
-                            compatibility: CompatibilityState::Compatible,
-                            compatibility_reason: None,
-                            detected_version: managed_ver,
-                            required_runtime,
-                            runtime_available,
-                            direct_install_supported,
-                            manual_guide,
-                        };
+                        return make_report(
+                            true,
+                            Some(managed.display().to_string()),
+                            Some(BinaryOrigin::ManagedToolDir),
+                            CompatibilityState::Compatible,
+                            None,
+                            managed_ver,
+                        );
                     }
-                    return HostDiscoveryReport {
-                        installed: false,
-                        binary_path: Some(host_bin.display().to_string()),
-                        origin: Some(BinaryOrigin::HostPath),
-                        compatibility: CompatibilityState::Incompatible,
-                        compatibility_reason: Some(format_missing_tsserver_reason(
+                    return make_report(
+                        false,
+                        Some(host_bin.display().to_string()),
+                        Some(BinaryOrigin::HostPath),
+                        CompatibilityState::Incompatible,
+                        Some(format_missing_tsserver_reason(
                             detected_ts_version.as_deref(),
                         )),
-                        detected_version: version,
-                        required_runtime,
-                        runtime_available,
-                        direct_install_supported,
-                        manual_guide,
-                    };
+                        version,
+                    );
                 }
-                return HostDiscoveryReport {
-                    installed: true,
-                    binary_path: Some(host_bin.display().to_string()),
-                    origin: Some(BinaryOrigin::HostPath),
-                    compatibility: CompatibilityState::Compatible,
-                    compatibility_reason: None,
-                    detected_version: version,
-                    required_runtime,
-                    runtime_available,
-                    direct_install_supported,
-                    manual_guide,
-                };
+                return make_report(
+                    true,
+                    Some(host_bin.display().to_string()),
+                    Some(BinaryOrigin::HostPath),
+                    CompatibilityState::Compatible,
+                    None,
+                    version,
+                );
             }
             Err(reason) => {
                 if let Some(managed) = find_managed_binary(data_dir, language) {
@@ -904,31 +902,23 @@ pub fn probe_server_host(
                         .and_then(|p| p.file_name())
                         .and_then(|s| s.to_str())
                         .map(ToString::to_string);
-                    return HostDiscoveryReport {
-                        installed: true,
-                        binary_path: Some(managed.display().to_string()),
-                        origin: Some(BinaryOrigin::ManagedToolDir),
-                        compatibility: CompatibilityState::Compatible,
-                        compatibility_reason: None,
-                        detected_version: managed_ver,
-                        required_runtime,
-                        runtime_available,
-                        direct_install_supported,
-                        manual_guide,
-                    };
+                    return make_report(
+                        true,
+                        Some(managed.display().to_string()),
+                        Some(BinaryOrigin::ManagedToolDir),
+                        CompatibilityState::Compatible,
+                        None,
+                        managed_ver,
+                    );
                 }
-                return HostDiscoveryReport {
-                    installed: false,
-                    binary_path: Some(host_bin.display().to_string()),
-                    origin: Some(BinaryOrigin::HostPath),
-                    compatibility: CompatibilityState::Incompatible,
-                    compatibility_reason: Some(reason),
-                    detected_version: None,
-                    required_runtime,
-                    runtime_available,
-                    direct_install_supported,
-                    manual_guide,
-                };
+                return make_report(
+                    false,
+                    Some(host_bin.display().to_string()),
+                    Some(BinaryOrigin::HostPath),
+                    CompatibilityState::Incompatible,
+                    Some(reason),
+                    None,
+                );
             }
         }
     }
@@ -940,18 +930,16 @@ pub fn probe_server_host(
             } else {
                 "missing_runtime:java"
             };
-            return HostDiscoveryReport {
-                installed: false,
-                binary_path: Some(managed.display().to_string()),
-                origin: Some(BinaryOrigin::ManagedToolDir),
-                compatibility: CompatibilityState::Incompatible,
-                compatibility_reason: Some(missing_rt.to_string()),
-                detected_version: None,
-                required_runtime,
-                runtime_available,
-                direct_install_supported: false,
-                manual_guide,
-            };
+            let mut report = make_report(
+                false,
+                Some(managed.display().to_string()),
+                Some(BinaryOrigin::ManagedToolDir),
+                CompatibilityState::Incompatible,
+                Some(missing_rt.to_string()),
+                None,
+            );
+            report.direct_install_supported = false;
+            return report;
         }
         let managed_ver = managed
             .parent()
@@ -963,48 +951,36 @@ pub fn probe_server_host(
                 detected_ts_version,
             } = probe_host_typescript_tsserver(&managed)
         {
-            return HostDiscoveryReport {
-                installed: false,
-                binary_path: Some(managed.display().to_string()),
-                origin: Some(BinaryOrigin::ManagedToolDir),
-                compatibility: CompatibilityState::Incompatible,
-                compatibility_reason: Some(format_missing_tsserver_reason(
+            return make_report(
+                false,
+                Some(managed.display().to_string()),
+                Some(BinaryOrigin::ManagedToolDir),
+                CompatibilityState::Incompatible,
+                Some(format_missing_tsserver_reason(
                     detected_ts_version.as_deref(),
                 )),
-                detected_version: managed_ver,
-                required_runtime,
-                runtime_available,
-                direct_install_supported,
-                manual_guide,
-            };
+                managed_ver,
+            );
         }
-        return HostDiscoveryReport {
-            installed: true,
-            binary_path: Some(managed.display().to_string()),
-            origin: Some(BinaryOrigin::ManagedToolDir),
-            compatibility: CompatibilityState::Compatible,
-            compatibility_reason: None,
-            detected_version: managed_ver,
-            required_runtime,
-            runtime_available,
-            direct_install_supported,
-            manual_guide,
-        };
+        return make_report(
+            true,
+            Some(managed.display().to_string()),
+            Some(BinaryOrigin::ManagedToolDir),
+            CompatibilityState::Compatible,
+            None,
+            managed_ver,
+        );
     }
 
     if has_corrupted_managed_binary(data_dir, language) {
-        return HostDiscoveryReport {
-            installed: false,
-            binary_path: None,
-            origin: Some(BinaryOrigin::ManagedToolDir),
-            compatibility: CompatibilityState::Incompatible,
-            compatibility_reason: Some("integrity_pin_invalid".to_string()),
-            detected_version: None,
-            required_runtime,
-            runtime_available,
-            direct_install_supported,
-            manual_guide,
-        };
+        return make_report(
+            false,
+            None,
+            Some(BinaryOrigin::ManagedToolDir),
+            CompatibilityState::Incompatible,
+            Some("integrity_pin_invalid".to_string()),
+            None,
+        );
     }
 
     let missing_reason = if matches!(language, LspLanguage::TypeScript | LspLanguage::Kotlin)
@@ -1019,18 +995,14 @@ pub fn probe_server_host(
         None
     };
 
-    HostDiscoveryReport {
-        installed: false,
-        binary_path: None,
-        origin: None,
-        compatibility: CompatibilityState::NotInstalled,
-        compatibility_reason: missing_reason,
-        detected_version: None,
-        required_runtime,
-        runtime_available,
-        direct_install_supported,
-        manual_guide,
-    }
+    make_report(
+        false,
+        None,
+        None,
+        CompatibilityState::NotInstalled,
+        missing_reason,
+        None,
+    )
 }
 
 fn has_corrupted_managed_binary(data_dir: &Path, language: LspLanguage) -> bool {

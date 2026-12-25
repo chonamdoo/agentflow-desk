@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -130,16 +128,6 @@ pub fn capture_original_path() {
     ORIGINAL_PATH.get_or_init(|| std::env::var_os("PATH"));
 }
 
-#[cfg(unix)]
-fn is_executable_file(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file()
-}
-
 pub fn resolve_git_program(
     fixed_path: &str,
     original_path: Option<&std::ffi::OsStr>,
@@ -152,7 +140,11 @@ pub fn resolve_git_program(
     fixed
         .chain(original)
         .map(|dir| dir.join("git"))
-        .find(|candidate| candidate.metadata().is_ok_and(|m| is_executable_file(&m)))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|m| m.is_file() && crate::setup_status::has_exec_bit(&m))
+        })
 }
 
 fn git_program() -> &'static Path {
