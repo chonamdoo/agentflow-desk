@@ -141,8 +141,10 @@ pub(crate) fn account_probe_status(
         .map(|snap| (snap.auth_state.clone(), snap.error_message.clone()))
 }
 
+pub(crate) const SECRETS_FILE_NAME: &str = "secrets.json";
+
 pub(crate) fn read_secrets_map_strict(data_dir: &Path) -> Result<BTreeMap<String, String>, ()> {
-    let file = data_dir.join("secrets.json");
+    let file = data_dir.join(SECRETS_FILE_NAME);
     match fs::read_to_string(&file) {
         Ok(raw) => serde_json::from_str::<BTreeMap<String, String>>(&raw).map_err(|_| ()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),

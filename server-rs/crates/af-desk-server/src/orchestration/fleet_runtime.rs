@@ -12,7 +12,8 @@ use tokio::sync::watch;
 #[cfg(test)]
 use super::fair_limits::{AdmissionDecision, AdmittedSlice};
 use super::fair_limits::{
-    AttachDecision, FairLimitsConfig, GateDenyReason, ProjectCapacitySnapshot, SharedFairScheduler,
+    AttachDecision, FairLimitsConfig, GateDenyReason, ProjectCapacitySnapshot, QueuedAdmission,
+    SharedFairScheduler, StartPermit,
 };
 use super::fleet_projector::{
     FleetProjector, FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, HoldMode,
@@ -44,6 +45,7 @@ pub struct OrchestrationRuntime {
     pub coalescer: SharedWakeCoalescer,
     /// Class A fleet projector that also owns the global hold gate.
     pub fleet: SharedFleetProjector,
+    pub work_slot_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OrchestrationRuntime {
@@ -57,6 +59,7 @@ impl OrchestrationRuntime {
             fair: SharedFairScheduler::new(fair),
             coalescer: SharedWakeCoalescer::new(coalesce),
             fleet: SharedFleetProjector::new(fleet),
+            work_slot_gate: Arc::default(),
         }
     }
 
@@ -118,6 +121,35 @@ pub fn admit_pm_slice(
             AttachDecision::Denied(reason) => AdmissionVerdict::Denied(reason),
         }
     })
+}
+
+/// Admits one PM start and holds its slot: like `admit_pm_slice`, but starts that no board snapshot shows yet also count toward the host-wide caps.
+pub fn reserve_pm_start(
+    rt: &OrchestrationRuntime,
+    project_id: &str,
+    request: &QueuedAdmission,
+    snapshots: impl FnOnce() -> Vec<ProjectCapacitySnapshot>,
+) -> (AdmissionVerdict, Option<StartPermit>) {
+    if let Some(reason) = hold_gate_denial(rt) {
+        return (AdmissionVerdict::Denied(reason), None);
+    }
+    let (decision, reserved) = rt.fair.with_scheduler(|scheduler| {
+        if scheduler.config().class_b_off {
+            return (AttachDecision::Allowed, false);
+        }
+        let gate = rt.fleet.with_projector(|p| p.hold_gate().clone());
+        (
+            scheduler.reserve_start(&gate, &snapshots(), project_id, request),
+            true,
+        )
+    });
+    match decision {
+        AttachDecision::Allowed => (
+            AdmissionVerdict::Allowed,
+            reserved.then(|| rt.fair.start_permit(project_id, &request.request_id)),
+        ),
+        AttachDecision::Denied(reason) => (AdmissionVerdict::Denied(reason), None),
+    }
 }
 
 /// Selects and reserves the next queued slice fleet-wide: Class A hold gate first, then fair scheduling (passthrough when Class B is off).
@@ -200,6 +232,7 @@ pub fn project_snapshot_from_board(
         .filter(|run| run.desired == BoardRunDesired::Live)
         .map(|run| LiveRunRef {
             run_id: run.run.0.clone(),
+            request_id: run.request_id.clone(),
             waiting: run.waiting,
         })
         .collect();
@@ -782,10 +815,12 @@ mod tests {
             vec![
                 LiveRunRef {
                     run_id: "r-a".to_string(),
+                    request_id: None,
                     waiting: WaitingKind::None,
                 },
                 LiveRunRef {
                     run_id: "r-b".to_string(),
+                    request_id: None,
                     waiting: WaitingKind::Human,
                 },
             ]
@@ -1049,6 +1084,7 @@ mod tests {
                     live_run_refs: (0..live)
                         .map(|index| LiveRunRef {
                             run_id: format!("r-{index}"),
+                            request_id: None,
                             waiting: WaitingKind::None,
                         })
                         .collect(),

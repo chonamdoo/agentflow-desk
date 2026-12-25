@@ -1,5 +1,5 @@
 import type { NetworkStatus } from "@codeden/contracts";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import {
@@ -16,9 +16,12 @@ import { SettingRow, SettingsSection } from "./settings-ui";
 export function PersonalStyleDevices({ status }: { status: NetworkStatus }) {
   const scope = usePersonalStyleScope();
   const devices = personalStyleDevices(status);
+  const key = useMemo(
+    () => JSON.stringify([scope, devices.map((d) => [d.id, d.createdAt, d.platform, d.label])]),
+    [scope, devices],
+  );
   if (!scope || !devices.length) return null;
-  const ids = devices.map((d) => [d.id, d.createdAt, d.platform, d.label]);
-  return <AccessList key={JSON.stringify([scope, ids])} initialStatus={status} />;
+  return <AccessList key={key} initialStatus={status} />;
 }
 
 type AccessSession = Awaited<ReturnType<typeof openPersonalDevices>>;

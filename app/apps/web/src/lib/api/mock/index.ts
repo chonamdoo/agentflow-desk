@@ -222,7 +222,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         if (next) runTurn(sessionId, next.input.text);
       });
       running.set(sessionId, script.start());
-      return { status: "compacting" as const };
+      return { status: "idle" as const };
     },
     async respond(sessionId, requestId, response) {
       const script = respond(world, sessionId, requestId, response);
@@ -555,7 +555,6 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return delay({ sessionId: id }, 120);
     },
     queue: queue.api({
-      running: (sessionId) => running.has(sessionId),
       steer: (sessionId, input) => client.sendMessage(sessionId, input, "steer"),
     }),
     async archiveSession(sessionId) {

@@ -91,10 +91,10 @@ export function ComposerBox({
   newConversation = false,
   combobox,
   menu,
-  aboveBox,
   pinnedBanner,
   hasOverflow = false,
   contextSession,
+  toolItems,
   options,
   actions,
   footer,
@@ -115,10 +115,10 @@ export function ComposerBox({
   newConversation?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
-  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   hasOverflow?: boolean;
   contextSession?: Session;
+  toolItems?: ReactNode;
   options?: ReactNode;
   actions?: ReactNode;
   footer?: ReactNode;
@@ -323,7 +323,6 @@ export function ComposerBox({
     <div className="message-dock voice-composer">
       <div className="relative">
         {!activeVoice && menu}
-        {aboveBox ? <div className="message-above">{aboveBox}</div> : null}
         {pinnedBanner ? (
           <div
             data-testid="composer-pinned-banner"
@@ -451,6 +450,7 @@ export function ComposerBox({
                 source={{ session: contextSession }}
                 recording={activeVoice}
                 onAttach={() => fileInput.current?.click()}
+                items={toolItems}
                 overflow={
                   hasOverflow && narrow
                     ? {
@@ -463,6 +463,7 @@ export function ComposerBox({
             ) : (
               <ComposerToolsMenu
                 onAttach={() => fileInput.current?.click()}
+                items={toolItems}
                 overflow={
                   !activeVoice && hasOverflow && narrow
                     ? {

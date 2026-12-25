@@ -1,5 +1,5 @@
 import {
-  type McpServerEntry,
+  type LoadedAgentConfig,
   type McpServerLiveState,
   type McpServerState,
   mcpServerNeedsAttention,
@@ -58,7 +58,7 @@ export interface McpRow {
  * `live` null (no capability, or nothing reported yet) these are the config rows as they are.
  */
 export function mcpRows(
-  entries: readonly McpServerEntry[],
+  entries: LoadedAgentConfig["mcpServers"],
   live: readonly McpServerState[] | null | undefined,
 ): McpRow[] {
   const byName = new Map((live ?? []).map((s) => [s.name, s]));

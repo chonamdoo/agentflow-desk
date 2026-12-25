@@ -102,7 +102,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
   const skip = useMutation({
     mutationFn: () => client.automations.skipNext(run.automationId, run.projectId ?? ""),
     onSuccess: (skipped) => {
-      toast.success(skipped ? `Skipped the ${formatAt(run.at)} run` : "Nothing left to skip");
+      toast.success(skipped ? `Skipped the ${formatAt(run.at, lang)} run` : "Nothing left to skip");
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
     },
     onError: (e) => toast.error("Couldn't skip the run", { description: e.message }),
@@ -112,7 +112,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
       className={cn("lrow py-2.5 text-[13px]", run.skipped && "opacity-65")}
       data-testid="next-run"
       data-skipped={run.skipped || undefined}
-      title={`${run.workKey} · ${formatAt(run.at)}`}
+      title={`${run.workKey} · ${formatAt(run.at, lang)}`}
     >
       <CalendarClock className="g size-4 shrink-0 text-[var(--fg4)]" />
       <div className="min-w-0">
