@@ -38,7 +38,7 @@ use af_desk_server::completion_checks::{
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::policy_shadow::TurnProvenance;
 use af_desk_server::providers::SupportedProvider;
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_isolated};
 use af_protocol::policy::{AutonomyLevel, ElevationGrant, PolicyDenyReason};
 use af_qa_node::process_identity::{
     RestartCheckIdentity, RestartReapOutcome, capture_leader_lstart,
@@ -249,11 +249,19 @@ async fn http_req_full(
 async fn start_test_server(root: &Path, label: &str) -> (RunningServer, PathBuf) {
     let lock_dir = root.join("lock");
     let data_dir = root.join("data");
+    let home = root.join("home");
+    let bin_dir = root.join("bin");
     fs::create_dir_all(&lock_dir).expect("lock dir");
     fs::create_dir_all(&data_dir).expect("data dir");
-    let srv = spawn_server(test_config(data_dir.clone(), lock_dir, label), None)
-        .await
-        .expect("spawn server");
+    fs::create_dir_all(&home).expect("home dir");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    let srv = spawn_server_isolated(
+        test_config(data_dir.clone(), lock_dir, label),
+        home,
+        bin_dir,
+    )
+    .await
+    .expect("spawn server");
     (srv, data_dir)
 }
 
