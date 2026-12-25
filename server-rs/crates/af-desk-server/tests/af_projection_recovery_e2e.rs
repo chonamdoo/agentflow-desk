@@ -21,6 +21,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "common/wait_overdue_inbox.rs"]
+mod wait_overdue_inbox;
+
 const TEST_TOKEN: &str = "proj-recovery-token-0123456789abcdef";
 const SYNTHETIC_PUBLISH_TOKEN: &str = "ghp_synthetic_projection_recovery_0123456789";
 

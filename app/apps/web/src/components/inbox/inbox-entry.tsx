@@ -1,9 +1,11 @@
 import { type InboxItem, type InboxItemKind, isKnownInboxItemKind } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
+import { usePendingToolApprovals } from "@/components/shell/sidebar/sidebar-bots";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { QuestionCard } from "@/components/thread/cards/question-card";
 import { Markdown } from "@/components/thread/markdown";
@@ -19,10 +21,15 @@ import type { KeyValueItem } from "@/components/ui/card";
 import type { DsIconName } from "@/components/ui/ds-icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
-import { isAfInboxItem } from "@/lib/inbox";
+import { type MessageKey, useI18n } from "@/lib/i18n";
+import { isAfInboxItem, isBudgetAlert } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
+import {
+  extractToolApprovalId,
+  submitSessionToolApprovalDecision,
+  toApprovalRequestItem,
+} from "@/lib/tool-approvals";
 import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
@@ -42,7 +49,65 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
   return undefined;
 }
 
-function MirroredRequest({ item }: { item: InboxItem }) {
+function MirroredFallback({ item }: { item: InboxItem }) {
+  return (
+    <div className="rounded-xl border border-border bg-card px-4 py-3">
+      <h3 className="text-[length:var(--t-body)] font-medium">{item.title}</h3>
+      {item.body && (
+        <p className="mt-1 text-[length:var(--t-ui)] text-muted-foreground">{item.body}</p>
+      )}
+    </div>
+  );
+}
+
+function MirroredToolApproval({
+  item,
+  approvalId,
+  onOpenDetail,
+}: {
+  item: InboxItem;
+  approvalId: string;
+  onOpenDetail?: () => void;
+}) {
+  const router = useRouter({ warn: false });
+  const queryClient = useQueryClient();
+  const approvalsQuery = usePendingToolApprovals();
+  const matched = approvalsQuery.data?.find((rec) => rec.approvalId === approvalId);
+  if (!item.sessionId) return null;
+  if (matched) {
+    return (
+      <ApprovalCard
+        item={toApprovalRequestItem(matched)}
+        sessionId={matched.sessionId}
+        approvalId={matched.approvalId}
+        actionHash={matched.actionHash}
+        compact
+        requireConfirmDialog
+        scopeRevision={item.updatedAt}
+        onOpenDetail={onOpenDetail}
+        onDecide={(decision) => submitSessionToolApprovalDecision(queryClient, matched, decision)}
+        onRevisionDraftReady={(targetSessionId) => {
+          void router?.navigate({
+            to: "/sessions/$sessionId",
+            params: { sessionId: targetSessionId },
+          });
+        }}
+      />
+    );
+  }
+  if (approvalsQuery.isLoading) {
+    return <Skeleton className="h-24 w-full rounded-xl" />;
+  }
+  return <MirroredFallback item={item} />;
+}
+
+function MirroredTranscriptRequest({
+  item,
+  onOpenDetail,
+}: {
+  item: InboxItem;
+  onOpenDetail?: () => void;
+}) {
   const router = useRouter({ warn: false });
   const { transcript, focusedTranscript } = useTranscript(item.sessionId ?? undefined, {
     turns: 1,
@@ -67,6 +132,7 @@ function MirroredRequest({ item }: { item: InboxItem }) {
         compact
         plan={plan}
         scopeRevision={item.updatedAt}
+        onOpenDetail={onOpenDetail}
         onRevisionDraftReady={(targetSessionId) => {
           void router?.navigate({
             to: "/sessions/$sessionId",
@@ -78,12 +144,15 @@ function MirroredRequest({ item }: { item: InboxItem }) {
   }
   if (mirrored?.kind === "user_question")
     return <QuestionCard item={mirrored} sessionId={item.sessionId} />;
-  return (
-    <div className="rounded-xl border border-border bg-card px-4 py-3">
-      <h3 className="text-[14px] font-medium">{item.title}</h3>
-      {item.body && <p className="mt-1 text-[13px] text-muted-foreground">{item.body}</p>}
-    </div>
-  );
+  return <MirroredFallback item={item} />;
+}
+
+function MirroredRequest({ item, onOpenDetail }: { item: InboxItem; onOpenDetail?: () => void }) {
+  const approvalId = item.kind === "approval" ? extractToolApprovalId(item.id) : null;
+  if (approvalId !== null) {
+    return <MirroredToolApproval item={item} approvalId={approvalId} onOpenDetail={onOpenDetail} />;
+  }
+  return <MirroredTranscriptRequest item={item} onOpenDetail={onOpenDetail} />;
 }
 
 export function inboxEntryId(itemId: string): string {
@@ -97,8 +166,8 @@ export interface InboxKindMeta {
   tone: DsStatusTone;
   icon: DsIconName;
   label: string;
-  opensOn: string;
-  resolvesVia: string;
+  opensOn: MessageKey;
+  resolvesVia: MessageKey;
   botState: BotCharacterState;
   silhouette: BotSilhouette;
 }
@@ -108,8 +177,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "done",
     icon: "ready",
     label: "pr_review",
-    opensOn: "All required checks pass and PR is ready",
-    resolvesVia: "Review and merge PR",
+    opensOn: "inbox.opensOn.pr_review",
+    resolvesVia: "inbox.resolvesVia.pr_review",
     botState: "READY_TO_MERGE",
     silhouette: "hex",
   },
@@ -117,8 +186,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "approval",
-    opensOn: "Run requested an approval gate",
-    resolvesVia: "Approve or decline action",
+    opensOn: "inbox.opensOn.approval",
+    resolvesVia: "inbox.resolvesVia.approval",
     botState: "NEEDS_YOU",
     silhouette: "hex",
   },
@@ -126,8 +195,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "spec_approval",
-    opensOn: "Spec draft awaits human confirmation",
-    resolvesVia: "Approve spec or request revision",
+    opensOn: "inbox.opensOn.spec_approval",
+    resolvesVia: "inbox.resolvesVia.spec_approval",
     botState: "NEEDS_YOU",
     silhouette: "circle",
   },
@@ -135,8 +204,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "question",
-    opensOn: "Worker paused on an explicit question",
-    resolvesVia: "Select option or submit answer",
+    opensOn: "inbox.opensOn.question",
+    resolvesVia: "inbox.resolvesVia.question",
     botState: "NEEDS_YOU",
     silhouette: "circle",
   },
@@ -144,8 +213,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "triage",
-    opensOn: "PM classified an issue as ready",
-    resolvesVia: "Accept or decline triage",
+    opensOn: "inbox.opensOn.triage",
+    resolvesVia: "inbox.resolvesVia.triage",
     botState: "NEEDS_YOU",
     silhouette: "circle",
   },
@@ -153,8 +222,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "failed",
     icon: "blocked",
     label: "run_failed",
-    opensOn: "Run stopped with a failure status",
-    resolvesVia: "Retry, cancel, or inspect failure",
+    opensOn: "inbox.opensOn.run_failed",
+    resolvesVia: "inbox.resolvesVia.run_failed",
     botState: "BLOCKED",
     silhouette: "shield",
   },
@@ -162,8 +231,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "failed",
     icon: "blocked",
     label: "attach_failed",
-    opensOn: "Could not attach to target session",
-    resolvesVia: "Reconnect or close session",
+    opensOn: "inbox.opensOn.attach_failed",
+    resolvesVia: "inbox.resolvesVia.attach_failed",
     botState: "BLOCKED",
     silhouette: "shield",
   },
@@ -171,8 +240,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "attach_stalled",
-    opensOn: "진전 없는 턴이 이어져 워커 연결이 멈춤",
-    resolvesVia: "다시 붙이기 실행 또는 작업 상태 변경",
+    opensOn: "inbox.opensOn.attach_stalled",
+    resolvesVia: "inbox.resolvesVia.attach_stalled",
     botState: "NEEDS_YOU",
     silhouette: "shield",
   },
@@ -180,8 +249,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "refusal",
     icon: "controller",
     label: "conflict",
-    opensOn: "Parallel runs modified overlapping files",
-    resolvesVia: "Choose winning branch or abort",
+    opensOn: "inbox.opensOn.conflict",
+    resolvesVia: "inbox.resolvesVia.conflict",
     botState: "PAUSED",
     silhouette: "tri",
   },
@@ -189,8 +258,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "refusal",
     icon: "controller",
     label: "setup_change",
-    opensOn: "Configuration or scope boundary changed",
-    resolvesVia: "Acknowledge setup diff",
+    opensOn: "inbox.opensOn.setup_change",
+    resolvesVia: "inbox.resolvesVia.setup_change",
     botState: "PAUSED",
     silhouette: "tri",
   },
@@ -198,8 +267,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "refusal",
     icon: "controller",
     label: "cleanup_failed",
-    opensOn: "Worktree or process cleanup needs reconcile",
-    resolvesVia: "Run af reconcile",
+    opensOn: "inbox.opensOn.cleanup_failed",
+    resolvesVia: "inbox.resolvesVia.cleanup_failed",
     botState: "PAUSED",
     silhouette: "tri",
   },
@@ -207,8 +276,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "done",
     icon: "ready",
     label: "spot_check",
-    opensOn: "Completed run queued for spot check",
-    resolvesVia: "Confirm or reopen",
+    opensOn: "inbox.opensOn.spot_check",
+    resolvesVia: "inbox.resolvesVia.spot_check",
     botState: "READY_TO_MERGE",
     silhouette: "hex",
   },
@@ -216,8 +285,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "idle",
     icon: "idle",
     label: "automation_result",
-    opensOn: "Scheduled automation finished",
-    resolvesVia: "Review and dismiss notice",
+    opensOn: "inbox.opensOn.automation_result",
+    resolvesVia: "inbox.resolvesVia.automation_result",
     botState: "IDLE",
     silhouette: "cloud",
   },
@@ -225,8 +294,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "idle",
     icon: "idle",
     label: "message",
-    opensOn: "Bot posted an unverified summary note",
-    resolvesVia: "Dismiss notice",
+    opensOn: "inbox.opensOn.message",
+    resolvesVia: "inbox.resolvesVia.message",
     botState: "IDLE",
     silhouette: "circle",
   },
@@ -380,7 +449,7 @@ export function InboxEntry({
       {isAfItem && !resolved ? (
         <AfInboxCard item={item} />
       ) : mirrors && !resolved ? (
-        <MirroredRequest item={item} />
+        <MirroredRequest item={item} onOpenDetail={onOpenDetail} />
       ) : item.kind === "triage" ? (
         <TriageCard item={item} />
       ) : factoryInboxKind(item) ? (
@@ -401,7 +470,7 @@ export function InboxEntry({
               <div className="rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[13px]">
                 <Markdown>{item.body}</Markdown>
               </div>
-            ) : item.kind === "message" ? (
+            ) : item.kind === "message" && !isBudgetAlert(item) ? (
               <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
                 <span className="bh">{t("inbox.agentReportUnverified")}</span>
                 <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>

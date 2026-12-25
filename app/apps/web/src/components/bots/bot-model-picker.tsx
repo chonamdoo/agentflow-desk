@@ -39,18 +39,23 @@ function extractAccountLabel(label: string | undefined, model: string): string |
 export function BotModelPicker({
   botId,
   defaultLabel,
+  allowDefault = true,
+  arrange,
+  blockedReason,
   value,
   disabled,
   onChange,
 }: {
   botId: string;
   defaultLabel: string;
+  allowDefault?: boolean;
+  arrange?: (models: readonly BrowserDecisionModel[]) => readonly BrowserDecisionModel[];
+  blockedReason?: (model: BrowserDecisionModel) => string | null;
   value: BotModelSelection | null;
   disabled: boolean;
   onChange: (next: BotModelSelection | null) => void;
 }) {
-  const { lang, t } = useI18n();
-  const ko = lang === "ko";
+  const { t } = useI18n();
   const contextClient = useContext(QueryClientContext);
   const [initialClient] = useState(
     () => contextClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -71,7 +76,7 @@ export function BotModelPicker({
     setOpenSeq((seq) => seq + 1);
   }
 
-  const fallback = ko ? "모델 목록을 불러오지 못했습니다." : "Failed to load models.";
+  const fallback = t("botModel.loadFailed");
   const queryKey = ["bot-chat-models", botId, authEpoch, openSeq] as const;
 
   const modelsQuery = useQuery(
@@ -126,7 +131,11 @@ export function BotModelPicker({
       : fallback
     : null;
   const models: readonly BrowserDecisionModel[] =
-    !isLoading && !modelsQuery.isError && modelsQuery.data ? modelsQuery.data : [];
+    !isLoading && !modelsQuery.isError && modelsQuery.data
+      ? arrange
+        ? arrange(modelsQuery.data)
+        : modelsQuery.data
+      : [];
   const selectedKey = value ? tupleKey(value) : null;
   const selected = selectedKey ? models.find((o) => tupleKey(o) === selectedKey) : undefined;
   const selectedAccount = value
@@ -140,10 +149,10 @@ export function BotModelPicker({
         : null
     : null;
   const trimmedDefault = defaultLabel.trim();
-  const baseDefault = ko ? "봇 기본값" : "Bot default";
+  const baseDefault = t("botModel.default");
   const defaultItemText =
     trimmedDefault && trimmedDefault.toLowerCase() !== "default"
-      ? `${baseDefault} (${trimmedDefault})`
+      ? t("botModel.defaultNamed", { base: baseDefault, name: trimmedDefault })
       : baseDefault;
 
   const labelCounts = new Map<string, number>();
@@ -190,32 +199,30 @@ export function BotModelPicker({
         className="max-h-80 w-72 max-w-[calc(100vw-1rem)]"
         data-testid="bot-model-picker-menu"
       >
-        <DropdownMenuItem
-          onSelect={() => {
-            setRememberedAccount(null);
-            onChange(null);
-          }}
-          title={defaultItemText}
-          className={value === null ? "font-medium" : undefined}
-        >
-          <span className="min-w-0 flex-1 truncate">{defaultItemText}</span>
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
+        {allowDefault ? (
+          <>
+            <DropdownMenuItem
+              onSelect={() => {
+                setRememberedAccount(null);
+                onChange(null);
+              }}
+              title={defaultItemText}
+              className={value === null ? "font-medium" : undefined}
+            >
+              <span className="min-w-0 flex-1 truncate">{defaultItemText}</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
         {isLoading || errorMessage !== null ? (
           <div
             role={errorMessage !== null && !isLoading ? "alert" : "status"}
             className={`px-2 py-2 text-xs ${errorMessage !== null && !isLoading ? "text-destructive" : "text-muted-foreground"}`}
           >
-            {errorMessage !== null && !isLoading
-              ? errorMessage
-              : ko
-                ? "모델 목록 불러오는 중..."
-                : "Loading models..."}
+            {errorMessage !== null && !isLoading ? errorMessage : t("botModel.loading")}
           </div>
         ) : models.length === 0 ? (
-          <div className="px-2 py-2 text-xs text-muted-foreground">
-            {ko ? "사용할 수 있는 모델이 없습니다." : "No models available."}
-          </div>
+          <div className="px-2 py-2 text-xs text-muted-foreground">{t("botModel.empty")}</div>
         ) : (
           models.map((option) => {
             const key = tupleKey(option);
@@ -226,19 +233,26 @@ export function BotModelPicker({
             if (duplicate) labelOrdinals.set(label, ordinal);
             const displayLabel = duplicate ? `${label} (${ordinal})` : label;
             const accountLabel = extractAccountLabel(option.label, model);
+            const blocked = blockedReason?.(option) ?? null;
             return (
               <DropdownMenuItem
                 key={key}
+                disabled={blocked !== null}
                 onSelect={() => {
                   setRememberedAccount(
                     accountLabel ? { botId, authEpoch, tupleKey: key, accountLabel } : null,
                   );
                   onChange({ provider, accountId, model });
                 }}
-                title={`${label} (${provider} · ${model})`}
+                title={`${label} (${[provider, model].filter(Boolean).join(" · ")})`}
                 className={selectedKey === key ? "font-medium" : undefined}
               >
-                <span className="min-w-0 flex-1 truncate">{displayLabel}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{displayLabel}</span>
+                  {blocked ? (
+                    <span className="block text-2xs text-muted-foreground">{blocked}</span>
+                  ) : null}
+                </span>
               </DropdownMenuItem>
             );
           })

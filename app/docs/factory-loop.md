@@ -88,7 +88,7 @@ Every pull request carries its test results, and screenshots when UI files chang
 
 - **The independent reviewer** is a separate agent session, on a different provider from the builder when one is available (see [Reviewers and providers](#reviewers-and-providers)). It checks the pull request against the issue, the spec and the vision. A docs change that touches only documentation (prose and images) skips it; one that also touches config, manifests, lock files, workflows, tests or code does not.
 - **The merge checks** run beside it: protected areas, size, CI, review, tests, test results, security and screenshots. CI on the pull request is the authority for the full test suite.
-- **Revise rounds.** A review that asks for changes, or a failed check, sends the work back to the same builder to fix in the same branch: up to **2 revise rounds**. After that the item stops (see [When things go wrong](#when-things-go-wrong)).
+- **No revise rounds.** The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes. When CI or a merge check fails, the item stops and waits for you (see [When things go wrong](#when-things-go-wrong)).
 - **Lessons.** With its verdict, a reviewer can record up to three general rules for the repository (a convention, a recurring mistake, a test to run or avoid). New builders and reviewers get the 20 most recent in their briefs, so a finding that keeps coming back stops costing a revise round. The panel lists them under **Lessons**, where **Forget** removes one for good. Only reviews of trusted work that nobody outside the trusted set commented on teach the factory, each new lesson is listed in the daily digest and waits a day before it goes into briefs, and **Learn from reviews** in the settings turns it off (see [Lessons](archive-upstream/software-factory.md#lessons-the-factory-learns-from-its-reviews)).
 - **An approval covers one head commit.** The reviewer approves the commit it was asked to review, and only that commit merges on the approval. If new commits land on the pull request after it (from the builder, a conflict resolution or anyone else), the review check goes back to waiting and the reviewer reviews only what changed since the approved commit. The item says why: "New commits since the approval (abc1234 → def5678): re-review running". Merging the default branch in, or a rebase that brings only its commits in, leaves the pull request's own changes as they were, so the approval stands.
 - **Blocking findings and follow-ups.** A security concern the reviewer lists **blocks** the merge, so an approval can't list one: the reviewer asks for changes, or, when it can wait, makes it a **follow-up**. Follow-ups (up to 5 per review, each a title with an optional severity and area) never hold up the merge and never send the work back to the builder. Once the pull request merges:
@@ -211,17 +211,16 @@ With no provider available at all, the review waits, and the item says until whe
 
 ## When things go wrong
 
-### Revise rounds and stopped work
+### Stopped work
 
-- **After 2 revise rounds** the item stops with its pull request still open, and counts toward the [pause](#what-the-header-says).
-- **Too large** is different: a revise round can't shrink work without cutting scope, so it skips revise rounds and doesn't count toward the pause. It stops and waits for you.
-- **A reviewer whose checkout can't run the tests** says so instead of blaming the code. It gets the CI result and reviews again; if it happens a second time, a fresh reviewer takes over in a clean worktree.
+- **When CI or a merge check fails,** the item stops and waits for you. Its pull request stays open. The factory doesn't send a pull request back to its builder to revise it.
+- **Red CI** counts toward the [pause](#what-the-header-says). A failed merge check doesn't.
+- **Too large, an incomplete diff or a comment policy violation:** new commits on the pull request start the merge checks again by themselves.
 
-### Automatic re-review and Retry
+### Retry
 
-A stopped item's pull request often moves on: its builder resolves a conflict or fixes a last finding. When it has **new commits since its last review and green CI**, the factory sends it back to a fresh review by itself, up to **3 times per item** (never while paused). Approved, it merges as usual.
+New commits don't restart the checks after red CI or a protected area. While its pull request is open, **Retry** sends it back to a fresh review.
 
-- **Retry** on a stopped item with an open pull request sends that pull request back to a fresh review with fresh revise rounds.
 - **Rebuild** starts over from the first step; the old pull request is closed once the new one is open. Without an open pull request, Retry rebuilds.
 - **Dismiss** marks failed work without a pull request as rejected.
 

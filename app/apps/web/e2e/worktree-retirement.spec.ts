@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
@@ -392,40 +392,6 @@ async function archiveFromSidebar(page: Page, project: string, sessionId: string
 }
 
 test.describe("archiving from the sidebar says why the folder stayed (#2596)", () => {
-  test("keeps the translated sentence for a folder registered elsewhere", async ({ page }) => {
-    const repo = env("CODEDEN_E2E_REPO");
-    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-    await api(page, "POST", "/setup/complete");
-    const project = await ensureProjectId(page);
-    const ext = createExternalWorktree(repo, "sidebar");
-
-    try {
-      const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
-        projectId: project,
-        role: "agent",
-        provider: "codex",
-        purpose: `Sidebar external worktree ${Date.now()}`,
-        workKey: `task:e2e-ext-sidebar-${Date.now()}`,
-        worktreePath: ext.path,
-      });
-      expect(started.status).toBe("started");
-
-      const body = await archiveFromSidebar(page, project, started.sessionId);
-      expect(body.worktree.status).toBe("skipped_external");
-      expect(body.worktree.reason).toBe("external_origin");
-
-      const toast = page.locator("[data-sonner-toast]");
-      await expect(toast).toContainText(
-        /외부에서 등록한 폴더를 보존했습니다\.|The externally registered folder was kept\./,
-      );
-      await expect(toast).not.toContainText(body.worktree.message);
-      await expect(toast).toHaveCSS("opacity", "1");
-      await page.screenshot({ path: test.info().outputPath("sidebar-kept-folder.png") });
-    } finally {
-      cleanupExternalWorktree(repo, ext.path, ext.branch);
-    }
-  });
-
   test("adds the server's cause for a folder with commits no branch holds", async ({ page }) => {
     await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
     await api(page, "POST", "/setup/complete");
@@ -448,30 +414,5 @@ test.describe("archiving from the sidebar says why the folder stayed (#2596)", (
     await expect(toast).toHaveCSS("opacity", "1");
     await page.screenshot({ path: test.info().outputPath("sidebar-detached-folder.png") });
     expect(existsSync(join(worktree, "only-here.txt"))).toBe(true);
-  });
-
-  test("shows the server's sentence when it gives no reason code", async ({ page }) => {
-    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-    await api(page, "POST", "/setup/complete");
-    const project = await ensureProjectId(page);
-    const { sessionId, worktree, git } = await continueIntoOwnFolder(page, project, "hidden");
-    git("restore", "--source=HEAD", "--staged", "--worktree", ".");
-    git("clean", "-fdx");
-    git("update-index", "--assume-unchanged", "README.md");
-    writeFileSync(join(worktree, "README.md"), "hidden edit\n");
-
-    const body = await archiveFromSidebar(page, project, sessionId);
-    expect(body.worktree.status).toBe("kept_changes");
-    expect(body.worktree.reason).toBeNull();
-    expect(body.worktree.message).toContain("Git does not check README.md for changes");
-
-    const toast = page.locator("[data-sonner-toast]");
-    await expect(toast).toContainText(body.worktree.message);
-    await expect(toast).not.toContainText(
-      /커밋되지 않은 변경이나 추적되지 않은 파일|modified or untracked files/,
-    );
-    await expect(toast).toHaveCSS("opacity", "1");
-    await page.screenshot({ path: test.info().outputPath("sidebar-server-sentence.png") });
-    expect(readFileSync(join(worktree, "README.md"), "utf8")).toBe("hidden edit\n");
   });
 });

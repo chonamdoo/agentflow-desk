@@ -40,6 +40,7 @@ use crate::providers::drivers::{
     frame_prompt, json_f64, json_i64, non_empty_trimmed, parse_json_values_fwd,
     parse_single_json_payload, reap_child_process_group,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
     DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
@@ -133,7 +134,9 @@ impl ProviderAdapter for AgyAdapter {
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
             files: &["oauth_creds.json"],
+            data_dirs: &[crate::agy_account::REVIEW_HOME_DIR],
         }),
+        login_dir_rule: LoginDirRule::AcpSettings,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::AgyHome,
             subscription_env_removals: &[
@@ -163,6 +166,7 @@ impl ProviderAdapter for AgyAdapter {
             af_coding_delegation: false,
             text_only_one_shot: false,
             supports_isolated_bot_resume: true,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Locked(
                 crate::providers::ReadOnlyLockSpec {
                     capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
@@ -171,7 +175,7 @@ impl ProviderAdapter for AgyAdapter {
             ),
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
-            live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_tool_approval: true,
             interactive_question: false,
@@ -179,6 +183,11 @@ impl ProviderAdapter for AgyAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            cli_memory: crate::providers::CliMemory::Unknown,
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: None,
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -277,7 +286,8 @@ impl TurnLauncher for AgyAdapter {
                 .flatten(),
             session_work_items_mcp: (matches!(request.isolation, IsolationScope::Session)
                 && request.session_work_items_mcp.as_ref().is_some_and(|wi| {
-                    wi.is_report_only() || request.permission.allows_session_work_items_mcp()
+                    wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp()
                 }))
             .then(|| request.session_work_items_mcp.clone().map(Box::new))
             .flatten(),
@@ -354,9 +364,16 @@ impl TurnLauncher for AgyAdapter {
 
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
+                input: None,
                 args,
                 env,
                 env_remove,
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Agy,
+                    request.isolation,
+                    perm.sandbox,
+                ),
+                settings_at: None,
             },
             plan: Box::new(plan),
         }

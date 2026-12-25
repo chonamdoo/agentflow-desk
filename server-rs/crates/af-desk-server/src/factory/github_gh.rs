@@ -15,11 +15,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::factory::deployment_port::DeploymentPort;
 use crate::factory::ports::{
     GithubPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable, PrSnapshot, PrState,
     RepoRef,
 };
+use crate::factory::revert_port::RevertPort;
 use crate::publish_credential::strip_publish_credential_env;
+
+mod deployments;
+mod revert;
 
 pub const AFDESK_TEST_GH_BIN_ENV: &str = "AFDESK_TEST_GH_BIN";
 
@@ -637,6 +642,39 @@ impl GhCli {
             )));
         }
         listed.iter().map(PullRequestHead::parse).collect()
+    }
+
+    pub async fn open_pr_from_branch(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<Option<u64>, PortError> {
+        let branch = validate_safe_cli_value(branch, "branch")?;
+        let slug = repo.slug();
+        let args = [
+            "pr", "list", "--repo", &slug, "--state", "open", "--head", &branch, "--limit", "1",
+            "--json", "number",
+        ];
+        let raw = self.run_gh_json(&args, "gh pr list").await?;
+        let unreadable = || PortError::ParseError("gh pr list output was not readable".into());
+        match raw.as_array().ok_or_else(unreadable)?.first() {
+            None => Ok(None),
+            Some(row) => row["number"].as_u64().map(Some).ok_or_else(unreadable),
+        }
+    }
+
+    pub async fn commit_is_branch_head(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+    ) -> Result<bool, PortError> {
+        let unreadable = || PortError::ParseError("gh api output was not readable".into());
+        if sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(unreadable());
+        }
+        let path = format!("repos/{}/commits/{sha}/branches-where-head", repo.slug());
+        let raw = self.run_gh_json(&["api", &path], "gh api").await?;
+        Ok(!raw.as_array().ok_or_else(unreadable)?.is_empty())
     }
 
     pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
@@ -1649,6 +1687,14 @@ impl GithubPort for GhCli {
             .map(str::to_string);
             parse_commit_runs(&self.run_gh(&args).await?, &clean_sha)
         })
+    }
+
+    fn deployments(&self) -> &dyn DeploymentPort {
+        self
+    }
+
+    fn reverts(&self) -> &dyn RevertPort {
+        self
     }
 }
 

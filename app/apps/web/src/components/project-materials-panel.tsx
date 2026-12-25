@@ -2,6 +2,7 @@ import type {
   Project,
   ProjectMaterialItem,
   ProjectMaterialPreviewResponse,
+  ProjectMaterialsListResponse,
   UiLanguage,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
@@ -32,8 +33,10 @@ import {
   toMaterialDraftRef,
 } from "@/lib/project-materials";
 import { useSnapshotData } from "@/lib/queries";
+import { useDebouncedValue } from "@/lib/search";
 import { cn } from "@/lib/utils";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
 interface PendingMaterialChoice {
@@ -98,6 +101,9 @@ export function ProjectMaterialsPanel({
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const disconnected = useConnectionStore((s) => s.disconnected);
   const auth = useConnectionStore((s) => s.auth);
+  const draftEpoch = useComposerDraftAuthEpoch();
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore((s) => s.accountScope ?? "");
   const browserOnline = useBrowserOnline();
   const offline = !browserOnline || disconnected;
   const materialsSupported =
@@ -141,21 +147,39 @@ export function ProjectMaterialsPanel({
     Boolean(client.projectMaterials);
 
   const trimmedQuery = queryText.trim();
+  const settledQuery = useDebouncedValue(trimmedQuery, trimmedQuery ? 200 : 0);
   const materialsQuery = useQuery({
-    queryKey: ["project-materials", project.id, trimmedQuery],
+    queryKey: [
+      "project-materials",
+      project.id,
+      settledQuery,
+      draftEpoch,
+      hostInstanceId,
+      accountScope,
+    ] as const,
     enabled: shouldQuery,
-    staleTime: 0,
-    gcTime: 0,
+    staleTime: 30_000,
+    gcTime: 60_000,
+    placeholderData: (prev: ProjectMaterialsListResponse | undefined, prevQuery) => {
+      const key = prevQuery?.queryKey;
+      return key &&
+        key[1] === project.id &&
+        key[3] === draftEpoch &&
+        key[4] === hostInstanceId &&
+        key[5] === accountScope
+        ? prev
+        : undefined;
+    },
     retry: false,
     networkMode: "always",
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!client.projectMaterials) {
         throw new Error("Project materials API unavailable");
       }
-      return client.projectMaterials.list(project.id, {
-        limit: 20,
-        ...(trimmedQuery ? { q: trimmedQuery } : {}),
-      });
+      if (settledQuery) {
+        return client.projectMaterials.list(project.id, { limit: 20, q: settledQuery }, { signal });
+      }
+      return client.projectMaterials.list(project.id, { limit: 20 });
     },
   });
 
@@ -315,6 +339,7 @@ export function ProjectMaterialsPanel({
     !queryText &&
     shouldQuery &&
     materialsQuery.isSuccess &&
+    !materialsQuery.isPlaceholderData &&
     !items.length &&
     !canUndo &&
     !selectedMaterial &&

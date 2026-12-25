@@ -1282,7 +1282,7 @@ async fn g49_resumed_codex_turn_reinjects_token_saver_when_project_override_clea
     fs::write(
         &fake_cli,
         format!(
-            "#!/bin/sh\nset -eu\nn=$(ls '{}' | wc -l | tr -d ' ')\nlast=''\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf '%s' \"$last\" > '{}/turn-'\"$n\"'.txt'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"codex-th-ts-1\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"codex-ok\"}}}}'\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\nn=$(ls '{}' | wc -l | tr -d ' ')\nlast=''\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf '%s' \"$last\" > '{}/turn-'\"$n\"'.txt'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"codex-th-ts-1\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"codex-ok\"}}}}'\n",
             prompts_dir.display(),
             prompts_dir.display()
         ),
@@ -1393,6 +1393,10 @@ async fn g49_resumed_codex_turn_reinjects_token_saver_when_project_override_clea
     wait_turn_count(3).await;
 
     let turn3_prompt = fs::read_to_string(prompts_dir.join("turn-2.txt")).expect("turn 3 prompt");
+    assert!(
+        turn3_prompt.contains("turn three unchanged"),
+        "{turn3_prompt}"
+    );
     assert!(
         !turn3_prompt.contains(TOKEN_SAVER_SECTION_HEADER),
         "unchanged resumed turn 3 must not re-inject Token Saver: {turn3_prompt}"
@@ -2403,7 +2407,12 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
         let (status, body) =
             http_req(port, Method::PATCH, "/api/settings", Some(patch.clone())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{patch} {body}");
-        assert_eq!(body["error"]["code"], "invalid_settings_patch", "{body}");
+        let code = if name.starts_with("compaction.idleCompact") {
+            "invalid_compaction_threshold"
+        } else {
+            "invalid_settings_patch"
+        };
+        assert_eq!(body["error"]["code"], code, "{body}");
         let message = body["error"]["message"].as_str().expect("message");
         assert!(message.contains(name), "{name}: {message}");
         assert_eq!(fs::read(&file).expect("settings"), saved, "{patch}");

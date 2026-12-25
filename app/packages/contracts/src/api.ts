@@ -597,6 +597,7 @@ export const SendMessageRequest = z.object({
   input: UserInput,
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   materialRef: MaterialRef.optional(),
+  clientMessageId: z.string().trim().min(1).max(256).optional(),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export type SendMessageRequestInit = z.input<typeof SendMessageRequest>;
@@ -607,9 +608,28 @@ export const MessageDeliveryStatus = z.preprocess(
 );
 export type MessageDeliveryStatus = z.infer<typeof MessageDeliveryStatus>;
 
-export const SendMessageResponse = z.object({
-  status: MessageDeliveryStatus,
-});
+export const DuplicateTurnStatus = z.enum([
+  "sent",
+  "queued",
+  "steered",
+  "running",
+  "starting",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+export type DuplicateTurnStatus = z.infer<typeof DuplicateTurnStatus>;
+
+export const SendMessageResponse = z.union([
+  z.object({
+    duplicate: z.literal(true),
+    status: DuplicateTurnStatus,
+  }),
+  z.object({
+    duplicate: z.literal(false).optional(),
+    status: MessageDeliveryStatus,
+  }),
+]);
 export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 
 /**

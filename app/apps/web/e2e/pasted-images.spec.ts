@@ -12,9 +12,8 @@ function echoProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     bin,
     [
       `#!${process.execPath}`,
-      "const args = process.argv.slice(2);",
-      'const idx = args.indexOf("-p");',
-      'const raw = idx >= 0 ? (args[idx + 1] ?? "") : "";',
+      'const { readFileSync } = require("node:fs");',
+      'const raw = readFileSync(0, "utf8");',
       'const marker = "[User Message]";',
       "const markerIdx = raw.lastIndexOf(marker);",
       "const prompt = (markerIdx >= 0 ? raw.slice(markerIdx + marker.length) : raw).trim();",
@@ -151,23 +150,6 @@ test("a pasted image shows as a thumbnail in a project session, also after a rel
     await page.goto(`${server.url}/sessions/${started.sessionId}`);
     await expect(page.getByText("Echo: Get ready for an image")).toBeVisible({ timeout: 30_000 });
     await pasteSendAndReload(page, "What is in this screenshot?");
-  } finally {
-    await server.stop();
-  }
-});
-
-test("a pasted image shows as a thumbnail in the orchestrator chat, also after a reload", async ({
-  page,
-}) => {
-  const server = await startE2eServer({ pinPath: true, env: echoProvider });
-  try {
-    await setupServer(page, server);
-    await page.goto(`${server.url}/home`);
-    const composer = messageInput(page);
-    await composer.fill("Hello orchestrator");
-    await composer.press("Enter");
-    await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
-    await pasteSendAndReload(page, "Here are two screenshots of the bug");
   } finally {
     await server.stop();
   }

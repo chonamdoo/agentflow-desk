@@ -104,17 +104,27 @@ struct SessionToolRecord: Decodable, Sendable {
         }
         let project = displayable(projectId)
         let cwd = displayable(executionCwd)
-        let target = "프로젝트: \(project ?? "확인할 수 없음")\n실행 폴더: \(cwd ?? "확인할 수 없음")"
+        let folderName = cwd.map { URL(fileURLWithPath: $0).lastPathComponent }.flatMap { $0.isEmpty ? nil : $0 }
+        let projectLabel: String
+        if let project, !UserFacingCopy.isOpaqueIdentifier(project) {
+            projectLabel = project
+        } else if let folderName {
+            projectLabel = folderName
+        } else {
+            projectLabel = "확인할 수 없음"
+        }
+        let target = "프로젝트: \(projectLabel)\n실행 폴더: \(cwd ?? "확인할 수 없음")"
         let binding = SessionToolBinding(
             host: profile, approvalId: approvalId, turnId: turnId, risk: riskLevel,
             mobileApprovable: mobileApprovable && reliable && project != nil && cwd != nil
                 && [approvalId, sessionId, turnId, provider, requestId, toolName, riskLevel].allSatisfy(\.isSafeToDisplay)
         )
+        let riskLabel = UserFacingCopy.toolRiskLevelLabelKo(riskLevel)
         return ApprovalRequest(
-            id: "tool-approval:\(approvalId)", cardId: nil, source: .sessionTool,
+            id: ApprovalRequest.sessionToolId(approvalId), cardId: nil, source: .sessionTool,
             botId: sessionId, botName: provider, runId: sessionId, actionId: requestId,
             actionClass: ["bash", "execute", "shell", "terminal", "run_command"].contains(toolName.lowercased()) ? .shell : .writeLocal,
-            title: "\(toolName) (\(riskLevel))", authorityTool: toolName, authorityTarget: target,
+            title: "\(toolName) (\(riskLabel))", authorityTool: toolName, authorityTarget: target,
             payloadSha256: actionHash, botExplanation: input, reversible: false, tainted: false,
             policyEpoch: 0, createdAt: created, expiresAt: expires, sessionTool: binding
         )
@@ -139,7 +149,7 @@ extension LiveAgentFlowRepository {
         do {
             list = try decoder.decode(PendingToolApprovals.self, from: data)
         } catch {
-            throw DomainError.networkFailure("응답을 읽지 못했습니다: \(error.localizedDescription)")
+            throw DomainError.networkFailure(UserFacingCopy.errorMessageKo(error))
         }
         guard Set(list.approvals.map(\.approvalId)).count == list.approvals.count else {
             throw DomainError.invalidInput("도구 요청이 중복되었습니다. 목록을 다시 확인하세요.")
@@ -190,7 +200,8 @@ extension LiveAgentFlowRepository {
                   record.status == (decision == .deny ? "denied" : "approved") else {
                 throw DomainError.invalidInput("결과가 원래 요청과 다릅니다. 목록을 다시 확인하세요.")
             }
-            return ApprovalOutcome(approvalId: item.id, decision: decision, acceptedByServer: true, message: "처리 결과를 접수했습니다.")
+            let outcomeMessage = decision == .deny ? "요청을 거절했습니다." : "처리 결과를 접수했습니다."
+            return ApprovalOutcome(approvalId: item.id, decision: decision, acceptedByServer: true, message: outcomeMessage)
         }
     }
 }

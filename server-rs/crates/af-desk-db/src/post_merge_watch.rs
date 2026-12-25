@@ -1,5 +1,5 @@
 use af_factory_core::{
-    HumanReason, ItemEvent, PostMergeRecord, PostMergeWatch, Timestamp, WatchOutcome, WatchResult,
+    ItemEvent, PostMergeRecord, PostMergeWatch, Timestamp, WatchOutcome, WatchResult,
 };
 use af_protocol::capabilities::{CapabilityId, CapabilityUnavailableReason};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -13,6 +13,7 @@ use crate::factory::{
 use crate::migrate::{DbError, DeskDb};
 use crate::read::get_project_on_conn;
 use crate::write::{append_event_on_conn, now_iso};
+use crate::write_realtime::read_estop_flag_on_conn;
 
 const LIMITS_FIELD: &str = "postMergeWatch";
 const ITEM_FIELD: &str = "postMerge";
@@ -111,6 +112,7 @@ pub(crate) fn expose_post_merge(item: &mut Value) {
                 "since": rfc3339(record.since),
                 "until": rfc3339(record.until),
                 "humanReason": record.human_reason,
+                "deploymentRecord": record.outcome.no_deployment_record.then_some("none"),
                 "revert": record.revert.map(|revert| json!({
                     "number": revert.number,
                     "url": revert.url,
@@ -119,6 +121,21 @@ pub(crate) fn expose_post_merge(item: &mut Value) {
             })
         });
     fields.insert(ITEM_FIELD.to_string(), view);
+}
+
+fn stored_loop(tx: &Connection, project_id: &str) -> Result<Value, DbError> {
+    let raw = tx
+        .query_row(
+            "SELECT loop FROM factory_loops WHERE project_id = ?1",
+            [project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(parse_existing_loop_object(raw))
+}
+
+fn resume_seq_of(loop_obj: &Value) -> u64 {
+    loop_obj["resumeSeq"].as_u64().unwrap_or(0)
 }
 
 fn pause_for_regression_on_conn(
@@ -187,15 +204,8 @@ impl DeskDb {
             if !stored_watch(project.factory_limits.as_ref()).enabled {
                 return Ok(None);
             }
-            let loop_obj = parse_existing_loop_object(
-                tx.query_row(
-                    "SELECT loop FROM factory_loops WHERE project_id = ?1",
-                    [notice.project_id],
-                    |row| row.get(0),
-                )
-                .optional()?,
-            );
-            let resume_seq = loop_obj["resumeSeq"].as_u64().unwrap_or(0);
+            let loop_obj = stored_loop(tx, notice.project_id)?;
+            let resume_seq = resume_seq_of(&loop_obj);
             let row = apply_item_event_on_conn(
                 tx,
                 notice.project_id,
@@ -213,10 +223,33 @@ impl DeskDb {
         })
     }
 
-    pub fn record_post_merge_human_reason(
+    pub fn record_revert_call(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_rev: i64,
+        resume_seq: u64,
+        at: &str,
+    ) -> Result<Option<FactoryItemStateRow>, DbError> {
+        self.with_write_tx(|tx| {
+            let project = get_project_on_conn(tx, project_id)?;
+            let watched = stored_watch(project.factory_limits.as_ref()).enabled;
+            if !watched
+                || project.kill_switch
+                || read_estop_flag_on_conn(tx)?
+                || resume_seq_of(&stored_loop(tx, project_id)?) != resume_seq
+            {
+                return Ok(None);
+            }
+            let called = ItemEvent::RevertCalled;
+            apply_item_event_on_conn(tx, project_id, item_id, expected_rev, &called, at).map(Some)
+        })
+    }
+
+    pub fn record_post_merge_event(
         &self,
         expected_rev: i64,
-        reason: HumanReason,
+        event: &ItemEvent,
         notice: &FactoryInboxNoticeInput<'_>,
         at: &str,
     ) -> Result<FactoryItemStateRow, DbError> {
@@ -226,7 +259,7 @@ impl DeskDb {
                 notice.project_id,
                 notice.item_id,
                 expected_rev,
-                &ItemEvent::WatchNeedsHuman { reason },
+                event,
                 at,
             )?;
             raise_factory_inbox_notice_on_conn(tx, notice, &now_iso())?;

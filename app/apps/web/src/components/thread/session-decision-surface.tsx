@@ -1,6 +1,7 @@
 import { type AssistantGenuiBlock, isActiveSession } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
+import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { CoreChoiceSurface, hasChoiceOptions } from "@/components/ui/core-choice-surface";
 import {
   type GenUiBlock,
@@ -12,9 +13,14 @@ import {
 } from "@/components/ui/genui";
 import { stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
 import { useClient } from "@/lib/api";
+import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+import { useUiStore } from "@/stores/ui";
 
 export interface RenderedDecisionEntry {
   readonly entry: AssistantGenuiBlock;
@@ -84,6 +90,7 @@ export function SessionDecisionSurfaces({
   current: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const session = useSession(sessionId);
   const projectArchived = useProjectArchived(session?.projectId);
   const disconnected = useConnectionStore((s) => s.disconnected);
@@ -91,12 +98,34 @@ export function SessionDecisionSurfaces({
   const [submitted, setSubmitted] = useState<ReadonlySet<string>>(new Set());
   const [failedBlock, setFailedBlock] = useState<string | null>(null);
   const inFlight = useRef(false);
+  const failedIdsRef = useRef<
+    Map<string, { sessionId: string; text: string; clientMessageId: string }>
+  >(new Map());
   const reply = useMutation({
-    mutationFn: ({ text }: { blockId: string; text: string }) =>
-      client.sendMessage(sessionId, { text }, "send"),
+    mutationFn: ({
+      text,
+      clientMessageId,
+    }: {
+      blockId: string;
+      text: string;
+      clientMessageId: string;
+    }) => client.sendMessage(sessionId, { text }, "send", { clientMessageId }),
     onMutate: () => setFailedBlock(null),
-    onSuccess: (_data, { blockId }) => setSubmitted((prev) => new Set(prev).add(blockId)),
-    onError: (_error, { blockId }) => setFailedBlock(blockId),
+    onSuccess: (_data, { blockId }) => {
+      failedIdsRef.current.delete(blockId);
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+      setSubmitted((prev) => new Set(prev).add(blockId));
+    },
+    onError: (error, { blockId, text, clientMessageId }) => {
+      if (shouldPreserveClientMessageIdOnError(error)) {
+        failedIdsRef.current.set(blockId, { sessionId, text, clientMessageId });
+      } else {
+        failedIdsRef.current.delete(blockId);
+      }
+      if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, error))
+        return;
+      setFailedBlock(blockId);
+    },
     onSettled: () => {
       inFlight.current = false;
     },
@@ -115,8 +144,14 @@ export function SessionDecisionSurfaces({
   const submitReply = (blockId: string, text: string) => {
     const trimmed = text.trim();
     if (!selectable || !trimmed || inFlight.current || submitted.has(blockId)) return;
+    const previous = failedIdsRef.current.get(blockId);
+    const clientMessageId =
+      previous && previous.sessionId === sessionId && previous.text === trimmed
+        ? previous.clientMessageId
+        : createClientMessageId();
+    failedIdsRef.current.delete(blockId);
     inFlight.current = true;
-    reply.mutate({ blockId, text: trimmed });
+    reply.mutate({ blockId, text: trimmed, clientMessageId });
   };
 
   return (

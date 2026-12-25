@@ -118,7 +118,15 @@ fn infer_stage_after_event(event: &ItemEvent, prev_stage: &str) -> &'static str 
                 "merged"
             }
         }
-        ItemEvent::WatchStarted { .. } | ItemEvent::WatchNeedsHuman { .. } => "watching",
+        ItemEvent::WatchStarted { .. }
+        | ItemEvent::HealthChecked { .. }
+        | ItemEvent::WatchNeedsHuman { .. }
+        | ItemEvent::RevertIntended
+        | ItemEvent::RevertCalled
+        | ItemEvent::RevertNotCreated { .. }
+        | ItemEvent::RevertLookupMissed
+        | ItemEvent::RevertLinked { .. }
+        | ItemEvent::RevertCompared { .. } => "watching",
         ItemEvent::WatchDecided { outcome, .. } => match outcome.result {
             WatchResult::Watching | WatchResult::Failed => "watching",
             WatchResult::Passed | WatchResult::Unknown => "merged",

@@ -207,9 +207,9 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     expect(pageErrors).toEqual([]);
   });
 
-  test("omits shortcut buttons and preserves @ and / typing across themes (#2241)", async ({
+  test("lists bots and files on @ in an orchestrator session and allows selecting them", async ({
     page,
-  }, info) => {
+  }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
@@ -221,38 +221,50 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     });
     expect(setupRes.status()).toBeLessThan(300);
 
-    const snapshotRes = await page.request.fetch(`${server.url}/api/snapshot`, {
+    const projectRes = await page.request.fetch(`${server.url}/api/projects`, {
+      method: "POST",
       headers: authHeaders,
+      data: { name: "Mention Perf E2E", path: server.repo, defaultBranch: "main" },
     });
-    expect(snapshotRes.status()).toBe(200);
-    const snapshot = (await snapshotRes.json()) as {
-      projects?: Array<{ id: string; path: string }>;
-    };
-    const normalizePath = (p: string) => p.replaceAll("\\", "/").toLowerCase();
-    let projectId = snapshot.projects?.find(
-      (entry) => normalizePath(entry.path) === normalizePath(server.repo),
-    )?.id;
-    if (!projectId) {
-      const projectRes = await page.request.fetch(`${server.url}/api/projects`, {
+    expect(projectRes.status(), await projectRes.text()).toBe(201);
+    const { project } = (await projectRes.json()) as { project: { id: string } };
+
+    for (const bot of [
+      {
+        botId: "mention-alpha-bot",
+        slug: "mention-alpha-bot",
+        displayName: "Alpha Mention Bot",
+        role: "coordinator",
+        agentHarness: "claude",
+        model: "claude-sonnet-4-6",
+      },
+      {
+        botId: "mention-beta-bot",
+        slug: "mention-beta-bot",
+        displayName: "Beta Mention Bot",
+        role: "coding",
+        agentHarness: "claude",
+        model: "claude-sonnet-4-6",
+      },
+    ]) {
+      const botRes = await page.request.fetch(`${server.url}/api/bots`, {
         method: "POST",
         headers: authHeaders,
-        data: { name: "Toolbar Simplification 2241", path: server.repo, defaultBranch: "main" },
+        data: bot,
       });
-      expect(projectRes.status(), await projectRes.text()).toBe(201);
-      const created = (await projectRes.json()) as { project: { id: string } };
-      projectId = created.project.id;
+      expect(botRes.status(), await botRes.text()).toBe(201);
     }
 
     const sessionRes = await page.request.fetch(`${server.url}/api/sessions`, {
       method: "POST",
       headers: authHeaders,
       data: {
-        projectId,
+        projectId: project.id,
         provider: "claude",
         model: "claude-sonnet-4-6",
-        purpose: "toolbar-2241",
-        role: "agent",
-        workKey: "issue:2241",
+        purpose: "mention-perf-3308",
+        role: "orchestrator",
+        workKey: "issue:3308",
         autonomy: "supervised",
         cwd: server.repo,
       },
@@ -261,130 +273,50 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     const { session } = (await sessionRes.json()) as { session: { id: string } };
 
     const origin = new URL(server.url).origin;
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${origin}/auth/callback?token=${encodeURIComponent(server.token)}`, {
       waitUntil: "networkidle",
     });
 
-    for (const theme of ["dark", "light"] as const) {
-      const settingsRes = await page.request.fetch(`${server.url}/api/settings`, {
-        method: "PATCH",
-        headers: authHeaders,
-        data: { appearance: { theme, language: "ko" } },
-      });
-      expect(settingsRes.status(), await settingsRes.text()).toBeLessThan(300);
-      await page.evaluate((preference) => {
-        localStorage.setItem(
-          "codeden.theme",
-          JSON.stringify({ state: { preference }, version: 0 }),
-        );
-      }, theme);
+    await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
+    const sessionTextarea = page.locator("fieldset textarea").first();
+    await expect(sessionTextarea).toBeVisible({ timeout: 15_000 });
+    await sessionTextarea.click();
+    await page.keyboard.type("@", { delay: 0 });
 
-      await page.setViewportSize({ width: 1280, height: 800 });
-      await page.goto(`${origin}/home`, { waitUntil: "networkidle" });
-      await expect
-        .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
-        .toBe(theme === "dark");
-      await expectNoShortcutButtons(page);
+    const alphaBotOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "Alpha Mention Bot",
+    });
+    const betaBotOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "Beta Mention Bot",
+    });
+    const sessionReadmeOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "README.md",
+    });
+    await expect(alphaBotOption.first()).toBeVisible({ timeout: 5_000 });
+    await expect(betaBotOption.first()).toBeVisible({ timeout: 5_000 });
+    await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
 
-      await page.setViewportSize({ width: 390, height: 844 });
-      await expectNoShortcutButtons(page);
-
-      await page.setViewportSize({ width: 1280, height: 800 });
-      await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`, {
-        waitUntil: "networkidle",
-      });
-      await expect
-        .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
-        .toBe(theme === "dark");
-      await expectNoShortcutButtons(page);
-
-      const box = page.locator("fieldset.message-box").first();
-      const tools = box.locator(".message-tools");
-      await expect(box.locator("button.message-attach")).toBeVisible();
-      await expect(box.locator('[data-composer-picker="model"]')).toBeVisible();
-      await expect(box.locator(".message-voice button")).toBeVisible();
-      await expect(box.locator("button[data-composer-submit]")).toBeVisible();
-
-      for (const viewport of [
-        { width: 390, height: 844 },
-        { width: 360, height: 740 },
-      ]) {
-        await page.setViewportSize(viewport);
-        await expectNoShortcutButtons(page);
-        const overflow = await page.evaluate(
-          () => document.documentElement.scrollWidth - window.innerWidth,
-        );
-        expect(overflow, `${theme} ${viewport.width}px overflow`).toBeLessThanOrEqual(0);
-        await box.screenshot({
-          path: info.outputPath(`composer-toolbar-${theme}-${viewport.width}.png`),
-          animations: "disabled",
-        });
-
-        await expect(tools.locator("button.message-more")).toHaveCount(0);
-        const inputTools = tools.getByRole("button", { name: /^(입력 도구|Input tools)$/ });
-        await expect(inputTools).toBeVisible();
-        await inputTools.click();
-        await expect(
-          page.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
-        ).toBeVisible();
-        await page
-          .getByRole("menuitemcheckbox", { name: /^(더보기|More)$/, checked: false })
-          .click();
-        await expect(tools).toHaveAttribute("data-expanded", "true");
-        await expectNoShortcutButtons(page);
-        if (viewport.width === 390) {
-          await box.screenshot({
-            path: info.outputPath(`composer-toolbar-${theme}-390-expanded.png`),
-            animations: "disabled",
-          });
-        }
-        await inputTools.click();
-        await page
-          .getByRole("menuitemcheckbox", { name: /^(더보기|More)$/, checked: true })
-          .click();
-        await expect(tools).toHaveAttribute("data-expanded", "false");
-      }
-
-      await page.setViewportSize({ width: 390, height: 844 });
-      const field = box.locator("textarea").first();
-      await field.click();
-      await page.keyboard.type("@", { delay: 10 });
-      const mentionList = page.getByRole("listbox");
-      await expect(mentionList.getByRole("option", { name: /README\.md/ }).first()).toBeVisible({
-        timeout: 10_000,
-      });
-      await field.press("Escape");
-      await expect(mentionList).toBeHidden();
-      await page.keyboard.type("R", { delay: 10 });
-      const reopenedMention = mentionList.getByRole("option", { name: /README\.md/ }).first();
-      await expect(reopenedMention).toBeVisible({ timeout: 10_000 });
-      await reopenedMention.click();
-      const afterMention = await field.evaluate((el) => {
-        const ta = el as HTMLTextAreaElement;
-        return { value: ta.value, start: ta.selectionStart, end: ta.selectionEnd };
-      });
-      expect(afterMention).toEqual({
-        value: "@README.md ",
-        start: "@README.md ".length,
-        end: "@README.md ".length,
-      });
-      await field.fill("");
-
-      await field.click();
-      await page.keyboard.type("/", { delay: 10 });
-      const slashList = page.getByRole("listbox");
-      await expect(slashList.getByRole("option").first()).toBeVisible({ timeout: 10_000 });
-      await field.press("Escape");
-      await expect(slashList).toBeHidden();
-      await page.keyboard.type("b", { delay: 10 });
-      await expect(slashList.getByRole("option", { name: /\/btw/ }).first()).toBeVisible({
-        timeout: 10_000,
-      });
-      await field.press("Escape");
-      await expect(slashList).toBeHidden();
-      await field.fill("");
+    const betaIndex = Number(await betaBotOption.first().getAttribute("data-index"));
+    const alphaIndex = Number(await alphaBotOption.first().getAttribute("data-index"));
+    const lowerIndex = Math.max(alphaIndex, betaIndex);
+    const lowerName = alphaIndex > betaIndex ? "Alpha Mention Bot" : "Beta Mention Bot";
+    const lowerSlug = alphaIndex > betaIndex ? "mention-alpha-bot" : "mention-beta-bot";
+    expect(lowerIndex).toBeGreaterThan(0);
+    const selectedOption = page.locator('[role="listbox"] [role="option"][aria-selected="true"]');
+    const move = lowerIndex - Number(await selectedOption.getAttribute("data-index"));
+    for (let step = 0; step < Math.abs(move); step += 1) {
+      await page.keyboard.press(move > 0 ? "ArrowDown" : "ArrowUp");
     }
+    await expect(selectedOption).toContainText(lowerName);
+    await page.keyboard.press("Enter");
+    await expect(sessionTextarea).toHaveValue(`@${lowerSlug} `);
 
+    await sessionTextarea.fill("");
+    await page.keyboard.type("@", { delay: 0 });
+    await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
+    await sessionReadmeOption.first().click();
+    await expect(sessionTextarea).toHaveValue("@README.md ");
     expect(pageErrors).toEqual([]);
   });
 });

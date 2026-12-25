@@ -123,7 +123,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
 
     public func updateDecisions(
         botId: String,
-        items: [BotDashboardDecisionItem]
+        items: [BotDashboardDecisionItem],
+        expectedVersion: String?
     ) async throws -> [BotDashboardDecisionItem] {
         struct DecisionInput: Encodable, Sendable {
             let itemId: String
@@ -133,6 +134,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             let evidenceLinks: [BotDashboardEvidenceLink]
         }
         struct RequestBody: Encodable, Sendable {
+            let expectedDecisionsVersion: String?
             let decisionItems: [DecisionInput]
         }
         struct ResponseBody: Decodable, Sendable {
@@ -140,6 +142,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         }
         let encodedBot = try segment(botId, field: "botId")
         let body = RequestBody(
+            expectedDecisionsVersion: expectedVersion,
             decisionItems: items.map {
                 DecisionInput(
                     itemId: $0.itemId,
@@ -225,47 +228,6 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                 bearerToken: context.token
             )
             return response.tone
-        }
-    }
-
-    public func saveTone(botId: String, fileName: String, content: String) async throws -> BotToneFile {
-        struct RequestBody: Encodable, Sendable {
-            let fileName: String
-            let content: String
-        }
-        struct ResponseBody: Decodable, Sendable {
-            let tone: BotToneFile
-        }
-        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedContent.isEmpty else {
-            throw DomainError.invalidInput("말투 지침 내용을 입력해 주세요.")
-        }
-        let cleanName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName = cleanName.isEmpty ? "tone.md" : cleanName
-        let encodedBot = try segment(botId, field: "botId")
-        return try await execute(requireWrite: true) { context in
-            let response: ResponseBody = try await api.put(
-                baseURL: context.profile.baseURL,
-                path: "/api/bots/\(encodedBot)/tone",
-                body: RequestBody(fileName: resolvedName, content: content),
-                bearerToken: context.token
-            )
-            return response.tone
-        }
-    }
-
-    public func deleteTone(botId: String) async throws -> Bool {
-        struct ResponseBody: Decodable, Sendable {
-            let removed: Bool?
-        }
-        let encodedBot = try segment(botId, field: "botId")
-        return try await execute(requireWrite: true) { context in
-            let response: ResponseBody = try await api.delete(
-                baseURL: context.profile.baseURL,
-                path: "/api/bots/\(encodedBot)/tone",
-                bearerToken: context.token
-            )
-            return response.removed ?? true
         }
     }
 
@@ -397,6 +359,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             let priority: Int
             let sourceRef: String?
             let scopeRef: String?
+            let expiresAt: Int64?
         }
         let cleanTitle = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanBody = input.body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -416,7 +379,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                     pinned: input.pinned,
                     priority: input.priority,
                     sourceRef: Self.normalizedOptional(input.sourceRef),
-                    scopeRef: Self.normalizedOptional(input.scopeRef)
+                    scopeRef: Self.normalizedOptional(input.scopeRef),
+                    expiresAt: input.expiresAt
                 ),
                 bearerToken: context.token
             )

@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
-  Code2,
   Monitor,
   MoreHorizontal,
   Plus,
@@ -25,7 +24,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useClient } from "@/lib/api";
 import { VIEWPORTS } from "@/lib/browser-input";
-import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import type { ViewportMode } from "./use-panel-viewport";
 import type { SessionBrowser } from "./use-session-browser";
@@ -37,19 +35,16 @@ const iconBtn = "text-muted-foreground";
 
 /**
  * Back / forward / reload, the address bar, the "Agent is acting" chip, and the viewport and
- * dev-server menus. With a native view (`native`) the page has the panel's size and the menu
- * offers DevTools instead of device sizes.
+ * dev-server menus.
  */
 export function BrowserToolbar({
   sessionId,
   browser,
-  native = false,
   viewportMode,
   onViewportMode,
 }: {
   sessionId: string;
   browser: SessionBrowser;
-  native?: boolean;
   viewportMode: ViewportMode;
   onViewportMode: (mode: ViewportMode) => void;
 }) {
@@ -142,20 +137,11 @@ export function BrowserToolbar({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-52">
-          {native ? (
-            <DropdownMenuItem
-              className="text-xs"
-              onSelect={() => platform.nativeBrowser?.inspect(sessionId)}
-            >
-              <Code2 /> Inspect
-            </DropdownMenuItem>
-          ) : (
-            <ViewportItems
-              mode={viewportMode}
-              onMode={setSize}
-              applied={applied?.mine ? applied : null}
-            />
-          )}
+          <ViewportItems
+            mode={viewportMode}
+            onMode={setSize}
+            applied={applied?.mine ? applied : null}
+          />
           <DropdownMenuSeparator />
           <DropdownMenuItem
             className="text-xs"
@@ -178,7 +164,7 @@ export function BrowserToolbar({
   );
 }
 
-/** Fit to panel, or a fixed device size (screencast only: a native view has the panel's size). */
+/** Fit to panel, or a fixed device size. */
 function ViewportItems({
   mode,
   onMode,
@@ -237,20 +223,25 @@ export function DevServerMenu({
   sessionId,
   browser,
   variant = "icon",
+  disabled = false,
+  title,
 }: {
   sessionId: string;
   browser: SessionBrowser;
   variant?: "icon" | "button";
+  disabled?: boolean;
+  title?: string;
 }) {
   const client = useClient();
   const [open, setOpen] = useState(false);
   const servers = useQuery({
     queryKey: ["dev-servers"],
     queryFn: () => client.browser.devServers(PROBE_PORTS),
-    enabled: open,
+    enabled: open && !disabled,
     staleTime: 5_000,
   });
   const launch = (port: number, url: string) => {
+    if (disabled) return;
     if (browser.open)
       void browser.run("Couldn't open the dev server", () =>
         client.browser.openDevServer(sessionId, port),
@@ -258,7 +249,7 @@ export function DevServerMenu({
     else void browser.openBrowser(url);
   };
   return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenu open={!disabled && open} onOpenChange={(next) => setOpen(!disabled && next)}>
       <DropdownMenuTrigger asChild>
         {variant === "icon" ? (
           <Button
@@ -266,12 +257,14 @@ export function DevServerMenu({
             variant="ghost"
             size="icon-xs"
             className={iconBtn}
+            disabled={disabled}
+            title={title}
             aria-label="Dev servers"
           >
             <Server />
           </Button>
         ) : (
-          <Button type="button" size="sm" variant="outline">
+          <Button type="button" size="sm" variant="outline" disabled={disabled} title={title}>
             <Server /> Dev servers
           </Button>
         )}

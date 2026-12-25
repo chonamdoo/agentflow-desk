@@ -236,6 +236,7 @@ pub fn execute_qa_summary_turn(params: QaSummaryTurnParams<'_>) -> Result<Value,
         override_targets,
         mut uploads,
     } = params;
+    af_desk_db::personal_connections::device::refuse_device_insert_message_id(body)?;
     let client_msg_id = body
         .get("clientMessageId")
         .and_then(Value::as_str)

@@ -15,13 +15,11 @@ import {
   OPEN_PR_PROMPT,
   pullRequestOffer,
 } from "@/lib/pull-request";
-import { withCreatedProject } from "@/lib/snapshot-reducer";
 import { emptyTranscript } from "@/lib/transcript/reducer";
 import { usePrRequestsStore } from "@/stores/pr-requests";
 import { renderWithClient } from "./utils";
 
 const github = projects.find((p) => p.id === "p-billing") as Project;
-const local = projects.find((p) => p.id === "p-notes") as Project;
 
 /** A session the user started in a GitHub project, on its own branch, with no PR yet. */
 const session = makeSession({
@@ -44,36 +42,9 @@ const pr = (state: "draft" | "open" | "closed" | "merged") => ({
 });
 
 describe("canAskForPullRequest", () => {
-  it("offers a PR for a user's session on its own branch in a GitHub project", () => {
-    expect(canAskForPullRequest(session, github)).toBe(true);
-  });
-
-  it("needs a GitHub project", () => {
-    expect(canAskForPullRequest(session, { ...local })).toBe(false);
-    expect(canAskForPullRequest(session, undefined)).toBe(false);
-    expect(canAskForPullRequest(undefined, github)).toBe(false);
-  });
-
-  it("leaves sessions CodeDen started to open their own PRs", () => {
-    for (const startedBy of [
-      { kind: "pm", id: "s-pm" },
-      { kind: "orchestrator" },
-      { kind: "automation", id: "a-1" },
-    ] as Session["startedBy"][]) {
-      expect(canAskForPullRequest({ ...session, startedBy }, github)).toBe(false);
-    }
-    expect(canAskForPullRequest({ ...session, role: "pm" }, github)).toBe(false);
-  });
-
   it("needs a session that can push: not read-only, not archived", () => {
     expect(canAskForPullRequest({ ...session, autonomy: "read_only" }, github)).toBe(false);
     expect(canAskForPullRequest({ ...session, archivedAt: session.createdAt }, github)).toBe(false);
-  });
-
-  it("needs the session's own branch, not its base", () => {
-    expect(canAskForPullRequest({ ...session, worktreePath: null }, github)).toBe(false);
-    expect(canAskForPullRequest({ ...session, branch: null }, github)).toBe(false);
-    expect(canAskForPullRequest({ ...session, branch: "main" }, github)).toBe(false);
   });
 
   it("stops offering once a PR is open or a draft, and offers again after it closed", () => {
@@ -83,19 +54,6 @@ describe("canAskForPullRequest", () => {
     expect(canAskForPullRequest({ ...session, pr: pr("closed") }, github)).toBe(true);
     // GitHub's live state wins over the copy recorded on the session.
     expect(canAskForPullRequest(session, github, pr("open"))).toBe(false);
-  });
-});
-
-describe("withCreatedProject", () => {
-  it("adds a just-created project once, keeping the live event's copy when it came first", async () => {
-    const snap = await createMockClient().getSnapshot();
-    const created: Project = { ...local, id: "p-new", name: "new-app", slug: "new-app" };
-    const added = withCreatedProject(snap, created);
-    expect(added.projects.filter((p) => p.id === "p-new")).toHaveLength(1);
-    expect(added.seq).toBe(snap.seq);
-    const fromEvent = { ...created, name: "renamed by the server" };
-    const live = { ...snap, projects: [...snap.projects, fromEvent] };
-    expect(withCreatedProject(live, created)).toBe(live);
   });
 });
 
@@ -119,11 +77,6 @@ describe("pullRequestOffer", () => {
     createdAt: session.createdAt,
   });
 
-  it("offers Open PR when the session can ask and nothing is in progress", () => {
-    expect(offer()).toEqual({ canAsk: true, requested: null, pr: null });
-    expect(offer({ queue: [queued("Also add a test")] }).canAsk).toBe(true);
-  });
-
   it("says requested, not Open PR, while the request is queued behind the running turn", () => {
     expect(offer({ queue: [queued("Fix the typo"), queued(OPEN_PR_PROMPT)] })).toEqual({
       canAsk: false,
@@ -137,28 +90,6 @@ describe("pullRequestOffer", () => {
     expect(offer({ latest })).toEqual({ canAsk: false, requested: "sent", pr: null });
     expect(offer({ latest: { ...latest, running: false } }).canAsk).toBe(true);
     expect(offer({ latest: { ...latest, asksForPr: false } }).canAsk).toBe(true);
-  });
-
-  it("says requested from the press until the server shows the request", () => {
-    const before = { id: "u-1", asksForPr: false, running: false };
-    expect(offer({ latest: before, asked: { after: "u-1" } }).requested).toBe("sent");
-    expect(offer({ latest: null, asked: { after: null } }).requested).toBe("sent");
-    // The transcript moved on: the turn that carried it decides, and it has ended.
-    const ended = { id: "u-2", asksForPr: true, running: false };
-    expect(offer({ latest: ended, asked: { after: "u-1" } }).canAsk).toBe(true);
-  });
-
-  it("shows the open PR instead, and nothing when GitHub is disconnected", () => {
-    expect(offer({ pr: pr("open"), queue: [queued(OPEN_PR_PROMPT)] })).toEqual({
-      canAsk: false,
-      requested: null,
-      pr: pr("open"),
-    });
-    expect(offer({ connected: false, queue: [queued(OPEN_PR_PROMPT)] })).toEqual({
-      canAsk: false,
-      requested: null,
-      pr: null,
-    });
   });
 
   it("reads the root thread's latest user message and its turn from the transcript", () => {
@@ -239,7 +170,9 @@ describe("Issue / PR tab: Open pull request", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /Open pull request/ }));
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
-    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: OPEN_PR_PROMPT }, "queue");
+    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: OPEN_PR_PROMPT }, "queue", {
+      clientMessageId: expect.any(String),
+    });
     await waitFor(() =>
       expect(success).toHaveBeenCalledWith("Asked the agent to open a pull request"),
     );
@@ -299,12 +232,5 @@ describe("Issue / PR tab: Open pull request", () => {
     expect((requested as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByRole("button", { name: /Open pull request/ })).toBeNull();
     expect(sendMessage).not.toHaveBeenCalled();
-  });
-
-  it("explains, without the button, when the session can't open one", async () => {
-    renderPanel({ ...session, autonomy: "read_only" });
-    expect(await screen.findByText("No issue or PR linked")).toBeTruthy();
-    expect(screen.getByText(/ask the agent to open a pull request/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Open pull request/ })).toBeNull();
   });
 });

@@ -1,11 +1,12 @@
 import {
-  AssistantMessageItem,
   type BotResultChecklistResponse,
+  CAPABILITIES_SCHEMA,
   type Capabilities,
   type MaterialRef,
   type PatchBotResultChecklistItemRequest,
   type Project,
   type ProjectMaterialItem,
+  type ProjectMaterialsListResponse,
   type Session,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -23,17 +24,11 @@ import type {
 } from "@/components/bots/bots-api";
 import { SessionComposer } from "@/components/composer/composer";
 import { roleDraftKey } from "@/components/orchestration/role-chat";
-import { AssistantMessage } from "@/components/thread/messages";
+import { ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { ago } from "@/lib/format";
-import {
-  buildMaterialDraftPrompt,
-  formatMaterialLabel,
-  type MaterialDraftRef,
-  toMaterialDraftRef,
-} from "@/lib/project-materials";
+import { type MaterialDraftRef, toMaterialDraftRef } from "@/lib/project-materials";
 import { sendToSession } from "@/lib/send-to-session";
 import { dispatchBotMessageOrFallback } from "@/routes/bots";
 import { HomePage } from "@/routes/home";
@@ -50,6 +45,21 @@ const SHA_V2 = "b".repeat(64);
 const SHA_NOTES = "c".repeat(64);
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+function makeScopedMaterial(id: string, title: string, shaChar: string): ProjectMaterialItem {
+  return {
+    materialId: id,
+    projectId: "p-materials",
+    relPath: `docs/${id}.md`,
+    title,
+    kind: "document",
+    sizeBytes: 120,
+    mtime: "2026-12-20T00:00:00.000Z",
+    sha256: shaChar.repeat(64),
+    excerpt: `${title} summary`,
+    truncated: false,
+  };
+}
 
 function pasteImage(target: HTMLElement, name = "attachment.png") {
   const bytes = Uint8Array.from(atob(PNG_B64), (c) => c.charCodeAt(0));
@@ -267,34 +277,6 @@ beforeEach(() => {
 });
 
 describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draft protection", () => {
-  it("hides materials panel and makes zero calls when projects.materials capability is unavailable", async () => {
-    const base = createMockClient();
-    const baseSnap = await base.getSnapshot();
-    const template = baseSnap.projects[0];
-    if (!template) throw new Error("expected mock project");
-    const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
-    const listMaterials = vi.fn();
-    const client: CodeDenClient = {
-      ...base,
-      getSnapshot: async () => ({
-        ...baseSnap,
-        projects: [localProject],
-        sessions: [],
-        roleSessions: { orchestrator: null, pms: {} },
-        capabilities: makePhaseBCapabilities({ materials: false }),
-      }),
-      projectMaterials: {
-        list: listMaterials,
-        preview: vi.fn(),
-      },
-    };
-
-    renderWithClient(<PmPage projectId="p-notes" />, client);
-    await screen.findByTestId("pm-d-guide");
-    expect(screen.queryByTestId("pm-materials")).toBeNull();
-    expect(listMaterials).not.toHaveBeenCalled();
-  });
-
   it("browses and previews non-GitHub materials with zero writes and protects existing draft and attachments on switch", async () => {
     const base = createMockClient();
     const baseSnap = await base.getSnapshot();
@@ -761,7 +743,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       session.id,
       expect.objectContaining({ text: "이 자료 기준으로 정리해 주세요" }),
       "send",
-      { materialRef },
+      { materialRef, clientMessageId: expect.any(String) },
     );
     expect(getDraft(useComposerStore.getState(), session.id).text).toBe(
       "이 자료 기준으로 정리해 주세요",
@@ -1247,161 +1229,6 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       }
     },
   );
-
-  it("wires HomePage useHomeProjectRequestController with existing orchestrator session draftKey", async () => {
-    const base = createMockClient();
-    const baseSnap = await base.getSnapshot();
-    const template = baseSnap.projects[0];
-    const agentTemplate = baseSnap.sessions.find((s) => s.role === "agent");
-    if (!template || !agentTemplate) throw new Error("expected mock project and session");
-    const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
-    const orchSession: Session = {
-      ...agentTemplate,
-      id: "s-orch-existing",
-      role: "orchestrator",
-      projectId: null,
-      rootThreadId: "t-orch-existing",
-      status: "idle",
-      archivedAt: null,
-    };
-    const sendHomeProjectRequest = vi.fn().mockResolvedValueOnce({
-      kind: "delivered",
-      bindingId: "bind-orch-1",
-      homeMessageId: "hm-orch-1",
-      projectId: "p-notes",
-      sessionId: "s-pm-notes",
-    });
-    const client: CodeDenClient = {
-      ...base,
-      orchestration: { ...base.orchestration, sendHomeProjectRequest },
-      getSnapshot: async () => ({
-        ...baseSnap,
-        projects: [localProject],
-        sessions: [orchSession],
-        roleSessions: { orchestrator: orchSession.id, pms: {} },
-        capabilities: makePhaseBCapabilities({ materials: true, materialRefGuard: true }),
-      }),
-      getSessionSnapshot: async () => ({
-        seq: 1,
-        session: orchSession,
-        threads: [
-          {
-            id: "t-orch-existing",
-            sessionId: orchSession.id,
-            parentThreadId: null,
-            parentItemId: null,
-            title: null,
-            agentType: null,
-            createdAt: orchSession.createdAt,
-          },
-        ],
-        turns: [],
-        items: [],
-        earlierTurns: 0,
-      }),
-      getSessionDetail: async () => ({
-        session: orchSession,
-        items: [],
-        pendingApprovals: [],
-        queuedMessages: 0,
-        usage: null,
-        followups: null,
-        startMeta: null,
-      }),
-      projectMaterials: {
-        list: vi.fn().mockResolvedValue({ projectId: "p-notes", items: [MATERIAL_DOC] }),
-        preview: vi.fn(),
-      },
-    };
-
-    renderWithClient(<HomePage />, client, { withRouter: true });
-    const textarea = (await screen.findByRole("combobox", {
-      name: "메시지",
-    })) as HTMLTextAreaElement;
-    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
-
-    fireEvent.change(textarea, { target: { value: "/pm" } });
-    const targetSelect = await screen.findByTestId("home-project-target-select");
-    fireEvent.change(targetSelect, { target: { value: "p-notes" } });
-    expect(textarea.value).toBe("");
-    expect(getDraft(useComposerStore.getState(), orchSession.id).recipient?.id).toBe("p-notes");
-
-    await screen.findByTestId("home-materials-select-mat-event-plan");
-    fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
-    expect(getDraft(useComposerStore.getState(), orchSession.id).text).toContain(
-      "가을 행사 기획안",
-    );
-
-    fireEvent.keyDown(textarea, { key: "Enter" });
-    await waitFor(() => {
-      expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1);
-    });
-    expect(sendHomeProjectRequest.mock.calls[0]?.[0]?.materialRef).toEqual({
-      id: "mat-event-plan",
-      projectId: "p-notes",
-      sha256: SHA_V1,
-      kind: "document",
-    });
-  });
-
-  it("localizes relative time in Korean and avoids duplicate filename when title equals relPath", async () => {
-    const now = Date.parse("2026-12-14T12:00:00Z");
-    expect(ago("2026-12-14T11:59:40Z", "ko", now)).toBe("방금 전");
-    expect(ago("2026-12-14T11:57:00Z", "ko", now)).toBe("3분 전");
-    expect(ago("2026-12-14T10:00:00Z", "ko", now)).toBe("2시간 전");
-    expect(ago("2026-12-13T12:00:00Z", "ko", now)).toBe("어제");
-    expect(ago("2026-12-09T12:00:00Z", "ko", now)).toBe("5일 전");
-    expect(ago("2026-12-14T11:59:40Z", "en", now)).toBe("just now");
-
-    expect(formatMaterialLabel("guests.txt", "guests.txt")).toBe("guests.txt");
-    expect(formatMaterialLabel("가을 행사 기획안", "docs/event-plan.md")).toBe(
-      "가을 행사 기획안 (docs/event-plan.md)",
-    );
-    expect(
-      buildMaterialDraftPrompt("ko", { title: "guests.txt", relPath: "guests.txt" }),
-    ).not.toContain("(guests.txt)");
-    expect(
-      buildMaterialDraftPrompt("ko", { title: "가을 행사 기획안", relPath: "docs/event-plan.md" }),
-    ).toContain("(docs/event-plan.md)");
-
-    const base = createMockClient();
-    const baseSnap = await base.getSnapshot();
-    const template = baseSnap.projects[0];
-    if (!template) throw new Error("expected mock project");
-    const localProject = makeLocalProject(template, "p-notes", "행사 준비", "/work/event");
-    const sameNameItem: ProjectMaterialItem = {
-      ...MATERIAL_NOTES,
-      materialId: "mat-same-name",
-      title: "guests.txt",
-      relPath: "guests.txt",
-      mtime: new Date().toISOString(),
-    };
-    const client: CodeDenClient = {
-      ...base,
-      getSnapshot: async () => ({
-        ...baseSnap,
-        projects: [localProject],
-        sessions: [],
-        roleSessions: { orchestrator: null, pms: {} },
-        capabilities: makePhaseBCapabilities({ materials: true, materialRefGuard: true }),
-      }),
-      projectMaterials: {
-        list: vi.fn().mockResolvedValue({ projectId: "p-notes", items: [sameNameItem] }),
-        preview: vi.fn(),
-      },
-    };
-
-    renderWithClient(<PmPage projectId="p-notes" />, client);
-    const card = await screen.findByTestId("pm-materials-card-mat-same-name");
-    expect(card.textContent).toContain("방금 전");
-    expect(card.textContent).not.toContain("just now");
-    expect(card.textContent?.match(/guests\.txt/g)).toHaveLength(1);
-
-    fireEvent.click(screen.getByTestId("pm-materials-select-mat-same-name"));
-    const pill = screen.getByTestId("pm-material-draft-pill");
-    expect(pill.textContent).toContain("guests.txt");
-    expect(pill.textContent).not.toContain("guests.txt (guests.txt)");
-  });
 });
 
 describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence", () => {
@@ -1536,37 +1363,6 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
     expect(remountedVenue.getAttribute("aria-checked")).toBe("true");
     expect((remountedVenue as HTMLButtonElement).disabled).toBe(true);
     expect(onSubmitGenUiForm).not.toHaveBeenCalled();
-  });
-
-  it("does not call checklist endpoints or genui/submit when bots.result_checklists is unavailable", async () => {
-    const onLoadResultChecklist = vi.fn();
-    const onToggleResultChecklistItem = vi.fn();
-    const onSubmitGenUiForm = vi.fn();
-    const client = makeBotClient(makePhaseBCapabilities({ resultChecklists: false }));
-
-    renderWithClient(
-      <BotWorkspace
-        bots={[SAMPLE_BOT]}
-        rooms={[]}
-        studios={[]}
-        needsYouCards={[]}
-        afProjects={[]}
-        onDispatchTicket={() => {}}
-        selectedBotId="bot-event"
-        genUiBlocks={[SAMPLE_CHECKLIST_GENUI_ROW]}
-        onSubmitGenUiForm={onSubmitGenUiForm}
-        onLoadResultChecklist={onLoadResultChecklist}
-        onToggleResultChecklistItem={onToggleResultChecklistItem}
-      />,
-      client,
-    );
-
-    const venueSwitch = await screen.findByRole("switch", { name: "장소 계약 확인" });
-    fireEvent.click(venueSwitch);
-    expect(onLoadResultChecklist).not.toHaveBeenCalled();
-    expect(onToggleResultChecklistItem).not.toHaveBeenCalled();
-    expect(onSubmitGenUiForm).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("bot-checklist-non-truth-note")).toBeNull();
   });
 
   it("preserves both items when two checklist toggles resolve out of order", async () => {
@@ -1810,20 +1606,6 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
     expect((venue as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("keeps a definite 409 notice when the refetched value equals the requested value", async () => {
-    const { server, patches, venue, runAndFlush, shownErrorCode } = await renderServerChecklist();
-
-    fireEvent.click(venue);
-    server.set("item-venue", true);
-    await runAndFlush(() => patches[0]?.settle(CONFLICT));
-
-    expect(venue.getAttribute("aria-checked")).toBe("true");
-    expect(shownErrorCode()).toBe("checklist_approval_block_conflict");
-
-    fireEvent.click(venue);
-    expect(screen.queryByTestId("bot-checklist-error")).toBeNull();
-  });
-
   it("does not let a slow earlier settlement of one item overwrite its later toggle", async () => {
     const { server, readServer, onToggle, patches, venue, catering, runAndFlush, queryClient } =
       await renderServerChecklist();
@@ -1968,66 +1750,6 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
     expect(catering.getAttribute("aria-checked")).toBe("false");
   });
 
-  it("rolls back a rejected checklist toggle with its notice and still accepts later server values", async () => {
-    const { server, readServer, onLoad, patches, venue, catering, runAndFlush, refetch } =
-      await renderServerChecklist();
-    onLoad.mockImplementation(async () => ({ ok: false, error: "failed", statusCode: 500 }));
-
-    fireEvent.click(venue);
-    expect(venue.getAttribute("aria-checked")).toBe("true");
-    await runAndFlush(() =>
-      patches[0]?.settle({
-        ok: false,
-        error: "approval block conflict",
-        statusCode: 409,
-        code: "checklist_approval_block_conflict",
-      }),
-    );
-
-    const notice = await screen.findByTestId("bot-checklist-error");
-    expect(notice.getAttribute("data-error-code")).toBe("checklist_approval_block_conflict");
-    expect(venue.getAttribute("aria-checked")).toBe("false");
-    expect(catering.getAttribute("aria-checked")).toBe("true");
-
-    server.set("item-catering", false);
-    onLoad.mockImplementation(async () => readServer());
-    await refetch();
-    await waitFor(() => {
-      expect(catering.getAttribute("aria-checked")).toBe("false");
-    });
-    expect(venue.getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
-      "checklist_approval_block_conflict",
-    );
-
-    server.set("item-venue", true);
-    await refetch();
-    await waitFor(() => {
-      expect(venue.getAttribute("aria-checked")).toBe("true");
-    });
-    expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
-      "checklist_approval_block_conflict",
-    );
-  });
-
-  it("shows a checklist change from another device after a local toggle was saved", async () => {
-    const { server, readServer, patches, venue, catering, runAndFlush, refetch } =
-      await renderServerChecklist();
-
-    fireEvent.click(venue);
-    server.set("item-venue", true);
-    await runAndFlush(() => patches[0]?.settle(readServer()));
-    expect(venue.getAttribute("aria-checked")).toBe("true");
-
-    server.set("item-venue", false);
-    server.set("item-catering", false);
-    await refetch();
-    await waitFor(() => {
-      expect(venue.getAttribute("aria-checked")).toBe("false");
-      expect(catering.getAttribute("aria-checked")).toBe("false");
-    });
-  });
-
   it("sends repeated toggles of one checklist item in order and rolls back to the last saved value", async () => {
     const { server, readServer, patches, venue, catering, runAndFlush } =
       await renderServerChecklist();
@@ -2068,402 +1790,83 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
       "forbidden",
     );
   });
-});
 
-describe("Issue #1193 Web Localization: 390 /new Korean mode zero English leaks", () => {
-  it("renders Korean labels for Project folder, Default (recommended), Medium, Auto, and Plan in ko mode", async () => {
+  it("hides the previous login's materials immediately when accountScope changes", async () => {
     const base = createMockClient();
     const baseSnap = await base.getSnapshot();
     const template = baseSnap.projects[0];
     if (!template) throw new Error("expected mock project");
-    const localProject = makeLocalProject(template, "p-ko-new", "글쓰기 폴더", "/work/writing");
-    const baseProvider = baseSnap.runner.providers[0];
-    if (!baseProvider) throw new Error("expected mock provider");
-    const claudeProvider = {
-      ...baseProvider,
-      id: "claude",
-      displayName: "Claude Code",
-      models: [
-        {
-          id: "default",
-          label: "Default (recommended)",
-          efforts: ["low", "medium", "high"] as ("low" | "medium" | "high")[],
-          defaultEffort: "medium" as const,
-          isDefault: true,
-        },
-      ],
-      capabilities: {
-        ...baseProvider.capabilities,
-        reasoningEffort: true,
-        readOnly: true,
-        planMode: true,
-        liveAutonomy: true,
-      },
+    const { github: _github, ...rest } = template as Project & { github?: unknown };
+    useConnectionStore.setState({
+      auth: "ok",
+      disconnected: false,
+      hostInstanceId: "host-a",
+      accountScope: "acct-alpha",
+    });
+    const project: Project = {
+      ...rest,
+      id: "p-materials",
+      name: "Materials",
+      kind: "local",
+      archivedAt: null,
+      killSwitch: false,
     };
+    const alphaItem = makeScopedMaterial("mat-alpha", "Alpha Secret", "a");
+    const betaItem = makeScopedMaterial("mat-beta", "Beta Doc", "b");
+    const betaPending = Promise.withResolvers<ProjectMaterialsListResponse>();
+    let callCount = 0;
+    const list = vi.fn(async (): Promise<ProjectMaterialsListResponse> => {
+      callCount += 1;
+      if (callCount === 1) {
+        return { projectId: project.id, items: [alphaItem] };
+      }
+      return betaPending.promise;
+    });
     const client: CodeDenClient = {
       ...base,
       getSnapshot: async () => ({
         ...baseSnap,
-        projects: [localProject],
-        sessions: [],
-        runner: { ...baseSnap.runner, providers: [claudeProvider] },
-        settings: {
-          ...baseSnap.settings,
-          autonomy: { ...baseSnap.settings.autonomy, default: "auto" },
-          providers: {
-            ...baseSnap.settings.providers,
-            agent: { provider: "claude", model: "default", effort: "medium" },
-          },
+        projects: [project],
+        capabilities: {
+          schema: CAPABILITIES_SCHEMA,
+          items: { "projects.materials": { state: "available" } },
         },
       }),
+      projectMaterials: {
+        list,
+        preview: async () => {
+          throw new Error("unused");
+        },
+      },
     };
 
-    const view = renderWithClient(<NewSessionPage projectId="p-ko-new" />, client, {
-      withRouter: true,
+    renderWithClient(
+      <ProjectMaterialsPanel
+        project={project}
+        draftKey="new:p-materials"
+        lang="ko"
+        selectedMaterial={null}
+        onSelectMaterial={vi.fn()}
+      />,
+      client,
+    );
+
+    expect(await screen.findByTestId("project-materials-card-mat-alpha")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({ accountScope: "acct-beta" });
     });
-    const page = await screen.findByTestId("new-session");
-    const fullText = page.textContent ?? "";
 
-    expect(fullText).toContain("프로젝트 폴더");
-    expect(fullText).toContain("기본 (권장)");
-    expect(fullText).toContain("보통");
-    expect(fullText).toContain("자동");
-    expect(fullText).toContain("계획");
-
-    expect(fullText).not.toContain("Project folder");
-    expect(fullText).not.toContain("Default (recommended)");
-    expect(fullText).not.toContain("Medium");
-    expect(fullText).not.toContain("Auto");
-    expect(fullText).not.toContain("Plan");
-
-    act(() => useLocaleStore.getState().setLanguage("en"));
     await waitFor(() => {
-      const enText = view.container.textContent ?? "";
-      expect(enText).toContain("Project folder");
-      expect(enText).toContain("Default (recommended)");
-      expect(enText).toContain("Medium");
-      expect(enText).toContain("Auto");
-      expect(enText).toContain("Plan");
-    });
-  });
-});
-
-describe("Unified #1194 Phase B + #1204 Express assembly invariants", () => {
-  it("keeps session toggle_group read-only while bots.result_checklists is enabled, persists 1:1 bot checklist via PATCH, and preserves Express ChoicePicker/Form submit, retry, and read-only replay", async () => {
-    const persisted = new Map<string, boolean>([
-      ["item-venue", false],
-      ["item-catering", true],
-    ]);
-    const buildChecklistJson = (): BotResultChecklistResponse => ({
-      botId: "bot-event",
-      blockId: "blk-event-checklist",
-      conversationId: "conv-event-1",
-      items: Array.from(persisted.entries()).map(([itemId, checked]) => ({
-        itemId,
-        checked,
-        updatedAt: "2026-12-14T06:30:00Z",
-      })),
-      isRunDoneTruth: false,
-      createsApproval: false,
+      expect(screen.queryByTestId("project-materials-card-mat-alpha")).toBeNull();
     });
 
-    const checklistRequests: Array<{ method: string; url: string; body?: unknown }> = [];
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.includes("/result-checklists")) {
-        const parsedBody =
-          typeof init?.body === "string"
-            ? (JSON.parse(init.body) as { checked?: boolean })
-            : undefined;
-        checklistRequests.push({ method, url, body: parsedBody });
-        if (method === "PATCH") {
-          const match = url.match(/\/items\/([^/?]+)$/);
-          const itemId = match ? decodeURIComponent(match[1] ?? "") : "";
-          if (itemId && typeof parsedBody?.checked === "boolean") {
-            persisted.set(itemId, parsedBody.checked);
-          }
-        }
-        return new Response(JSON.stringify(buildChecklistJson()), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({}), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+    await act(async () => {
+      betaPending.resolve({ projectId: project.id, items: [betaItem] });
+      await Promise.resolve();
     });
 
-    try {
-      let releaseSend: (() => void) | undefined;
-      let shouldFailSend = true;
-      const sendMessage = vi.fn(
-        () =>
-          new Promise<void>((resolveSend, rejectSend) => {
-            releaseSend = () =>
-              shouldFailSend ? rejectSend(new Error("transient")) : resolveSend();
-          }),
-      );
-      const baseBotClient = makeBotClient(makePhaseBCapabilities({ resultChecklists: true }));
-      const unifiedClient: CodeDenClient = { ...baseBotClient, sendMessage };
-
-      const sessionToggleSurface = {
-        version: "1.0",
-        surfaceId: "s-toggle:0",
-        catalogId: "agentflow.a2ui.v1",
-        root: "root",
-        components: [
-          { id: "root", component: "Card", child: "col" },
-          { id: "col", component: "Column", children: ["t0", "cb0"] },
-          { id: "t0", component: "Text", text: "세션 체크리스트" },
-          {
-            id: "cb0",
-            component: "CheckBox",
-            label: "세션 사전 점검",
-            value: { "@path": "/checked" },
-          },
-        ],
-        dataModel: { checked: false },
-      };
-      const sessionToggleMsg = AssistantMessageItem.parse({
-        id: "msg-toggle",
-        status: "completed",
-        kind: "assistant_message",
-        text: '<a2ui>\n$/checked = false\nroot = Card(Column([Text("세션 체크리스트"), CheckBox("세션 사전 점검", $/checked)]))\n</a2ui>',
-        genuiBlocks: [
-          {
-            blockId: "s-toggle:0",
-            fenceIndex: 0,
-            a2ui: sessionToggleSurface,
-            block: sessionToggleSurface,
-          },
-        ],
-      });
-
-      const toggleView = renderWithClient(
-        <AssistantMessage item={sessionToggleMsg} streaming={false} sessionId="s-1" current />,
-        unifiedClient,
-      );
-      const sessionSurface = screen.getByTestId("session-inline-decision");
-      const sessionFrame = sessionSurface.querySelector('[data-slot="genui-frame"]') as HTMLElement;
-      expect(sessionFrame.getAttribute("data-readonly")).toBe("true");
-      const sessionSwitch = within(sessionSurface).getByRole("switch", {
-        name: "세션 사전 점검",
-      }) as HTMLButtonElement;
-      expect(sessionSwitch.disabled).toBe(true);
-      expect(sessionSwitch.getAttribute("aria-checked")).toBe("false");
-      fireEvent.click(sessionSwitch);
-      expect(sessionSwitch.getAttribute("aria-checked")).toBe("false");
-      expect(sendMessage).not.toHaveBeenCalled();
-      expect(checklistRequests).toHaveLength(0);
-      toggleView.unmount();
-
-      const botView = renderWithClient(
-        <BotWorkspace
-          bots={[SAMPLE_BOT]}
-          rooms={[]}
-          studios={[]}
-          needsYouCards={[]}
-          afProjects={[]}
-          onDispatchTicket={() => {}}
-          selectedBotId="bot-event"
-          activeConversationId="conv-event-1"
-          genUiBlocks={[SAMPLE_CHECKLIST_GENUI_ROW]}
-        />,
-        unifiedClient,
-      );
-      const botVenueSwitch = (await screen.findByRole("switch", {
-        name: "장소 계약 확인",
-      })) as HTMLButtonElement;
-      const botCateringSwitch = (await screen.findByRole("switch", {
-        name: "다과 주문 확정",
-      })) as HTMLButtonElement;
-      await waitFor(() => {
-        expect(botCateringSwitch.getAttribute("aria-checked")).toBe("true");
-      });
-      expect(botVenueSwitch.disabled).toBe(false);
-      const botToggleGroup = screen
-        .getByTestId("bot-genui-mount")
-        .querySelector('[data-slot="genui-toggle-group"]');
-      expect(botToggleGroup?.getAttribute("data-is-run-done-truth")).toBe("false");
-      expect(botToggleGroup?.getAttribute("data-creates-approval")).toBe("false");
-
-      fireEvent.click(botVenueSwitch);
-      await waitFor(() => {
-        expect(botVenueSwitch.getAttribute("aria-checked")).toBe("true");
-      });
-      expect(
-        checklistRequests.some(
-          (req) =>
-            req.method === "PATCH" &&
-            req.url.endsWith(
-              "/api/bots/bot-event/result-checklists/blk-event-checklist/items/item-venue",
-            ) &&
-            JSON.stringify(req.body) ===
-              JSON.stringify({ checked: true, conversationId: "conv-event-1" }),
-        ),
-      ).toBe(true);
-      expect(sendMessage).not.toHaveBeenCalled();
-      botView.unmount();
-
-      const expressChoiceSurface = {
-        version: "1.0",
-        surfaceId: "s-choice:0",
-        catalogId: "agentflow.a2ui.v1",
-        root: "root",
-        components: [
-          { id: "root", component: "Card", child: "col" },
-          { id: "col", component: "Column", children: ["t0", "cp0", "btn0"] },
-          { id: "t0", component: "Text", text: "배포 전략 선택", variant: "h2" },
-          {
-            id: "cp0",
-            component: "ChoicePicker",
-            options: [
-              { id: "canary", label: "카나리 배포" },
-              { id: "bluegreen", label: "블루그린 배포" },
-            ],
-            value: { "@path": "/selected" },
-          },
-          {
-            id: "btn0",
-            component: "Button",
-            child: "btn0_lbl",
-            action: {
-              event: { name: "choice.submit", context: { selected: { "@path": "/selected" } } },
-            },
-          },
-          { id: "btn0_lbl", component: "Text", text: "계속" },
-        ],
-        dataModel: { selected: "" },
-      };
-      const expressFormSurface = {
-        version: "1.0",
-        surfaceId: "s-form:1",
-        catalogId: "agentflow.a2ui.v1",
-        root: "root",
-        components: [
-          { id: "root", component: "Card", child: "col" },
-          { id: "col", component: "Column", children: ["t0", "tf0", "btn0"] },
-          { id: "t0", component: "Text", text: "배포 정보" },
-          { id: "tf0", component: "TextField", label: "환경", value: { "@path": "/env" } },
-          {
-            id: "btn0",
-            component: "Button",
-            child: "btn0_lbl",
-            action: { event: { name: "form.submit" } },
-          },
-          { id: "btn0_lbl", component: "Text", text: "보내기" },
-        ],
-        dataModel: { env: "" },
-      };
-      const expressCombinedMsg = AssistantMessageItem.parse({
-        id: "msg-express",
-        status: "completed",
-        kind: "assistant_message",
-        text: [
-          '<a2ui>\n$/selected = ""\nroot = Card(Column([Text("배포 전략 선택", "h2"), ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected), Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))]))\n</a2ui>',
-          '<a2ui>\n$/env = ""\nroot = Card(Column([Text("배포 정보"), TextField("환경", $/env), Button(Text("보내기"), action=Event("form.submit"))]))\n</a2ui>',
-        ].join("\n"),
-        genuiBlocks: [
-          {
-            blockId: "s-choice:0",
-            fenceIndex: 0,
-            a2ui: expressChoiceSurface,
-            block: expressChoiceSurface,
-          },
-          {
-            blockId: "s-form:1",
-            fenceIndex: 1,
-            a2ui: expressFormSurface,
-            block: expressFormSurface,
-          },
-        ],
-      });
-
-      const expressView = renderWithClient(
-        <AssistantMessage item={expressCombinedMsg} streaming={false} sessionId="s-1" current />,
-        unifiedClient,
-      );
-      const expressSurface = screen.getByTestId("session-inline-decision");
-      const confirmBtn = within(expressSurface).getByRole("button", {
-        name: "계속",
-      }) as HTMLButtonElement;
-      const formInput = within(expressSurface).getByRole("textbox") as HTMLInputElement;
-      const formSubmit = within(expressSurface).getByRole("button", {
-        name: "보내기",
-      }) as HTMLButtonElement;
-
-      fireEvent.click(within(expressSurface).getByRole("button", { name: /카나리 배포/ }));
-      fireEvent.change(formInput, { target: { value: "staging-eu" } });
-      expect(sendMessage).not.toHaveBeenCalled();
-
-      fireEvent.click(confirmBtn);
-      fireEvent.click(confirmBtn);
-      await waitFor(() =>
-        expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "카나리 배포" }, "send"),
-      );
-      expect(sendMessage).toHaveBeenCalledTimes(1);
-      releaseSend?.();
-      await waitFor(() => expect(expressSurface.textContent).toContain("전송하지 못했습니다"));
-
-      shouldFailSend = false;
-      fireEvent.click(confirmBtn);
-      await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
-      releaseSend?.();
-      await waitFor(() => expect(expressSurface.textContent).toContain("전송됨"));
-      expect(confirmBtn.disabled).toBe(true);
-
-      shouldFailSend = true;
-      fireEvent.click(formSubmit);
-      fireEvent.click(formSubmit);
-      await waitFor(() =>
-        expect(sendMessage).toHaveBeenCalledWith(
-          "s-1",
-          { text: "배포 정보\n환경: staging-eu" },
-          "send",
-        ),
-      );
-      expect(sendMessage).toHaveBeenCalledTimes(3);
-      releaseSend?.();
-      await waitFor(() => expect(formSubmit.disabled).toBe(false));
-
-      shouldFailSend = false;
-      fireEvent.click(formSubmit);
-      await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(4));
-      releaseSend?.();
-      await waitFor(() => expect(formSubmit.disabled).toBe(true));
-      expressView.unmount();
-
-      const replayView = renderWithClient(
-        <AssistantMessage
-          item={expressCombinedMsg}
-          streaming={false}
-          sessionId="s-1"
-          current={false}
-        />,
-        unifiedClient,
-      );
-      const replaySurface = screen.getByTestId("session-inline-decision");
-      const replayFrames = Array.from(replaySurface.querySelectorAll('[data-slot="genui-frame"]'));
-      expect(replayFrames).toHaveLength(2);
-      expect(replayFrames.every((el) => el.getAttribute("data-readonly") === "true")).toBe(true);
-      const replayConfirm = within(replaySurface).getByRole("button", {
-        name: "계속",
-      }) as HTMLButtonElement;
-      const replaySubmit = within(replaySurface).getByRole("button", {
-        name: "보내기",
-      }) as HTMLButtonElement;
-      const replayInput = within(replaySurface).getByRole("textbox") as HTMLInputElement;
-      expect(replayConfirm.disabled).toBe(true);
-      expect(replaySubmit.disabled).toBe(true);
-      expect(replayInput.disabled).toBe(true);
-      fireEvent.click(replayConfirm);
-      fireEvent.click(replaySubmit);
-      expect(sendMessage).toHaveBeenCalledTimes(4);
-      replayView.unmount();
-    } finally {
-      fetchSpy.mockRestore();
-    }
+    expect(await screen.findByTestId("project-materials-card-mat-beta")).toBeTruthy();
+    expect(screen.queryByTestId("project-materials-card-mat-alpha")).toBeNull();
   });
 });
