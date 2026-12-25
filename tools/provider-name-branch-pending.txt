@@ -1,7 +1,7 @@
 app/apps/web/src/components/af/af-provider-policy.ts 28
 app/apps/web/src/components/af/af-start-dialog.tsx 10
 app/apps/web/src/components/af/af-workflow-codec.ts 1
-app/apps/web/src/components/af/af-workflow-dialog.tsx 12
+app/apps/web/src/components/af/af-workflow-dialog.tsx 10
 app/apps/web/src/components/agents/agent-config-labels.ts 3
 app/apps/web/src/components/agents/config-templates.ts 5
 app/apps/web/src/components/agents/mcp-server-dialog.tsx 7
@@ -42,7 +42,7 @@ app/packages/contracts/src/agent-config.ts 6
 app/packages/contracts/src/api.ts 2
 app/packages/contracts/src/harness-progress.ts 7
 app/packages/contracts/src/images-api.ts 2
-app/packages/contracts/src/settings.ts 3
+app/packages/contracts/src/settings.ts 1
 app/packages/contracts/src/skill-evaluation.ts 3
 app/packages/contracts/src/usage.ts 5
 app/packages/contracts/src/ws.ts 5
@@ -71,7 +71,6 @@ server-rs/crates/af-desk-db/src/read.rs 4
 server-rs/crates/af-desk-db/src/read_bots.rs 2
 server-rs/crates/af-desk-db/src/session_lifecycle.rs 1
 server-rs/crates/af-desk-db/src/settings.rs 10
-server-rs/crates/af-desk-db/src/settings_contract.rs 9
 server-rs/crates/af-desk-db/src/write_bots.rs 1
 server-rs/crates/af-desk-db/src/write_sessions.rs 1
 server-rs/crates/af-desk-db/src/write_usage.rs 6
