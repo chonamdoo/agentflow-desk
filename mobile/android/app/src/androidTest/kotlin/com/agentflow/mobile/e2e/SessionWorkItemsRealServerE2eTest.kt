@@ -104,7 +104,7 @@ class SessionWorkItemsRealServerE2eTest {
             completePairing(mode)
             openProjectSession(sessionTitle)
             scrollToTag("session_work_items_card")
-            waitForText("세션 작업 체크리스트")
+            waitForText("할 일")
             waitForText("완료 판정(run.done) · 보고 TODO · 봇 B2 체크리스트와 분리됨")
             scrollToText(seededTitle)
             waitForText(seededTitle)

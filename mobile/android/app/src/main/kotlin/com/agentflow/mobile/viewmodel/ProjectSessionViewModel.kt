@@ -1273,6 +1273,7 @@ class ProjectSessionViewModel internal constructor(
             return
         }
         val item = current.workItems.items.firstOrNull { it.id == itemId } ?: return
+        val allowReopen = if (item.status.isTerminal && !targetStatus.isTerminal) true else null
         val effectiveEvidence = evidenceRef?.trim()?.takeIf { it.isNotEmpty() }
         if (targetStatus == SessionWorkItemStatus.VERIFIED_DONE && effectiveEvidence == null) {
             mutableState.value = current.copy(
@@ -1307,6 +1308,7 @@ class ProjectSessionViewModel internal constructor(
                     expectedRevision = item.revision,
                     evidenceRef = effectiveEvidence,
                     idempotencyKey = idempotencyKey,
+                    allowReopen = allowReopen,
                 ),
             ).onSuccess { snapshot ->
                 if (mutationEpoch != workItemsSessionEpoch || visibleSessionId != sid || mutableState.value.sessionId != sid) {

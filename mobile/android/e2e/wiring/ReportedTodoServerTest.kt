@@ -4,9 +4,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -18,6 +20,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ReportedTodoStatus
+import com.agentflow.mobile.core.model.SessionWorkItemStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -157,5 +160,28 @@ class ReportedTodoServerTest : WiringServerCase() {
         await { compose.onAllNodesWithTag("session_todo_row_$id").fetchSemanticsNodes().size == 1 }
         compose.onNodeWithTag("session_todo_row_$id").performScrollTo().assertIsDisplayed()
         assertEquals("1", sqlite("SELECT COUNT(*) FROM session_work_items WHERE session_id='$sessionId';"))
+        await { compose.onAllNodesWithTag("session_todo_title_input").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("할 일").assertIsDisplayed()
+        compose.onNodeWithText("0/1").assertIsDisplayed()
+        compose.onAllNodesWithText("할 일 0/1").assertCountEquals(0)
+        compose.onNodeWithTag("session_todo_row_$id").performScrollTo().performClick()
+        compose.onNodeWithTag("session_todo_evidence_$id").performScrollTo().performTextReplacement("검사 통과")
+        compose.onNodeWithTag("session_todo_done_$id").performScrollTo().performClick()
+        await { vm.state.value.workItems.items.firstOrNull { it.id == id }?.status == SessionWorkItemStatus.VERIFIED_DONE }
+        await { compose.onAllNodesWithTag("session_todo_done_$id").fetchSemanticsNodes().isEmpty() }
+        assertEquals(
+            "verified_done:2",
+            sqlite("SELECT status || ':' || revision FROM session_work_items WHERE session_id='$sessionId' AND id='$id';"),
+        )
+        compose.onNodeWithTag("session_todo_row_$id").performScrollTo().performClick()
+        compose.onNodeWithTag("session_todo_reopen_$id").performScrollTo().performClick()
+        await {
+            vm.state.value.workItems.items.firstOrNull { it.id == id }
+                ?.let { it.status == SessionWorkItemStatus.OPEN && it.revision == 3L } == true
+        }
+        assertEquals(
+            "open:3:",
+            sqlite("SELECT status || ':' || revision || ':' || coalesce(evidence_ref, '') FROM session_work_items WHERE session_id='$sessionId' AND id='$id';"),
+        )
     }
 }
