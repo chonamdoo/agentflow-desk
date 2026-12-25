@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
 const page0 = new URL("index.html", import.meta.url).href;
-const devices = ["Mac", "웹", "iPhone", "Android"];
+const spacingSource = readFileSync(new URL("measure.js", import.meta.url), "utf8");
+const widths = [["Mac", 1440], ["Mac", 1100], ["Mac", 900], ...[1440, 1024, 900, 768, 701, 700, 430, 390, 360, 320].map(w => ["웹", w]), ["모바일 웹", 1440], ["iPhone", 1440], ["iPhone", 360], ["Android", 1440], ["Android", 320]];
+const narrow = [["Mac", 1100], ["Mac", 900], ["웹", 1100], ["웹", 900], ["웹", 768], ["웹", 390]];
+const devices = ["Mac", "웹", "iPhone", "Android", "모바일 웹"];
 const measure = ()=>{const L=c=>{const v=c.map(x=>{x/=255;return x<=.03928?x/12.92:((x+.055)/1.055)**2.4});return .2126*v[0]+.7152*v[1]+.0722*v[2]};
 const P=s=>{let m=s.match(/color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?/);if(m)return[m[1]*255,m[2]*255,m[3]*255,m[4]==null?1:+m[4]];m=s.match(/[\d.]+/g).map(Number);return[m[0],m[1],m[2],m[3]==null?1:m[3]]};
 const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedStyle(x).backgroundColor);if(c[3]>0){st.push(c);if(c[3]>=1)break}}let r=[0,0,0];for(const c of st.reverse())r=r.map((v,i)=>v*(1-c[3])+c[i]*c[3]);return r};
@@ -17,25 +21,25 @@ if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nu
 return o};
 
 const browser = await chromium.launch({ headless: true });
-const open = async errors => {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, offline: true, reducedMotion: 'reduce' });
+const open = async (errors, width = 1440) => {
+  const page = await browser.newPage({ viewport: { width, height: 960 }, offline: true, reducedMotion: 'reduce' });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(page0);
   await page.addStyleTag({ content: "*{transition:none!important;animation:none!important}" });
   return page;
 };
 
-const scenarios = async device => {
+const scenarios = async (device, width = 1440) => {
   const errors = [];
-  const page = await open(errors);
+  const page = await open(errors, width);
   const result = await page.evaluate(d => runAll(d), device);
-  const blocked = result.flatMap(c => c.L.filter(s => !s[2]).map(s => `${device} ${c.t}: ${s[0]} ${s[4]}`));
+  const blocked = result.flatMap(c => c.L.filter(s => !s[2]).map(s => `${device} ${width} ${c.t}: ${s[0]} ${s[4]}`));
   const depth = Math.max(...result.map(c => c.max));
   await page.close();
   assert.deepEqual(errors, []);
   assert.deepEqual(blocked, []);
   assert.ok(depth <= 3, `${device} 깊이 ${depth}`);
-  return `${device} 시나리오 ${result.length}개, 단계 ${result.reduce((n, c) => n + c.L.length, 0)}개, 깊이 ${depth}`;
+  return `${device} ${width} 시나리오 ${result.length}개, 단계 ${result.reduce((n, c) => n + c.L.length, 0)}개, 깊이 ${depth}`;
 };
 
 const screens = async ([device, light]) => {
@@ -124,6 +128,9 @@ const screens = async ([device, light]) => {
     if (sdc().L.length !== (on("side") ? 2 : 1)) bad.push("빈 사이드 챗이 거듭 생김");
     HD.sdo(0); draw();
     if (!document.querySelector(".sdc").textContent.includes("저장 실패를 막는 다른 방법")) bad.push("앞의 사이드 챗으로 돌아가지 못함");
+    start(); HD.view("x_side"); draw();
+    document.querySelector("#msg").value = "쓰던 글"; HD.sdm(); draw();
+    if (!/^쓰던 글\n\n\S/.test(document.querySelector("#msg").value)) bad.push("본 대화에 넣으면 쓰던 글이 사라짐");
     start(); HD.halt(1); HD.halt(1);
     if (!S.halt) bad.push("모두 멈추기를 두 번 누르면 다시 켜짐");
     start(); S.tab = "gal"; draw();
@@ -140,6 +147,26 @@ const screens = async ([device, light]) => {
   return result.count;
 };
 
+const spacing = async ([device, width]) => {
+  const errors = [];
+  const page = await browser.newPage({ viewport: { width, height: 960 }, offline: true, reducedMotion: "reduce" });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(page0);
+  await page.evaluate(spacingSource);
+  await page.evaluate(() => document.fonts.ready);
+  const found = await page.evaluate(d => MEASURE_ALL(d), device);
+  const caught = await page.evaluate(d => {
+    reset(); S.dev = d; draw();
+    const button = document.querySelector(".f .b, .f .lk");
+    button.style.cssText = "padding:0;min-width:0;width:max-content";
+    return MEASURE(document.querySelector(".f"), "일부러 깨기", d).length;
+  }, device);
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(found.map(x => x.join(" | ")), [], `${device} ${width}`);
+  assert.ok(caught > 0, `${device} ${width} 여백 검사가 깨진 버튼을 못 찾음`);
+};
+
 const firstLoad = async device => {
   const errors = [];
   const page = await open(errors);
@@ -150,7 +177,8 @@ const firstLoad = async device => {
     HD.view("chan"); draw();
     const unlocked = ph() ? open([...document.querySelectorAll(".f [role=switch]")]) : [];
     HD.go("x_side"); draw(); HD.tab("chat"); draw();
-    return [...unlocked, ...(ph() && S.pan ? ["대화로 옮겨도 남은 덮는 화면"] : [])];
+    const deep = ph() ? Object.keys(X).filter(k => !X[k].sh && depth(k) > 3).map(k => `${k} 깊이 ${depth(k)}`) : [];
+    return [...unlocked, ...deep, ...(ph() && S.pan ? ["대화로 옮겨도 남은 덮는 화면"] : [])];
   }, device);
   await page.reload();
   await page.evaluate(d => { S.dev = d; S.tab = "job"; draw(); }, device);
@@ -160,6 +188,17 @@ const firstLoad = async device => {
   await page.close();
   assert.deepEqual(errors, []);
   assert.deepEqual(lost, [], device);
+};
+
+const widened = async () => {
+  const errors = [];
+  const page = await open(errors, 1024);
+  const shown = () => page.evaluate(() => { S.dev = "웹"; S.tab = "job"; draw(); return ovo(); });
+  assert.equal(await shown(), false);
+  await page.setViewportSize({ width: 1440, height: 960 });
+  assert.equal(await shown(), true);
+  await page.close();
+  assert.deepEqual(errors, []);
 };
 
 const suggestions = async () => {
@@ -194,7 +233,7 @@ const suggestions = async () => {
   await page.focus("#msg");
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".gh").count(), 0);
-  for (const device of ["iPhone", "Android"]) {
+  for (const device of ["iPhone", "Android", "모바일 웹"]) {
     await page.reload();
     await show(device);
     const box = await page.locator(".ghk").boundingBox();
@@ -209,13 +248,16 @@ const suggestions = async () => {
 try {
   const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
   const [lines, counts] = await Promise.all([
-    Promise.all(devices.map(scenarios)),
+    Promise.all([...devices.map(d => [d, 1440]), ...narrow].map(([d, w]) => scenarios(d, w))),
     Promise.all(themes.map(screens)),
     suggestions(),
+    ...widths.map(spacing),
     ...devices.map(firstLoad),
+    widened(),
   ]);
   console.log(lines.join("\n"));
   console.log(`화면 상태 ${counts.reduce((a, b) => a + b, 0)}개 통과`);
+  console.log(`여백 실측 기기와 폭 ${widths.length}가지 통과`);
   console.log("추천 문구 통과");
   console.log("막 연 화면 통과");
 } finally {
