@@ -3280,7 +3280,7 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
     let calls = lab.gh_calls("");
     assert!(calls > 0);
     assert_eq!(lab.gh_calls("acme/rebased"), 2);
-    for (folder, _, _) in &to_keep {
+    for (folder, _, sentence) in &to_keep {
         let path = format!("/api/sessions/{}/worktree-removal", folder.session_id);
         let (status, target) = http_req(server.port, Method::GET, &path, None).await;
         assert_eq!(status, StatusCode::OK, "{target}");
@@ -3292,9 +3292,17 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
             "confirm": true
         });
         let (status, body) = http_req(server.port, Method::POST, &path, Some(confirmed)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["worktree"]["status"], "removed", "{body}");
-        assert!(!folder.path.exists());
+        if *sentence == "its own HEAD history" {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "worktree_unsafe", "{body}");
+            let message = body["error"]["message"].as_str().expect("reason sentence");
+            assert!(message.contains(sentence), "{body}");
+            assert!(folder.path.join("README.md").exists(), "{body}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["worktree"]["status"], "removed", "{body}");
+            assert!(!folder.path.exists());
+        }
     }
     assert_eq!(lab.gh_calls(""), calls);
 }
@@ -3520,4 +3528,66 @@ async fn hourly_sweep_checks_published_work_when_a_session_recorded_no_branch() 
         let session = lab.db.get_session(&folder.session_id).expect("session");
         assert!(session.worktree_removed_at.is_none(), "{sentence}");
     }
+}
+
+#[tokio::test]
+async fn manual_removal_keeps_head_history_only_commits_until_preserved_by_a_ref() {
+    let lab = CleanupLab::new("manual-head-history", "first-seen");
+    let orphan = lab.folder("orphan");
+    run_git_sync(&orphan.path, &["checkout", "--detach"]);
+    orphan.commit("detached work");
+    let orphan_sha = orphan.head();
+    run_git_sync(&orphan.path, &["checkout", &orphan.branch]);
+
+    let reset_on_branch = lab.folder("reset-on-branch");
+    reset_on_branch.commit("kept in branch reflog");
+    let reset_sha = reset_on_branch.head();
+    run_git_sync(&reset_on_branch.path, &["reset", "--hard", "HEAD~1"]);
+
+    lab.archive_all_ten_days_ago();
+    let server = lab.start_server().await;
+    let remove = async |folder: &WorkFolder| {
+        let path = format!("/api/sessions/{}/worktree-removal", folder.session_id);
+        let (status, target) = http_req(server.port, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{target}");
+        let confirmed = json!({
+            "sessionId": folder.session_id,
+            "projectId": target["projectId"],
+            "worktreePath": target["worktreePath"],
+            "expectedFingerprint": target["expectedFingerprint"],
+            "confirm": true
+        });
+        http_req(server.port, Method::POST, &path, Some(confirmed)).await
+    };
+
+    let (status, body) = remove(&orphan).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "worktree_unsafe", "{body}");
+    let message = body["error"]["message"].as_str().expect("reason sentence");
+    assert!(message.contains("its own HEAD history"), "{body}");
+    assert!(orphan.path.join("README.md").exists(), "{body}");
+    assert_eq!(
+        git_stdout_sync(&orphan.repo, &["cat-file", "-t", &orphan_sha]),
+        "commit"
+    );
+
+    let (status, body) = remove(&reset_on_branch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["status"], "removed", "{body}");
+    assert!(!reset_on_branch.path.exists());
+    assert_eq!(
+        git_stdout_sync(&reset_on_branch.repo, &["cat-file", "-t", &reset_sha]),
+        "commit"
+    );
+
+    run_git_sync(&orphan.repo, &["branch", "saved-detached", &orphan_sha]);
+    let (status, body) = remove(&orphan).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["status"], "removed", "{body}");
+    assert!(!orphan.path.exists());
+    assert_eq!(
+        git_stdout_sync(&orphan.repo, &["rev-parse", "saved-detached"]),
+        orphan_sha
+    );
+    assert_eq!(lab.gh_calls(""), 0);
 }

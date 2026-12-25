@@ -14,6 +14,8 @@ use crate::factory::ports::{PortError, RepoRef};
 use crate::routes_batch1::run_db;
 
 const COMMITS_PER_GIT_CALL: usize = 500;
+const HEAD_HISTORY_ONLY_MESSAGE: &str =
+    "The worktree has commits that exist only in its own HEAD history, so it was kept";
 
 struct HeadPosition {
     commit: String,
@@ -456,6 +458,16 @@ pub(crate) async fn has_history_only_commits(worktree: &Path) -> Option<bool> {
     has_commits_only_in_history(worktree, &history).await.ok()
 }
 
+pub(super) async fn ensure_history_preserved(
+    worktree: &Path,
+) -> Result<(), WorktreeRemovalOutcome> {
+    let history = read_history(worktree).await?;
+    if has_commits_only_in_history(worktree, &history).await? {
+        return Err(unpublished(HEAD_HISTORY_ONLY_MESSAGE));
+    }
+    Ok(())
+}
+
 pub(super) async fn ensure_published(
     db: &Arc<DeskDb>,
     claim: &Arc<WorktreeRetirementClaim>,
@@ -539,9 +551,7 @@ pub(super) async fn ensure_published(
         ));
     }
     if has_commits_only_in_history(worktree, &latest).await? {
-        return Err(unpublished(
-            "The worktree has commits that exist only in its own HEAD history, so it was kept",
-        ));
+        return Err(unpublished(HEAD_HISTORY_ONLY_MESSAGE));
     }
     Ok(())
 }
