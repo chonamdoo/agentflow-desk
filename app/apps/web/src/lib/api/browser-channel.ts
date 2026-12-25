@@ -2,6 +2,7 @@ import { type BrowserClientMessage, BrowserServerMessage } from "@codeden/contra
 import type { BrowserChannel, BrowserChannelOptions, BrowserConnection } from "./feature-apis";
 
 const RECONNECT_MS = [500, 1_000, 2_000, 4_000];
+const MAX_REFUSED_CONNECTIONS = 3;
 const PERMANENT_WS_ERROR_CODES = new Set([
   "unauthorized",
   "forbidden",
@@ -72,6 +73,7 @@ export function openBrowserSocket(
   let ws: WebSocket | null = null;
   let closed = false;
   let attempt = 0;
+  let refused = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let probeAbort: AbortController | null = null;
   let state: BrowserConnection = "connecting";
@@ -135,7 +137,13 @@ export function openBrowserSocket(
         );
         return;
       }
+      refused = res.ok ? refused + 1 : 0;
+      if (refused >= MAX_REFUSED_CONNECTIONS) {
+        stopWithError("connection_refused", "The server refused the browser connection.");
+        return;
+      }
     } catch {
+      refused = 0;
       if (probeAbort === controller) probeAbort = null;
       if (closed || controller.signal.aborted) return;
     }
@@ -149,6 +157,7 @@ export function openBrowserSocket(
     socket.onopen = () => {
       opened = true;
       attempt = 0;
+      refused = 0;
       setState("open");
       // Without the claim: a reconnect is not the user picking this viewer.
       if (viewport) socket.send(JSON.stringify({ ...viewport, claim: undefined }));

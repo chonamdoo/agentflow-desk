@@ -36,6 +36,7 @@ const PERMANENT_BROWSER_ERROR_CODES = new Set([
   "browser_unavailable",
   "session_not_found",
   "invalid_session_id",
+  "connection_refused",
 ]);
 
 export interface BrowserFatalError {
@@ -69,6 +70,7 @@ export interface SessionBrowser {
   /** Open the browser (optionally at a URL) and start watching. */
   openBrowser(url?: string): Promise<void>;
   closeBrowser(): Promise<void>;
+  reconnect(): void;
 }
 
 export function isBrowserNotOpen(error: unknown): boolean {
@@ -208,6 +210,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
       channel,
       onFrame,
       run,
+      reconnect: () => setGeneration((g) => g + 1),
       async openBrowser(url) {
         // Over the viewer socket, so opening and watching happen together server-side.
         if (channel) return channel.open(url);

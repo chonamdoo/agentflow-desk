@@ -155,6 +155,26 @@ describe("browser channel", () => {
     expect(errors[1]?.code).toBe("unauthorized");
     ch401.close();
   });
+
+  it("stops after three refused sockets while the server itself answers", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ tabs: [] }), { status: 200 })),
+    );
+    const codes: string[] = [];
+    const ch = openBrowserSocket("ws://127.0.0.1:1", "s1");
+    ch.onMessage((m) => {
+      if (m.type === "error") codes.push(m.code);
+    });
+    for (let i = 0; i < 3; i += 1) {
+      FakeSocket.instances[i]?.close();
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.instances).toHaveLength(3);
+    expect(codes).toEqual(["connection_refused"]);
+    ch.close();
+  });
 });
 
 describe("bot computer state normalization", () => {

@@ -10,6 +10,8 @@ import { useI18n } from "@/lib/i18n";
 import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
 import { BrowserCanvas } from "./browser/browser-canvas";
 import { BrowserToolbar, DevServerMenu } from "./browser/browser-toolbar";
 import { NativeBrowserView } from "./browser/native-browser-view";
@@ -27,6 +29,7 @@ import { VisualDecisionPanel } from "./browser/visual-decision-panel";
 export function BrowserPanel({ sessionId }: { sessionId: string }) {
   const { lang } = useI18n();
   const capabilities = useCapabilities();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const unavailable =
     capabilities?.schema === CAPABILITIES_SCHEMA
       ? capabilities.items["workbench.browser"]
@@ -53,6 +56,18 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
               : lang === "ko"
                 ? "현재 환경에서는 지원하지 않아요."
                 : "This environment does not support the session browser."}
+        </EmptyState>
+      </div>
+    );
+  }
+  if (viewOnly) {
+    return (
+      <div className="flex h-full items-center justify-center" data-testid="browser-unavailable">
+        <EmptyState
+          icon={<Globe />}
+          title={lang === "ko" ? "브라우저 화면을 열 수 없어요" : "Cannot open the session browser"}
+        >
+          {VIEW_ONLY_CHANGE_REASON}
         </EmptyState>
       </div>
     );
@@ -101,8 +116,15 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
                 ? "브라우저 화면을 열 수 없어요"
                 : "Cannot open the session browser"
           }
+          action={
+            <Button size="sm" variant="outline" onClick={() => browser.reconnect()}>
+              {lang === "ko" ? "다시 연결" : "Reconnect"}
+            </Button>
+          }
         >
-          {browser.fatalError.message}
+          {browser.fatalError.code === "connection_refused" && lang === "ko"
+            ? "서버가 이 기기의 연결을 받지 않았어요. 보기 전용 기기라면 컴퓨터의 앱에서 열어 주세요."
+            : browser.fatalError.message}
         </EmptyState>
       </div>
     );
@@ -251,7 +273,13 @@ function ClosedState({ sessionId, browser }: { sessionId: string; browser: Sessi
               >
                 <Globe /> Open browser
               </Button>
-              <DevServerMenu sessionId={sessionId} browser={browser} variant="button" />
+              <DevServerMenu
+                sessionId={sessionId}
+                browser={browser}
+                variant="button"
+                disabled={disconnected}
+                title={blockedReason}
+              />
             </div>
             {blockedReason && (
               <p role="status" className="text-2xs text-muted-foreground">

@@ -214,4 +214,88 @@ describe("image attachment recovery", () => {
     expect(screen.getByRole("img", { name: "shot.png" })).toBeTruthy();
     expect(screen.queryByTestId("attachment-load-failed")).toBeNull();
   });
+
+  it("keeps a recovered image visible across a later disconnect once onLoad clears the failure", () => {
+    useConnectionStore.setState({ socket: "open", connectionPeriod: 0, disconnected: false });
+    renderWithClient(
+      <UserMessage
+        item={{
+          id: "u-img-2",
+          kind: "user_message",
+          status: "completed",
+          input: {
+            text: "",
+            attachments: [
+              {
+                type: "image",
+                mediaType: "image/png",
+                name: "loaded.png",
+                source: { type: "artifact", artifactId: "art-2" },
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    fireEvent.error(screen.getByRole("img", { name: "loaded.png" }));
+    expect(screen.getByTestId("attachment-load-failed")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    act(() => {
+      useConnectionStore.getState().markHealthy(Date.now());
+      useConnectionStore.getState().setSocket("open");
+    });
+
+    fireEvent.load(screen.getByRole("img", { name: "loaded.png" }));
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    expect(screen.getByRole("img", { name: "loaded.png" })).toBeTruthy();
+    expect(screen.queryByTestId("attachment-load-failed")).toBeNull();
+  });
+
+  it("reloads an image that failed after the socket already closed without looping while connected", () => {
+    useConnectionStore.setState({ socket: "open", connectionPeriod: 0, disconnected: false });
+    renderWithClient(
+      <UserMessage
+        item={{
+          id: "u-img-3",
+          kind: "user_message",
+          status: "completed",
+          input: {
+            text: "",
+            attachments: [
+              {
+                type: "image",
+                mediaType: "image/png",
+                name: "late-error.png",
+                source: { type: "artifact", artifactId: "art-3" },
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+    });
+    fireEvent.error(screen.getByRole("img", { name: "late-error.png" }));
+    expect(screen.getByTestId("attachment-load-failed")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("open");
+    });
+    const reloaded = screen.getByRole("img", { name: "late-error.png" });
+    expect(screen.queryByTestId("attachment-load-failed")).toBeNull();
+
+    fireEvent.error(reloaded);
+    expect(screen.getByTestId("attachment-load-failed")).toBeTruthy();
+  });
 });

@@ -170,10 +170,9 @@ function AttachmentView({
       />
     );
   }
-  const recoveredOnline = Boolean(failed?.wasDisconnected && !disconnected);
-  const recoveredSocket = Boolean(
-    failed && failed.period !== connectionPeriod && socket === "open" && !disconnected,
-  );
+  const connected = !disconnected && socket === "open";
+  const recoveredOnline = Boolean(failed?.wasDisconnected && connected);
+  const recoveredSocket = Boolean(failed && failed.period !== connectionPeriod && connected);
   const isFailed =
     failed !== null &&
     failed.src === src &&
@@ -218,11 +217,12 @@ function AttachmentView({
         src={src}
         alt={sanitizeAttachmentName(attachment.name, "Attached image")}
         className="h-28 w-auto max-w-64 object-cover"
+        onLoad={() => setFailed(null)}
         onError={() =>
           setFailed({
             src,
             period: connectionPeriod,
-            wasDisconnected: disconnected,
+            wasDisconnected: !connected,
             retry,
           })
         }
