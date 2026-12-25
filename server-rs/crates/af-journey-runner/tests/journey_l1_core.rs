@@ -214,6 +214,12 @@ async fn ws_drain_blocks_stale_events_and_db_assert_expands_saved_vars() {
         ]
     });
     let ok_spec = parse_and_validate_journey(&doc.to_string()).expect("ok spec");
+    doc["steps"].as_array_mut().expect("steps").push(json!({
+        "id": "s3", "tier": "T0", "actor": "clientB", "intent": "stale settings.updated must not match",
+        "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
+        "wsAssert": [{ "client": "clientB", "eventType": "settings.updated", "withinMs": 250 }]
+    }));
+    let stale_spec = parse_and_validate_journey(&doc.to_string()).expect("stale spec");
     let (ok_res, stale_res) = tokio::join!(
         run_journey_t0(&ok_spec, &paths),
         run_journey_t0(&stale_spec, &paths),

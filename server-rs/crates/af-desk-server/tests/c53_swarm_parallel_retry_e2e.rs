@@ -406,10 +406,6 @@ impl Fx {
         .expect("tools lock");
     }
 
-    fn make_repo(&self, name: &str) -> PathBuf {
-        make_repo_at(self.sub(name))
-    }
-
     fn add_worktree(&self, repo_dir: &Path, name: &str, base_oid: &str) -> PathBuf {
         let wt = self.sub(name);
         git(
