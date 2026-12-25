@@ -11,8 +11,9 @@ import {
   type RouterHistory,
   redirect,
 } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
-import { lazyComponent, PanelLoading, ReloadPrompt } from "@/components/common/lazy-component";
+import type { ReactNode } from "react";
+import { PanelLoading, ReloadPrompt } from "@/components/common/lazy-component";
+import { FactoryGuideHost } from "@/components/factory/factory-guide-host";
 import { AppShell } from "@/components/shell/app-shell";
 import { AppToaster } from "@/components/shell/app-toaster";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
@@ -25,19 +26,6 @@ import type { ProjectTab } from "@/routes/project";
 import { expirePendingComposerFocusForPath } from "@/stores/composer";
 import { expireReloadFocus } from "@/stores/composer-reload-focus";
 import { useConnectionStore } from "@/stores/connection";
-import { useFactoryGuideStore } from "@/stores/factory-guide";
-
-const LazyFactoryGuideSheet = lazyComponent(
-  () => import("@/components/factory/factory-guide").then((m) => m.FactoryGuideSheet),
-  null,
-);
-
-function FactoryGuideHost() {
-  const open = useFactoryGuideStore((s) => s.open);
-  const [opened, setOpened] = useState(open);
-  if (open && !opened) setOpened(true);
-  return opened ? <LazyFactoryGuideSheet /> : null;
-}
 
 /*
  * Every page loads from its own chunk, so the first load downloads only the shell and the page

@@ -13,12 +13,14 @@ import { useI18n } from "@/lib/i18n";
 export function lazyComponent<P extends object>(
   load: () => Promise<ComponentType<P>>,
   fallback: ReactNode = <PanelLoading />,
+  errorFallback: ReactNode = <ReloadPrompt />,
+  onError?: () => void,
 ): ComponentType<P> {
   const Lazy = lazy(async () => ({ default: await load() }));
   // biome-ignore lint/correctness/noComponentHookFactories: called once per part at module level, like `lazy`, so its identity is stable.
   return function LazyComponent(props: P) {
     return (
-      <ChunkErrorBoundary>
+      <ChunkErrorBoundary fallback={errorFallback} onError={onError}>
         <Suspense fallback={fallback}>
           <Lazy {...props} />
         </Suspense>
@@ -46,7 +48,7 @@ export function PanelLoading() {
  * is a bug in that code and goes on to the boundaries above, as it would without this one.
  */
 export class ChunkErrorBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; fallback?: ReactNode; onError?: () => void },
   { failed: boolean; error: unknown }
 > {
   override state: { failed: boolean; error: unknown } = { failed: false, error: undefined };
@@ -55,10 +57,14 @@ export class ChunkErrorBoundary extends Component<
     return { failed: true, error };
   }
 
+  override componentDidCatch(error: unknown) {
+    if (isChunkLoadError(error)) this.props.onError?.();
+  }
+
   override render() {
     if (!this.state.failed) return this.props.children;
     if (!isChunkLoadError(this.state.error)) throw this.state.error;
-    return <ReloadPrompt />;
+    return this.props.fallback ?? <ReloadPrompt />;
   }
 }
 

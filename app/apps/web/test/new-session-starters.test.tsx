@@ -1,8 +1,9 @@
-import type {
-  StarterIssueItem,
-  StarterIssueRevalidationResponse,
-  StarterIssuesListResponse,
-  UserInputInit,
+import {
+  ProviderCapabilities,
+  type StarterIssueItem,
+  type StarterIssueRevalidationResponse,
+  type StarterIssuesListResponse,
+  type UserInputInit,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -20,6 +21,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiRequestError, ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
+import { invalidateGithubQueries } from "@/lib/github-checks";
 import {
   canApplyUndoDraft,
   getStarterCopy,
@@ -1571,8 +1573,27 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     expect(startSession).not.toHaveBeenCalled();
   });
 
-  it("reuses the starter issue list when changing draft autonomy options in the same scope", async () => {
-    const { client, list } = createIssueClient();
+  it("reuses the starter issue list when changing draft autonomy, unseen provider, and model in the same scope", async () => {
+    const { client: baseClient, list } = createIssueClient();
+    const baseSnapshot = await baseClient.getSnapshot();
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnapshot,
+        runner: {
+          ...baseSnapshot.runner,
+          providers: [
+            ...baseSnapshot.runner.providers,
+            {
+              id: "vendor-never-seen",
+              displayName: "Vendor Never Seen",
+              capabilities: ProviderCapabilities.parse({}),
+              models: [{ id: "unseen-model-1", label: "Unseen Model 1", efforts: [] }],
+            },
+          ],
+        },
+      }),
+    };
     renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("starter-issue-card-918");
     expect(list).toHaveBeenCalledTimes(1);
@@ -1583,9 +1604,51 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     await screen.findByTestId("starter-issue-card-918");
 
     act(() => {
-      useNewSessionStore.getState().setChoice(GITHUB_PROJECT, { autonomy: "auto" });
+      useNewSessionStore.getState().setChoice(GITHUB_PROJECT, {
+        autonomy: "auto",
+        provider: "vendor-never-seen",
+        model: "unseen-model-1",
+      });
     });
     await screen.findByTestId("starter-issue-card-918");
+    expect(screen.getByTestId("new-session-preflight").textContent).toContain("unseen-model-1");
     expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("refetches starter issues immediately after GitHub sync invalidation even while the first fetch is pending", async () => {
+    const { client, list, listResult } = createIssueClient();
+    const first = Promise.withResolvers<StarterIssuesListResponse>();
+    const baseItem = listResult.items[0];
+    if (!baseItem) throw new Error("expected starter issue item");
+    list.mockReturnValueOnce(first.promise).mockResolvedValueOnce({
+      ...listResult,
+      items: [{ ...baseItem, title: "동기화 후 갱신된 이슈" }],
+    });
+    const { queryClient } = renderWithClient(
+      <NewSessionPage projectId={GITHUB_PROJECT} />,
+      client,
+      {
+        withRouter: true,
+      },
+    );
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await invalidateGithubQueries(queryClient);
+    });
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect((await screen.findByTestId("starter-issue-card-918")).textContent).toContain(
+      "동기화 후 갱신된 이슈",
+    );
+
+    await act(async () => {
+      first.resolve({
+        ...listResult,
+        items: [{ ...baseItem, title: "동기화 전 오래된 이슈" }],
+      });
+    });
+    expect(screen.getByTestId("starter-issue-card-918").textContent).toContain(
+      "동기화 후 갱신된 이슈",
+    );
   });
 });

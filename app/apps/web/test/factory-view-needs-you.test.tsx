@@ -6,10 +6,28 @@ import {
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { FactoryGuideHost } from "@/components/factory/factory-guide-host";
+import { FactoryGuideLink } from "@/components/factory/factory-guide-triggers";
 import { PipelineBoard } from "@/components/factory-view/pipeline-board";
 import { viewPipeline } from "@/components/factory-view/stages";
 import { createMockClient } from "@/lib/api/mock";
+import { GUIDE_ANCHOR } from "@/lib/factory-guide";
+import { useFactoryGuideStore } from "@/stores/factory-guide";
 import { renderWithClient } from "./utils";
+
+let failGuideLoad = false;
+
+vi.mock("@/components/factory/factory-guide", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/factory/factory-guide")>();
+  return {
+    get FactoryGuideSheet() {
+      if (failGuideLoad) {
+        throw new TypeError("Failed to fetch dynamically imported module: factory-guide");
+      }
+      return actual.FactoryGuideSheet;
+    },
+  };
+});
 
 /**
  * Issue #265: the "Needs you" lane showed three failed cards while the header said "0 need you",
@@ -147,5 +165,50 @@ describe("the Factory view's needs-you lane (#265)", () => {
     await waitFor(() => expect(dismiss).toHaveBeenCalledWith("p1", "no-pr"));
     fireEvent.click(within(need("retry")).getByRole("button", { name: "Retry #2" }));
     await waitFor(() => expect(retry).toHaveBeenCalledWith("p1", "rounds", {}));
+  });
+
+  it("loads the guide lazily on link click, recovers after a chunk failure, scrolls to the section, and restores focus on Escape", async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const client = createMockClient();
+    failGuideLoad = true;
+    useFactoryGuideStore.setState({ open: false, section: null, opener: null });
+    try {
+      renderWithClient(
+        <>
+          <FactoryGuideLink section={GUIDE_ANCHOR.needsYou}>Guide</FactoryGuideLink>
+          <FactoryGuideHost />
+        </>,
+        client,
+      );
+      const link = screen.getByTestId("factory-guide-link");
+      link.focus();
+      fireEvent.click(link);
+
+      const errorSheet = await screen.findByTestId("factory-guide-error");
+      expect(within(errorSheet).getByRole("alert")).toBeTruthy();
+
+      fireEvent.keyDown(errorSheet, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("factory-guide-error")).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(link));
+
+      failGuideLoad = false;
+      fireEvent.click(link);
+
+      const sheet = await screen.findByTestId("factory-guide");
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+      expect(scrollIntoView.mock.contexts[0]).toBe(
+        document.getElementById(`factory-guide-${GUIDE_ANCHOR.needsYou}`),
+      );
+
+      fireEvent.keyDown(sheet, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("factory-guide")).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(link));
+    } finally {
+      failGuideLoad = false;
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+      useFactoryGuideStore.setState({ open: false, section: null, opener: null });
+    }
   });
 });

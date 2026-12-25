@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, UserRound } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { InfoHint } from "@/components/common/info-hint";
-import { FactoryGuideLink } from "@/components/factory/factory-guide";
+import { FactoryGuideLink } from "@/components/factory/factory-guide-triggers";
 import { GUIDE_ANCHOR } from "@/lib/factory-guide";
 import { cn } from "@/lib/utils";
 import { useWide } from "./hooks";
