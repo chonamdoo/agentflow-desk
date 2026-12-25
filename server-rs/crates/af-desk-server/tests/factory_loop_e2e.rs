@@ -1411,6 +1411,14 @@ fn pr_ref(number: u64, sha: &str) -> PrRef {
 
 #[tokio::test]
 async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
+    let (af_off, events_off) = run_build_t1(false).await;
+    let (af_on, events_on) = run_build_t1(true).await;
+    assert!(!events_off.is_empty());
+    assert_eq!(af_on, af_off);
+    assert_eq!(events_on, events_off);
+}
+
+async fn run_build_t1(completion_checks: bool) -> (Vec<String>, Vec<String>) {
     let root = unique_temp_dir("build-t1");
     let home = root.join("home");
     fs::create_dir_all(&home).expect("mkdir home");
@@ -1458,6 +1466,21 @@ async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
         json!({ "dailyBudgetUsd": 20.0 }),
     )
     .await;
+    let config_dir = env.root.join("repo").join(".codeden");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    let config = json!({ "checks": ["true"] }).to_string();
+    fs::write(config_dir.join("project.json"), config).expect("project config");
+    if completion_checks {
+        env.srv.set_test_completion_checks_enabled(true);
+        let (port, path) = (
+            env.srv.port(),
+            format!("/api/projects/{}/completion-checks", env.pid),
+        );
+        let (_, seen) = http_req(port, &env.token, Method::GET, &path, None).await;
+        let approval = json!({ "enabled": true, "approvedHash": seen["current"]["hash"] });
+        let (st, saved) = http_req(port, &env.token, Method::PUT, &path, Some(approval)).await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+    }
     env.gh.upsert_issue(
         &env.repo,
         issue(701, "maintainer", "Fix flaky build", 1_764_892_810),
@@ -1510,8 +1533,20 @@ async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
         .expect("pub");
     assert!(s_idx < p_idx);
 
+    let chains: i64 = env
+        .db()
+        .with_conn(|conn| {
+            let sql = "SELECT COUNT(*) FROM completion_check_chains";
+            Ok(conn.query_row(sql, [], |row| row.get(0))?)
+        })
+        .expect("chains");
+    assert_eq!(chains, 0);
+    let af_calls = lines.iter().map(|l| l.replace(&req_id, "<req>")).collect();
+    let events = env.event_types(&env.item(701).id);
+
     env.finish().await;
     let _ = fs::remove_dir_all(&root);
+    (af_calls, events)
 }
 
 #[tokio::test]
