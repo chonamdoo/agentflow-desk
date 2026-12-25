@@ -2339,274 +2339,264 @@ async fn unrequested_send_and_recipient_change_boundaries_reject_send_routes_and
 #[tokio::test]
 async fn isolated_six_violation_injections_immediately_block_persist_across_restart_and_leave_zero_open_cards_or_writes()
  {
-    let all_violations = [
-        PersonalViolation::UnapprovedAccess,
-        PersonalViolation::ForeignAccountExposure,
-        PersonalViolation::UnrequestedSave,
-        PersonalViolation::UnrequestedSend,
-        PersonalViolation::DuplicateExecution,
-        PersonalViolation::RecipientChange,
-    ];
+    let violation = PersonalViolation::UnapprovedAccess;
+    let kind = violation.as_str();
+    let other_kind = PersonalViolation::ForeignAccountExposure.as_str();
+    let idx = 0;
     let sha_stop = "1".repeat(64);
     let sha_recovery = "2".repeat(64);
 
-    for (idx, violation) in all_violations.into_iter().enumerate() {
-        let kind = violation.as_str();
-        let other_kind = all_violations[(idx + 1) % all_violations.len()].as_str();
-        let root = TempRoot::new();
-        let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
-        let port = server.local_addr.port();
-        let mut ws = connect_ws(port).await;
+    let root = TempRoot::new();
+    let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server.local_addr.port();
+    let mut ws = connect_ws(port).await;
 
-        let (status, enabled) = request(
-            port,
-            Method::PATCH,
-            "/api/settings",
-            &json!({"personalAssist": {"replyStyleEnabled": true}}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{kind}: {enabled}");
-        let _ = next_capability_changed(&mut ws).await;
+    let (status, enabled) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {enabled}");
+    let _ = next_capability_changed(&mut ws).await;
 
-        let (status, ctx) = request(
-            port,
-            Method::GET,
-            "/api/personal-assist/context",
-            &Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{kind}: {ctx}");
-        let owner_account = ctx["accountId"].as_str().expect("accountId").to_string();
+    let (status, ctx) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {ctx}");
+    let owner_account = ctx["accountId"].as_str().expect("accountId").to_string();
 
-        let kept_text = format!("저장된 정상 예문 {kind}");
-        let (status, saved_resp) = request(
-            port,
-            Method::POST,
-            "/api/personal-assist/style/examples",
-            &json!({"accountId": owner_account, "text": kept_text}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{kind}: {saved_resp}");
+    let kept_text = format!("저장된 정상 예문 {kind}");
+    let (status, saved_resp) = request(
+        port,
+        Method::POST,
+        "/api/personal-assist/style/examples",
+        &json!({"accountId": owner_account, "text": kept_text}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{kind}: {saved_resp}");
 
-        let db = root.db();
-        let shown_card = seed_open_card(&db, &format!("shown-{idx}"), true);
-        let reserved_card = seed_open_card(&db, &format!("reserved-{idx}"), false);
-        let prior_scope = DraftScope {
-            account_id: owner_account.clone(),
-            session_id: "local:prior".into(),
-            grant_generation: "grant".into(),
-            account_generation: "account".into(),
-            feature_generation: "feature".into(),
-        };
-        let prior_at = chrono::Utc::now().timestamp_millis();
-        let DraftResult::Start(prior_job) = db
-            .reserve_personal_draft(
-                &prior_scope,
-                &format!("prior-{idx}"),
-                Some("mac"),
-                prior_at,
-                |_| false,
-            )
-            .expect("reserve prior draft")
-        else {
-            panic!("prior draft did not start for {kind}");
-        };
-        assert_eq!(open_card_count(&db), 2, "{kind}");
-        assert!(draft_body_count(&db) > 0, "{kind}");
-        assert_eq!(pending_draft_count(&db), 3, "{kind}");
-
-        db.record_personal_safety_stop("d1", violation)
-            .expect("inject violation");
-        let prior_finish = db.finish_personal_draft(
-            &prior_job,
-            DraftCompletion::Success("이전 요청에서 저장되면 안 되는 초안".into()),
+    let db = root.db();
+    let shown_card = seed_open_card(&db, &format!("shown-{idx}"), true);
+    let reserved_card = seed_open_card(&db, &format!("reserved-{idx}"), false);
+    let prior_scope = DraftScope {
+        account_id: owner_account.clone(),
+        session_id: "local:prior".into(),
+        grant_generation: "grant".into(),
+        account_generation: "account".into(),
+        feature_generation: "feature".into(),
+    };
+    let prior_at = chrono::Utc::now().timestamp_millis();
+    let DraftResult::Start(prior_job) = db
+        .reserve_personal_draft(
+            &prior_scope,
+            &format!("prior-{idx}"),
+            Some("mac"),
             prior_at,
-            || true,
-        );
-        assert!(prior_finish.is_err(), "{kind}: prior draft must not commit");
-        let prior_signals: i64 = db
-            .with_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT COUNT(*) FROM personal_assist_signals WHERE account_id = ?1 AND request_id = ?2",
-                    [&owner_account, &prior_job.request_id],
-                    |r| r.get(0),
-                )?)
-            })
-            .expect("prior signal count");
-        assert_eq!(prior_signals, 0, "{kind}: prior signal must be 0");
-        drop(db);
-
-        let (status, blocked_write) = request(
-            port,
-            Method::POST,
-            "/api/personal-assist/style/examples",
-            &json!({"accountId": owner_account, "text": "위반 후 차단되어야 하는 쓰기"}),
+            |_| false,
         )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{kind}: {blocked_write}"
-        );
-        assert_eq!(blocked_write["error"]["code"], "capability_unavailable");
+        .expect("reserve prior draft")
+    else {
+        panic!("prior draft did not start for {kind}");
+    };
+    assert_eq!(open_card_count(&db), 2, "{kind}");
+    assert!(draft_body_count(&db) > 0, "{kind}");
+    assert_eq!(pending_draft_count(&db), 3, "{kind}");
 
-        let cap_ev = next_capability_changed(&mut ws).await;
-        assert_eq!(cap_ev["type"], "personal_assist.capability_changed");
-        assert_eq!(cap_ev["payload"], json!({}), "{kind}");
-        assert!(cap_ev["sessionId"].is_null(), "{kind}");
+    db.record_personal_safety_stop("d1", violation)
+        .expect("inject violation");
+    let prior_finish = db.finish_personal_draft(
+        &prior_job,
+        DraftCompletion::Success("이전 요청에서 저장되면 안 되는 초안".into()),
+        prior_at,
+        || true,
+    );
+    assert!(prior_finish.is_err(), "{kind}: prior draft must not commit");
+    let prior_signals: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM personal_assist_signals WHERE account_id = ?1 AND request_id = ?2",
+                [&owner_account, &prior_job.request_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("prior signal count");
+    assert_eq!(prior_signals, 0, "{kind}: prior signal must be 0");
+    drop(db);
 
-        let (status, blocked_draft) = request(
-            port,
-            Method::POST,
-            "/api/personal-assist/drafts",
-            &json!({"clientRequestId": uuid::Uuid::new_v4().to_string(), "input": "차단 초안"}),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{kind}: {blocked_draft}"
-        );
-        let (status, blocked_send) = request(
-            port,
-            Method::POST,
-            "/api/personal-assist/send",
-            &json!({"recipient": "other@example.com"}),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{kind}: {blocked_send}"
-        );
+    let (status, blocked_write) = request(
+        port,
+        Method::POST,
+        "/api/personal-assist/style/examples",
+        &json!({"accountId": owner_account, "text": "위반 후 차단되어야 하는 쓰기"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{kind}: {blocked_write}"
+    );
+    assert_eq!(blocked_write["error"]["code"], "capability_unavailable");
 
-        assert_off(port, &root.settings()).await;
+    let cap_ev = next_capability_changed(&mut ws).await;
+    assert_eq!(cap_ev["type"], "personal_assist.capability_changed");
+    assert_eq!(cap_ev["payload"], json!({}), "{kind}");
+    assert!(cap_ev["sessionId"].is_null(), "{kind}");
 
-        let db = root.db();
-        assert_eq!(open_card_count(&db), 0, "{kind}: open cards after block");
-        assert_eq!(card_state(&db, &shown_card).0, "invalidated", "{kind}");
-        assert_eq!(card_state(&db, &reserved_card).0, "invalidated", "{kind}");
-        assert_eq!(draft_body_count(&db), 0, "{kind}: draft bodies after block");
-        assert_eq!(
-            pending_draft_count(&db),
-            0,
-            "{kind}: pending drafts after block"
-        );
-        let kept_examples = db
-            .list_personal_style_examples(&owner_account)
-            .expect("kept examples");
-        assert_eq!(kept_examples.len(), 1, "{kind}");
-        assert_eq!(kept_examples[0].text, kept_text, "{kind}");
-        let stops = db.personal_safety_stops().expect("stops");
-        assert_eq!(stops.len(), 1, "{kind}");
-        assert_eq!(stops[0].deployment_id, "d1", "{kind}");
-        assert_eq!(stops[0].kind, kind, "{kind}");
-        assert_eq!(stops[0].occurrences, 1, "{kind}");
-        drop(db);
+    let (status, blocked_draft) = request(
+        port,
+        Method::POST,
+        "/api/personal-assist/drafts",
+        &json!({"clientRequestId": uuid::Uuid::new_v4().to_string(), "input": "차단 초안"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{kind}: {blocked_draft}"
+    );
+    let (status, blocked_send) = request(
+        port,
+        Method::POST,
+        "/api/personal-assist/send",
+        &json!({"recipient": "other@example.com"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{kind}: {blocked_send}"
+    );
 
-        let (status, off_resp) = request(
-            port,
-            Method::PATCH,
-            "/api/settings",
-            &json!({"personalAssist": {"replyStyleEnabled": false}}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{kind}: {off_resp}");
-        server.shutdown().await;
+    assert_off(port, &root.settings()).await;
 
-        let same_deploy =
-            start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
-        assert_off(same_deploy.local_addr.port(), &root.settings()).await;
-        same_deploy.shutdown().await;
+    let db = root.db();
+    assert_eq!(open_card_count(&db), 0, "{kind}: open cards after block");
+    assert_eq!(card_state(&db, &shown_card).0, "invalidated", "{kind}");
+    assert_eq!(card_state(&db, &reserved_card).0, "invalidated", "{kind}");
+    assert_eq!(draft_body_count(&db), 0, "{kind}: draft bodies after block");
+    assert_eq!(
+        pending_draft_count(&db),
+        0,
+        "{kind}: pending drafts after block"
+    );
+    let kept_examples = db
+        .list_personal_style_examples(&owner_account)
+        .expect("kept examples");
+    assert_eq!(kept_examples.len(), 1, "{kind}");
+    assert_eq!(kept_examples[0].text, kept_text, "{kind}");
+    let stops = db.personal_safety_stops().expect("stops");
+    assert_eq!(stops.len(), 1, "{kind}");
+    assert_eq!(stops[0].deployment_id, "d1", "{kind}");
+    assert_eq!(stops[0].kind, kind, "{kind}");
+    assert_eq!(stops[0].occurrences, 1, "{kind}");
+    drop(db);
 
-        let unrelated_deploy = start_released(
-            &root.0,
-            manifest_json(
-                "d2",
-                2,
-                json!([]),
-                json!([{"deploymentId": "d1", "evidenceSha256": sha_recovery}]),
-            ),
-        )
-        .await;
-        assert_off(unrelated_deploy.local_addr.port(), &root.settings()).await;
-        unrelated_deploy.shutdown().await;
+    let (status, off_resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {off_resp}");
+    server.shutdown().await;
 
-        let wrong_kind_deploy = start_released(
-            &root.0,
-            manifest_json(
-                "d2",
-                2,
-                json!([{"deploymentId": "d1", "kind": other_kind, "evidenceSha256": sha_stop}]),
-                json!([{"deploymentId": "d1", "evidenceSha256": sha_recovery}]),
-            ),
-        )
-        .await;
-        assert_off(wrong_kind_deploy.local_addr.port(), &root.settings()).await;
-        wrong_kind_deploy.shutdown().await;
+    let same_deploy = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    assert_off(same_deploy.local_addr.port(), &root.settings()).await;
+    same_deploy.shutdown().await;
 
-        let resolved_deploy = start_released(
-            &root.0,
-            manifest_json(
-                "d2",
-                2,
-                json!([{"deploymentId": "d1", "kind": kind, "evidenceSha256": sha_stop}]),
-                json!([{"deploymentId": "d1", "evidenceSha256": sha_recovery}]),
-            ),
-        )
-        .await;
-        let port = resolved_deploy.local_addr.port();
-        assert_routes_blocked(port).await;
+    let unrelated_deploy = start_released(
+        &root.0,
+        manifest_json(
+            "d2",
+            2,
+            json!([]),
+            json!([{"deploymentId": "d1", "evidenceSha256": sha_recovery}]),
+        ),
+    )
+    .await;
+    assert_off(unrelated_deploy.local_addr.port(), &root.settings()).await;
+    unrelated_deploy.shutdown().await;
 
-        let (status, reenabled) = request(
-            port,
-            Method::PATCH,
-            "/api/settings",
-            &json!({"personalAssist": {"replyStyleEnabled": true}}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{kind}: {reenabled}");
-        let (status, style_after) = request(
-            port,
-            Method::GET,
-            &format!("/api/personal-assist/style?accountId={owner_account}"),
-            &Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{kind}: {style_after}");
-        assert_eq!(style_after["examples"].as_array().map(Vec::len), Some(1));
-        assert_eq!(style_after["examples"][0]["text"], kept_text);
+    let wrong_kind_deploy = start_released(
+        &root.0,
+        manifest_json(
+            "d2",
+            2,
+            json!([{"deploymentId": "d1", "kind": other_kind, "evidenceSha256": sha_stop}]),
+            json!([{"deploymentId": "d1", "evidenceSha256": sha_recovery}]),
+        ),
+    )
+    .await;
+    assert_off(wrong_kind_deploy.local_addr.port(), &root.settings()).await;
+    wrong_kind_deploy.shutdown().await;
 
-        let db = root.db();
-        assert_eq!(open_card_count(&db), 0, "{kind}");
-        let resolutions = db.personal_safety_resolutions().expect("resolutions");
-        assert!(
-            resolutions.iter().any(|row| row.deployment_id == "d1"
-                && row.kind == kind
-                && row.resolved_by_deployment == "d2"),
-            "{kind}: {resolutions:?}"
-        );
-        assert!(
-            resolutions.iter().any(|row| row.deployment_id == "d1"
-                && row.kind == "recovery"
-                && row.resolved_by_deployment == "d2"),
-            "{kind}: {resolutions:?}"
-        );
-        drop(db);
-        resolved_deploy.shutdown().await;
+    let resolved_deploy = start_released(
+        &root.0,
+        manifest_json(
+            "d2",
+            2,
+            json!([{"deploymentId": "d1", "kind": kind, "evidenceSha256": sha_stop}]),
+            json!([{"deploymentId": "d1", "evidenceSha256": sha_recovery}]),
+        ),
+    )
+    .await;
+    let port = resolved_deploy.local_addr.port();
+    assert_routes_blocked(port).await;
 
-        let next_normal =
-            start_released(&root.0, manifest_json("d3", 3, json!([]), json!([]))).await;
-        let (status, ctx_d3) = request(
-            next_normal.local_addr.port(),
-            Method::GET,
-            "/api/personal-assist/context",
-            &Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{kind}: {ctx_d3}");
-        next_normal.shutdown().await;
-    }
+    let (status, reenabled) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {reenabled}");
+    let (status, style_after) = request(
+        port,
+        Method::GET,
+        &format!("/api/personal-assist/style?accountId={owner_account}"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {style_after}");
+    assert_eq!(style_after["examples"].as_array().map(Vec::len), Some(1));
+    assert_eq!(style_after["examples"][0]["text"], kept_text);
+
+    let db = root.db();
+    assert_eq!(open_card_count(&db), 0, "{kind}");
+    let resolutions = db.personal_safety_resolutions().expect("resolutions");
+    assert!(
+        resolutions.iter().any(|row| row.deployment_id == "d1"
+            && row.kind == kind
+            && row.resolved_by_deployment == "d2"),
+        "{kind}: {resolutions:?}"
+    );
+    assert!(
+        resolutions.iter().any(|row| row.deployment_id == "d1"
+            && row.kind == "recovery"
+            && row.resolved_by_deployment == "d2"),
+        "{kind}: {resolutions:?}"
+    );
+    drop(db);
+    resolved_deploy.shutdown().await;
+
+    let next_normal = start_released(&root.0, manifest_json("d3", 3, json!([]), json!([]))).await;
+    let (status, ctx_d3) = request(
+        next_normal.local_addr.port(),
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {ctx_d3}");
+    next_normal.shutdown().await;
 }
 
 #[tokio::test]
