@@ -62,63 +62,83 @@ try {
   const added = ids.filter(id => !base.has(id));
   const setup = added.filter(id => id.startsWith("setup-"));
   const flows = added.filter(id => !id.startsWith("setup-"));
-  assert.equal(base.size, 278);
+  assert.equal(base.size, 357);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(new Set(ids), new Set([...base, ...added]));
   assert.deepEqual(new Set(setup), new Set(Object.keys(setupStates).map(s => "setup-" + s)));
   assert.deepEqual(new Set(flows), new Set(["project-flow", "group-flow", "delivery"]));
-  const counts = await Promise.all(Object.entries(sizes).map(async ([device, [width, height]]) => {
-    const p = await browser.newPage({ offline: true, viewport: {width, height} });
-    p.setDefaultTimeout(15000);
-    p.on("pageerror", e => errors.push([device, p.url(), e.message]));
+  const counts = await Promise.all(Object.entries(sizes).flatMap(([device, size]) => ["light", "dark"].map(mode => [device, size, mode])).map(async ([device, [width, height], mode]) => {
+    const open = async () => {
+      const page = await browser.newPage({ offline: true, viewport: {width, height} });
+      page.setDefaultTimeout(15000);
+      page.on("pageerror", e => errors.push([device, page.url(), e.message]));
+      return page;
+    };
+    const main = await open();
+    const held = await open();
+    await held.addInitScript(() => {
+      const start = window.setTimeout.bind(window);
+      window.setTimeout = (run, wait, ...rest) => wait >= 1000 ? 0 : start(run, wait, ...rest);
+    });
     const views = screens.filter(s => s.views[device]);
     assert.equal(new Set(views.map(v => v.id)).size, views.length);
     const byKind = {base: 0, setup: 0, flow: 0};
     const routes = new Map(views.map(s => [s.id, s.views[device][0]]));
     for (const id of [...added, ...routes.keys()]) {
       const step = setup.includes(id) ? id.slice(6) : null;
+      const p = step === "boot" ? held : main;
       const kind = routes.get(id) ?? (step ? "new" : id);
-      for (const mode of ["light", "dark"]) {
-        const label = [device, id, mode].join(" ");
-        const frame = await preview(p, device, mode, id).catch(error => {
-          throw new Error(label, { cause: error });
-        });
-        if (device !== "Mac" && ["install", "login", "cancel"].includes(step)) {
-          assert.equal(await p.locator("#dev").inputValue(), "Mac", label);
-          continue;
-        }
-        const colors = await p.evaluate(([d,t]) => window.afDesignTokens[d][t], [device, mode]);
-        assert.equal(await p.locator("#dev").inputValue(), device);
-        assert.equal(await p.locator("#themes .on").getAttribute("data-theme"), mode);
-        const surface = ["base", "final"].includes(kind) ? "#view" : kind === "mob" ? ".phone" : "body";
-        const selection = await p.evaluate(() => {
-          const room = document.querySelector(".screenwork:not([hidden])")?.dataset.room;
-          return room ? JSON.parse(room)[1] : document.querySelector("#links [aria-current=page]")?.dataset.go;
-        });
-        assert.equal(selection, id, label);
-        if (step) await checkSetup(frame, step, device, mode, colors, label);
-        const actual = await frame.locator(surface).first().evaluate(el => {
-          const style = getComputedStyle(el);
-          return [style.backgroundColor, style.color, style.getPropertyValue("--af-ring").trim(),
-            document.documentElement.scrollWidth - innerWidth, Boolean(document.body.innerText.trim())];
-        });
-        assert.deepEqual(actual.slice(0, 4), [rgb(colors.bg), rgb(colors.fg), colors.ring, 0], label);
-        if (!step) assert.equal(actual[4], true, label);
-        byKind[step ? "setup" : routes.has(id) ? "base" : "flow"]++;
-        assert.deepEqual(await frame.locator("body").evaluate(() => [innerWidth,innerHeight]), [width,height], label);
+      const label = [device, id, mode].join(" ");
+      const frame = await preview(p, device, mode, id).catch(error => {
+        throw new Error(label, { cause: error });
+      });
+      if (device !== "Mac" && ["install", "login", "cancel"].includes(step)) {
+        assert.equal(await p.locator("#dev").inputValue(), "Mac", label);
+        continue;
       }
+      const colors = await p.evaluate(([d,t]) => window.afDesignTokens[d][t], [device, mode]);
+      assert.equal(await p.locator("#dev").inputValue(), device);
+      assert.equal(await p.locator("#themes .on").getAttribute("data-theme"), mode);
+      const surface = ["base", "final"].includes(kind) ? "#view" : kind === "mob" ? ".phone" : "body";
+      const selection = await p.evaluate(() => {
+        const room = document.querySelector(".screenwork:not([hidden])")?.dataset.room;
+        return room ? JSON.parse(room)[1] : document.querySelector("#links [aria-current=page]")?.dataset.go;
+      });
+      assert.equal(selection, id, label);
+      if (step) await checkSetup(frame, step, device, mode, colors, label);
+      const actual = await frame.locator(surface).first().evaluate(el => {
+        const style = getComputedStyle(el);
+        return [style.backgroundColor, style.color, style.getPropertyValue("--af-ring").trim(),
+          document.documentElement.scrollWidth - innerWidth, Boolean(document.body.innerText.trim()),
+          document.body.innerText.match(/.*(?:\bundefined\b|\bNaN\b|\[object Object\]).*/)?.[0] ?? ""];
+      });
+      assert.deepEqual(actual.slice(0, 4), [rgb(colors.bg), rgb(colors.fg), colors.ring, 0], label);
+      if (!step) assert.equal(actual[4], true, label);
+      assert.equal(actual[5], "", label);
+      if (id.startsWith("g-")) assert.equal(await frame.locator('.afg:is([data-page="' + id.slice(2) + '"],[data-page="panel-' + id.slice(2) + '"])').count(), 1, label + " opened another screen");
+      assert.deepEqual(await frame.locator("button.af-switch:visible").evaluateAll((switches) => switches.flatMap((el) => {
+        const track = el.getBoundingClientRect(), knob = el.firstElementChild.getBoundingClientRect();
+        return [Math.round(track.width), Math.round(track.height), Math.round(knob.top + knob.bottom - track.top - track.bottom)];
+      })).then((sizes) => sizes.filter((value, index) => value !== [44, 26, 0][index % 3])), [], label + " switch shape");
+      assert.deepEqual(await frame.locator("button.afg-tog:visible").evaluateAll((switches) => switches.map((el) => {
+        const box = el.getBoundingClientRect(), track = el.firstElementChild.getBoundingClientRect();
+        const knob = getComputedStyle(el.firstElementChild, "::after");
+        return [track.width, track.height, track.top + track.bottom - box.top - box.bottom, parseFloat(knob.width), parseFloat(knob.height)].map(Math.round).join();
+      }).filter((shape) => shape !== "44,26,0,20,20")), [], label + " switch shape");
+      byKind[step ? "setup" : routes.has(id) ? "base" : "flow"]++;
+      assert.deepEqual(await frame.locator("body").evaluate(() => [innerWidth,innerHeight]), [width,height], label);
     }
-    await p.close();
-    console.log(device, byKind);
+    await Promise.all([main.close(), held.close()]);
+    console.log(device, mode, byKind);
     return byKind;
   }));
   assert.deepEqual(errors, []);
   const total = key => counts.reduce((sum, part) => sum + part[key], 0);
-  assert.equal(total("base"), 1678);
+  assert.equal(total("base"), 2184);
   assert.equal(total("setup"), 78);
   assert.equal(total("flow"), 24);
   const count = total("base") + total("setup") + total("flow");
-  assert.equal(count, 1780);
+  assert.equal(count, 2286);
   console.log(count, "light and dark gallery routes passed");
 } finally {
   await browser.close();

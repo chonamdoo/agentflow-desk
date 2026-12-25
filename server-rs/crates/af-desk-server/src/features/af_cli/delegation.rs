@@ -29,6 +29,7 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::completion_receipt::AfRunReceipt;
 use crate::features::af_cli::js_json::JsValue;
 use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
+use crate::features::af_cli::worker_autonomy::capped_worker_preset;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
 
@@ -992,7 +993,9 @@ fn stop_block_cause(
         StopEnforceError::Denied(PolicyDenyReason::ReadOnlyUnavailable) => {
             "프로바이더가 읽기 전용 실행을 지원하지 않아"
         }
-        StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => "대상 경로가 보호 경로라",
+        StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => {
+            "대상 폴더가 보호하는 폴더이거나 실제 위치를 확인할 수 없어"
+        }
         StopEnforceError::StateUnavailable(db_err) => {
             crate::policy_shadow::log_stop_state_unavailable(db_err);
             "정지 상태를 확인하지 못해"
@@ -1637,6 +1640,7 @@ async fn submit_persisted_delegation(
     };
     let provider = start_provider_from_argv(&argv);
     let preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
+    let preset = capped_worker_preset(data_dir, preset, false).await;
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let deleg_host_mode = realtime.current_host_mode();
