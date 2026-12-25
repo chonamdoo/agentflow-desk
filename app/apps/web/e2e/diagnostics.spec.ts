@@ -31,7 +31,18 @@ test("diagnostics panels load active-env summary, provider contracts, and /runne
     expect(rawActiveEnv.agyHome).toContain(secretMarker);
 
     await page.goto(server.launchUrl);
+    const asked: string[] = [];
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (/\/(provider-accounts\/active-env|providers\/contracts)$/.test(pathname))
+        asked.push(pathname);
+    });
     await page.goto(`${server.url}/settings/providers`);
+    const open = page.getByTestId("provider-diagnostics-expand");
+    await expect(open).toBeVisible();
+    await page.waitForLoadState("networkidle");
+    expect(asked).toEqual([]);
+    await open.click();
 
     await expect(page.getByTestId("settings-diagnostics-active-env")).toBeVisible();
     await expect(page.getByTestId("diagnostics-redacted-notice")).toBeVisible();
