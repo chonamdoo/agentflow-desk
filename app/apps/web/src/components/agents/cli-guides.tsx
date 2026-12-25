@@ -4,7 +4,7 @@ import type {
   ResponseStyleSettings,
   SnapshotProviderDescriptor,
 } from "@codeden/contracts";
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
@@ -41,20 +41,12 @@ const addsNothing = (style: ResponseStyleSettings | undefined) =>
 
 const NO_PROVIDERS: SnapshotProviderDescriptor[] = [];
 
-async function readGuides(client: CodeDenClient, queryClient: QueryClient) {
+async function readGuides(client: CodeDenClient) {
   const common = async () => {
-    const { files } = await queryClient.ensureQueryData({
-      queryKey: ["agent-config-files", null],
-      queryFn: () => client.agentConfig.list({}),
-    });
+    const { files } = await client.agentConfig.list({});
     const file = files.find((f) => f.root === "agentflow");
     if (!file?.exists) return "";
-    return (
-      await queryClient.ensureQueryData({
-        queryKey: ["agent-config-file", file.root, file.projectId ?? "", file.path],
-        queryFn: () => client.agentConfig.read({ root: file.root, path: file.path }),
-      })
-    ).content;
+    return (await client.agentConfig.read({ root: file.root, path: file.path })).content;
   };
   const [{ items }, text] = await Promise.all([
     client.agentConfig.cliDiff(),
@@ -78,7 +70,9 @@ export function CliGuides({ onSynced }: { onSynced: () => void }) {
   const style = useSnapshotData((s) => s.settings.responseStyle, undefined);
   const diff = useQuery({
     queryKey: [...CLI_GUIDES_KEY, style],
-    queryFn: () => readGuides(client, queryClient),
+    queryFn: () => readGuides(client),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: "always",
   });
   const providers = useSnapshotData((s) => s.providers, undefined) ?? NO_PROVIDERS;
   const labelOf = (root: string) =>

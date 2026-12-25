@@ -147,8 +147,7 @@ export function ProjectMaterialsPanel({
     Boolean(client.projectMaterials);
 
   const trimmedQuery = queryText.trim();
-  const debouncedQuery = useDebouncedValue(trimmedQuery, 200);
-  const settledQuery = trimmedQuery === "" ? "" : debouncedQuery;
+  const settledQuery = useDebouncedValue(trimmedQuery, trimmedQuery ? 200 : 0);
   const materialsQuery = useQuery({
     queryKey: [
       "project-materials",
@@ -340,6 +339,7 @@ export function ProjectMaterialsPanel({
     !queryText &&
     shouldQuery &&
     materialsQuery.isSuccess &&
+    !materialsQuery.isPlaceholderData &&
     !items.length &&
     !canUndo &&
     !selectedMaterial &&
