@@ -96,7 +96,11 @@ private val AF = """
         printf '%s\n' "${'$'}*" >> "${'$'}root/af-start.log"
         n=${'$'}(/usr/bin/grep -c . "${'$'}root/af-start.log")
         printf '{"run":"af-run-plan-%s","branch":"af/plan-%s","worktree":"%s/wt-%s"}\n' "${'$'}n" "${'$'}n" "${'$'}root" "${'$'}n" ;;
-      status) /bin/cat "${'$'}root/board.json" ;;
+      status)
+        case "${'$'}*" in
+          *--all*) /bin/cat "${'$'}root/board.json" ;;
+          *) printf '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}\n' ;;
+        esac ;;
       *) exit 0 ;;
     esac
 """.trimIndent() + "\n"
