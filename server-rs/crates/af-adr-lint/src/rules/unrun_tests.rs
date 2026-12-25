@@ -761,17 +761,27 @@ fn extract_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
     None
 }
 
+fn has_cfg_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+}
+
 fn walk_mod_items(
     items: &[syn::Item],
     base_dir: &Path,
     file_dir: &Path,
     is_mod_root: bool,
-    out: &mut Vec<PathBuf>,
+    skip_cfg: bool,
+    out: &mut Vec<(PathBuf, bool)>,
 ) {
     for item in items {
         let syn::Item::Mod(item_mod) = item else {
             continue;
         };
+        if skip_cfg && has_cfg_attr(&item_mod.attrs) {
+            continue;
+        }
         let path_attr = extract_path_attr(&item_mod.attrs);
         let mod_name = item_mod.ident.to_string();
         if let Some((_, inline_items)) = &item_mod.content {
@@ -779,9 +789,10 @@ fn walk_mod_items(
                 Some(rel) => base_dir.join(rel),
                 None => base_dir.join(&mod_name),
             };
-            walk_mod_items(inline_items, &next_base, &next_base, true, out);
+            walk_mod_items(inline_items, &next_base, &next_base, true, skip_cfg, out);
             continue;
         }
+        let loaded_via_path_attr = path_attr.is_some();
         let target = match path_attr {
             Some(rel) => {
                 let cand = base_dir.join(&rel);
@@ -801,19 +812,21 @@ fn walk_mod_items(
             }
         };
         if target.is_file() {
-            out.push(target);
+            out.push((target, loaded_via_path_attr));
         }
     }
 }
 
-fn collect_transitive_mod_files(root_file: &Path) -> BTreeSet<PathBuf> {
+fn collect_transitive_mod_files(root_file: &Path, skip_cfg: bool) -> BTreeSet<PathBuf> {
     let mut visited = BTreeSet::new();
+    let mut seen_states = BTreeSet::new();
     let Ok(canon_root) = fs::canonicalize(root_file) else {
         return visited;
     };
     let mut worklist = vec![(canon_root.clone(), true)];
+    seen_states.insert((canon_root.clone(), true));
     visited.insert(canon_root);
-    while let Some((file, is_crate_root)) = worklist.pop() {
+    while let Some((file, use_parent_as_base)) = worklist.pop() {
         let Ok(src) = fs::read_to_string(&file) else {
             continue;
         };
@@ -823,7 +836,7 @@ fn collect_transitive_mod_files(root_file: &Path) -> BTreeSet<PathBuf> {
         let Some(file_dir) = file.parent() else {
             continue;
         };
-        let is_mod_root = is_crate_root
+        let is_mod_root = use_parent_as_base
             || file
                 .file_name()
                 .is_some_and(|n| n == "mod.rs" || n == "lib.rs" || n == "main.rs");
@@ -838,13 +851,15 @@ fn collect_transitive_mod_files(root_file: &Path) -> BTreeSet<PathBuf> {
             &base_dir,
             file_dir,
             is_mod_root,
+            skip_cfg,
             &mut children,
         );
-        for child in children {
-            if let Ok(canon) = fs::canonicalize(&child)
-                && visited.insert(canon.clone())
-            {
-                worklist.push((canon, false));
+        for (child, loaded_via_path_attr) in children {
+            if let Ok(canon) = fs::canonicalize(&child) {
+                visited.insert(canon.clone());
+                if seen_states.insert((canon.clone(), loaded_via_path_attr)) {
+                    worklist.push((canon, loaded_via_path_attr));
+                }
             }
         }
     }
@@ -880,6 +895,18 @@ fn collect_autotests_false_candidates(crate_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn candidate_has_test_marker(candidate: &Path) -> bool {
+    let files: Vec<PathBuf> = collect_transitive_mod_files(candidate, false)
+        .into_iter()
+        .collect();
+    if !files.is_empty() && any_file_has_test_marker(&files) {
+        return true;
+    }
+    fs::read_to_string(candidate)
+        .map(|src| has_test_marker(&src))
+        .unwrap_or(false)
+}
+
 fn check_autotests_false_orphans(
     repo_root: &Path,
     crates: &[AutotestsFalseCrate],
@@ -898,7 +925,7 @@ fn check_autotests_false_orphans(
                 continue;
             }
             let root_file = repo_root.join(id);
-            covered.extend(collect_transitive_mod_files(&root_file));
+            covered.extend(collect_transitive_mod_files(&root_file, true));
         }
         for candidate in collect_autotests_false_candidates(&krate.dir) {
             let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
@@ -909,10 +936,7 @@ fn check_autotests_false_orphans(
             if targets.contains_key(&rel) {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(&candidate) else {
-                continue;
-            };
-            if has_test_marker(&src) {
+            if candidate_has_test_marker(&candidate) {
                 violations.push(Violation {
                     rule: UNRUN_TESTS_RULE,
                     path: rel.clone(),
