@@ -823,6 +823,7 @@ final class MviReducersTests: XCTestCase {
         XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.serverRefused(code: "invalid_client_message_id", message: "bad")))
         XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: ConversationRecallApiError(statusCode: 409, code: "idempotency_key_conflict", message: "conflict")))
         XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: ConversationRecallApiError(statusCode: 401, code: "http_401", message: "auth")))
+    }
 
     func testSkillScriptApprovalRefreshesWhenDecidedOnAnotherDeviceAndBlocksDuplicateTap() {
         let reducer = InboxReducer()
