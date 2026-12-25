@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useI18n } from "@/lib/i18n";
 import {
   CHANNEL_SCOPES,
   type ChannelProvider,
@@ -21,7 +22,7 @@ export interface PairingsPanelProps {
     displayName: string;
     requestedScopes: ChannelScope[];
     allowedProjects?: string[];
-  }) => Promise<void>;
+  }) => Promise<{ pending: PendingPairingRequest; confirmationCode?: string }>;
   readonly onConfirmPairing: (input: {
     pairingId: string;
     confirmationCode: string;
@@ -47,6 +48,7 @@ export function PairingsPanel({
   onConfirmPairing,
   onRevokePairing,
 }: PairingsPanelProps) {
+  const { t } = useI18n();
   const [provider, setProvider] = useState<ChannelProvider>("telegram");
   const [senderId, setSenderId] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -54,6 +56,9 @@ export function PairingsPanel({
   const [projectsCsv, setProjectsCsv] = useState("");
   const [confirmCodes, setConfirmCodes] = useState<Record<string, string>>({});
   const [confirmOwners, setConfirmOwners] = useState<Record<string, boolean>>({});
+  const [issuedCodes, setIssuedCodes] = useState<
+    Record<string, { displayName: string; code: string }>
+  >({});
   const [issuedToken, setIssuedToken] = useState<{ token: string; displayName: string } | null>(
     null,
   );
@@ -78,13 +83,23 @@ export function PairingsPanel({
         .split(",")
         .map((item) => item.trim())
         .filter(Boolean);
-      await onRequestPairing({
+      const created = await onRequestPairing({
         provider,
         senderId: senderId.trim(),
         displayName: displayName.trim(),
         requestedScopes: selectedScopes,
         ...(allowedProjects.length > 0 ? { allowedProjects } : {}),
       });
+      const confirmationCode = created.confirmationCode;
+      if (confirmationCode) {
+        setIssuedCodes((prev) => ({
+          ...prev,
+          [created.pending.pairingId]: {
+            displayName: created.pending.displayName,
+            code: confirmationCode,
+          },
+        }));
+      }
       setSenderId("");
       setDisplayName("");
       setProjectsCsv("");
@@ -121,6 +136,12 @@ export function PairingsPanel({
         delete next[pairingId];
         return next;
       });
+      setIssuedCodes((prev) => {
+        if (!(pairingId in prev)) return prev;
+        const next = { ...prev };
+        delete next[pairingId];
+        return next;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Pairing confirmation failed");
     } finally {
@@ -140,6 +161,10 @@ export function PairingsPanel({
     }
   };
 
+  const visibleIssuedCodes = Object.entries(issuedCodes).filter(([pairingId]) =>
+    pending.some((item) => item.pairingId === pairingId),
+  );
+
   return (
     <section className="flex flex-col gap-4" data-testid="channels-pairings-section">
       {error ? (
@@ -150,6 +175,42 @@ export function PairingsPanel({
           {error}
         </div>
       ) : null}
+
+      {visibleIssuedCodes.map(([pairingId, entry]) => (
+        <div
+          key={pairingId}
+          role="status"
+          className="flex flex-col gap-2 rounded-lg border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] p-3.5 text-xs"
+          data-testid="pairing-confirmation-code-banner"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <span className="min-w-0 flex-1 font-semibold text-[var(--needs)]">
+              {t("channels.pairing.codeOnce", { name: entry.displayName })}
+            </span>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              data-testid={`pairing-confirmation-code-dismiss-${pairingId}`}
+              onClick={() =>
+                setIssuedCodes((prev) => {
+                  const next = { ...prev };
+                  delete next[pairingId];
+                  return next;
+                })
+              }
+            >
+              {t("channels.pairing.dismissCode")}
+            </Button>
+          </div>
+          <code
+            className="term break-all px-2.5 py-1.5 text-2xs"
+            data-testid={`pairing-confirmation-code-value-${pairingId}`}
+          >
+            {entry.code}
+          </code>
+        </div>
+      ))}
 
       {issuedToken ? (
         <div

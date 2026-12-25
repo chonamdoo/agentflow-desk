@@ -189,7 +189,7 @@
 | Web (사용량·예산) | `testid:settings-nav-usage` | 한국어 화면에서 `/settings/general` 열기 (`settings.tsx`) | 설정 검색에 ‘예산’을 입력하고 `testid:settings-nav-usage`를 선택한다. 주소가 `/settings/usage`로 바뀌고 사용량·예산 화면이 열린다. 계정에서 한도 정보를 제공하지 않으면 ‘한도 정보 미제공’을 표시하고 잔여 한도 막대를 그리지 않는다. |
 | Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`compaction-settings.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
 | Web (쉬는 대화 미리 압축) | `testid:idle-compaction-switch`, `testid:idle-compaction-min-input`, `testid:idle-compaction-min-apply` | 설정 일반 섹션(`compaction-settings.tsx`). 서버가 `idleCompactEnabled`를 줄 때만 보인다. | `testid:idle-compaction-switch`를 켜고 끄면 바로 저장한다. 켜면 `testid:idle-compaction-min-input`에 40–90% 정수를 입력하고 `testid:idle-compaction-min-apply`로 압축할 대화의 최소 사용량을 저장한다(범위 밖이면 비활성). |
-| Web (예약 일정 재시도) | `testid:schedules-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). |
+| Web (예약 일정 재시도) | `testid:schedules-retry`, `testid:schedules-bot-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). 봇 루틴을 읽지 못하면 `testid:schedules-bot-retry`로 봇 루틴만 다시 조회한다. |
 
 ### 6.1.1 초기 설정 저장과 채널 연결 관리
 
@@ -692,7 +692,9 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 봇 인스펙터 대시보드 | `testid:bot-dashboard-preview-form`, `testid:bot-dashboard-goal-input`, `testid:bot-dashboard-milestone-input`, `testid:bot-dashboard-preview-btn` | 시험용 봇을 고른다. 보기 전용·변경 잠금·시작 확인 중이면 폼이 숨는다. | 목표를 입력하면 미리보기 버튼이 켜진다. 마일스톤은 선택이다. 제출하면 미리보기를 요청하고 대시보드를 다시 불러온다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-preview-form`, `testid:bot-dashboard-goal-input`, `testid:bot-dashboard-milestone-input`, `testid:bot-dashboard-milestone-hint`, `testid:bot-dashboard-preview-btn` | 시험용 봇을 고른다. 보기 전용·변경 잠금·시작 확인 중이면 폼이 숨는다. | 목표와 마일스톤을 모두 넣어야 미리보기 버튼이 켜진다. 목표만 넣으면 `bot-dashboard-milestone-hint` 안내가 뜨고 제출이 막힌다. 두 값을 넣고 제출하면 미리보기를 요청하고 대시보드를 다시 불러온다. |
+| 봇 인스펙터 워크플로우 편집기 | `testid:workflow-skills-section`, `testid:workflow-unpinned-skills-note`, `testid:workflow-unpinned-skill-*` | 고정 스킬이 있거나 기존 정의의 `skillIds`에 미고정 값이 남아 있을 때 보인다. | 고정 목록에 없는 저장값도 선택된 버튼과 미고정 안내(`workflow-unpinned-skills-note`)로 보인다. 버튼을 누르면 선택이 풀린다. |
+| 확인 화면 도구 승인 인수 | `testid:approval-tool-args`, `testid:approval-args-summary`, `testid:approval-args-empty`, `testid:approval-args-unavailable`, `testid:approval-open-detail-btn`, `testid:approval-open-conversation-link`, `testid:approval-confirm-tool-name`, `testid:approval-cwd` | 확인 화면 목록·대화·상세 검토의 도구 승인 카드와 확인 창이다. | 인수·실행 위치·확인 창 도구 이름이 보인다. `{}`는 `approval-args-empty`로 승인 가능하고, 인수를 못 읽으면 `approval-args-unavailable`로 승인이 막히고 거절·상세 검토·대화 이동이 가능하다. |
 | 봇 인스펙터 대시보드 | `testid:bot-dashboard-confirm-btn` | 미리보기 상자가 보이고 보기 전용이 아니어야 한다. | 확정을 누르면 미리보기 해시로 확정을 요청한다. 실패하면 상태 줄에 오류 문구가 뜬다. 처리 중에는 버튼이 꺼진다. |
 | 봇 인스펙터 대시보드 | `testid:bot-dashboard-metric-form`, `testid:bot-dashboard-metric-id-input`, `testid:bot-dashboard-metric-value-input`, `testid:bot-dashboard-metric-label-input`, `testid:bot-dashboard-metric-unit-input`, `testid:bot-dashboard-metric-submit-btn` | 보기 전용이 아니어야 폼이 보인다. | 지표 ID를 넣어야 추가 버튼이 켜진다. 값이 비면 null로, 숫자가 아니면 상태 줄 오류가 뜬다. 성공하면 칸이 비워진다. |
 | 봇 인스펙터 대시보드 | `testid:bot-dashboard-decision-form`, `testid:bot-dashboard-decision-title-input`, `testid:bot-dashboard-decision-reason-input`, `testid:bot-dashboard-decision-submit-btn` | 보기 전용이 아니어야 폼이 보인다. | 제목을 넣어야 추가 버튼이 켜진다. 이유는 선택이다. 결정은 open 상태로 보내진다. 성공하면 두 칸이 비워진다. |
