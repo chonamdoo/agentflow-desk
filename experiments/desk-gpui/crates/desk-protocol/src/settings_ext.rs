@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::client::{DeskClient, FactorySettings, decode_json_response};
+use crate::client::{DeskClient, FactorySettings, SelfImprovementSettings, decode_json_response};
 use crate::error::DeskError;
 use crate::setup::SetupSettings;
 use crate::types::AfState;
@@ -763,6 +763,8 @@ pub struct SettingsDocument {
     pub updates: UpdateModeSettings,
     #[serde(default)]
     pub factory: FactorySettings,
+    #[serde(default)]
+    pub self_improvement: SelfImprovementSettings,
     #[serde(default)]
     pub notifications: NotificationSettings,
     #[serde(default)]
