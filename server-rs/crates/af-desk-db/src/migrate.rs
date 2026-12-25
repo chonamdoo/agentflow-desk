@@ -4,13 +4,13 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -93,6 +93,8 @@ pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
     pub(crate) personal_boot_cleanup_done: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) search_conn: Arc<Mutex<Option<Connection>>>,
+    pub(crate) search_closed: Arc<AtomicBool>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
     pub(crate) last_access_ms: Arc<AtomicI64>,
@@ -118,6 +120,8 @@ impl DeskDb {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
+            search_conn: Arc::new(Mutex::new(None)),
+            search_closed: Arc::new(AtomicBool::new(false)),
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
@@ -132,6 +136,8 @@ impl DeskDb {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
+            search_conn: Arc::new(Mutex::new(None)),
+            search_closed: Arc::new(AtomicBool::new(false)),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
@@ -170,6 +176,36 @@ impl DeskDb {
         f(&guard)
     }
 
+    pub(crate) fn with_search_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let Some(path) = self.path.as_deref() else {
+            return self.with_conn(f);
+        };
+        let mut slot = self
+            .search_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.search_closed.load(Ordering::Acquire) {
+            return self.with_conn(f);
+        }
+        let conn = match slot.take() {
+            Some(conn) => conn,
+            None => match open_search_connection(path) {
+                Ok(conn) => conn,
+                Err(_) => return self.with_conn(f),
+            },
+        };
+        self.touch_access_time();
+        let tx = conn.unchecked_transaction()?;
+        let found = f(&tx)?;
+        if tx.finish().is_ok() {
+            *slot = Some(conn);
+        }
+        Ok(found)
+    }
+
     pub fn try_with_conn_maintenance<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
@@ -185,6 +221,13 @@ impl DeskDb {
         if self.path.is_none() {
             return Ok(());
         }
+        let mut slot = self
+            .search_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.search_closed.store(true, Ordering::Release);
+        slot.take();
+        drop(slot);
         let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
@@ -253,6 +296,18 @@ pub(crate) fn init_connection(
     configure_connection(conn)?;
     migrate_directory(conn, migrations_dir)?;
     finish_connection(conn, data_dir)
+}
+
+fn open_search_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -2000;
+         PRAGMA mmap_size = 0;
+         PRAGMA temp_store = FILE;",
+    )?;
+    Ok(conn)
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), DbError> {
