@@ -47,7 +47,9 @@ async fn mac_personal_management_real_server_journey() {
         .status()
         .expect("build personal_journey");
     assert!(status.success(), "personal_journey build failed");
-    let example_bin = root.join("server-rs/target/debug/examples/personal_journey");
+    let example_bin = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("server-rs/target"), std::path::PathBuf::from)
+        .join("debug/examples/personal_journey");
 
     let mut child_guard = ChildDropGuard(Some(
         Command::new(&example_bin)
