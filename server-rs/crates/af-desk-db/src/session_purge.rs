@@ -3,6 +3,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::SessionRecord;
@@ -69,7 +70,59 @@ const PERMISSION_ORIGIN_KEYS: [&str; 2] = ["sessionId", "kind"];
 pub struct DeletedSession {
     pub id: String,
     pub project_id: Option<String>,
+    pub cwd: String,
     pub worktree_path: Option<String>,
+    pub project_path: Option<String>,
+    pub checkpoint_refs: Vec<String>,
+    pub has_shared_ref_component: bool,
+}
+
+pub fn legacy_ref_component(session_id: &str) -> String {
+    let cleaned: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "_".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn checkpoint_ref_component(session_id: &str) -> String {
+    if !session_id.is_empty()
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !session_id.contains("--x")
+    {
+        return session_id.to_string();
+    }
+    let sanitized = legacy_ref_component(session_id);
+    let digest = Sha256::digest(session_id.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{sanitized}--x{hex}")
+}
+
+fn has_shared_checkpoint_component(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    let target_current = checkpoint_ref_component(session_id);
+    let mut stmt = conn.prepare("SELECT id FROM sessions WHERE id <> ?1 AND deleted_at IS NULL")?;
+    let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let other = row?;
+        if checkpoint_ref_component(&other) == target_current
+            || legacy_ref_component(&other) == target_current
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl DeskDb {
@@ -90,7 +143,15 @@ impl DeskDb {
                 if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
                     return Err(refused(code, message));
                 }
-                match run_gate(tx, data_dir, &session)? {
+                let project_path = match session.project_id.as_deref() {
+                    Some(id) => tx
+                        .query_row("SELECT path FROM projects WHERE id = ?1", [id], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()?,
+                    None => None,
+                };
+                match run_gate(data_dir, &session, project_path.as_deref()) {
                     RunGate::Over => {}
                     RunGate::Running => {
                         return Err(refused(
@@ -105,6 +166,14 @@ impl DeskDb {
                         ));
                     }
                 }
+                let checkpoint_refs = {
+                    let mut cp_stmt = tx.prepare(
+                        "SELECT ref FROM checkpoints WHERE session_id = ?1 ORDER BY idx ASC",
+                    )?;
+                    let rows = cp_stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let has_shared_ref_component = has_shared_checkpoint_component(tx, session_id)?;
                 tx.execute(
                     "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
                      VALUES ('session', ?1, -1, ?2, 0, NULL)
@@ -121,7 +190,11 @@ impl DeskDb {
                 Ok(DeletedSession {
                     id: session_id.to_string(),
                     project_id: session.project_id,
+                    cwd: session.cwd,
                     worktree_path: session.worktree_path,
+                    project_path,
+                    checkpoint_refs,
+                    has_shared_ref_component,
                 })
             })
         })
@@ -181,12 +254,12 @@ enum RunGate {
 }
 
 fn run_gate(
-    conn: &Connection,
     data_dir: Option<&Path>,
     session: &SessionRecord,
-) -> Result<RunGate, DbError> {
+    project_path: Option<&str>,
+) -> RunGate {
     if !session.is_af_bound() {
-        return Ok(RunGate::Over);
+        return RunGate::Over;
     }
     let run = session
         .af_run
@@ -194,27 +267,19 @@ fn run_gate(
         .map(str::trim)
         .filter(|run| !run.is_empty());
     let Some(run) = run else {
-        return Ok(RunGate::Unverified);
-    };
-    let project_path = match session.project_id.as_deref() {
-        Some(id) => conn
-            .query_row("SELECT path FROM projects WHERE id = ?1", [id], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?,
-        None => None,
+        return RunGate::Unverified;
     };
     let runs = data_dir
         .map(|dir| ProjectionReader::for_data_dir(dir).read_run_completion_map())
         .unwrap_or_default();
     let state = runs
-        .lookup(session.project_id.as_deref(), project_path.as_deref(), run)
+        .lookup(session.project_id.as_deref(), project_path, run)
         .and_then(|run| run.state.as_deref());
-    Ok(match state {
+    match state {
         Some("done" | "aborted") => RunGate::Over,
         Some(_) => RunGate::Running,
         None => RunGate::Unverified,
-    })
+    }
 }
 
 fn unfinished_session_reason(
