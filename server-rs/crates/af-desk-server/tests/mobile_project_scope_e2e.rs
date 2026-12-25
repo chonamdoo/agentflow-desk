@@ -8156,3 +8156,86 @@ async fn scoped_phone_deletes_no_conversation_outside_its_projects() {
     assert_eq!(kept(&own), (String::new(), 1));
     fx.stop().await;
 }
+
+#[tokio::test]
+async fn scoped_mobile_qa_requests_list_filters_project_and_af_run() {
+    let (port, root, _data_dir, state, srv_task) = start_test_server("qa-requests-filter").await;
+    let db = state.db.as_ref().expect("db");
+    for (id, name, dir) in [
+        ("proj-alpha", "Alpha QA", "work-alpha"),
+        ("proj-bravosecret", "Bravo QA", "work-bravo"),
+    ] {
+        let path = root.join(dir);
+        fs::create_dir_all(&path).expect("mkdir project");
+        db.create_project(&json!({ "id": id, "name": name, "path": path.to_string_lossy() }))
+            .expect("create project");
+    }
+
+    for (request_id, project_id, af_run, commit_sha) in [
+        ("req-a1", "proj-alpha", "run_a1", "aaaa1111"),
+        ("req-a2", "proj-alpha", "run_a2", "aaaa2222"),
+        ("req-b1", "proj-bravosecret", "run_b1", "bbbb1111"),
+    ] {
+        db.create_qa_request(&json!({
+            "requestId": request_id,
+            "projectId": project_id,
+            "commitSha": commit_sha,
+            "afRun": af_run,
+            "cardKey": format!("card-{request_id}")
+        }))
+        .expect("create qa request");
+    }
+
+    let request_ids = |body: &Value| -> BTreeSet<String> {
+        body["requests"]
+            .as_array()
+            .expect("requests array")
+            .iter()
+            .map(|item| item["requestId"].as_str().expect("requestId").to_string())
+            .collect()
+    };
+
+    let (status, all_body, all_raw) =
+        send_json(port, "cds_2616_alpha_std", "GET", "/api/qa/requests", None).await;
+    assert_eq!(status, StatusCode::OK, "{all_raw}");
+    assert_eq!(
+        request_ids(&all_body),
+        BTreeSet::from(["req-a1".to_string(), "req-a2".to_string()]),
+        "{all_raw}"
+    );
+    assert!(!all_raw.contains("req-b1"), "{all_raw}");
+    assert!(!all_raw.contains("proj-bravosecret"), "{all_raw}");
+
+    let (status, filtered_body, filtered_raw) = send_json(
+        port,
+        "cds_2616_alpha_std",
+        "GET",
+        "/api/qa/requests?projectId=proj-alpha&afRun=run_a1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered_raw}");
+    assert_eq!(
+        request_ids(&filtered_body),
+        BTreeSet::from(["req-a1".to_string()]),
+        "{filtered_raw}"
+    );
+    assert_eq!(filtered_body["requests"][0]["projectId"], "proj-alpha");
+    assert_eq!(filtered_body["requests"][0]["afRun"], "run_a1");
+
+    let (status, foreign_body, foreign_raw) = send_json(
+        port,
+        "cds_2616_alpha_std",
+        "GET",
+        "/api/qa/requests?projectId=proj-bravosecret",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{foreign_raw}");
+    assert_eq!(request_ids(&foreign_body), BTreeSet::new(), "{foreign_raw}");
+    assert!(!foreign_raw.contains("req-b1"), "{foreign_raw}");
+    assert!(!foreign_raw.contains("proj-bravosecret"), "{foreign_raw}");
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
