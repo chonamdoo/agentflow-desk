@@ -10,6 +10,7 @@ import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { StopAllDialog } from "@/components/shell/stop-all-dialog";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import { shellMetrics } from "@/lib/shell-metrics";
 import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
@@ -127,6 +128,98 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(screen.getByText("Bots")).toBeTruthy();
     expect(screen.getByText("Connections & channels")).toBeTruthy();
     expect(screen.getByText("Global E-Stop")).toBeTruthy();
+  });
+
+  it("skips snapshot subscription and row computation while CommandPalette is closed and shows latest rows on open", async () => {
+    const client = createMockClient();
+    const baseSnap = await client.getSnapshot();
+    const baseSession = baseSnap.sessions.find((s) => s.role === "agent");
+    if (!baseSession) {
+      throw new Error("Expected an agent session in mock snapshot");
+    }
+    const getSnapshotSpy = vi.spyOn(client, "getSnapshot");
+    const makeWaitingItem = (id: string, title: string, createdAt: string): InboxItem => ({
+      id,
+      kind: "message",
+      status: "open",
+      priority: "normal",
+      notify: "needs_you",
+      title,
+      body: null,
+      projectId: null,
+      sessionId: null,
+      threadId: null,
+      itemId: null,
+      requestId: null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      createdAt,
+      updatedAt: createdAt,
+      resolvedAt: null,
+      resolution: null,
+    });
+    const makeSnapshot = (seq: number, sessionTitle: string, oldestTitle: string) => ({
+      ...baseSnap,
+      seq,
+      inbox: [
+        makeWaitingItem(`ib-newer-${seq}`, `Newer waiting ${seq}`, "2026-01-02T00:00:00.000Z"),
+        makeWaitingItem(`ib-oldest-${seq}`, oldestTitle, "2026-01-01T00:00:00.000Z"),
+      ],
+      sessions: [
+        ...baseSnap.sessions,
+        {
+          ...baseSession,
+          id: `s-latest-${seq}`,
+          title: sessionTitle,
+          archivedAt: null,
+        },
+      ],
+    });
+
+    const { queryClient } = renderWithClient(<CommandPalette />, client, { withRouter: true });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getSnapshotSpy).not.toHaveBeenCalled();
+
+    const dateParseSpy = vi.spyOn(Date, "parse");
+    act(() => {
+      queryClient.setQueryData(
+        snapshotKey,
+        makeSnapshot(baseSnap.seq + 1, "Intermediate session 1", "Intermediate waiting 1"),
+      );
+    });
+    act(() => {
+      queryClient.setQueryData(
+        snapshotKey,
+        makeSnapshot(baseSnap.seq + 2, "Intermediate session 2", "Intermediate waiting 2"),
+      );
+    });
+    act(() => {
+      queryClient.setQueryData(
+        snapshotKey,
+        makeSnapshot(
+          baseSnap.seq + 3,
+          "Latest session after updates",
+          "Oldest waiting after updates",
+        ),
+      );
+    });
+
+    expect(dateParseSpy).not.toHaveBeenCalled();
+    expect(getSnapshotSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText("Latest session after updates")).toBeNull();
+
+    act(() => {
+      useUiStore.setState({ paletteOpen: true });
+    });
+
+    const nextWaiting = await screen.findByTestId("palette-next-waiting");
+    expect(nextWaiting.textContent).toContain("Oldest waiting after updates");
+    expect(screen.getByText("Latest session after updates")).toBeTruthy();
+    expect(dateParseSpy).toHaveBeenCalled();
+    expect(getSnapshotSpy).not.toHaveBeenCalled();
   });
 
   it("opens StopAllDialog from CommandPalette, keeps failures unlatched, and reflects already-stopped state", async () => {
