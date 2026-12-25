@@ -4750,6 +4750,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        if source.archived_at.is_some() || source.status == "archived" {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: "Cannot start a side chat on an archived session".to_string(),
+            });
+        }
         new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
@@ -5039,6 +5045,16 @@ async fn handle_queue(
         let provider_update_peek = Arc::clone(&ctx.state.provider_update);
         let peeked = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
+            if current.archived_at.is_some() || current.status == "archived" {
+                return Err(DbError::Conflict {
+                    code: if matches!(current.role.as_str(), "orchestrator" | "pm") {
+                        "role_session_archived"
+                    } else {
+                        "session_archived"
+                    },
+                    message: format!("Session {sid_peek} is archived"),
+                });
+            }
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
             super::queued_turns::check_send_now(
                 db,

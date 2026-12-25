@@ -361,7 +361,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.refresh": "새로고침",
   "channels.deviceAsk.title": "휴대폰에 한 번만 물어보기",
   "channels.deviceAsk.desc":
-    "휴대폰에서 허용할 때마다 한 번만 받아요. 답은 이 화면에만 보이고 저장하지 않아요. 봇에게도 보내지 않아요.",
+    "휴대폰에서 허용할 때마다 한 번만 받아요. 답은 이 화면에만 보이고 저장하지 않아요. “이 대화에 넣기”를 누를 때만 봇에게 보내요.",
   "channels.deviceAsk.noPhone": "연결된 휴대폰이 없어요. 휴대폰을 먼저 연결하세요.",
   "channels.deviceAsk.connectPhone": "휴대폰 연결하기",
   "channels.deviceAsk.noBot": "켜져 있는 봇이 없어요. 봇을 먼저 만드세요.",
@@ -379,6 +379,16 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.deviceAsk.ask": "물어보기",
   "channels.deviceAsk.cancel": "그만 물어보기",
   "channels.deviceAsk.clear": "지우기",
+  "channels.deviceAsk.insert": "이 대화에 넣기",
+  "channels.deviceAsk.insertHelp":
+    "누르면 고른 봇과의 대화에 넣어요. AI 회사로 전달되고 대화 기록에 남아요. 봇이 바로 한 번 답해요.",
+  "channels.deviceAsk.inserting": "넣는 중",
+  "channels.deviceAsk.inserted": "대화에 넣었어요. 봇의 답은 봇 화면에서 보세요.",
+  "channels.deviceAsk.insertFailed": "대화에 넣지 못했어요. 잠시 뒤 다시 하세요.",
+  "channels.deviceAsk.insertBlocked": "지금 이 봇의 AI에는 넣을 수 없어요. 다른 봇을 고르세요.",
+  "channels.deviceAsk.insertMemoryUnknown":
+    "넣지 않았어요. 이 봇의 AI가 휴대폰 글을 따로 기억하지 않게 막을 수 있는지 아직 확인되지 않았어요. 다른 봇을 골라 다시 물어보세요.",
+  "channels.deviceAsk.insertLost": "이 답은 더 넣을 수 없어서 지웠어요. 휴대폰에 다시 물어보세요.",
   "channels.deviceAsk.preparing": "휴대폰 준비 전",
   "channels.deviceAsk.waiting": "휴대폰에서 확인 중",
   "channels.deviceAsk.unsupported": "휴대폰 권한 필요",
