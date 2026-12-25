@@ -110,6 +110,41 @@ impl BotsPane {
         self.page_viewer.is_some()
     }
 
+    pub(crate) fn viewing_page_library_for(&self, bot: &str) -> bool {
+        self.selected_bot_id() == Some(bot)
+            && self.active_room_id().is_none()
+            && !self.scope_is_unverified()
+            && self.connected
+            && self
+                .page_viewer
+                .as_ref()
+                .is_some_and(|v| v.page_id.is_none())
+    }
+
+    pub(crate) fn begin_pages_refresh_for_bot(
+        &mut self,
+        bot: &str,
+    ) -> Option<(Option<String>, u64)> {
+        if self.selected_bot_id() != Some(bot)
+            || self.active_room_id().is_some()
+            || self.scope_is_unverified()
+            || !self.connected
+        {
+            return None;
+        }
+        let viewer = self.page_viewer.as_mut()?;
+        self.page_serial = self.page_serial.wrapping_add(1);
+        viewer.serial = self.page_serial;
+        Some((viewer.page_id.clone(), viewer.serial))
+    }
+
+    pub(crate) fn begin_memory_refresh_for_bot(&mut self, bot: &str) -> Option<u64> {
+        if !self.viewing_page_library_for(bot) {
+            return None;
+        }
+        self.memory_panel.begin_realtime_reload(bot)
+    }
+
     pub(super) fn open_pages(
         &mut self,
         page_id: Option<String>,
@@ -203,6 +238,8 @@ impl BotsPane {
                     }
                 }
             }));
+        } else {
+            viewer.timer = None;
         }
         cx.notify();
     }

@@ -103,7 +103,11 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
     ]
 }
 
-fn sample_session_meta(provider: &str, model: Option<&str>, effort: Option<&str>) -> SessionModelMeta {
+fn sample_session_meta(
+    provider: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> SessionModelMeta {
     SessionModelMeta {
         role: "pm".to_string(),
         provider: provider.to_string(),
@@ -126,11 +130,7 @@ fn deleting_active_project_last_conversation_enters_workspace_empty_without_ghos
         None
     );
     assert_eq!(
-        resolve_empty_project_session_fallback(
-            CenterMode::Project,
-            Some("proj-a"),
-            Some("proj-a"),
-        ),
+        resolve_empty_project_session_fallback(CenterMode::Project, Some("proj-a"), Some("proj-a"),),
         EmptyProjectSessionFallback::EnterWorkspaceEmpty
     );
 
@@ -146,19 +146,11 @@ fn deleting_active_project_last_conversation_enters_workspace_empty_without_ghos
 #[test]
 fn deleting_non_active_project_or_conversation_preserves_active_workspace() {
     assert_eq!(
-        resolve_empty_project_session_fallback(
-            CenterMode::Project,
-            Some("proj-a"),
-            Some("proj-b"),
-        ),
+        resolve_empty_project_session_fallback(CenterMode::Project, Some("proj-a"), Some("proj-b"),),
         EmptyProjectSessionFallback::ClearSessionOnly
     );
     assert_eq!(
-        resolve_empty_project_session_fallback(
-            CenterMode::Home,
-            Some("proj-a"),
-            Some("proj-a"),
-        ),
+        resolve_empty_project_session_fallback(CenterMode::Home, Some("proj-a"), Some("proj-a"),),
         EmptyProjectSessionFallback::ClearSessionOnly
     );
 
@@ -265,7 +257,10 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     );
     assert!(!stale_matched);
     assert_eq!(pending.get("sess-1").map(|(g, _)| *g), Some(2));
-    assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("claude"));
+    assert_eq!(
+        session_providers.get("sess-1").map(String::as_str),
+        Some("claude")
+    );
 
     let failed_matched = apply_session_model_patch_failed(
         &registry,
@@ -308,7 +303,10 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
         sessions_meta["sess-1"].account_id.as_deref(),
         Some("sub-codex-1")
     );
-    assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("codex"));
+    assert_eq!(
+        session_providers.get("sess-1").map(String::as_str),
+        Some("codex")
+    );
 }
 
 #[test]
@@ -326,7 +324,10 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
             "af.compositions.updated",
             json!({ "action": "saved", "projectId": "proj-a", "compositionId": "wf-1" }),
         ),
-        ("bots.estop.updated", json!({ "estop": true, "active": true })),
+        (
+            "bots.estop.updated",
+            json!({ "estop": true, "active": true }),
+        ),
         ("bot.created", json!({ "botId": "bot-2" })),
         ("bot.approval.created", json!({ "botId": "bot-2" })),
         (
@@ -347,6 +348,14 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
             json!({ "botId": "deep-bot", "messageId": "msg-1", "phase": "failed" }),
         ),
         ("bot.chat.message", json!({ "botId": "deep-bot" })),
+        ("factory.item.updated", json!({ "projectId": "proj-a" })),
+        ("bot.memory.changed", json!({ "botId": "bot-2" })),
+        ("bot.memory.forgotten", json!({ "botId": "bot-2" })),
+        ("bot.memory.expired", json!({ "botId": "bot-2" })),
+        (
+            "bot.page_updated",
+            json!({ "botId": "deep-bot", "pageId": "page-1", "action": "revoked" }),
+        ),
     ];
 
     let mut mapped = Vec::new();
@@ -377,7 +386,10 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
         mapped.get(2),
         Some(BackendMsg::AfCompositionsUpdated { connection: 1, project_id: Some(p) }) if p == "proj-a"
     ));
-    assert!(matches!(mapped.get(3), Some(BackendMsg::BotsEstopUpdated(Some(true)))));
+    assert!(matches!(
+        mapped.get(3),
+        Some(BackendMsg::BotsEstopUpdated(Some(true)))
+    ));
     assert!(matches!(
         mapped.get(4),
         Some(BackendMsg::BotsListChanged { bot_id: Some(b) }) if b == "bot-2"
@@ -405,6 +417,21 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
     assert!(matches!(
         mapped.get(11),
         Some(BackendMsg::BotChatChanged { bot_id, progress: None, .. }) if bot_id == "deep-bot"
+    ));
+    assert!(matches!(
+        mapped.get(12),
+        Some(BackendMsg::FactoryChanged { project_id: Some(pid), event_type })
+            if pid == "proj-a" && event_type == "factory.item.updated"
+    ));
+    for index in 13..=15 {
+        assert!(matches!(
+            mapped.get(index),
+            Some(BackendMsg::BotMemoryChanged { bot_id }) if bot_id == "bot-2"
+        ));
+    }
+    assert!(matches!(
+        mapped.get(16),
+        Some(BackendMsg::BotScopeChanged(bot_id)) if bot_id == "deep-bot"
     ));
 }
 

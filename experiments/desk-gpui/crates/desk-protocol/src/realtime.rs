@@ -257,6 +257,14 @@ pub enum RealtimeNotice {
         bot_id: Option<String>,
         event_type: String,
     },
+    BotMemoryUpdated {
+        bot_id: String,
+        event_type: String,
+    },
+    FactoryUpdated {
+        project_id: Option<String>,
+        event_type: String,
+    },
     SwarmBatchUpdated(crate::orchestration::SwarmBatchRealtimeEvent),
     AutomationsUpdated {
         automation_id: Option<String>,
@@ -1244,9 +1252,18 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 });
             }
         }
+        ty if ty.starts_with("bot.memory.") => {
+            if let Some(bid) = bot_id {
+                notices.push(RealtimeNotice::BotMemoryUpdated {
+                    bot_id: bid,
+                    event_type: ty.to_string(),
+                });
+            }
+        }
         _ if ty.starts_with("bot.chat.")
             || ty.starts_with("bot.run.")
             || ty.starts_with("bot.page.")
+            || ty == "bot.page_updated"
             || ty.starts_with("bot.tool.")
             || ty.starts_with("bot.binding.")
             || ty.starts_with("bot.channel_binding.")
@@ -1332,6 +1349,10 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
                 .into_iter()
                 .collect()
         }
+        ty if ty.starts_with("factory.") => vec![RealtimeNotice::FactoryUpdated {
+            project_id: extract_non_empty_str(payload, &["projectId", "project_id"]),
+            event_type: ty.to_string(),
+        }],
         ty if ty.starts_with("automation.") => {
             let automation_id =
                 extract_non_empty_str(payload, &["automationId", "automation_id", "id"]).or_else(
@@ -2170,5 +2191,105 @@ mod tests {
                 error_message: Some("unauthorized".into()),
             }]
         );
+    }
+
+    #[test]
+    fn classifies_factory_bot_memory_and_bot_page_updated_notices() {
+        for ev_type in [
+            "factory.loop.updated",
+            "factory.item.updated",
+            "factory.lesson.updated",
+            "factory.digest.created",
+        ] {
+            let env = RawEventEnvelope {
+                seq: 501,
+                session_id: None,
+                event_type: ev_type.into(),
+                payload: serde_json::json!({ "projectId": "proj-1" }),
+                ts: String::new(),
+            };
+            assert_eq!(
+                classify_realtime_event_notices(&env),
+                vec![RealtimeNotice::FactoryUpdated {
+                    project_id: Some("proj-1".into()),
+                    event_type: ev_type.into(),
+                }]
+            );
+        }
+
+        let factory_without_project = RawEventEnvelope {
+            seq: 502,
+            session_id: None,
+            event_type: "factory.loop.updated".into(),
+            payload: serde_json::json!({ "state": "idle" }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&factory_without_project),
+            vec![RealtimeNotice::FactoryUpdated {
+                project_id: None,
+                event_type: "factory.loop.updated".into(),
+            }]
+        );
+
+        for ev_type in [
+            "bot.memory.changed",
+            "bot.memory.forgotten",
+            "bot.memory.expired",
+        ] {
+            let env = RawEventEnvelope {
+                seq: 503,
+                session_id: None,
+                event_type: ev_type.into(),
+                payload: serde_json::json!({ "botId": "bot-9" }),
+                ts: String::new(),
+            };
+            assert_eq!(
+                classify_realtime_event_notices(&env),
+                vec![RealtimeNotice::BotMemoryUpdated {
+                    bot_id: "bot-9".into(),
+                    event_type: ev_type.into(),
+                }]
+            );
+        }
+
+        let memory_missing_bot = RawEventEnvelope {
+            seq: 504,
+            session_id: None,
+            event_type: "bot.memory.changed".into(),
+            payload: serde_json::json!({ "botId": "   " }),
+            ts: String::new(),
+        };
+        assert!(classify_realtime_event_notices(&memory_missing_bot).is_empty());
+
+        let page_updated = RawEventEnvelope {
+            seq: 505,
+            session_id: None,
+            event_type: "bot.page_updated".into(),
+            payload: serde_json::json!({
+                "botId": "bot-9",
+                "pageId": "page-1",
+                "action": "revoked"
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&page_updated),
+            vec![RealtimeNotice::BotChatUpdated {
+                bot_id: "bot-9".into(),
+                conversation_id: None,
+                event_type: "bot.page_updated".into(),
+                progress: None,
+            }]
+        );
+
+        let page_missing_bot = RawEventEnvelope {
+            seq: 506,
+            session_id: None,
+            event_type: "bot.page_updated".into(),
+            payload: serde_json::json!({ "pageId": "page-1" }),
+            ts: String::new(),
+        };
+        assert!(classify_realtime_event_notices(&page_missing_bot).is_empty());
     }
 }

@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_protocol::bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 use desk_protocol::{
     BotPatchRequest, CreateBotRequest, DeskClient, DeskConfig, EffectiveWriteScopeView,
+    RealtimeClient, RealtimeNotice,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -519,4 +520,181 @@ async fn real_server_mac_approval_lets_the_bot_tool_run_once() {
         1,
         "{boots}"
     );
+}
+
+async fn recv_matching_notice<F>(
+    notices: &mut tokio::sync::broadcast::Receiver<RealtimeNotice>,
+    label: &str,
+    mut predicate: F,
+) -> RealtimeNotice
+where
+    F: FnMut(&RealtimeNotice) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match notices.recv().await {
+                Ok(notice) if predicate(&notice) => return notice,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("realtime notices channel closed while waiting for {label}");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for realtime notice: {label}"))
+}
+
+#[tokio::test]
+async fn real_server_emits_factory_memory_and_page_updated_realtime_notices() {
+    use desk_protocol::bot_pages::PageView;
+    let root_guard = temp_dir("realtime-sync-notices");
+    let root = &root_guard.0;
+    let repo_dir = root.join("repo");
+    let dirs = [
+        root.join("data"),
+        root.join("lock"),
+        root.join("user-home"),
+        repo_dir.clone(),
+    ];
+    for dir in &dirs {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let srv = spawn_isolated_server(root, &dirs[0], &dirs[1], &dirs[2], None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+    let handle = RealtimeClient::new(client.clone()).start().await.unwrap();
+    let mut notices = handle.subscribe_notices();
+    let http = reqwest::Client::new();
+
+    let created_project: Value = http
+        .post(format!("{}/api/projects", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&serde_json::json!({
+            "name": "Realtime Demo",
+            "path": repo_dir.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created_project["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    http.post(format!(
+        "{}/api/projects/{project_id}/kill-switch",
+        srv.base_url
+    ))
+    .bearer_auth(TEST_TOKEN)
+    .json(&serde_json::json!({ "active": true }))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    recv_matching_notice(&mut notices, "factory.loop.updated", |notice| {
+        matches!(
+            notice,
+            RealtimeNotice::FactoryUpdated {
+                project_id: Some(pid),
+                event_type,
+            } if pid == &project_id && event_type == "factory.loop.updated"
+        )
+    })
+    .await;
+
+    let bot = client
+        .create_bot(&create_request(
+            "rt-sync-bot",
+            "unknown-provider",
+            "read_only",
+        ))
+        .await
+        .unwrap();
+    let created_note = client
+        .create_bot_memory(
+            &bot.bot_id,
+            &serde_json::json!({
+                "title": "기억 제목",
+                "body": "기억 내용",
+                "pinned": false,
+                "priority": 0
+            }),
+        )
+        .await
+        .unwrap();
+    recv_matching_notice(&mut notices, "bot.memory.changed", |notice| {
+        matches!(
+            notice,
+            RealtimeNotice::BotMemoryUpdated { bot_id, event_type }
+                if bot_id == &bot.bot_id && event_type == "bot.memory.changed"
+        )
+    })
+    .await;
+
+    client
+        .forget_bot_memory(
+            &bot.bot_id,
+            &created_note.note.note_id,
+            created_note.note.rev,
+        )
+        .await
+        .unwrap();
+    recv_matching_notice(&mut notices, "bot.memory.forgotten", |notice| {
+        matches!(
+            notice,
+            RealtimeNotice::BotMemoryUpdated { bot_id, event_type }
+                if bot_id == &bot.bot_id && event_type == "bot.memory.forgotten"
+        )
+    })
+    .await;
+
+    let page = "rt-page";
+    let page_body = serde_json::json!({
+        "pageId": page,
+        "title": "실시간 페이지",
+        "sourceKind": "page_blocks_v1",
+        "blocks": [{
+            "kind": "SlideDeck",
+            "title": "변경",
+            "slides": [{ "id": "first", "heading": "검토", "body": "첫 번째" }]
+        }]
+    });
+    http.post(format!("{}/api/bots/{}/pages", srv.base_url, bot.bot_id))
+        .bearer_auth(TEST_TOKEN)
+        .json(&page_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    recv_matching_notice(&mut notices, "bot.page_updated create", |notice| {
+        matches!(
+            notice,
+            RealtimeNotice::BotChatUpdated { bot_id, event_type, .. }
+                if bot_id == &bot.bot_id && event_type == "bot.page_updated"
+        )
+    })
+    .await;
+
+    client.revoke_bot_page(&bot.bot_id, page).await.unwrap();
+    recv_matching_notice(&mut notices, "bot.page_updated revoke", |notice| {
+        matches!(
+            notice,
+            RealtimeNotice::BotChatUpdated { bot_id, event_type, .. }
+                if bot_id == &bot.bot_id && event_type == "bot.page_updated"
+        )
+    })
+    .await;
+    assert!(matches!(
+        client.read_bot_pages(&bot.bot_id, Some(page)).await,
+        PageView::Failed(Some(410))
+    ));
+
+    handle.shutdown().await;
 }
