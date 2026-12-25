@@ -71,10 +71,11 @@ fn run_template_git(
 }
 
 fn build_git_repo_in(dir: &std::path::Path, spec: &GitRepoTemplateSpec<'_>) -> std::io::Result<()> {
-    let init: &[&str] = spec
-        .branch
-        .map_or(&["init", "-q"], |b| &["init", "-q", "-b", b]);
-    run_template_git(dir, spec.user, init)?;
+    let mut init = vec!["init", "-q"];
+    if let Some(branch) = spec.branch {
+        init.extend(["-b", branch]);
+    }
+    run_template_git(dir, spec.user, &init)?;
     run_template_git(dir, spec.user, &["config", "user.name", spec.user.0])?;
     run_template_git(dir, spec.user, &["config", "user.email", spec.user.1])?;
     for (rel, content) in spec.files {
