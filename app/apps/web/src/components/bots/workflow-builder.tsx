@@ -1306,6 +1306,8 @@ function SingleBotWorkflowBuilder({
       prev.includes(skillId) ? prev.filter((id) => id !== skillId) : [...prev, skillId],
     );
   };
+  const pinnedSkillIdSet = new Set(availableSkills.map((sk) => sk.skillId));
+  const unpinnedSelectedSkillIds = selectedSkills.filter((id) => !pinnedSkillIdSet.has(id));
 
   return (
     <div data-testid="workflow-builder" className="flex flex-col gap-2.5 text-xs">
@@ -1421,24 +1423,51 @@ function SingleBotWorkflowBuilder({
             </div>
           ) : null}
 
-          {triggersSkillsAvailable && availableSkills.length > 0 ? (
+          {(triggersSkillsAvailable && availableSkills.length > 0) ||
+          unpinnedSelectedSkillIds.length > 0 ? (
             <div data-testid="workflow-skills-section" className="flex flex-col gap-1">
               <span className="font-semibold text-muted-foreground">연결 스킬</span>
-              <div className="flex flex-wrap gap-1">
-                {availableSkills.map((sk) => {
-                  const active = selectedSkills.includes(sk.skillId);
-                  return (
-                    <button
-                      key={sk.skillId}
-                      type="button"
-                      onClick={() => toggleSkill(sk.skillId)}
-                      className={`${active ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
-                    >
-                      {sk.name}
-                    </button>
-                  );
-                })}
-              </div>
+              {triggersSkillsAvailable && availableSkills.length > 0 ? (
+                <div className="flex flex-wrap gap-1">
+                  {availableSkills.map((sk) => {
+                    const active = selectedSkills.includes(sk.skillId);
+                    return (
+                      <button
+                        key={sk.skillId}
+                        type="button"
+                        onClick={() => toggleSkill(sk.skillId)}
+                        className={`${active ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-2xs`}
+                      >
+                        {sk.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+              {unpinnedSelectedSkillIds.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <p
+                    data-testid="workflow-unpinned-skills-note"
+                    className="text-2xs text-[var(--needs,var(--status-waiting))]"
+                  >
+                    {t("bots.workflows.skills.unpinnedNote")}
+                  </p>
+                  <div className="flex flex-wrap gap-1">
+                    {unpinnedSelectedSkillIds.map((skillId) => (
+                      <button
+                        key={skillId}
+                        type="button"
+                        aria-pressed={true}
+                        data-testid={`workflow-unpinned-skill-${skillId}`}
+                        onClick={() => toggleSkill(skillId)}
+                        className={`${AF_BTN_DANGER} max-w-full break-all px-2 py-0.5 text-2xs`}
+                      >
+                        {skillId} · {t("bots.workflows.skills.unpinnedBadge")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

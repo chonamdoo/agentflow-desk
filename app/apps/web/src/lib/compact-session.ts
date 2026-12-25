@@ -2,12 +2,15 @@ import type { ProviderInfo, Session, UiLanguage } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { usageKeys } from "@/components/usage/api";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
 import { ApiRequestError } from "./api/http";
 import { type MessageKey, type MessageParams, t, translate, useI18n } from "./i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "./offline-guard";
 import { useSnapshotData } from "./queries";
 import { checksRunning } from "./transcript/checks";
+import { VIEW_ONLY_CHANGE_REASON } from "./view-only";
 
 export const COMPACTION_SETTINGS_ANCHOR = "compaction";
 export const COMPACTION_THRESHOLD_MIN = 1;
@@ -54,7 +57,7 @@ export function formatCompactionThresholdError(error: unknown, lang?: UiLanguage
   return say("settings.compaction.invalidError");
 }
 
-const NOT_STARTED = new Set<Session["status"]>(["created", "queued", "starting"]);
+const NOT_STARTED = new Set<Session["status"]>(["created", "starting"]);
 
 /**
  * Whether "Compact now" applies to a session at all: its provider reports `capabilities.compact`
@@ -77,8 +80,6 @@ export function compactBlocked(
 ): string | null {
   if (session.status === "waiting")
     return isKo ? "대기 중인 질문에 먼저 답해 주세요" : "Answer what it's waiting on first";
-  if (session.status === "running")
-    return isKo ? "답변을 마친 뒤 압축할 수 있습니다" : "Wait for the running turn to finish";
   if (NOT_STARTED.has(session.status))
     return isKo ? "대화가 아직 시작되지 않았습니다" : "The session hasn't started yet";
   if (!session.resumeToken)
@@ -101,6 +102,8 @@ export function useCompactSession(session: Session) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const client = useClient();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
   const queryClient = useQueryClient();
   const provider = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider),
@@ -123,16 +126,23 @@ export function useCompactSession(session: Session) {
       }),
   });
   const supported = compactSupported(session, provider);
+  const blocked = supported
+    ? viewOnly
+      ? VIEW_ONLY_CHANGE_REASON
+      : disconnected
+        ? offlineActionErrorMessage(lang)
+        : compact.isPending
+          ? isKo
+            ? "압축 요청 중…"
+            : "Requesting compaction…"
+          : compactBlocked(session, checking, isKo)
+    : null;
   return {
     supported,
-    blocked: supported
-      ? compact.isPending
-        ? isKo
-          ? "압축 요청 중…"
-          : "Requesting compaction…"
-        : compactBlocked(session, checking, isKo)
-      : null,
+    blocked,
     pending: compact.isPending,
-    compact: () => compact.mutate(),
+    compact: () => {
+      if (blocked === null) compact.mutate();
+    },
   };
 }

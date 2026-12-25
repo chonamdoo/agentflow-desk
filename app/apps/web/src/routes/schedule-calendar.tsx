@@ -6,8 +6,43 @@ import { InfoHint } from "@/components/common/info-hint";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
+import type { ScheduleCalendarOccurrence, ScheduleCalendarUpcoming } from "@/lib/schedule-calendar";
 
 type Mode = "day" | "week" | "month";
+type BotScheduleEntry = ScheduleCalendarOccurrence | ScheduleCalendarUpcoming;
+type CalendarEntry =
+  | {
+      readonly kind: "automation";
+      readonly key: string;
+      readonly atMs: number;
+      readonly run: ScheduledRun;
+    }
+  | {
+      readonly kind: "bot";
+      readonly key: string;
+      readonly atMs: number;
+      readonly item: BotScheduleEntry;
+    };
+
+function botStatusLabel(status: string, t: ReturnType<typeof useI18n>["t"]): string {
+  switch (status) {
+    case "upcoming":
+      return t("schedules.status.upcoming");
+    case "running":
+      return t("schedules.status.running");
+    case "paused":
+      return t("schedules.status.paused");
+    case "completed":
+      return t("schedules.status.completed");
+    case "failed":
+      return t("schedules.status.failed");
+    case "cancelled":
+    case "canceled":
+      return t("schedules.status.cancelled");
+    default:
+      return status;
+  }
+}
 
 function deviceDay(instant: Date) {
   return new Date(Date.UTC(instant.getFullYear(), instant.getMonth(), instant.getDate(), 12));
@@ -37,13 +72,17 @@ export function calendarDays(date: Date, mode: Mode) {
 export function ScheduleCalendar({
   projects,
   runs,
+  botOccurrences = [],
+  botUpcoming = [],
   children,
 }: {
   runs: readonly ScheduledRun[];
+  botOccurrences?: readonly ScheduleCalendarOccurrence[];
+  botUpcoming?: readonly ScheduleCalendarUpcoming[];
   projects: ReadonlyMap<string, { id: string; name: string }>;
   children: ReactNode;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const ko = lang === "ko";
   const [mode, setMode] = useState<Mode>("week");
   const [selected, setSelected] = useState<Date | null>(null);
@@ -76,12 +115,31 @@ export function ScheduleCalendar({
     week: ko ? "주간" : "Week",
     month: ko ? "월간" : "Month",
   };
-  const grouped = new Map<number, ScheduledRun[]>();
-  for (const run of runs) {
-    const key = deviceDay(new Date(run.at)).getTime();
+  const grouped = new Map<number, CalendarEntry[]>();
+  const pushGrouped = (entry: CalendarEntry) => {
+    const key = deviceDay(new Date(entry.atMs)).getTime();
     const group = grouped.get(key) ?? [];
-    group.push(run);
+    group.push(entry);
     grouped.set(key, group);
+  };
+  for (const run of runs) {
+    pushGrouped({
+      kind: "automation",
+      key: JSON.stringify(["automation", run.automationId, run.projectId, run.at]),
+      atMs: Date.parse(run.at),
+      run,
+    });
+  }
+  for (const occ of botOccurrences) {
+    pushGrouped({
+      kind: "bot",
+      key: JSON.stringify(["bot-occ", occ.id]),
+      atMs: occ.scheduledAtMs,
+      item: occ,
+    });
+  }
+  for (const group of grouped.values()) {
+    group.sort((a, b) => a.atMs - b.atMs);
   }
 
   const date = new Intl.DateTimeFormat(lang, {
@@ -91,9 +149,22 @@ export function ScheduleCalendar({
     weekday: "short",
   });
   const entries = grouped.get(anchor.getTime()) ?? [];
-  const later = runs.filter((run) => deviceDay(new Date(run.at)).getTime() > anchor.getTime());
+  const laterMap = new Map<string, CalendarEntry>();
+  for (const run of runs) {
+    const atMs = Date.parse(run.at);
+    if (deviceDay(new Date(atMs)).getTime() <= anchor.getTime()) continue;
+    const key = JSON.stringify(["automation", run.automationId, run.projectId, run.at]);
+    laterMap.set(key, { kind: "automation", key, atMs, run });
+  }
+  for (const item of botUpcoming) {
+    if (deviceDay(new Date(item.scheduledAtMs)).getTime() <= anchor.getTime()) continue;
+    const key = JSON.stringify(["bot-up", item.botId, item.routineId, item.scheduledAtMs]);
+    laterMap.set(key, { kind: "bot", key, atMs: item.scheduledAtMs, item });
+  }
+  const later = [...laterMap.values()].sort((a, b) => a.atMs - b.atMs);
+  const hasAnyItems = runs.length > 0 || botOccurrences.length > 0 || botUpcoming.length > 0;
   const zone = time.resolvedOptions().timeZone;
-  function list(items: readonly ScheduledRun[], preview: boolean) {
+  function list(items: readonly CalendarEntry[], preview: boolean) {
     if (!items.length)
       return (
         <p className="rounded-[var(--r-lg)] border bg-card p-[var(--s4u)] text-sm text-muted-foreground">
@@ -108,12 +179,53 @@ export function ScheduleCalendar({
       );
     return (
       <ul className="divide-y rounded-[var(--r-lg)] border bg-card">
-        {items.map((run) => {
+        {items.map((entry) => {
+          if (entry.kind === "bot") {
+            const { item } = entry;
+            const at = new Date(item.scheduledAtMs);
+            const iso = at.toISOString();
+            return (
+              <li
+                key={entry.key}
+                data-testid={`schedule-bot-item-${item.routineId}`}
+                className="flex items-center gap-[var(--s3u)] p-[var(--s4u)] text-sm"
+              >
+                {!preview && (
+                  <time className="text-xl font-bold tabular-nums text-primary" dateTime={iso}>
+                    {time.format(at)}
+                  </time>
+                )}
+                <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  <p className="font-semibold">{item.title}</p>
+                  <div className="mt-[var(--s1u)] flex flex-wrap items-center gap-x-[var(--s1_5u)] gap-y-[var(--s0_5u)] text-xs text-muted-foreground">
+                    {preview && (
+                      <time dateTime={iso}>
+                        {date.format(deviceDay(at))} · {time.format(at)} ·
+                      </time>
+                    )}
+                    <span>{item.botName}</span>
+                    {item.scheduleSummary && <span>· {item.scheduleSummary}</span>}
+                    <span>· {botStatusLabel(item.status, t)}</span>
+                  </div>
+                </div>
+                <Link
+                  to="/bots/$botId"
+                  params={{ botId: item.botId }}
+                  title={t("schedules.botScheduleLink")}
+                  aria-label={t("schedules.botScheduleLink")}
+                  className="grid size-11 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-accent"
+                >
+                  <ChevronRight className="size-4" />
+                </Link>
+              </li>
+            );
+          }
+          const { run } = entry;
           const project = run.projectId ? projects.get(run.projectId) : null;
           const at = new Date(run.at);
           return (
             <li
-              key={JSON.stringify([run.automationId, run.projectId, run.at])}
+              key={entry.key}
               className="flex items-center gap-[var(--s3u)] p-[var(--s4u)] text-sm"
             >
               {!preview && (
@@ -260,7 +372,7 @@ export function ScheduleCalendar({
             })}
           </div>
         )}
-        {runs.length === 0 ? (
+        {!hasAnyItems ? (
           children
         ) : (
           <div className="space-y-[var(--s2u)]">
