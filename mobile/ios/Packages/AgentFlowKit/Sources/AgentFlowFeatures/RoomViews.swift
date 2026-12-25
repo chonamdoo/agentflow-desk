@@ -220,24 +220,31 @@ public struct EditRoomMembersSheetView: View {
     private let room: RoomSummary
     private let allBots: [BotSummary]
     private let isUpdating: Bool
+    private let errorMessage: String?
     private let onSave: (String?, [String], String?) -> Void
 
     @State private var name: String
     @State private var selectedBotIds: [String]
     @State private var selectedMode: RoomMode
+    @State private var didSubmitSave = false
 
     public init(
         room: RoomSummary,
         allBots: [BotSummary],
         isUpdating: Bool,
+        errorMessage: String? = nil,
         onSave: @escaping (String?, [String], String?) -> Void
     ) {
         self.room = room
-        self.allBots = allBots
+        let eligibleBots = allBots.filter(isRoomEligibleBot)
+        let eligibleIds = Set(eligibleBots.map(\.id))
+        self.allBots = eligibleBots
         self.isUpdating = isUpdating
+        self.errorMessage = errorMessage
         self.onSave = onSave
         self._name = State(initialValue: room.name)
-        let initialMembers = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
+        let initialMembers = (room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members)
+            .filter { eligibleIds.contains($0) }
         self._selectedBotIds = State(initialValue: initialMembers)
         self._selectedMode = State(initialValue: room.roomMode)
     }
@@ -253,6 +260,9 @@ public struct EditRoomMembersSheetView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if let errorMessage {
+                        RefusalNoticeBanner(title: "그룹 대화를 저장하지 못했어요", detail: errorMessage)
+                    }
                     SectionHeading(text: "그룹 이름")
                     TextField("그룹 이름", text: $name)
                         .font(AgentFlowFont.ui)
@@ -315,12 +325,12 @@ public struct EditRoomMembersSheetView: View {
                     }
 
                     Button {
+                        didSubmitSave = true
                         onSave(
                             name.trimmingCharacters(in: .whitespacesAndNewlines),
                             selectedBotIds,
                             selectedMode.rawValue
                         )
-                        dismiss()
                     } label: {
                         Text(isUpdating ? "저장 중…" : "구성원 저장")
                             .frame(maxWidth: .infinity)
@@ -346,6 +356,14 @@ public struct EditRoomMembersSheetView: View {
             }
         }
         .presentationCornerRadius(AgentFlowRadius.xl2)
+        .onChange(of: isUpdating) { wasUpdating, nowUpdating in
+            if didSubmitSave && wasUpdating && !nowUpdating {
+                didSubmitSave = false
+                if errorMessage == nil {
+                    dismiss()
+                }
+            }
+        }
     }
 
     private func toggleSelection(_ botId: String) {
@@ -797,7 +815,8 @@ public struct RoomDetailView: View {
                 EditRoomMembersSheetView(
                     room: room,
                     allBots: allBots,
-                    isUpdating: state.isUpdatingMembers
+                    isUpdating: state.isUpdatingMembers,
+                    errorMessage: state.errorMessage
                 ) { nextName, nextBotIds, nextMode in
                     store.send(.updateMembers(name: nextName, botIds: nextBotIds, mode: nextMode))
                 }

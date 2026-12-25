@@ -331,7 +331,8 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 workspace: stores.connection.state.workspace,
-                generation: stores.connection.state.pairedGeneration
+                generation: stores.connection.state.pairedGeneration,
+                isConnected: !stores.connection.state.requiresRepair
             )
         })
         .screenBackground(palette)
@@ -449,6 +450,13 @@ public struct RootView: View {
             guard stores.connection.state.activeProfile != nil else { return }
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
                 stores.accountFailover.send(.receivedRealtime(event))
+            }
+        }
+        .task(id: "inbox-rt-\(stores.connection.state.activeProfile?.id ?? "")") {
+            guard stores.connection.state.activeProfile != nil else { return }
+            for await _ in stores.roomRealtimeClient.streamInboxEvents() {
+                if Task.isCancelled { break }
+                stores.notifications.send(.load)
             }
         }
         .background(
@@ -607,7 +615,15 @@ public struct RootView: View {
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
-                recallClient: stores.connection.state.workspace?.conversationRecallClient()
+                recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                projectRepository: stores.projectRepo,
+                onOpenSideChat: { created in
+                    openProjectSession(
+                        created.projectId.isEmpty ? projectId : created.projectId,
+                        projectName,
+                        created.id
+                    )
+                }
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
@@ -923,7 +939,25 @@ public struct RootView: View {
                 onOpenGlobalHalt: { router.push(.halt) }
             )
         case .notifications:
-            NotificationsView(store: stores.notifications) { item in
+            let profile = stores.connection.state.activeProfile
+            let isConnected = profile != nil && !stores.connection.state.requiresRepair
+            let canMutate = BotDashboardMemoryPolicy.canMutate(
+                scope: profile?.scope,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                isConnected: isConnected
+            )
+            let blockedReason = BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+                scope: profile?.scope,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                isConnected: isConnected
+            )
+            NotificationsView(
+                store: stores.notifications,
+                canMutate: canMutate,
+                mutationBlockedReason: blockedReason
+            ) { item in
                 router.openNotification(
                     item,
                     bots: stores.bots.state.bots,

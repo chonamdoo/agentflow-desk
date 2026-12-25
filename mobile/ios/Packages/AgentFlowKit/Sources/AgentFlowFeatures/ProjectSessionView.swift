@@ -2,6 +2,11 @@ import AgentFlowAGUI
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -23,6 +28,8 @@ public struct ProjectSessionView: View {
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
+    private let projectRepository: (any ProjectRepository)?
+    private let onOpenSideChat: ((ProjectSessionSummary) -> Void)?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -42,7 +49,9 @@ public struct ProjectSessionView: View {
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
-        recallClient: (any ConversationRecallClientProtocol)? = nil
+        recallClient: (any ConversationRecallClientProtocol)? = nil,
+        projectRepository: (any ProjectRepository)? = nil,
+        onOpenSideChat: ((ProjectSessionSummary) -> Void)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -61,6 +70,13 @@ public struct ProjectSessionView: View {
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
+        self.projectRepository = projectRepository
+        self.onOpenSideChat = onOpenSideChat
+    }
+
+    private struct SideChatTarget: Identifiable {
+        let id = UUID()
+        let turnId: String?
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
@@ -69,6 +85,13 @@ public struct ProjectSessionView: View {
     @State private var showRecallSearch = false
     @State private var isVerifyingQuotes = false
     @State private var choosingMaterial = false
+    @State private var sideChatTarget: SideChatTarget?
+    @State private var sideChatQuestionDraft = ""
+    @State private var isCreatingSideChat = false
+    @State private var sideChatError: String?
+    @State private var isForwardingToPm = false
+    @State private var answerActionNotice: String?
+    @State private var answerActionError: String?
 
     private var sessionProjectId: String? {
         projectId ?? (store.state.session ?? cachedSession)?.projectId
@@ -97,6 +120,17 @@ public struct ProjectSessionView: View {
             && !estopActive
             && hostMode != .quarantine
             && hostMode != .adopting
+            && (store.state.session ?? cachedSession)?.isArchived != true
+            && connectionStore?.state.requiresRepair != true
+    }
+
+    private func isDisconnected(state: ProjectSessionState) -> Bool {
+        let connectionOffline = connectionStore.map {
+            $0.state.activeProfile == nil
+                || $0.state.requiresRepair
+                || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
+        } ?? false
+        return connectionOffline || state.isOffline
     }
 
     public var body: some View {
@@ -199,14 +233,17 @@ public struct ProjectSessionView: View {
                     )
                 }
 
+                if let answerActionError {
+                    RefusalNoticeBanner(title: "답변 작업을 완료하지 못했어요", detail: answerActionError) {
+                        self.answerActionError = nil
+                    }
+                } else if let answerActionNotice {
+                    InlineNotice(tone: .done, icon: "checkmark.circle", title: answerActionNotice)
+                }
+
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
-                let connectionOffline = connectionStore.map {
-                    $0.state.activeProfile == nil
-                        || $0.state.requiresRepair
-                        || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
-                } ?? false
-                let disconnected = connectionOffline || state.isOffline
+                let disconnected = isDisconnected(state: state)
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 questionCards(after: nil, state: state, isConnected: !disconnected)
@@ -215,7 +252,8 @@ public struct ProjectSessionView: View {
                     messageCard(
                         message,
                         palette: palette,
-                        canChoose: isLatest && canCompose && !choiceBlocked
+                        canChoose: isLatest && canCompose && !choiceBlocked,
+                        isDisconnected: disconnected
                     )
                     questionCards(after: message.id, state: state, isConnected: !disconnected)
                 }
@@ -315,6 +353,9 @@ public struct ProjectSessionView: View {
                     }
                 )
             }
+        }
+        .sheet(item: $sideChatTarget) { target in
+            sideChatSheet(target: target, palette: palette)
         }
         .task(id: "\(sessionId)-\(scenePhase == .active)-\(state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true))") {
             guard scenePhase == .active else { return }
@@ -429,7 +470,12 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
+    private func messageCard(
+        _ message: ProjectSessionMessage,
+        palette: AgentFlowPalette,
+        canChoose: Bool,
+        isDisconnected: Bool
+    ) -> some View {
         if message.role == .user {
             HStack {
                 Spacer(minLength: AgentFlowSpace.u7)
@@ -454,7 +500,7 @@ public struct ProjectSessionView: View {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                HStack {
+                HStack(spacing: AgentFlowSpace.u1) {
                     Text("어시스턴트")
                         .font(AgentFlowFont.monoXxs)
                         .foregroundStyle(palette.fg3)
@@ -462,6 +508,7 @@ public struct ProjectSessionView: View {
                     if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         CopyTextButton(text: message.content)
                     }
+                    answerMenu(message: message, palette: palette, isDisconnected: isDisconnected)
                 }
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
@@ -510,18 +557,291 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func answerMenu(
+        message: ProjectSessionMessage,
+        palette: AgentFlowPalette,
+        isDisconnected: Bool
+    ) -> some View {
+        let session = store.state.session ?? cachedSession
+        let writable = canCompose && !isDisconnected && session?.isArchived != true
+        let canOpenSideChat = writable && projectRepository != nil
+        let canTellPm = writable
+            && projectRepository != nil
+            && sessionProjectId?.isEmpty == false
+            && session?.isSideChat != true
+            && !isForwardingToPm
+        let trimmedAnswer = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Menu {
+            if writable {
+                Button {
+                    let quoted = quoteAnswer(trimmedAnswer, into: store.state.composerText)
+                    store.send(.updateComposer(quoted))
+                    composerFocused = true
+                } label: {
+                    Label("바로 인용", systemImage: "text.quote")
+                }
+                .disabled(trimmedAnswer.isEmpty)
+                if canOpenSideChat {
+                    Button {
+                        sideChatQuestionDraft = ""
+                        sideChatError = nil
+                        sideChatTarget = SideChatTarget(turnId: message.turnId)
+                    } label: {
+                        Label("곁가지 질문", systemImage: "arrow.branch")
+                    }
+                }
+                if let resolvedProjectId = sessionProjectId, canTellPm {
+                    Button {
+                        forwardAnswerToPm(projectId: resolvedProjectId, answer: trimmedAnswer)
+                    } label: {
+                        Label("PM에 전달", systemImage: "paperplane")
+                    }
+                    .disabled(trimmedAnswer.isEmpty)
+                }
+                Divider()
+            }
+            Button {
+                copyToPasteboard(message.content)
+                answerActionNotice = "이 답변을 복사했어요."
+                answerActionError = nil
+            } label: {
+                Label("이 답변 복사", systemImage: "doc.on.doc")
+            }
+            Button {
+                copyToPasteboard(sessionTranscriptMarkdown())
+                answerActionNotice = "대화를 마크다운으로 복사했어요."
+                answerActionError = nil
+            } label: {
+                Label("마크다운 복사", systemImage: "doc.text")
+            }
+            Button {
+                copyToPasteboard(sessionMessageJSON(message))
+                answerActionNotice = "답변 JSON을 복사했어요."
+                answerActionError = nil
+            } label: {
+                Label("JSON 복사", systemImage: "curlybraces")
+            }
+            Button {
+                copyToPasteboard(sessionId)
+                answerActionNotice = "세션 ID를 복사했어요."
+                answerActionError = nil
+            } label: {
+                Label("세션 ID 복사", systemImage: "number")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg2)
+                .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("답변 메뉴")
+        .accessibilityIdentifier("session-answer-menu-\(message.id)")
+    }
+
+    private func sideChatSheet(target: SideChatTarget, palette: AgentFlowPalette) -> some View {
+        let trimmed = sideChatQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return NavigationStack {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let sideChatError {
+                    RefusalNoticeBanner(title: "곁가지 질문을 보내지 못했어요", detail: sideChatError)
+                }
+                Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                TextField("궁금한 내용을 입력해 주세요", text: $sideChatQuestionDraft, axis: .vertical)
+                    .lineLimit(3...8)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .padding(AgentFlowSpace.u3)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+                    )
+                    .disabled(isCreatingSideChat)
+                    .accessibilityIdentifier("session-side-chat-field")
+                Button {
+                    guard !trimmed.isEmpty, !isCreatingSideChat, let projectRepository else { return }
+                    isCreatingSideChat = true
+                    sideChatError = nil
+                    let currentSessionId = sessionId
+                    Task {
+                        defer { isCreatingSideChat = false }
+                        do {
+                            let created = try await projectRepository.createSideChat(
+                                sessionId: currentSessionId,
+                                turnId: target.turnId,
+                                question: trimmed
+                            )
+                            sideChatTarget = nil
+                            sideChatQuestionDraft = ""
+                            onOpenSideChat?(created)
+                        } catch {
+                            sideChatError = UserFacingCopy.errorMessageKo(error)
+                        }
+                    }
+                } label: {
+                    Text(isCreatingSideChat ? "만드는 중…" : "곁가지 질문 시작")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(trimmed.isEmpty || isCreatingSideChat || !canCompose || isDisconnected(state: store.state))
+                .accessibilityIdentifier("session-side-chat-submit")
+                Spacer(minLength: 0)
+            }
+            .padding(AgentFlowSpace.u4)
+            .screenBackground(palette)
+            .navigationTitle("곁가지 질문")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기") { sideChatTarget = nil }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func forwardAnswerToPm(projectId: String, answer: String) {
+        guard !answer.isEmpty, !isForwardingToPm, let projectRepository else { return }
+        let title = (store.state.session ?? cachedSession)?.title ?? initialTitle
+        let body = "대화에서 전달한 답변이에요.\n\n출처: \(title) (\(sessionId))\n\n\(quoteAnswer(answer, into: ""))"
+        isForwardingToPm = true
+        answerActionError = nil
+        answerActionNotice = nil
+        Task {
+            defer { isForwardingToPm = false }
+            do {
+                _ = try await projectRepository.sendProjectPmMessage(projectId: projectId, text: body)
+                answerActionNotice = "PM 대화에 전달했어요."
+            } catch {
+                answerActionError = UserFacingCopy.errorMessageKo(error)
+            }
+        }
+    }
+
+    private func quoteAnswer(_ answer: String, into draft: String) -> String {
+        let kept = answer.count > 2_000 ? String(answer.prefix(2_000)) + "…" : answer
+        let quoted = kept.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        return draft.isEmpty ? "\(quoted)\n\n" : "\(quoted)\n\n\(draft)"
+    }
+
+    private func sessionTranscriptMarkdown() -> String {
+        store.state.messages.map { item in
+            let speaker = item.role == .user ? "나" : (item.isError ? "오류" : "어시스턴트")
+            return "### \(speaker)\n\n\(item.content)"
+        }.joined(separator: "\n\n")
+    }
+
+    private func sessionMessageJSON(_ message: ProjectSessionMessage) -> String {
+        var payload: [String: Any] = [
+            "sessionId": sessionId,
+            "messageId": message.id,
+            "role": message.role.rawValue,
+            "content": message.content
+        ]
+        if let turnId = message.turnId {
+            payload["turnId"] = turnId
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return message.content
+        }
+        return text
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = value
+        #elseif canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        #endif
+    }
+
+    @ViewBuilder
+    private func queuedMessagesTray(state: ProjectSessionState, palette: AgentFlowPalette, isDisconnected: Bool) -> some View {
+        if !state.queuedMessages.isEmpty || state.queueError != nil {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if let queueError = state.queueError {
+                    RefusalNoticeBanner(title: "대기 메시지를 처리하지 못했어요", detail: queueError) {
+                        store.send(.dismissQueueError)
+                    }
+                }
+                if !state.queuedMessages.isEmpty {
+                    Text("대기 중인 메시지 \(state.queuedMessages.count)개")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg2)
+                    ForEach(state.queuedMessages) { queued in
+                        let isBusy = state.pendingQueueActionIds.contains(queued.id)
+                        let allowMutate = canCompose && !isDisconnected && !isBusy
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                            Text(queued.text.isEmpty ? "첨부 메시지" : queued.text)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                Button(isBusy ? "처리 중…" : "지금 보내기") {
+                                    store.send(.sendQueuedMessageNow(messageId: queued.id))
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .frame(minHeight: AgentFlowLayout.controlMinHeight)
+                                .disabled(!allowMutate)
+                                .accessibilityIdentifier("session-queue-send-now-\(queued.id)")
+                                Button("삭제") {
+                                    store.send(.deleteQueuedMessage(messageId: queued.id))
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .frame(minHeight: AgentFlowLayout.controlMinHeight)
+                                .disabled(!allowMutate)
+                                .accessibilityIdentifier("session-queue-delete-\(queued.id)")
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .padding(AgentFlowSpace.u2_5)
+                        .agentFlowCard()
+                    }
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u2)
+        }
+    }
+
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let disconnected = isDisconnected(state: state)
 
         if !canCompose {
-            let notice = estopActive
-                ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
-                : (hostMode == .quarantine || hostMode == .adopting
-                    ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+            let session = state.session ?? cachedSession
+            let notice: String = {
+                if estopActive {
+                    return "전체 정지 중에는 메시지를 보낼 수 없습니다."
+                }
+                if hostMode == .quarantine || hostMode == .adopting {
+                    return "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+                }
+                if connectionStore?.state.requiresRepair == true {
+                    return "세션 인증이 만료되어 메시지를 보낼 수 없습니다. 다시 연결해 주세요."
+                }
+                if session?.isArchived == true {
+                    return "보관한 대화에는 메시지를 보낼 수 없습니다. 보관을 해제한 뒤 이어서 말씀해 주세요."
+                }
+                return "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다."
+            }()
             VStack(spacing: 0) {
+                queuedMessagesTray(state: state, palette: palette, isDisconnected: disconnected)
                 Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
@@ -536,6 +856,7 @@ public struct ProjectSessionView: View {
             let isTurnInFlight = state.isTurnInFlight
                 || (state.session == nil && cachedSession?.isActiveTurn == true)
             VStack(spacing: AgentFlowSpace.u1) {
+                queuedMessagesTray(state: state, palette: palette, isDisconnected: disconnected)
                 if let attachedMaterial = state.attachedMaterial {
                     AttachedMaterialBar(
                         material: attachedMaterial,
@@ -573,6 +894,8 @@ public struct ProjectSessionView: View {
                     compactPlaceholder: "메시지 입력",
                     isSending: state.isSending || isVerifyingQuotes,
                     canSend: canSend && !isVerifyingQuotes,
+                    isSessionArchived: session?.isArchived == true,
+                    isDisconnected: disconnected,
                     isRunning: isTurnInFlight,
                     isStopping: state.isInterrupting,
                     onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,

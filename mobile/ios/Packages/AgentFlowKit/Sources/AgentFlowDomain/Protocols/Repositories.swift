@@ -170,6 +170,15 @@ public protocol BotRepository: Sendable {
         maxHops: Int?,
         coordinatorBotId: String?
     ) async throws -> RoomSummary
+    func updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String]?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        turnSeq: Int?
+    ) async throws -> RoomSummary
     func sendRoomMessage(
         roomId: String,
         content: String,
@@ -529,6 +538,25 @@ public extension BotRepository {
         throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 수정할 수 없습니다.")
     }
 
+    func updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String]?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        turnSeq: Int?
+    ) async throws -> RoomSummary {
+        try await updateRoom(
+            roomId: roomId,
+            name: name,
+            botIds: botIds,
+            mode: mode,
+            maxHops: maxHops,
+            coordinatorBotId: coordinatorBotId
+        )
+    }
+
     func sendRoomMessage(
         roomId: String,
         content: String,
@@ -611,6 +639,7 @@ public protocol RoomRealtimeClient: Sendable {
     func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent>
     func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent>
     func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent>
+    func streamInboxEvents() -> AsyncStream<Void>
 }
 
 public extension RoomRealtimeClient {
@@ -621,6 +650,12 @@ public extension RoomRealtimeClient {
     }
 
     func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+
+    func streamInboxEvents() -> AsyncStream<Void> {
         AsyncStream { continuation in
             continuation.finish()
         }
@@ -723,6 +758,14 @@ public protocol ProjectRepository: Sendable {
         itemId: String,
         controlId: String
     ) async throws -> SubagentStopStatus
+    func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [SessionQueuedMessage]
+    func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [SessionQueuedMessage]
+    func createSideChat(
+        sessionId: String,
+        turnId: String?,
+        question: String?
+    ) async throws -> ProjectSessionSummary
+    func sendProjectPmMessage(projectId: String, text: String) async throws -> String
 }
 
 public extension ProjectRepository {
@@ -732,6 +775,38 @@ public extension ProjectRepository {
 
     func fetchServerCapabilities() async throws -> PhaseBServerCapabilities {
         .unavailable
+    }
+
+    func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [SessionQueuedMessage] {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소는 대기 메시지 삭제를 지원하지 않습니다."
+        )
+    }
+
+    func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [SessionQueuedMessage] {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소는 대기 메시지 즉시 전송을 지원하지 않습니다."
+        )
+    }
+
+    func createSideChat(
+        sessionId: String,
+        turnId: String?,
+        question: String?
+    ) async throws -> ProjectSessionSummary {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소는 곁가지 질문을 지원하지 않습니다."
+        )
+    }
+
+    func sendProjectPmMessage(projectId: String, text: String) async throws -> String {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소는 PM 전달을 지원하지 않습니다."
+        )
     }
 
     func fetchProjectMaterials(
@@ -877,6 +952,32 @@ public protocol BoardRepository: Sendable {
 
 public protocol NotificationRepository: Sendable {
     func fetchNotifications() async throws -> [NotificationItem]
+    func dismissNotification(id: String) async throws
+    func resolveNotification(id: String) async throws
+    func retryNotification(id: String) async throws
+}
+
+public extension NotificationRepository {
+    func dismissNotification(id: String) async throws {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소는 알림 숨기기를 지원하지 않습니다."
+        )
+    }
+
+    func resolveNotification(id: String) async throws {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소는 알림 해결을 지원하지 않습니다."
+        )
+    }
+
+    func retryNotification(id: String) async throws {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소는 알림 재시도를 지원하지 않습니다."
+        )
+    }
 }
 
 public protocol UsageRepository: Sendable {

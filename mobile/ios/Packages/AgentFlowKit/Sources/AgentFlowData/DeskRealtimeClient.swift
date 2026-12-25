@@ -344,6 +344,26 @@ public enum DeskRealtimeFrameParser {
         return output
     }
 
+    public static func parseInboxChangedEvents(from data: Data) -> [String] {
+        let decoder = JSONDecoder()
+        let envelopes: [WsEventEnvelope]
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data), let events = frame.events {
+            envelopes = events
+        } else if let single = try? decoder.decode(WsEventEnvelope.self, from: data) {
+            envelopes = [single]
+        } else {
+            return []
+        }
+        return envelopes.compactMap { envelope in
+            switch envelope.type {
+            case "inbox.created", "inbox.updated", "inbox.retried":
+                return envelope.type
+            default:
+                return nil
+            }
+        }
+    }
+
     public static func parseAccountFailoverEvents(from data: Data) -> [DeskFailoverRealtimeEvent] {
         let decoder = JSONDecoder()
         let envelopes: [WsEventEnvelope]
@@ -684,6 +704,12 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     public func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
         streamWebSocketFrames { data, _ in
             DeskRealtimeFrameParser.parseAccountFailoverEvents(from: data)
+        }
+    }
+
+    public func streamInboxEvents() -> AsyncStream<Void> {
+        streamWebSocketFrames(onResync: { () }) { data, _ in
+            DeskRealtimeFrameParser.parseInboxChangedEvents(from: data).map { _ in () }
         }
     }
 
