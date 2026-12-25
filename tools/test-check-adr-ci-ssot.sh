@@ -15,7 +15,7 @@ TMP_DIR="$(CDPATH= cd -- "$(mktemp -d "${RAW_TMP_BASE%/}/af-check-adr-ci-ssot.XX
 kill_tree() {
   local root_pid="$1"
   local pids pid
-  pids="$(ps -ax -o pid= -o ppid= 2>/dev/null | awk -v root="$root_pid" '
+  pids="$(ps -e -o pid= -o ppid= 2>/dev/null | awk -v root="$root_pid" '
     {
       if ($2 == "" || $1 == "") next
       if (children[$2] == "") {
@@ -49,6 +49,7 @@ kill_tree() {
 
 WORKER_PIDS=()
 cleanup() {
+  trap '' INT TERM
   local pid
   if [ "${#WORKER_PIDS[@]}" -gt 0 ]; then
     for pid in "${WORKER_PIDS[@]}"; do
@@ -1609,6 +1610,7 @@ node -e '
     assertRetryStep(`${name} Setup pnpm cache`, cacheStep, "pnpm --dir app store path --silent", [
       "shell: bash",
       "[ -n \"$store_dir\" ]",
+      "rc=1\n",
     ]);
     assertRetryStep(`${name} Install app dependencies`, installStep, "pnpm install --frozen-lockfile", [
       "shell: bash",
