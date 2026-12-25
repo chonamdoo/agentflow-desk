@@ -2253,6 +2253,27 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   run_ok "${run[@]}" verify
   has "$OUT" "cargo 19건, 추가 1건"
 
+  CASE="verify splits merged database tests from cargo test all target"
+  db_fixtures
+  printf 'TEST|server-rs/Cargo.toml|af-desk-db|flags:--lib+--test+all\n' > "$FAKE_DIR/ssot.next"
+  grep -v '|af-desk-db|' "$FAKE_DIR/ssot" >> "$FAKE_DIR/ssot.next"
+  mv "$FAKE_DIR/ssot.next" "$FAKE_DIR/ssot"
+  drop_tests '^af-desk-db test (ledger|lonely|rooms) '
+  jq -c 'map(if .name == "af-desk-db" then .targets = [{kind: ["test"], name: "all"}] else . end)' \
+    "$FAKE_DIR/packages" > "$FAKE_DIR/packages.next"
+  mv "$FAKE_DIR/packages.next" "$FAKE_DIR/packages"
+  {
+    artifact lib af_desk_db af_desk_db-30
+    artifact test all all-31
+    printf '     Running unittests src/lib.rs (t/debug/deps/af_desk_db-30)\ndb_lib_test: test\n'
+    printf '     Running tests/suite/all.rs (t/debug/deps/all-31)\nledger::ledger_test: test\nrooms::rooms_test: test\n'
+  } > "$FAKE_DIR/cargo-af-desk-db"
+  run_ok "${run[@]}" verify
+  has "$OUT" "cargo 18건, 추가 1건"
+  drop_tests 'ledger::ledger_test'
+  run_blocked "${run[@]}" verify
+  has "$OUT" "af-desk-db ledger ledger_test"
+
   CASE="a merged database test that is not built is a difference"
   db_fixtures
   drop_tests 'ledger::ledger_test'
@@ -2316,12 +2337,19 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
     for (i = 1; i < count; i++) if (flag[i] == "--test") print flag[i + 1]
   }' "$FAKE_DIR/ssot" | LC_ALL=C sort -u)"
   db_total=0
-  for name in $db_names; do
-    db_total=$((db_total + 1))
-    echo "af-desk-db test $name live_db_test" >> "$FAKE_DIR/universe"
-    ! grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" \
-      || echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
-  done
+  if [ "$db_names" = all ]; then
+    for name in $(awk '/^mod [A-Za-z0-9_]+;$/ { sub(/;$/, "", $2); print $2 }' "$db/tests/suite/all.rs" | LC_ALL=C sort -u); do
+      db_total=$((db_total + 1))
+      echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
+    done
+  else
+    for name in $db_names; do
+      db_total=$((db_total + 1))
+      echo "af-desk-db test $name live_db_test" >> "$FAKE_DIR/universe"
+      ! grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" \
+        || echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
+    done
+  fi
   [ "$db_total" -gt 0 ] || fail "live SSOT names no database test file"
   packages_from_universe
   run_ok "${run[@]}" run

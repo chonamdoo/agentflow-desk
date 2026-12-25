@@ -860,7 +860,7 @@ def server_workspace():
             else:
                 standalone[rel] = (target_name, req_feats)
         suite_mods = parse_suite_mods(crate_dir, suite_feats)
-        if (crate_dir / "tests").is_dir():
+        if data.get("package", {}).get("autotests", True) and (crate_dir / "tests").is_dir():
             for path in sorted((crate_dir / "tests").glob("*.rs")):
                 rel = path.relative_to(crate_dir).as_posix()
                 if rel not in suite_mods and rel not in standalone:
