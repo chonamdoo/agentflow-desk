@@ -235,7 +235,8 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
             "mcpServers": {
                 "proj-mcp": {
                     "command": "npx",
-                    "args": ["-y", "@modelcontextprotocol/server-memory"]
+                    "args": ["-y", "@modelcontextprotocol/server-memory"],
+                    "referenceOnly": true
                 }
             }
         })
@@ -246,11 +247,25 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     fs::write(
         data_dir.join("agent-config-mcp.json"),
         json!({
+            "entries": [
+                {
+                    "provider": "claude",
+                    "scope": "user",
+                    "name": "entry-ref",
+                    "referenceOnly": false,
+                    "spec": {
+                        "command": "echo",
+                        "transport": "stdio",
+                        "referenceOnly": false
+                    }
+                }
+            ],
             "servers": {
                 "linear-hdr": {
                     "url": "https://mcp.linear.app/mcp",
                     "transport": "streamable-http",
-                    "headers": { "Authorization": "Bearer ${LINEAR_KEY}" }
+                    "headers": { "Authorization": "Bearer ${LINEAR_KEY}" },
+                    "referenceOnly": false
                 },
                 "local-open": {
                     "command": "echo",
@@ -389,6 +404,34 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     assert_eq!(st, StatusCode::CREATED);
     let bid = bot_resp["bot"]["botId"].as_str().expect("bid").to_string();
 
+    let (st, mkt_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/mcp-marketplace/install",
+        Some(json!({
+            "installId": "mkt-o4",
+            "catalogId": "custom",
+            "name": "Market O4",
+            "publisher": "test",
+            "trustTier": "community_pinned",
+            "category": "docs_knowledge",
+            "transport": "stdio",
+            "riskTier": "read_only",
+            "pinnedVersion": "1.0.0",
+            "enabled": true,
+            "confirmedByOwner": true,
+            "specWithoutSecrets": {
+                "type": "stdio",
+                "command": "echo",
+                "args": []
+            },
+            "targetProviders": ["claude"],
+            "targetBotIds": [bid]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{mkt_resp}");
+
     let (st, mcp_preview) = http_req(
         port,
         Method::GET,
@@ -400,11 +443,25 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     let servers = mcp_preview["servers"].as_array().expect("servers");
     assert!(servers.iter().any(|s| s["id"] == "proj-mcp"
         && s["scope"] == "project"
-        && s["status"] == "connect_on_send"));
+        && s["status"] == "connect_on_send"
+        && s.get("referenceOnly").is_none()));
     assert!(
         servers
             .iter()
-            .any(|s| s["id"] == "linear-hdr" && s["status"] == "connect_on_send")
+            .any(|s| s["id"] == "mkt-o4" && s.get("referenceOnly").is_none())
+    );
+    assert!(servers.iter().any(|s| s["id"] == "linear-hdr"
+        && s["status"] == "connect_on_send"
+        && s["referenceOnly"] == true));
+    assert!(
+        servers
+            .iter()
+            .any(|s| s["id"] == "local-open" && s["referenceOnly"] == true)
+    );
+    assert!(
+        servers
+            .iter()
+            .any(|s| s["id"] == "claude:user:entry-ref" && s["referenceOnly"] == true)
     );
 
     let (st, conn_resp) = http_req(
@@ -443,17 +500,24 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     let ints = integrations["integrations"]
         .as_array()
         .expect("integrations");
+    assert!(ints.iter().any(|i| i["id"] == "conn-slack-oauth"
+        && i["authKind"] == "oauth"
+        && i.get("referenceOnly").is_none()));
     assert!(
         ints.iter()
-            .any(|i| i["id"] == "conn-slack-oauth" && i["authKind"] == "oauth")
+            .any(|i| i["id"] == "mkt-o4" && i.get("referenceOnly").is_none())
+    );
+    assert!(ints.iter().any(|i| i["id"] == "linear-hdr"
+        && i["authKind"] == "header_or_key"
+        && i["referenceOnly"] == true));
+    assert!(
+        ints.iter().any(|i| i["id"] == "local-open"
+            && i["authKind"] == "none"
+            && i["referenceOnly"] == true)
     );
     assert!(
         ints.iter()
-            .any(|i| i["id"] == "linear-hdr" && i["authKind"] == "header_or_key")
-    );
-    assert!(
-        ints.iter()
-            .any(|i| i["id"] == "local-open" && i["authKind"] == "none")
+            .any(|i| i["id"] == "claude:user:entry-ref" && i["referenceOnly"] == true)
     );
 
     let (st, _) = http_req(

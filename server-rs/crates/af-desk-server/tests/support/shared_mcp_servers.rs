@@ -225,7 +225,9 @@ async fn every_provider_gets_the_shared_servers_even_one_never_seen_before() {
             "{provider}"
         );
         assert!(
-            loaded.iter().all(|s| s["provider"] == provider),
+            loaded
+                .iter()
+                .all(|s| s["provider"] == provider && s["referenceOnly"] == true),
             "{loaded:?}"
         );
     }
@@ -261,6 +263,7 @@ async fn saving_a_shared_server_changes_it_for_that_provider_only() {
             let found = named(&loaded, "alpha");
             assert_eq!(found.len(), 1, "{provider} after {saver}: {loaded:?}");
             assert_eq!(found[0]["spec"], expected, "{provider} after {saver}");
+            assert_eq!(found[0]["referenceOnly"], true, "{provider} after {saver}");
             assert!(
                 listed.contains(&entry(provider, "alpha", expected)),
                 "{provider} after {saver}: {listed:?}"

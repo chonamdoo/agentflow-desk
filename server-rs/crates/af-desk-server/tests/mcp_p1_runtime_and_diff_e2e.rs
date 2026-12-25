@@ -181,6 +181,7 @@ async fn an_unread_vault_file_refuses_remembered_connectors_and_mcp_secrets_unti
         "transport": "stdio",
         "riskTier": "read_only",
         "pinnedVersion": "1.2.3",
+        "confirmedByOwner": true,
         "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true", "args": [] },
         "secrets": { "MCP_TEST_SECRET": "synthetic-mcp-secret-7" },
         "rememberSecrets": true,
@@ -577,6 +578,7 @@ done
                 "transport": "stdio",
                 "riskTier": "read_only",
                 "pinnedVersion": "1.2.3",
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": mcp_script.display().to_string(),
@@ -1156,6 +1158,7 @@ srv.serve_forever()
             "transport": "streamable-http",
             "riskTier": "read_only",
             "pinnedVersion": "2.1.0",
+            "confirmedByOwner": true,
             "specWithoutSecrets": { "type": "http", "url": https_url },
             "secrets": { "Authorization": "synthetic-https-token-987654" },
             "rememberSecrets": false,

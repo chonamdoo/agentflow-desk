@@ -460,53 +460,95 @@ pub fn prepare_install_payload(
         return Ok((payload, warnings));
     }
 
-    let mut normalized = body.clone();
-    if let Some(install_id) = normalized
-        .get("installId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    {
-        if !is_valid_mcp_id(&install_id) {
-            return Err((
-                400,
-                "invalid_install_id",
-                "installId must match ^[a-z0-9][a-z0-9-]{1,62}$".to_string(),
-            ));
-        }
-        if let Some(spec) = normalized
-            .get("specWithoutSecrets")
-            .or_else(|| normalized.get("spec"))
-        {
-            validate_spec_safety(spec)?;
-        }
-        let (vault_refs, warnings) =
-            store_mcp_secrets_in_vault(&install_id, &provided_secrets, persistence_mode, vault)?;
-        if let Some(obj) = normalized.as_object_mut() {
-            obj.remove("secrets");
-            obj.remove("rememberSecrets");
-            if !vault_refs.is_empty() {
-                obj.insert("vaultRefs".to_string(), Value::Object(vault_refs));
-            }
-        }
-        return Ok((normalized, warnings));
-    }
-
-    if !provided_secrets.is_empty() {
+    if body.get("confirmedByOwner").and_then(Value::as_bool) != Some(true) {
         return Err((
-            400,
-            "invalid_install_id",
-            "installId is required when secrets are provided".to_string(),
+            403,
+            "owner_confirmation_required",
+            "Nara에 직접 추가하는 MCP 서버를 등록하려면 소유자 확인(confirmedByOwner: true)이 필요합니다."
+                .to_string(),
         ));
     }
 
-    if let Some(spec) = normalized
+    let mut normalized = body.clone();
+    let mut all_secrets = provided_secrets;
+    let raw_spec = normalized
         .get("specWithoutSecrets")
         .or_else(|| normalized.get("spec"))
-    {
-        validate_spec_safety(spec)?;
+        .cloned();
+    if let Some(mut spec) = raw_spec {
+        validate_spec_safety(&spec)?;
+        extract_sensitive_spec_entries(&mut spec, &mut all_secrets)?;
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.remove("spec");
+            obj.insert("specWithoutSecrets".to_string(), spec);
+        }
     }
-    Ok((normalized, Vec::new()))
+
+    let target_providers = parse_target_providers(normalized.get("targetProviders"))?;
+    let target_bot_ids = parse_string_array(normalized.get("targetBotIds"), "targetBotIds")?;
+    let catalog_id = normalized
+        .get("catalogId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom")
+        .to_string();
+    let effective_risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
+        Some(&catalog_id),
+        normalized.get("specWithoutSecrets"),
+        normalized.get("riskTier").and_then(Value::as_str),
+    );
+
+    let install_id = normalized
+        .get("installId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let (vault_refs, warnings) = match install_id {
+        Some(install_id) => {
+            if !is_valid_mcp_id(&install_id) {
+                return Err((
+                    400,
+                    "invalid_install_id",
+                    "installId must match ^[a-z0-9][a-z0-9-]{1,62}$".to_string(),
+                ));
+            }
+            if persistence_mode == PersistenceMode::Remember
+                && all_secrets.values().any(|v| !v.trim().is_empty())
+                && let Some(vault) = vault
+            {
+                vault
+                    .check_remember_available()
+                    .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
+            }
+            store_mcp_secrets_in_vault(&install_id, &all_secrets, persistence_mode, vault)?
+        }
+        None => {
+            if !all_secrets.is_empty() {
+                return Err((
+                    400,
+                    "invalid_install_id",
+                    "installId is required when secrets are provided".to_string(),
+                ));
+            }
+            (Map::new(), Vec::new())
+        }
+    };
+
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.remove("secrets");
+        obj.remove("rememberSecrets");
+        obj.remove("confirmedByOwner");
+        obj.insert("catalogId".to_string(), Value::String(catalog_id));
+        obj.insert(
+            "riskTier".to_string(),
+            Value::String(effective_risk_tier.to_string()),
+        );
+        obj.insert("targetProviders".to_string(), json!(target_providers));
+        obj.insert("targetBotIds".to_string(), json!(target_bot_ids));
+        obj.insert("vaultRefs".to_string(), Value::Object(vault_refs));
+    }
+    Ok((normalized, warnings))
 }
 
 /// Removes all vault secrets referenced by an MCP install's `vaultRefs` map.
@@ -2465,6 +2507,71 @@ fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)>
     Ok(())
 }
 
+fn text_has_secret_span(raw: &str) -> bool {
+    let scan = af_redact::scan_secret_spans(raw);
+    scan.fail_closed || !scan.spans.is_empty()
+}
+
+fn extract_sensitive_spec_entries(
+    spec: &mut Value,
+    secrets: &mut BTreeMap<String, String>,
+) -> Result<(), RouteErr> {
+    let Some(obj) = spec.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(url) = obj.get("url").and_then(Value::as_str)
+        && text_has_secret_span(url)
+    {
+        return Err((
+            400,
+            "invalid_url",
+            "비밀 값은 주소(url)에 직접 넣지 말고 secrets로 전달해 주세요.".to_string(),
+        ));
+    }
+    if let Some(args) = obj.get("args").and_then(Value::as_array) {
+        for arg in args {
+            if let Some(s) = arg.as_str()
+                && text_has_secret_span(s)
+            {
+                return Err((
+                    400,
+                    "invalid_arg",
+                    "비밀 값은 실행 인자(args)에 직접 넣지 말고 secrets로 전달해 주세요."
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    for field in ["env", "headers"] {
+        let mut remove_field = false;
+        if let Some(map) = obj.get_mut(field).and_then(Value::as_object_mut) {
+            let mut sensitive_keys = Vec::new();
+            for (k, v) in map.iter() {
+                let Some(s) = v.as_str() else {
+                    continue;
+                };
+                if af_redact::is_sensitive_key_value(k, s)
+                    || af_redact::is_sensitive_header_name(k)
+                    || text_has_secret_span(s)
+                {
+                    if !s.trim().is_empty() {
+                        secrets.entry(k.clone()).or_insert_with(|| s.to_string());
+                    }
+                    sensitive_keys.push(k.clone());
+                }
+            }
+            for k in sensitive_keys {
+                map.remove(&k);
+            }
+            remove_field = map.is_empty();
+        }
+        if remove_field {
+            obj.remove(field);
+        }
+    }
+    Ok(())
+}
+
 fn store_mcp_secrets_in_vault(
     install_id: &str,
     secrets: &BTreeMap<String, String>,
@@ -3167,6 +3274,7 @@ mod tests {
         let intents = McpInstallIntentStore::default();
         let err = prepare_install_payload(
             &json!({
+                "confirmedByOwner": true,
                 "secrets": { "CUSTOM_KEY": "my-custom-opaque-val-42" }
             }),
             &intents,

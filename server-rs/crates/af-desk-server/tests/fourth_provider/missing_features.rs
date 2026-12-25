@@ -213,3 +213,174 @@ async fn a_provider_without_price_limits_mcp_or_tools_answers_and_reports_each_a
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&install.root);
 }
+
+#[tokio::test]
+async fn custom_mcp_install_attaches_only_after_connection_test_across_all_providers() {
+    use af_desk_server::mcp_marketplace_runtime::{
+        ExternalMcpScope, maybe_prepare_external_mcp_installs_with_class_b_off,
+    };
+    use af_desk_server::providers::{IsolationScope, ResolvedPermission};
+    use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+    let install = Install::existing_before_the_provider_was_registered(
+        WITH_LOGIN,
+        "custom-mcp-connection-gate",
+    );
+    let srv = install.boot().await;
+    let state = srv.state();
+    let db = std::sync::Arc::clone(state.db.as_ref().expect("db"));
+    let vault = std::sync::Arc::clone(&state.vault);
+    let data_dir = install.root.join("data");
+
+    let mcp_script = install.root.join("fake-custom-mcp.sh");
+    std::fs::write(
+        &mcp_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"custom-gate-mcp","version":"1.0.0"}}}\n' ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping_custom","description":"Ping","inputSchema":{"type":"object","properties":{}}}]}}\n'
+      exit 0 ;;
+  esac
+done
+"#,
+    )
+    .expect("write fake mcp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mcp_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake mcp");
+    }
+
+    let (st, created) = call(
+        srv.port(),
+        Method::POST,
+        "/api/mcp-marketplace/install",
+        json!({
+            "installId": "custom-unseen-gate",
+            "catalogId": "custom",
+            "name": "Custom Unseen Gate",
+            "transport": "stdio",
+            "confirmedByOwner": true,
+            "specWithoutSecrets": {
+                "type": "stdio",
+                "command": mcp_script.display().to_string(),
+                "args": []
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(created["install"]["lastTestOk"], Value::Null, "{created}");
+    assert_eq!(
+        created["install"]["riskTier"], "mutating_requires_approval",
+        "{created}"
+    );
+    assert!(SupportedProvider::ALL.len() >= 4);
+
+    let full_perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::FullBypass,
+        false,
+    );
+    for provider in SupportedProvider::ALL {
+        let before = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &data_dir,
+            Some(std::sync::Arc::clone(&vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            before.is_none(),
+            "untested custom MCP must not attach for {}",
+            provider.id()
+        );
+    }
+
+    let (test_st, tested) = call(
+        srv.port(),
+        Method::POST,
+        "/api/mcp-marketplace/installs/custom-unseen-gate/test",
+        json!({}),
+    )
+    .await;
+    assert_eq!(test_st, StatusCode::OK, "{tested}");
+    assert_eq!(tested["install"]["lastTestOk"], true, "{tested}");
+
+    for provider in SupportedProvider::ALL {
+        let after = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &data_dir,
+            Some(std::sync::Arc::clone(&vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await
+        .unwrap_or_else(|| panic!("tested custom MCP must attach for {}", provider.id()));
+        assert_eq!(after.attachment.servers.len(), 1);
+        assert_eq!(after.attachment.servers[0].install_id, "custom-unseen-gate");
+    }
+
+    let (re_st, reinstalled) = call(
+        srv.port(),
+        Method::POST,
+        "/api/mcp-marketplace/install",
+        json!({
+            "installId": "custom-unseen-gate",
+            "catalogId": "custom",
+            "name": "Custom Unseen Gate",
+            "transport": "stdio",
+            "confirmedByOwner": true,
+            "specWithoutSecrets": {
+                "type": "stdio",
+                "command": mcp_script.display().to_string(),
+                "args": ["--updated"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(re_st, StatusCode::CREATED, "{reinstalled}");
+    assert_eq!(
+        reinstalled["install"]["lastTestOk"],
+        Value::Null,
+        "{reinstalled}"
+    );
+    for provider in SupportedProvider::ALL {
+        let after_update = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &data_dir,
+            Some(std::sync::Arc::clone(&vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            after_update.is_none(),
+            "updated custom MCP must wait for re-test for {}",
+            provider.id()
+        );
+    }
+
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&install.root);
+}
