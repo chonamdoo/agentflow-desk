@@ -1064,7 +1064,7 @@ export const enPages = {
     "Names can't be empty, start with '.', contain '/', '\\', '..', or control characters, or exceed 255 bytes.",
   "addProject.error.folderUnavailableTitle": "Can't create a folder there",
   "addProject.error.folderUnavailableDesc":
-    "Check your home folder and AgentFlow directory permissions, or choose another location.",
+    "Check your home folder and AgentFlow directory permissions, then try again.",
   "addProject.error.folderExistsTitle": "A folder with that name already exists",
   "addProject.error.folderExistsDesc": "Try a different name.",
   "addProject.error.gitNotFoundTitle": "Git isn't installed on this computer",
@@ -2498,4 +2498,14 @@ export const enPages = {
   "sessionMenu.stop": "Stop",
   "sessionMenu.archive": "Archive",
   "sessionMenu.unarchive": "Unarchive",
+  "sessionMenu.delete": "Delete permanently",
+  "sessionMenu.deleteTitle": "Delete this conversation?",
+  "sessionMenu.deleteBody":
+    "This removes the conversation and its history from AgentFlow. This cannot be undone.",
+  "sessionMenu.deleteConfirm": "Delete permanently",
+  "sessionMenu.deleteDone": "Conversation deleted",
+  "sessionMenu.deleteFailed": "Couldn't delete the conversation",
+  "sessionMenu.deletedElsewhere": "This conversation was deleted on another device",
+  "sessionMenu.deleteBusy": "This conversation is still busy. Stop it first before deleting.",
+  "sessionMenu.deleting": "Deleting…",
 } as const;

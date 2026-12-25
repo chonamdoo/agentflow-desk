@@ -1057,7 +1057,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "비워 두거나, 점(.)으로 시작하거나, /, \\, .., 줄바꿈을 넣을 수 없고 255바이트까지 쓸 수 있어요.",
   "addProject.error.folderUnavailableTitle": "이 자리에 폴더를 만들 수 없어요",
   "addProject.error.folderUnavailableDesc":
-    "홈 폴더와 AgentFlow 폴더의 상태를 확인하거나 다른 자리를 정해 주세요.",
+    "홈 폴더와 AgentFlow 폴더의 상태를 확인한 뒤 다시 시도해 주세요.",
   "addProject.error.folderExistsTitle": "같은 이름의 폴더가 이미 있어요",
   "addProject.error.folderExistsDesc": "다른 이름을 써 주세요.",
   "addProject.error.gitNotFoundTitle": "이 컴퓨터에 Git이 없어요",
@@ -2477,4 +2477,13 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sessionMenu.stop": "멈추기",
   "sessionMenu.archive": "보관",
   "sessionMenu.unarchive": "보관 해제",
+  "sessionMenu.delete": "영구 삭제",
+  "sessionMenu.deleteTitle": "이 대화를 영구 삭제할까요?",
+  "sessionMenu.deleteBody": "대화와 기록이 AgentFlow에서 완전히 지워져요. 되돌릴 수 없어요.",
+  "sessionMenu.deleteConfirm": "영구 삭제",
+  "sessionMenu.deleteDone": "대화를 삭제했어요",
+  "sessionMenu.deleteFailed": "대화를 삭제하지 못했어요",
+  "sessionMenu.deletedElsewhere": "다른 기기에서 이 대화가 삭제됐어요",
+  "sessionMenu.deleteBusy": "답하는 중이에요. 멈춘 뒤 지울 수 있어요",
+  "sessionMenu.deleting": "삭제하는 중…",
 };

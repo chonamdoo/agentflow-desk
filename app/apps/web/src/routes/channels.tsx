@@ -38,9 +38,11 @@ import { PairingsPanel } from "@/components/channels/pairings-panel";
 import { PersonalManager } from "@/components/channels/personal-manager";
 import { Button } from "@/components/ui/button";
 import { type MessageKey, t as translateGlobal, useI18n } from "@/lib/i18n";
+import { onChannelEvent } from "@/lib/realtime";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { PageHeader } from "@/routes/page-header";
+import { useConnectionStore } from "@/stores/connection";
 
 export type ChannelsTab = "connectors" | "pairings" | "tickets" | "inbound" | "catalog";
 
@@ -79,18 +81,36 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const [tickets, setTickets] = useState<ChannelActionTicket[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const reloadGenRef = useRef(0);
+  const reloadAbortRef = useRef<AbortController | null>(null);
+  const refreshQueuedRef = useRef(false);
 
-  const reloadAll = useCallback(async (signal?: AbortSignal) => {
+  const reloadAll = useCallback(async (externalSignal?: AbortSignal) => {
+    const gen = ++reloadGenRef.current;
+    reloadAbortRef.current?.abort();
+    const controller = new AbortController();
+    reloadAbortRef.current = controller;
+    const forwardAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", forwardAbort, { once: true });
+      }
+    }
+    const current = () =>
+      mountedRef.current && !controller.signal.aborted && reloadGenRef.current === gen;
     setLoading(true);
     setLoadError(null);
     try {
       const [connectorData, pairingData, ticketData, unifiedData] = await Promise.all([
-        fetchChannelConnectors(signal),
-        fetchChannelPairings(signal),
-        fetchChannelTickets(signal),
-        fetchUnifiedConnectors(signal).catch(() => null),
+        fetchChannelConnectors(controller.signal),
+        fetchChannelPairings(controller.signal),
+        fetchChannelTickets(controller.signal),
+        fetchUnifiedConnectors(controller.signal).catch(() => null),
       ]);
-      if (signal?.aborted) return;
+      if (!current()) return;
       setConnectors(
         Array.isArray(connectorData.connectors)
           ? connectorData.connectors.filter(isMessengerAdapterStatus)
@@ -117,19 +137,56 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
       setPending(Array.isArray(pairingData.pending) ? pairingData.pending : []);
       setTickets(Array.isArray(ticketData.tickets) ? ticketData.tickets : []);
     } catch (error) {
-      if (signal?.aborted) return;
+      if (!current()) return;
       setLoadError(error instanceof Error ? error.message : translateGlobal("channels.loadError"));
     } finally {
-      if (!signal?.aborted) {
+      externalSignal?.removeEventListener("abort", forwardAbort);
+      if (reloadAbortRef.current === controller) {
+        reloadAbortRef.current = null;
+      }
+      if (current()) {
         setLoading(false);
       }
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     const controller = new AbortController();
+    const scheduleReload = () => {
+      if (refreshQueuedRef.current) return;
+      refreshQueuedRef.current = true;
+      queueMicrotask(() => {
+        refreshQueuedRef.current = false;
+        if (!mountedRef.current) return;
+        void reloadAll();
+      });
+    };
     void reloadAll(controller.signal);
-    return () => controller.abort();
+    const stopChannelEvents = onChannelEvent(() => {
+      scheduleReload();
+    });
+    let lastConnectionPeriod = useConnectionStore.getState().connectionPeriod;
+    const stopConnection = useConnectionStore.subscribe((next, prev) => {
+      const socketRecovered =
+        next.socket === "open" &&
+        prev.socket !== "open" &&
+        next.connectionPeriod > lastConnectionPeriod;
+      const healthRecovered = prev.disconnected && !next.disconnected;
+      if (socketRecovered || healthRecovered) {
+        lastConnectionPeriod = next.connectionPeriod;
+        scheduleReload();
+      }
+    });
+    return () => {
+      mountedRef.current = false;
+      reloadGenRef.current += 1;
+      reloadAbortRef.current?.abort();
+      reloadAbortRef.current = null;
+      controller.abort();
+      stopChannelEvents();
+      stopConnection();
+    };
   }, [reloadAll]);
 
   const disconnectLocked = loading || loadError !== null || gateState?.blocked !== false;

@@ -8,6 +8,7 @@ import type {
   PendingPairingRequest,
 } from "@/components/channels/channels-api";
 import { ChannelsPage } from "@/routes/channels";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 function makeInitialState() {
@@ -488,5 +489,68 @@ describe("ChannelsPage Web UI", () => {
       );
     });
     expect(deleteUrls[1]).toContain("/api/channels/connectors/slack?connectorId=slack-sibling");
+  });
+
+  it("ignores slower stale reload responses when a newer reload finishes first", async () => {
+    let connectorsCall = 0;
+    let resolveFirst!: (res: Response) => void;
+    const firstPromise = new Promise<Response>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const makeConnectorsBody = (fingerprint: string) => ({
+      connectors: makeInitialState().connectors.map((c) =>
+        c.provider === "slack" ? { ...c, credentialFingerprint: fingerprint } : c,
+      ),
+      recentEvents: [],
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (rawUrl: string | URL | Request) => {
+        const url =
+          typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
+        if (url.endsWith("/api/channels/connectors")) {
+          connectorsCall += 1;
+          if (connectorsCall === 1) return firstPromise;
+          return jsonResponse(makeConnectorsBody("sha256:fresh-latest"));
+        }
+        if (url.endsWith("/api/channels/pairings")) {
+          return jsonResponse({ pairings: [], pending: [] });
+        }
+        if (url.endsWith("/api/channels/tickets")) {
+          return jsonResponse({ tickets: [] });
+        }
+        if (url.endsWith("/api/connectors")) {
+          return jsonResponse({
+            connectors: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+            mcpConnectors: [],
+            oauthConfiguredProviders: [],
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
+    await waitFor(() => expect(connectorsCall).toBe(1));
+
+    useConnectionStore.setState({ disconnected: true });
+    useConnectionStore.setState({ disconnected: false });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("connector-card-slack").textContent).toContain(
+        "sha256:fresh-latest",
+      );
+    });
+
+    resolveFirst(jsonResponse(makeConnectorsBody("sha256:stale-old")));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.getByTestId("connector-card-slack").textContent).toContain("sha256:fresh-latest");
+    expect(screen.getByTestId("connector-card-slack").textContent).not.toContain(
+      "sha256:stale-old",
+    );
   });
 });
