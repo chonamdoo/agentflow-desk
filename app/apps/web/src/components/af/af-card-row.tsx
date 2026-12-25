@@ -661,22 +661,25 @@ export function AfCardRow({
         )}
 
         {card.run && matchingRun?.worktree && gcRunAvailable && (
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy || mutationsLocked}
-            data-testid="af-action-gc"
-            onClick={() =>
-              void executeAf(
-                "gc",
-                { project: projectId, run: card.run },
-                "워크트리 정리를 요청했습니다.",
-              )
-            }
-          >
-            <Trash2 className="mr-1 size-3" />
-            워크트리 정리
-          </Button>
+          <span className="inline-flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy || mutationsLocked}
+              data-testid="af-action-gc"
+              onClick={() =>
+                void executeAf(
+                  "gc",
+                  { project: projectId, run: card.run },
+                  "워크트리 정리를 요청했습니다.",
+                )
+              }
+            >
+              <Trash2 className="mr-1 size-3" />
+              워크트리 정리
+            </Button>
+            <span className="text-xs text-[var(--fg3)]">{t("project.gcCacheNote")}</span>
+          </span>
         )}
 
         {card.run && matchingRun?.actions && (

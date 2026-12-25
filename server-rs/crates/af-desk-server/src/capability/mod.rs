@@ -73,6 +73,7 @@ impl FeatureSupport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AfCliCapabilitySummary {
+    pub(crate) gc_run: FeatureSupport,
     pub(crate) stage_models: FeatureSupport,
     pub(crate) parallel_review: FeatureSupport,
     pub(crate) effort_max: FeatureSupport,
@@ -325,10 +326,6 @@ fn available(_: &ProbeCtx<'_>) -> State {
 
 fn disabled(_: &ProbeCtx<'_>) -> State {
     State::Unavailable(Reason::Disabled)
-}
-
-fn missing_dependency(_: &ProbeCtx<'_>) -> State {
-    State::Unavailable(Reason::MissingDependency)
 }
 
 fn live_browser_available(probe: &ProbeCtx<'_>) -> State {

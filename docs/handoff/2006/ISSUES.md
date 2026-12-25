@@ -27,7 +27,7 @@
 ## 수락 명령
 
 ```sh
-python3 tools/dev-check.py changed main
+python3 tools/dev-check.py changed-full main
 pnpm --dir app run e2e
 sh tools/gallery-gate.sh
 sh tools/lint-diff.sh --staged
