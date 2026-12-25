@@ -691,6 +691,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
 
+- **저절로 나가는 줄 선 말의 권한 (`#3409`).** 저절로 나가는 줄 선 말은 그 말의 대기 권한 기록으로만 돈다. 기록이 없으면(멈추기·긴급 정지·정책 중단 등으로 지워진 뒤) 따로 남긴 보낸 사람 기록을 쓰지 않고 가장 좁은 권한으로 돈다(`ElevationGrant::Absent`, 지켜보는 사람 없음). 승인을 묻는 대화에서도 승인 요청 없이 거절될 수 있다. `지금 보내기`는 보낸 쪽과 누른 쪽 가운데 좁은 쪽 권한으로 돈다.
+
 ---
 
 ### 7.5 같은 동작 — "Codex 앱과 Codex CLI처럼" (요구 2의 정의)
