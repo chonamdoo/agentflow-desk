@@ -1,7 +1,8 @@
 import { type Project, Session, type Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { snapshotKey } from "@/lib/queries";
+import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
+import { setupKey, snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
@@ -105,6 +106,25 @@ describe("realtime runner status", () => {
 
     push({ type: "resync", reason: "gap", seq: snapshot.seq });
     await expect.poll(() => subscribeCount).toBe(2);
+  });
+
+  it("asks for setup and deployment again after the server or the login changes", async () => {
+    const { client } = await liveClient();
+    const queryClient = new QueryClient();
+    const views = [setupKey, providerCliUpdateKey("brand-new-local"), ["server-deployment"]];
+    const fill = () => {
+      for (const key of views) queryClient.setQueryData(key, { old: true });
+    };
+    const stale = () => views.map((key) => queryClient.getQueryState(key)?.isInvalidated);
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    stop = startRealtime(client, queryClient);
+    fill();
+    useConnectionStore.setState({ hostInstanceId: "host-b" });
+    expect(stale()).toEqual([true, true, true]);
+    fill();
+    useConnectionStore.setState({ auth: "unauthorized" });
+    useConnectionStore.setState({ auth: "ok" });
+    expect(stale()).toEqual([true, true, true]);
   });
 
   it("retries a failed projection_updated GET and applies the new card state", async () => {

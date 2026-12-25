@@ -442,8 +442,15 @@ export function ProviderAccountsSettings({
       toast.error(message);
     },
   });
-  const { data, isLoading, isError } = useProviderAccountsList();
-  const { data: usageLimits } = useProviderUsageLimits();
+  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(initialTab);
+  const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+  if (initialTab !== prevInitialTab) {
+    setPrevInitialTab(initialTab);
+    setActiveTab(initialTab);
+  }
+  const accountsTabActive = activeTab === "accounts";
+  const { data, isLoading, isError } = useProviderAccountsList({ enabled: accountsTabActive });
+  const { data: usageLimits } = useProviderUsageLimits({ enabled: accountsTabActive });
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
   const snapshotProviders = useOptionalSnapshotData(
     (s) => s.runner.providers,
@@ -454,7 +461,6 @@ export function ProviderAccountsSettings({
     capabilities,
     "providers.multi_account_login",
   );
-  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(initialTab);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [addOpen, setAddOpen] = useState(false);
   const [addProvider, setAddProvider] = useState<ProviderKind | undefined>(undefined);
@@ -476,12 +482,6 @@ export function ProviderAccountsSettings({
   const [impactError, setImpactError] = useState<string | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const impactRequestSeqRef = useRef(0);
-
-  const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
-  if (initialTab !== prevInitialTab) {
-    setPrevInitialTab(initialTab);
-    setActiveTab(initialTab);
-  }
 
   const accounts = data?.accounts ?? [];
   const hostKind = data?.hostKind ?? "local_other";

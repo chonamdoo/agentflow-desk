@@ -97,6 +97,10 @@ function providerViews(): readonly QueryKey[] {
   return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
 }
 
+function serverStateViews(): readonly QueryKey[] {
+  return [setupKey, ["server-deployment"]];
+}
+
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
@@ -383,6 +387,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       prev.hostInstanceId !== null &&
       next.hostInstanceId !== null &&
       prev.hostInstanceId !== next.hostInstanceId;
+    if (
+      hostInstanceChanged ||
+      prev.accountScope !== next.accountScope ||
+      (prev.auth === "unauthorized" && next.auth === "ok")
+    ) {
+      for (const queryKey of serverStateViews()) void queryClient.invalidateQueries({ queryKey });
+    }
     if (
       (prev.auth === "ok" && next.auth !== "ok") ||
       (!prev.disconnected && next.disconnected) ||

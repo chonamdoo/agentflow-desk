@@ -21,7 +21,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { useToggleRightPanel } from "@/lib/side-chat";
+import { keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { hasStartedTasks, useWorkBoard } from "@/lib/work-tasks";
@@ -174,6 +174,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   });
   const panelMode = rightPanelLayout.mode;
   const useSheetPanel = panelMode === "sheet";
+  const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
   const workOwnerId = work.ownerId;
   const workStarted = hasStartedTasks(work.board);
   const answerCount = work.board?.pm.answerCount;
@@ -214,7 +215,9 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     [setRightPanelContext, panelMode, workOwnerId, workStarted],
   );
   const panel =
-    sideChatParentId && (hasWorkbench || hasSideChat || workOwnerId) ? sideChatParentId : null;
+    sideChatParentId && (hasWorkbench || hasSideChat || hasChild || workOwnerId)
+      ? sideChatParentId
+      : null;
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
@@ -332,6 +335,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
               showCloseButton={false}
               className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
               data-testid="right-sheet"
+              onInteractOutside={keepOpenOnToast}
             >
               <SheetTitle className="sr-only">Session panel</SheetTitle>
               <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
