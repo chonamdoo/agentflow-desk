@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -238,5 +239,65 @@ test("saving a shared binding names every bot whose model changes first", async 
   await expect(panel.getByTestId("bot-answer-now")).toContainText("gpt-6.3");
   for (const botId of botIds) {
     expect((await storedAnswer(page, botId)).model).toBe("gpt-6.3");
+  }
+});
+
+test("a device limited to one project is told why it cannot change a shared binding", async ({
+  page,
+  browser,
+}) => {
+  const other = test.info().outputPath("other-project");
+  execFileSync("git", ["init", "-q", other]);
+  const who = ["-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid"];
+  execFileSync("git", ["-C", other, ...who, "commit", "--allow-empty", "-qm", "init"]);
+  const addProject = async (path: string) => {
+    const source = { type: "local", path };
+    const added = await api<{ project: { id: string } }>(page, "POST", "/projects", { source });
+    return added.project.id;
+  };
+  const mine = await addProject(server.repo);
+  const theirs = await addProject(other);
+  await saveBinding(page, "shared-far", { harness: "codex" });
+  const botIds: string[] = [];
+  for (const [name, projectId] of [
+    ["Near Bot", mine],
+    ["Far Bot", theirs],
+  ] as const) {
+    const botId = await createBot(page, name, { projectId });
+    await api(page, "PUT", `/bots/${botId}/binding`, {
+      bindingId: "shared-far",
+      expectedBindingGeneration: 1,
+    });
+    botIds.push(botId);
+  }
+  const scope = "mobile:standard";
+  const { code, environmentId } = await api<{ code: string; environmentId: string }>(
+    page,
+    "POST",
+    "/network/mobile-pair",
+    { scope, allowLoopback: true, projectIds: [mine] },
+  );
+  const { sessionToken, boundHost } = await api<{ sessionToken: string; boundHost: string }>(
+    page,
+    "POST",
+    "/auth/pair/exchange",
+    { code, deviceName: "Phone", scope, env: environmentId },
+  );
+  const context = await browser.newContext({
+    extraHTTPHeaders: { authorization: `Bearer ${sessionToken}` },
+  });
+  try {
+    const device = await context.newPage();
+    await device.goto(`http://${boundHost}/bots/${botIds[0]}`);
+    await device.getByTestId("toggle-inspector-btn").click();
+    const panel = device.getByTestId("bot-routing-panel");
+    await panel.getByText("프로바이더 바인딩과 라우트 단계").click();
+    await panel.getByText("shared-far", { exact: true }).click();
+    await panel.getByTestId("binding-save-btn").click();
+    await expect(panel.getByTestId("binding-form-error")).toHaveText(
+      "다른 프로젝트의 봇도 쓰는 연결이라 이 기기에서는 바꿀 수 없어요. 서버가 있는 컴퓨터에서 바꿔 주세요.",
+    );
+  } finally {
+    await context.close();
   }
 });

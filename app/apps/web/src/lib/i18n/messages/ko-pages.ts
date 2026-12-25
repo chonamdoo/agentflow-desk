@@ -1498,6 +1498,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.err.mcpUnsupported":
     "선택한 하네스는 이 단계에 필요한 mcp 기능을 지원하지 않습니다.",
   "bots.routing.err.bindingNotFound": "지정한 프로바이더 바인딩을 찾을 수 없습니다.",
+  "bots.routing.err.sharedOutOfScope":
+    "다른 프로젝트의 봇도 쓰는 연결이라 이 기기에서는 바꿀 수 없어요. 서버가 있는 컴퓨터에서 바꿔 주세요.",
   "bots.routing.err.changedElsewhere":
     "다른 곳에서 먼저 바꿨습니다. 새로 불러온 내용을 보고 다시 시도하세요.",
   "bots.routing.err.ownerOnlyChat":
@@ -2159,6 +2161,37 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "now.idle.waiting": "확인에서 답을 기다리고 있어요",
   "now.idle.starting": "시작하는 중…",
   "now.idle.running": "작업하는 중…",
+  "factory.lane.other": "그 밖의 작업",
+  "factory.lane.otherHelp":
+    "잡일, 리팩터링, 보안 작업과, 종류가 없거나 모르는 값인데 이미 시작한 항목이에요. 칩마다 종류 이름이 붙어요.",
+  "factory.type.chore": "잡일",
+  "factory.type.refactor": "리팩터링",
+  "factory.type.security": "보안",
+  "factory.type.none": "종류 없음",
+  "factory.step.work": "작업",
+  "factory.step.checks": "검사",
+  "factory.stepHelp.intake":
+    "이슈의 라벨로, 라벨이 없으면 제목의 낱말로 Bug, Feature, Documentation, 그 밖의 작업 줄을 정해요. 그다음 빈 에이전트를 기다려요.",
+  "factory.stepHelp.work":
+    "에이전트가 자기 워크트리에서 작업해요. 실행이 끝나면 항목이 검사로 넘어가요.",
+  "factory.stepHelp.checks":
+    "먼저 PR을 올리고, 머지 검사를 한 다음 CI를 봐요. 검사와 CI를 통과하면 Merge로 넘어가요. 로컬 검증을 켠 프로젝트는 그 승인도 있어야 해요. 검사나 CI가 실패하면 항목이 멈추고 기다려요.",
+  "factory.reason.stoppedByPerson": "사람이 멈춤",
+  "factory.reason.runStopped": "실행이 멈춤",
+  "factory.reason.runFailed": "실행이 실패함",
+  "factory.reason.startRefused": "시작하지 못함 · {code}",
+  "factory.reason.prClosed": "PR이 닫힘",
+  "factory.reason.issueClosed": "이슈가 닫힘",
+  "factory.reason.dismissed": "사람이 접음",
+  "factory.held.protectedPath": "보호 경로 수정",
+  "factory.held.tooLarge": "변경량 초과",
+  "factory.held.diffIncomplete": "diff 검증 불가",
+  "factory.held.commentPolicy": "주석 금지 위반",
+  "factory.held.ciRed": "CI 실패",
+  "factory.held.itemBudget": "예산 한도",
+  "factory.held.needsHuman": "사람 응답 대기",
+  "factory.held.publishFailed": "PR 생성 실패",
+  "factory.held.issueClosed": "이슈 닫힘",
   "diff.noChangedLines": "표시할 바뀐 줄이 없어요",
   "usage.cost.noUsageYet": "아직 사용량 없음",
   "usage.cost.apiEquivalent": "API 환산 비용",

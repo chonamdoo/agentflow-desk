@@ -214,6 +214,8 @@ export const FactoryItem = z.object({
   stage: FactoryItemStage,
   /** The pipeline (bug, feature, docs); null until classified. */
   type: WorkType.nullable().default(null),
+  /** The server's own work type, which may name one that has no pipeline of its own. */
+  workType: z.string().nullish(),
   classification: Classification.nullable().default(null),
   /** Whether the factory may act on it by itself (see `WorkTrust`). */
   trust: WorkTrust.default("trusted"),
@@ -794,6 +796,7 @@ export const FactoryWorkItem = z.object({
   stage: FactoryItemStage,
   step: PipelineStep.default("intake"),
   type: WorkType.nullable().default(null),
+  workType: z.string().nullish(),
   trust: WorkTrust.default("trusted"),
   author: z.string().nullable().default(null),
   source: FactoryItemSource,
