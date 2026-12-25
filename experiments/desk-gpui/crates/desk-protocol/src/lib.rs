@@ -268,7 +268,7 @@ pub use network::{
     build_mobile_pair_deeplink,
 };
 pub use ops_studios::{
-    AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
+    AutomationExportFile, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
     FactoryScorecardStageDuration, FactoryStartThrottle, FactoryThrottleReason,
@@ -276,7 +276,8 @@ pub use ops_studios::{
     GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
     GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
     IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
+    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, SkippedAutomation,
+    StartThinkSessionRequest,
     StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
     UpsertGithubIssueRequest,
 };

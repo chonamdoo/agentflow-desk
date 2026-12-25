@@ -5,6 +5,7 @@ use crate::ui_components::{
     render_wrap_row_between_fit,
 };
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -21,6 +22,9 @@ use gpui::{
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
+use crate::automation_files::{
+    SavedAutomations, downloads_folder, import_result, save_automations, saved_file_payload,
+};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
@@ -672,7 +676,8 @@ pub struct AutomationsPane {
     upcoming_error: Option<String>,
     capabilities: Option<Capabilities>,
     project_settings: Option<ProjectAutomationSettings>,
-    export_json: String,
+    exported: Option<SavedAutomations>,
+    export_folder: PathBuf,
     pub(crate) loading: bool,
     pub(crate) busy: bool,
     pub(crate) edit_loading: bool,
@@ -727,7 +732,8 @@ impl AutomationsPane {
             upcoming_error: None,
             capabilities: None,
             project_settings: None,
-            export_json: String::new(),
+            exported: None,
+            export_folder: downloads_folder(),
             loading: false,
             busy: false,
             edit_loading: false,
@@ -1494,24 +1500,55 @@ impl AutomationsPane {
         .detach();
     }
 
-    fn load_export_json(&mut self, cx: &mut Context<Self>) {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn exported(&self) -> Option<&SavedAutomations> {
+        self.exported.as_ref()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn notices(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.status_message.as_deref(),
+            self.error_message.as_deref(),
+        )
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_export_folder(&mut self, folder: PathBuf) {
+        self.export_folder = folder;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_import_text(&mut self, text: &str) {
+        set_composer(&mut self.import_composer, text);
+    }
+
+    pub(crate) fn save_export(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.status_message = None;
+        self.error_message = None;
         let Some(client) = self.client.clone() else {
-            let fallback = serde_json::to_string_pretty(&json!({
-                "automations": self.automations
-            }))
-            .unwrap_or_default();
-            self.export_json = fallback;
+            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
             return;
         };
         self.busy = true;
+        self.exported = None;
+        cx.notify();
+        let folder = self.export_folder.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = client
-                .export_automations()
-                .await
-                .map(|bundle| serde_json::to_string_pretty(&bundle).unwrap_or_default())
-                .map_err(|e| e.to_string());
+            let res = match client.export_automations().await {
+                Ok(export) => save_automations(&folder, export),
+                Err(err) => Err(err.to_string()),
+            };
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -1519,9 +1556,13 @@ impl AutomationsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(pretty) => {
-                            pane.export_json = pretty;
-                            pane.status_message = Some("JSON 내보내기를 생성했습니다.".to_string());
+                        Ok(saved) => {
+                            if saved.count == 0 && !saved.skipped.is_empty() {
+                                pane.error_message = Some(saved.notice());
+                            } else {
+                                pane.status_message = Some(saved.notice());
+                            }
+                            pane.exported = Some(saved);
                         }
                         Err(err) => pane.error_message = Some(err),
                     }
@@ -1532,9 +1573,24 @@ impl AutomationsPane {
         .detach();
     }
 
-    fn execute_import_json(&mut self, cx: &mut Context<Self>) {
-        let parsed = match parse_import_automations_payload(self.import_composer.text()) {
-            Ok(v) => v,
+    fn copy_export_path(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.exported.as_ref().and_then(|saved| saved.path.as_ref()) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+        self.status_message = Some("파일 경로를 복사했어요.".to_string());
+        cx.notify();
+    }
+
+    pub(crate) fn execute_import_json(&mut self, cx: &mut Context<Self>) {
+        let typed = self.import_composer.text().trim().to_string();
+        let payload = saved_file_payload(&typed).unwrap_or_else(|| {
+            parse_import_automations_payload(&typed)?;
+            serde_json::from_str(&typed).map_err(|err| format!("JSON 구문 오류: {err}"))
+        });
+        self.status_message = None;
+        let raw_payload = match payload {
+            Ok(payload) => payload,
             Err(err) => {
                 self.error_message = Some(err);
                 cx.notify();
@@ -1546,9 +1602,6 @@ impl AutomationsPane {
             cx.notify();
             return;
         };
-        let raw_payload: Value =
-            serde_json::from_str(self.import_composer.text().trim()).unwrap_or_else(|_| json!({}));
-        let expected_count = parsed.len();
         self.busy = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
@@ -1556,14 +1609,8 @@ impl AutomationsPane {
             let res = client
                 .import_automations(&raw_payload)
                 .await
-                .map(|val| {
-                    val.get("count")
-                        .and_then(Value::as_u64)
-                        .map(|n| n as usize)
-                        .or_else(|| val.get("imported").and_then(Value::as_array).map(Vec::len))
-                        .unwrap_or(expected_count)
-                })
-                .map_err(|e| e.to_string());
+                .map_err(|err| err.to_string())
+                .and_then(|answer| import_result(&answer));
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -1571,9 +1618,9 @@ impl AutomationsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(count) => {
+                        Ok(notice) => {
                             set_composer(&mut pane.import_composer, "");
-                            pane.status_message = Some(format!("자동화 {count}개를 가져왔습니다."));
+                            pane.status_message = Some(notice);
                             pane.active_tab = AutomationsTab::List;
                             pane.reload(cx);
                         }
@@ -1744,11 +1791,7 @@ impl AutomationsPane {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
-                        if tab == AutomationsTab::ImportExport && this.export_json.is_empty() {
-                            this.load_export_json(cx);
-                        } else {
-                            cx.notify();
-                        }
+                        cx.notify();
                     }))
                     .child(tab.label_ko()),
             );
@@ -2805,11 +2848,18 @@ impl AutomationsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
-        let export_text = if self.export_json.is_empty() {
-            "내보내기 버튼을 눌러 현재 자동화 JSON을 생성하세요.".to_string()
-        } else {
-            self.export_json.clone()
-        };
+        let lines = self
+            .exported
+            .as_ref()
+            .map(SavedAutomations::lines)
+            .filter(|lines| !lines.is_empty())
+            .unwrap_or_else(|| {
+                vec!["모든 자동화를 ZIP 파일 하나로 묶어 다운로드 폴더에 저장해요.".to_string()]
+            });
+        let has_file = self
+            .exported
+            .as_ref()
+            .is_some_and(|saved| saved.path.is_some());
 
         div()
             .w_full()
@@ -2825,7 +2875,7 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("자동화 JSON 내보내기"),
+                                    .child("자동화 내보내기"),
                             )
                             .child(
                                 div()
@@ -2846,11 +2896,11 @@ impl AutomationsPane {
                                             .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.load_export_json(cx);
+                                                this.save_export(cx);
                                             }))
-                                            .child("JSON 생성"),
+                                            .child("파일로 저장"),
                                     )
-                                    .child(
+                                    .children(has_file.then(|| {
                                         div()
                                             .id("auto-export-copy")
                                             .px(px(space::S2_5U))
@@ -2864,36 +2914,34 @@ impl AutomationsPane {
                                             .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.export_json.is_empty() {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            this.export_json.clone(),
-                                                        ),
-                                                    );
-                                                    this.status_message = Some(
-                                                        "클립보드에 복사했습니다.".to_string(),
-                                                    );
-                                                    cx.notify();
-                                                }
+                                                this.copy_export_path(cx);
                                             }))
-                                            .child("복사"),
-                                    ),
+                                            .child("경로 복사")
+                                    })),
                             ),
                     )
                     .child(
                         div()
                             .w_full()
+                            .min_h_0()
                             .max_h(px(dim::legacy::D160))
                             .p(px(space::S2_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .overflow_hidden()
-                            .font_family(MONO_FONT_FAMILY)
+                            .id("auto-export-result")
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(export_text),
+                            .children(
+                                lines
+                                    .into_iter()
+                                    .map(|line| div().w_full().min_w_0().child(line)),
+                            ),
                     ),
             )
             .child(
@@ -2903,12 +2951,12 @@ impl AutomationsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("자동화 JSON 가져오기"),
+                            .child("자동화 가져오기"),
                     )
                     .child(self.render_input_box(
                         "auto-field-import",
                         AutoField::ImportJson,
-                        r#"{"automations":[{"name":"...","trigger":{"type":"manual"}}]}"#,
+                        "저장한 ZIP 파일의 전체 경로나 자동화 JSON을 붙여 넣어 주세요.",
                         window,
                         palette,
                         cx,
