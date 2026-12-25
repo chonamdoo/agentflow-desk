@@ -2863,14 +2863,6 @@ fn extract_usage_turn_suffix(pass_turn_id: &str) -> Option<&str> {
         .and_then(|(_, s)| matches!(s, "pass1" | "pass2" | "synthesis").then_some(s))
 }
 
-fn format_failover_turn_id(base_turn_id: &str, attempt_idx: usize) -> String {
-    if attempt_idx == 0 {
-        format!("{base_turn_id}:failover")
-    } else {
-        format!("{base_turn_id}:failover:{attempt_idx}")
-    }
-}
-
 #[derive(Clone)]
 struct PendingSubagentPassEntry {
     target: UsagePersistenceTarget,
@@ -5207,36 +5199,6 @@ struct ResolvedSubagentSlot {
     profile_dir: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
-struct TurnFailoverHistory {
-    attempted_accounts: Vec<String>,
-    attempted_subscription_providers: Vec<String>,
-}
-
-impl TurnFailoverHistory {
-    fn record(&mut self, provider: &str, account_id: Option<&str>, auth_mode: Option<&str>) {
-        if let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty())
-            && !self
-                .attempted_accounts
-                .iter()
-                .any(|existing| existing == id)
-        {
-            self.attempted_accounts.push(id.to_string());
-        }
-        if auth_mode != Some("api_key") {
-            let norm = normalize_provider_id(&provider.to_ascii_lowercase()).to_string();
-            if !norm.is_empty()
-                && !self
-                    .attempted_subscription_providers
-                    .iter()
-                    .any(|existing| existing == &norm)
-            {
-                self.attempted_subscription_providers.push(norm);
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct FailoverOriginEndpoint {
     provider: String,
@@ -5248,28 +5210,13 @@ struct FailoverOriginEndpoint {
 #[derive(Clone, Debug, Default)]
 struct SubagentPoolResolution {
     slots: Vec<ResolvedSubagentSlot>,
-    failover_candidates: Vec<ResolvedSubagentSlot>,
-    same_provider_backups: BTreeMap<String, Vec<ResolvedSubagentSlot>>,
     account_failover: af_desk_db::AccountFailoverSettingsData,
     class_b_disabled: bool,
-    account_auth_modes: BTreeMap<String, String>,
     account_labels: BTreeMap<String, String>,
     host_default_account_auth_generations: BTreeMap<String, i64>,
     max_concurrency: u8,
     failover_on_limit: bool,
-    primary_limited: bool,
-    primary_resets_at: Option<String>,
-    effective_primary_account_id: Option<String>,
     default_account_by_provider: BTreeMap<String, String>,
-    turn_history: TurnFailoverHistory,
-}
-
-struct FailoverCursor {
-    from_provider: String,
-    from_account_id: Option<String>,
-    effective_from: Option<String>,
-    attempted: Vec<String>,
-    attempted_providers: Vec<String>,
 }
 
 impl SubagentPoolResolution {
@@ -5299,12 +5246,6 @@ impl SubagentPoolResolution {
             .cloned()
     }
 
-    fn account_auth_mode(&self, account_id: Option<&str>) -> Option<&str> {
-        account_id
-            .and_then(|id| self.account_auth_modes.get(id))
-            .map(String::as_str)
-    }
-
     fn resolve_failed_auth_generation(
         &self,
         effective_account_id: Option<&str>,
@@ -5321,58 +5262,6 @@ impl SubagentPoolResolution {
         }
     }
 
-    fn begin_failover(
-        &mut self,
-        from_provider: &str,
-        from_account_id: Option<&str>,
-        effective_from: Option<&str>,
-    ) -> FailoverCursor {
-        let mut attempted = self.turn_history.attempted_accounts.clone();
-        let mut attempted_providers = self.turn_history.attempted_subscription_providers.clone();
-        let auth_mode = self.account_auth_mode(effective_from).map(str::to_string);
-        self.turn_history
-            .record(from_provider, effective_from, auth_mode.as_deref());
-        if let Some(id) = effective_from.map(str::trim).filter(|s| !s.is_empty())
-            && !attempted.iter().any(|existing| existing == id)
-        {
-            attempted.push(id.to_string());
-        }
-        if auth_mode.as_deref() != Some("api_key") {
-            let norm = normalize_provider_id(&from_provider.to_ascii_lowercase()).to_string();
-            if !norm.is_empty() && !attempted_providers.iter().any(|existing| existing == &norm) {
-                attempted_providers.push(norm);
-            }
-        }
-        FailoverCursor {
-            from_provider: from_provider.to_string(),
-            from_account_id: from_account_id.map(str::to_string),
-            effective_from: effective_from.map(str::to_string),
-            attempted,
-            attempted_providers,
-        }
-    }
-
-    fn auth_mode(&self, candidate: &ResolvedSubagentSlot) -> Option<&str> {
-        self.account_auth_mode(candidate.account_id.as_deref())
-    }
-
-    fn candidate_allowed(&self, cursor: &FailoverCursor, candidate: &ResolvedSubagentSlot) -> bool {
-        crate::account_failover::is_bot_failover_candidate_allowed(
-            &crate::account_failover::BotFailoverGateQuery {
-                settings: &self.account_failover,
-                from_provider: &cursor.from_provider,
-                from_account_id: cursor.from_account_id.as_deref(),
-                effective_from_account_id: cursor.effective_from.as_deref(),
-                candidate_provider: &candidate.harness,
-                candidate_account_id: candidate.account_id.as_deref(),
-                candidate_auth_mode: self.auth_mode(candidate),
-                attempted_account_ids: &cursor.attempted,
-                attempted_subscription_providers: &cursor.attempted_providers,
-                class_b_disabled: self.class_b_disabled,
-            },
-        )
-    }
-
     fn endpoint_meta(
         &self,
         provider: &str,
@@ -5385,63 +5274,6 @@ impl SubagentPoolResolution {
             account_label: self.account_label(account_id),
             model: model.map(str::to_string),
         }
-    }
-
-    fn candidate_supports_turn_context(
-        data_dir: Option<&Path>,
-        bot: &Value,
-        pass_context: BotTurnContext,
-        cwd_kind: BotCwdKind,
-        candidate: &ResolvedSubagentSlot,
-    ) -> bool {
-        let Ok(provider) = SupportedProvider::from_id(&candidate.harness) else {
-            return true;
-        };
-        let turn = crate::providers::resolve_bot_turn_permission(
-            crate::providers::BotTurnPermissionInput {
-                profile: tool_profile_for_bot(bot),
-                write_mode: BotWriteMode::from_bot(bot),
-                context: pass_context,
-                cwd_kind,
-            },
-        );
-        crate::providers::ensure_provider_supports_bot_turn(data_dir, provider, &turn).is_ok()
-    }
-
-    fn eligible_candidates_for_turn(
-        &self,
-        data_dir: Option<&Path>,
-        cursor: &FailoverCursor,
-        bot: &Value,
-        pass_context: BotTurnContext,
-        cwd_kind: BotCwdKind,
-    ) -> Vec<ResolvedSubagentSlot> {
-        let mut out = self.eligible_candidates(cursor);
-        out.retain(|cand| {
-            Self::candidate_supports_turn_context(data_dir, bot, pass_context, cwd_kind, cand)
-        });
-        out
-    }
-
-    fn eligible_candidates(&self, cursor: &FailoverCursor) -> Vec<ResolvedSubagentSlot> {
-        let norm_from =
-            normalize_provider_id(&cursor.from_provider.to_ascii_lowercase()).to_string();
-        let same = self
-            .same_provider_backups
-            .get(&norm_from)
-            .into_iter()
-            .flatten();
-        let mut out: Vec<ResolvedSubagentSlot> = Vec::new();
-        for cand in same.chain(self.failover_candidates.iter()) {
-            if self.candidate_allowed(cursor, cand)
-                && !out
-                    .iter()
-                    .any(|ex| ex.harness == cand.harness && ex.account_id == cand.account_id)
-            {
-                out.push(cand.clone());
-            }
-        }
-        out
     }
 }
 
@@ -5660,24 +5492,6 @@ fn resolve_explicit_subagent_slots(
     resolved
 }
 
-#[cfg(test)]
-fn is_same_subscription(
-    slot: &ResolvedSubagentSlot,
-    provider: &str,
-    account_id: Option<&str>,
-    effective_primary_account_id: Option<&str>,
-) -> bool {
-    if slot.harness != provider {
-        return false;
-    }
-    match (slot.account_id.as_deref(), account_id) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => true,
-        (Some(a), None) => effective_primary_account_id == Some(a),
-        (None, Some(b)) => effective_primary_account_id == Some(b),
-    }
-}
-
 fn is_auto_poolable_harness(harness: &str) -> bool {
     SupportedProvider::from_id(harness).is_ok_and(|p| p.descriptor().capabilities.auto_fallback)
 }
@@ -5748,7 +5562,6 @@ fn resolve_subagent_pool_on_db(
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let mut default_account_by_provider: BTreeMap<String, String> = BTreeMap::new();
-    let mut account_auth_modes: BTreeMap<String, String> = BTreeMap::new();
     let mut account_labels: BTreeMap<String, String> = BTreeMap::new();
     let mut host_default_account_auth_generations: BTreeMap<String, i64> = BTreeMap::new();
     for acc in &accounts {
@@ -5765,9 +5578,6 @@ fn resolve_subagent_pool_on_db(
         else {
             continue;
         };
-        if let Some(mode) = acc.get("authMode").and_then(Value::as_str) {
-            account_auth_modes.insert(id.to_string(), mode.to_string());
-        }
         if let Some(label) = acc
             .get("label")
             .and_then(Value::as_str)
@@ -5799,42 +5609,6 @@ fn resolve_subagent_pool_on_db(
 
     let eligible_accounts =
         collect_eligible_accounts(&accounts, &disabled, &windows, &secret_keys, now_ms);
-    let mut same_provider_backups: BTreeMap<String, Vec<ResolvedSubagentSlot>> = BTreeMap::new();
-    if !class_b_disabled {
-        for &prov in af_desk_db::ACCOUNT_FAILOVER_PROVIDERS {
-            let Some(policy) = account_failover
-                .policy_for(prov)
-                .filter(|p| p.auto_switch_on_limit)
-            else {
-                continue;
-            };
-            let ordered: Vec<ResolvedSubagentSlot> = policy
-                .backup_account_ids
-                .iter()
-                .filter(|id| {
-                    account_auth_modes.get(*id).map(String::as_str) == Some("subscription_cli")
-                })
-                .filter_map(|id| {
-                    eligible_accounts
-                        .iter()
-                        .find(|a| a.id == *id && a.harness == prov)
-                })
-                .enumerate()
-                .map(|(slot, elig)| ResolvedSubagentSlot {
-                    slot,
-                    harness: elig.harness.clone(),
-                    model: elig.default_model.clone(),
-                    account_id: Some(elig.id.clone()),
-                    role: elig.label.clone(),
-                    effort: elig.default_effort.clone(),
-                    profile_dir: elig.profile_dir.clone(),
-                })
-                .collect();
-            if !ordered.is_empty() {
-                same_provider_backups.insert(prov.to_string(), ordered);
-            }
-        }
-    }
     let explicit_slots = resolve_explicit_subagent_slots(
         &config.sub_agents,
         &accounts,
@@ -5851,26 +5625,19 @@ fn resolve_subagent_pool_on_db(
         .count();
 
     let slots = match config.mode.as_str() {
-        SUBAGENT_MODE_MANUAL => explicit_slots.clone(),
+        SUBAGENT_MODE_MANUAL => explicit_slots,
         SUBAGENT_MODE_AUTO => {
             let mut auto_explicit: Vec<ResolvedSubagentSlot> = explicit_slots
-                .iter()
+                .into_iter()
                 .filter(|slot| is_auto_poolable_harness(&slot.harness))
-                .cloned()
                 .collect();
             for (idx, item) in auto_explicit.iter_mut().enumerate() {
                 item.slot = idx;
             }
-            if !config.sub_agents.is_empty() {
-                if !auto_explicit.is_empty() {
-                    auto_explicit
-                } else if auto_poolable_accounts >= 2 {
-                    auto_slots.clone()
-                } else {
-                    Vec::new()
-                }
+            if !config.sub_agents.is_empty() && !auto_explicit.is_empty() {
+                auto_explicit
             } else if auto_poolable_accounts >= 2 {
-                auto_slots.clone()
+                auto_slots
             } else {
                 Vec::new()
             }
@@ -5878,72 +5645,15 @@ fn resolve_subagent_pool_on_db(
         _ => Vec::new(),
     };
 
-    let mut failover_candidates = Vec::new();
-    for candidate in explicit_slots
-        .into_iter()
-        .chain(auto_slots)
-        .filter(|candidate| is_auto_poolable_harness(&candidate.harness))
-    {
-        let already = failover_candidates
-            .iter()
-            .any(|existing: &ResolvedSubagentSlot| {
-                existing.harness == candidate.harness
-                    && existing.account_id == candidate.account_id
-                    && existing.model == candidate.model
-            });
-        if !already {
-            failover_candidates.push(candidate);
-        }
-    }
-
-    let effective_primary_account = primary_account_id
-        .map(ToString::to_string)
-        .or_else(|| default_account_by_provider.get(primary_provider).cloned());
-    let primary_limited = is_account_rate_limited(
-        &windows,
-        primary_provider,
-        effective_primary_account.as_deref(),
-        now_ms,
-    );
-    let primary_resets_at = primary_limited
-        .then(|| {
-            crate::account_failover::account_rate_limit_resets_at(
-                &windows,
-                primary_provider,
-                effective_primary_account.as_deref(),
-                now_ms,
-            )
-        })
-        .flatten();
-    let mut turn_history = TurnFailoverHistory::default();
-    if primary_limited {
-        let primary_auth_mode = effective_primary_account
-            .as_deref()
-            .and_then(|id| account_auth_modes.get(id))
-            .map(String::as_str);
-        turn_history.record(
-            primary_provider,
-            effective_primary_account.as_deref(),
-            primary_auth_mode,
-        );
-    }
-
     Ok(SubagentPoolResolution {
         slots,
-        failover_candidates,
-        same_provider_backups,
         account_failover,
         class_b_disabled,
-        account_auth_modes,
         account_labels,
         host_default_account_auth_generations,
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
-        primary_limited,
-        primary_resets_at,
-        effective_primary_account_id: effective_primary_account,
         default_account_by_provider,
-        turn_history,
     })
 }
 
@@ -6678,7 +6388,7 @@ async fn run_pass_with_failover(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     primary_cli: &BotCliTurn,
-    pool: &mut SubagentPoolResolution,
+    pool: &SubagentPoolResolution,
     cancel: Option<&mut oneshot::Receiver<()>>,
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, CliTurnError> {
@@ -6698,7 +6408,7 @@ async fn run_pass_with_failover_and_evidence(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     primary_cli: &BotCliTurn,
-    pool: &mut SubagentPoolResolution,
+    pool: &SubagentPoolResolution,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, (CliTurnError, TurnExecutionEvidence)> {
@@ -6759,11 +6469,6 @@ async fn run_pass_with_failover_and_evidence(
     let effective_failed_account = pool
         .effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref())
         .map(str::to_string);
-    let _ = pool.begin_failover(
-        &primary_cli.provider,
-        primary_cli.account_id.as_deref(),
-        effective_failed_account.as_deref(),
-    );
     let primary_resets_at = crate::account_failover::extract_reset_hint(
         first_err.resets_at.as_deref(),
         &first_err.message,
@@ -6842,7 +6547,7 @@ struct SingleSubagentTaskRequest {
 async fn run_single_subagent_task(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
-    pool: &mut SubagentPoolResolution,
+    pool: &SubagentPoolResolution,
     req: SingleSubagentTaskRequest,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<SubagentTaskOutcome, CliTurnError> {
@@ -6995,8 +6700,6 @@ async fn run_single_subagent_task(
                     true,
                 )
                 .await;
-                let _ =
-                    pool.begin_failover(&used_provider, used_account.as_deref(), eff.as_deref());
             }
             Err(err)
         }
@@ -7078,7 +6781,7 @@ async fn run_subagent_fanout_and_synthesis(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     primary_cli: &BotCliTurn,
-    pool: &mut SubagentPoolResolution,
+    pool: &SubagentPoolResolution,
     req: SubagentFanoutRequest<'_>,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     tool_events: &mut Vec<Value>,
@@ -7095,7 +6798,7 @@ async fn run_subagent_fanout_and_synthesis(
         let sem = Arc::clone(&sem);
         let rt = runtime.clone();
         let turn_owned = turn.clone_for_subagent();
-        let mut pool_owned = pool.clone();
+        let pool_owned = pool.clone();
         let base_instructions = primary_cli.instructions.clone();
         let bot_tone_section = primary_cli.bot_tone_section.clone();
         let skill_events = primary_cli.skill_events.clone();
@@ -7118,7 +6821,7 @@ async fn run_subagent_fanout_and_synthesis(
             let outcome = Box::pin(run_single_subagent_task(
                 &rt,
                 &turn_owned,
-                &mut pool_owned,
+                &pool_owned,
                 SingleSubagentTaskRequest {
                     task_call,
                     task_seq: idx,
@@ -7999,17 +7702,6 @@ async fn run_bot_passes(
     }
 
     let proactive_from: Option<FailoverOriginEndpoint> = None;
-    if pool.primary_limited && pool.failover_on_limit {
-        let effective_primary = pool
-            .effective_primary_account_id
-            .clone()
-            .or_else(|| cli.account_id.clone());
-        let _ = pool.begin_failover(
-            &cli.provider,
-            cli.account_id.as_deref(),
-            effective_primary.as_deref(),
-        );
-    }
 
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
@@ -8150,7 +7842,7 @@ async fn run_bot_passes(
             runtime,
             turn,
             &cli,
-            &mut pool,
+            &pool,
             cancel.as_deref_mut(),
             PassExecRequest {
                 thread_id: &turn.conversation_id,
@@ -8208,7 +7900,7 @@ async fn run_bot_passes(
                         runtime,
                         turn,
                         &cli,
-                        &mut pool,
+                        &pool,
                         cancel.as_deref_mut(),
                         PassExecRequest {
                             thread_id: &turn.conversation_id,
@@ -8240,7 +7932,7 @@ async fn run_bot_passes(
                 runtime,
                 turn,
                 active_cli,
-                &mut pool,
+                &pool,
                 SubagentFanoutRequest {
                     tasks,
                     original_prompt: &turn.prompt,
@@ -8319,7 +8011,7 @@ async fn run_bot_passes(
         runtime,
         turn,
         &cli,
-        &mut pool,
+        &pool,
         cancel.as_deref_mut(),
         PassExecRequest {
             thread_id: &turn.conversation_id,
@@ -8371,7 +8063,7 @@ async fn run_bot_passes(
         runtime,
         turn,
         &cli,
-        &mut pool,
+        &pool,
         cancel.as_deref_mut(),
         PassExecRequest {
             thread_id: &turn.conversation_id,
@@ -8398,7 +8090,7 @@ async fn run_bot_passes(
             runtime,
             turn,
             active_cli,
-            &mut pool,
+            &pool,
             SubagentFanoutRequest {
                 tasks,
                 original_prompt: &rewritten,
@@ -10078,13 +9770,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
     #[test]
     fn failover_turn_id_indexing_and_usage_target_resolution_preserve_distinct_rows() {
-        assert_eq!(format_failover_turn_id("msg-1", 0), "msg-1:failover");
-        assert_eq!(format_failover_turn_id("msg-1", 1), "msg-1:failover:1");
-        assert_eq!(
-            format_failover_turn_id("msg-1:pass2", 2),
-            "msg-1:pass2:failover:2"
-        );
-
         let attr = BotUsageAttribution {
             session_id: "sess-1".to_string(),
             project_id: None,
@@ -10148,149 +9833,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(
             BotTurnModelOverride::default().initiator_kind,
             UsageInitiatorKind::Unknown
-        );
-    }
-
-    #[test]
-    fn turn_failover_history_blocks_cross_phase_reentry_into_opt_in_off_provider() {
-        let slot = |idx: usize, harness: &str, account_id: &str| ResolvedSubagentSlot {
-            slot: idx,
-            harness: harness.to_string(),
-            model: None,
-            account_id: Some(account_id.to_string()),
-            role: None,
-            effort: None,
-            profile_dir: None,
-        };
-        let mut pool = SubagentPoolResolution {
-            failover_candidates: vec![
-                slot(0, "codex", "acc-x1"),
-                slot(1, "claude", "acc-c2"),
-                slot(2, "codex", "acc-x2"),
-            ],
-            account_auth_modes: BTreeMap::from([
-                ("acc-c1".to_string(), "subscription_cli".to_string()),
-                ("acc-c2".to_string(), "subscription_cli".to_string()),
-                ("acc-x1".to_string(), "subscription_cli".to_string()),
-                ("acc-x2".to_string(), "subscription_cli".to_string()),
-            ]),
-            failover_on_limit: true,
-            ..SubagentPoolResolution::empty()
-        };
-
-        let phase1_cursor = pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
-        assert!(
-            pool.eligible_candidates(&phase1_cursor).is_empty(),
-            "cross-provider failover and opt-in-off same-provider backups must be blocked"
-        );
-
-        let phase2_cursor = pool.begin_failover("codex", Some("acc-x1"), Some("acc-x1"));
-        assert!(
-            pool.eligible_candidates(&phase2_cursor).is_empty(),
-            "cross-phase failover must not bounce back to claude acc-c2 or codex acc-x2 when opt-in is off"
-        );
-
-        let mut agy_pool = SubagentPoolResolution {
-            failover_candidates: vec![slot(0, "agy", "acc-a1"), slot(1, "codex", "acc-x1")],
-            account_auth_modes: BTreeMap::from([
-                ("acc-c1".to_string(), "subscription_cli".to_string()),
-                ("acc-a1".to_string(), "subscription_cli".to_string()),
-                ("acc-x1".to_string(), "subscription_cli".to_string()),
-            ]),
-            failover_on_limit: true,
-            ..SubagentPoolResolution::empty()
-        };
-        let ww_bot = json!({ "writeMode": "workspace_write", "role": "engineer" });
-        let ro_bot = json!({ "writeMode": "read_only", "role": "researcher" });
-        let cursor = agy_pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
-        assert!(
-            agy_pool
-                .eligible_candidates_for_turn(
-                    None,
-                    &cursor,
-                    &ww_bot,
-                    BotTurnContext::Direct,
-                    BotCwdKind::Isolated,
-                )
-                .is_empty()
-        );
-        for ctx in [
-            BotTurnContext::DeepDrillPass1,
-            BotTurnContext::DeepDrillPass2,
-            BotTurnContext::Subagent,
-        ] {
-            assert!(
-                agy_pool
-                    .eligible_candidates_for_turn(None, &cursor, &ww_bot, ctx, BotCwdKind::Isolated)
-                    .is_empty(),
-                "{ctx:?}"
-            );
-        }
-        assert!(
-            agy_pool
-                .eligible_candidates_for_turn(
-                    None,
-                    &cursor,
-                    &ro_bot,
-                    BotTurnContext::Direct,
-                    BotCwdKind::Isolated,
-                )
-                .is_empty()
-        );
-        for kind in [BotCwdKind::RepoTree, BotCwdKind::Unverified] {
-            assert!(
-                agy_pool
-                    .eligible_candidates_for_turn(
-                        None,
-                        &cursor,
-                        &ww_bot,
-                        BotTurnContext::Direct,
-                        kind
-                    )
-                    .is_empty(),
-                "{kind:?}"
-            );
-        }
-        let mut agy_same_pool = SubagentPoolResolution {
-            failover_candidates: vec![slot(0, "agy", "acc-a2")],
-            account_failover: af_desk_db::AccountFailoverSettingsData {
-                agy: af_desk_db::ProviderAccountFailoverPolicy {
-                    auto_switch_on_limit: true,
-                    backup_account_ids: vec!["acc-a2".to_string()],
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            account_auth_modes: BTreeMap::from([
-                ("acc-a1".to_string(), "subscription_cli".to_string()),
-                ("acc-a2".to_string(), "subscription_cli".to_string()),
-            ]),
-            failover_on_limit: true,
-            ..SubagentPoolResolution::empty()
-        };
-        let agy_cursor = agy_same_pool.begin_failover("agy", Some("acc-a1"), Some("acc-a1"));
-        assert!(
-            agy_same_pool
-                .eligible_candidates_for_turn(
-                    None,
-                    &agy_cursor,
-                    &ww_bot,
-                    BotTurnContext::Direct,
-                    BotCwdKind::Isolated,
-                )
-                .is_empty(),
-            "CONTRACTS §26.7 forbids automatic switching between accounts of one provider (#1981, #1982)"
-        );
-        assert!(
-            agy_same_pool
-                .eligible_candidates_for_turn(
-                    None,
-                    &agy_cursor,
-                    &ro_bot,
-                    BotTurnContext::Direct,
-                    BotCwdKind::Isolated,
-                )
-                .is_empty()
         );
     }
 
@@ -10359,15 +9901,21 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let fresh_gen = fresh_pool.resolve_failed_auth_generation(eff, None, Some(0));
         assert_eq!(fresh_gen, Some(bumped));
         set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, Some(&future), true).await;
-        let limited_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
-            .expect("limited pool");
-        assert!(limited_pool.primary_limited);
+        assert!(is_account_rate_limited(
+            &db.usage_limits().expect("limits").windows,
+            "codex",
+            eff,
+            chrono::Utc::now().timestamp_millis(),
+        ));
 
         wait_until_next_write_is_newer();
         set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, None, false).await;
-        let cleared_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
-            .expect("cleared pool");
-        assert!(!cleared_pool.primary_limited);
+        assert!(!is_account_rate_limited(
+            &db.usage_limits().expect("limits").windows,
+            "codex",
+            eff,
+            chrono::Utc::now().timestamp_millis(),
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -10415,9 +9963,12 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
         set_bot_account_rate_limit(&db, "codex", eff, mapped, Some(&future), true).await;
         assert!(db.usage_limits().expect("limits").windows.is_empty());
-        let after = resolve_subagent_pool_on_db(&db, &dir, "imp-iso-bot", "codex", None, 0)
-            .expect("after pool");
-        assert!(!after.primary_limited);
+        assert!(!is_account_rate_limited(
+            &db.usage_limits().expect("limits").windows,
+            "codex",
+            eff,
+            chrono::Utc::now().timestamp_millis(),
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -10493,25 +10044,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0)
                 .expect("implicit primary pool");
         assert_eq!(
-            implicit_primary_pool
-                .effective_primary_account_id
-                .as_deref(),
+            implicit_primary_pool.effective_account_id("codex", None),
             Some("acc-codex-1")
         );
-        let eff_codex = implicit_primary_pool.effective_account_id("codex", None);
-        assert_eq!(eff_codex, Some("acc-codex-1"));
-        assert!(is_same_subscription(
-            &implicit_primary_pool.failover_candidates[1],
-            "codex",
-            None,
-            eff_codex,
-        ));
-        assert!(!is_same_subscription(
-            &implicit_primary_pool.failover_candidates[0],
-            "codex",
-            None,
-            eff_codex,
-        ));
 
         let depth1_pool =
             resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 1)
@@ -10631,7 +10166,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
                 .expect("auto pool");
         assert!(codex_with_agy_accounts.slots.is_empty());
-        assert!(no_agy(&codex_with_agy_accounts.failover_candidates));
 
         db.create_provider_account(&json!({
             "id": "acc-claude-1",
@@ -10663,7 +10197,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("mixed auto pool");
         assert_eq!(mixed_pool.slots.len(), 2);
         assert!(no_agy(&mixed_pool.slots));
-        assert!(no_agy(&mixed_pool.failover_candidates));
         assert!(
             !build_auto_account_slots(
                 &collect_eligible_accounts(
@@ -10704,8 +10237,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             manual_pool.slots[0].account_id.as_deref(),
             Some("acc-agy-2")
         );
-        assert!(no_agy(&manual_pool.failover_candidates));
-        assert!(!manual_pool.failover_candidates.is_empty());
 
         db.update_bot(
             "agy-pool",
@@ -10729,7 +10260,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(switched_auto.slots[0].harness, "claude");
         assert_eq!(switched_auto.slots[0].slot, 0);
         assert!(no_agy(&switched_auto.slots));
-        assert!(no_agy(&switched_auto.failover_candidates));
 
         db.update_bot(
             "agy-pool",
@@ -10750,7 +10280,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("auto pool falls back to non-agy auto slots");
         assert_eq!(only_agy_auto.slots.len(), 2);
         assert!(no_agy(&only_agy_auto.slots));
-        assert!(no_agy(&only_agy_auto.failover_candidates));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
