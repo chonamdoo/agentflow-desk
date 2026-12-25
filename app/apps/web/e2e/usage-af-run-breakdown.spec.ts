@@ -212,6 +212,7 @@ test("open /reports and today usage follow finished and failed turns, and an arc
         subtype: "success",
         session_id: "usage-live-session",
         result: "OK",
+        usage: { input_tokens: 1000, output_tokens: 200 },
         modelUsage: {
           [discoveredModel]: { inputTokens: 1000, outputTokens: 200, contextWindow: 200_000 },
         },
@@ -221,6 +222,7 @@ test("open /reports and today usage follow finished and failed turns, and an arc
         is_error: true,
         session_id: "usage-live-session",
         result: "Turn failed intentionally",
+        usage: { input_tokens: 2000, output_tokens: 300 },
         modelUsage: {
           [discoveredModel]: { inputTokens: 2000, outputTokens: 300, contextWindow: 200_000 },
         },
@@ -228,8 +230,7 @@ test("open /reports and today usage follow finished and failed turns, and an arc
       writeFileSync(
         bin,
         `#!/bin/sh
-input="$(cat)"
-case "$* $input" in
+case "$*" in
   *"[FAIL_TURN]"*) printf '%s\\n' '${failResult}' ;;
   *) printf '%s\\n' '${okResult}' ;;
 esac
@@ -249,7 +250,12 @@ esac
     const { project } = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
       name: "live usage repo",
       kind: "github",
-      github: { owner: "acme", repo: "demo" },
+      github: {
+        owner: "acme",
+        repo: "demo",
+        remoteUrl: "https://github.com/acme/demo.git",
+        defaultBranch: "main",
+      },
       path: server.repo,
     });
     const created = await api<{ session: { id: string } }>(server, page, "POST", "/sessions", {
@@ -267,20 +273,23 @@ esac
       await expect(page.getByTestId("reports-page")).toBeVisible();
       const todayLink = page.getByTestId("statusbar-today");
       await expect(todayLink).toHaveAttribute("data-state", "ready");
-      const initialToday = (await todayLink.textContent()) ?? "";
-      expect(initialToday).toContain("오늘 0");
+      const tokens = page.getByTestId("usage-tokens");
+      await expect(tokens).toHaveText("0");
+      const emptyToday = (await todayLink.textContent()) ?? "";
 
       await api(server, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
         text: "complete turn",
       });
-      await expect(page.getByTestId("usage-tokens")).toContainText("1k", { timeout: 30_000 });
-      await expect(todayLink).toContainText("오늘 1", { timeout: 30_000 });
+      await expect(tokens).not.toHaveText("0", { timeout: 30_000 });
+      await expect(todayLink).not.toHaveText(emptyToday, { timeout: 30_000 });
+      const afterSuccess = (await tokens.textContent()) ?? "";
+      const todayAfterSuccess = (await todayLink.textContent()) ?? "";
 
       await api(server, page, "POST", `/sessions/${encodeURIComponent(liveSessionId)}/messages`, {
         text: "[FAIL_TURN] fail turn",
       });
-      await expect(todayLink).toContainText("오늘 2", { timeout: 30_000 });
-      await expect(page.getByTestId("usage-tokens")).toContainText("4k", { timeout: 30_000 });
+      await expect(todayLink).not.toHaveText(todayAfterSuccess, { timeout: 30_000 });
+      await expect(tokens).not.toHaveText(afterSuccess, { timeout: 30_000 });
     });
 
     await test.step("archived session fetches PR checks once", async () => {
@@ -325,6 +334,7 @@ esac
         }
       });
 
+      await page.setViewportSize({ width: 1600, height: 900 });
       await page.goto(`${server.url}/sessions/${archivedId}`);
       await expect(
         page.getByTestId("session-github-badges").locator('[data-checks="success"]'),

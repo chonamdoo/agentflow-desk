@@ -3,7 +3,7 @@ import {
   type CompiledPageBundle,
   PAGE_COMPILER_VERSION,
 } from "@codeden/contracts/bots";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRosterItem } from "@/components/bots/bot-workspace";
 import { BotsPage } from "@/routes/bots";
@@ -421,8 +421,10 @@ describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and g
       return Promise.resolve(jsonResponse({}));
     });
 
-    const { rerender } = renderWithClient(
-      <BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-a" />,
+    const { rerender } = render(
+      <ClientWrapper>
+        <BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-a" />
+      </ClientWrapper>,
     );
     await waitFor(() => expect(screen.getByText("첫 대화 메시지")).toBeTruthy());
 
