@@ -191,6 +191,53 @@ pub async fn handle(
         ));
     }
 
+    if path == "/network/password" && *method == Method::DELETE {
+        if is_remote_network_caller(ctx) {
+            return Some(local_network_mutation_required_error(ctx));
+        }
+        if !ctx.actor.starts_with("desktop_owner:") {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the local owner can delete the network password.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let update_res = ctx.state.with_remote_access_lock(|| -> Result<(), String> {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            let mut changed = false;
+            if let Some(obj) = net.as_object_mut() {
+                if obj.remove("passwordHash").is_some() {
+                    changed = true;
+                }
+                if obj.get("hasPassword").and_then(Value::as_bool) != Some(false) {
+                    obj.insert("hasPassword".to_string(), json!(false));
+                    changed = true;
+                }
+            }
+            if changed {
+                persist_network_json(ctx.data_dir, &net)?;
+            }
+            Ok(())
+        });
+        if let Err(err) = update_res {
+            return Some(json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true, "hasPassword": false }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if path == "/network/mobile-pair" {
         return handle_mobile_pair(method, ctx).await;
     }

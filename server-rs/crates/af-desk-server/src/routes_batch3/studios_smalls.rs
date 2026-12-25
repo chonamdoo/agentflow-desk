@@ -1086,12 +1086,8 @@ fn handle_bot_run(ctx: &Batch3Context<'_>, parsed: &ParsedBotCommand) -> Respons
             "id": session_id,
             "studioId": studio_id,
             "title": topic.chars().take(160).collect::<String>(),
-            "status": "running",
-            "model": "claude-sonnet-4-6",
-            "provider": "anthropic",
+            "status": "not_executed",
             "effort": "medium",
-            "contextUsedPct": 12,
-            "activeCount": 1,
             "createdAt": now,
             "updatedAt": now,
         });

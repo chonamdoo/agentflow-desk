@@ -36,7 +36,13 @@ export type StudioPaletteKey =
   | "violet"
   | "stone";
 
-export type StudioSessionStatus = "idle" | "running" | "needs_review" | "stopped" | "failed";
+export type StudioSessionStatus =
+  | "idle"
+  | "not_executed"
+  | "running"
+  | "needs_review"
+  | "stopped"
+  | "failed";
 
 export type StudioEffortLevel = "low" | "medium" | "high";
 
@@ -156,6 +162,7 @@ const EFFORT_LABELS: Record<StudioEffortLevel, string> = {
 
 const SESSION_STATUS_LABELS: Record<StudioSessionStatus, string> = {
   idle: "대기",
+  not_executed: "실행되지 않음",
   running: "진행 중",
   needs_review: "검수 필요",
   stopped: "중지됨",
