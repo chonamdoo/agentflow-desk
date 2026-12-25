@@ -47,9 +47,9 @@ export function reportAccountUnavailable(
 export function useAccountBlocked(
   session: Pick<Session, "id" | "provider" | "accountId">,
 ): boolean {
-  const blockedAccount = useUiStore((s) => s.accountBlocked[session.id]);
-  const matches = blockedAccount !== undefined && blockedAccount === (session.accountId ?? null);
-  const blockedId = matches ? explicitAccountId(blockedAccount) : null;
+  const blocked = useUiStore((s) => s.accountBlocked[session.id]);
+  const matches = blocked !== undefined && blocked.accountId === (session.accountId ?? null);
+  const blockedId = matches ? explicitAccountId(blocked.accountId) : null;
   const accountsQuery = useProviderAccountsList({
     enabled: blockedId !== null,
     refetchOnMount: "always",
@@ -61,8 +61,8 @@ export function useAccountBlocked(
   if (
     accounts !== undefined &&
     !accountsQuery.isFetching &&
-    !accountsQuery.isStale &&
     !accountsQuery.isError &&
+    accountsQuery.dataUpdatedAt > blocked.at &&
     isUsableAccount(accounts, session.provider, blockedId)
   ) {
     return false;

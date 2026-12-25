@@ -27,7 +27,7 @@ interface UiState {
   shortcutsOpen: boolean;
   stopAllOpen: boolean;
   accountPickerRequest: { sessionId: string; n: number } | null;
-  accountBlocked: Readonly<Record<string, string | null>>;
+  accountBlocked: Readonly<Record<string, { accountId: string | null; at: number }>>;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
   /** A native browser view is on screen (toasts move away from it). */
@@ -120,7 +120,8 @@ export const useUiStore = create<UiState>()((set, get) => ({
     set((s) => {
       const { [sessionId]: _previous, ...rest } = s.accountBlocked;
       return {
-        accountBlocked: accountId === undefined ? rest : { ...rest, [sessionId]: accountId },
+        accountBlocked:
+          accountId === undefined ? rest : { ...rest, [sessionId]: { accountId, at: Date.now() } },
       };
     }),
   setNavOpen: (navOpen) => set({ navOpen }),

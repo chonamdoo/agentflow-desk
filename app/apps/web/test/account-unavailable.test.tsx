@@ -1,12 +1,25 @@
 import type { Session } from "@codeden/contracts";
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { AccountUnavailableNotice } from "@/components/composer/account-unavailable";
 import { SessionComposer } from "@/components/composer/composer";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
+import { SessionDecisionSurfaces } from "@/components/thread/session-decision-surface";
+import { ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
+import { snapshotKey } from "@/lib/queries";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
@@ -184,4 +197,148 @@ it.each([
   await waitFor(() =>
     expect(getDraft(useComposerStore.getState(), session.id).text).toBe("이어서 해 줘"),
   );
+});
+
+function Tickable({ session }: { session: Session }) {
+  const [, setTick] = useState(0);
+  return (
+    <>
+      <button type="button" onClick={() => setTick((n) => n + 1)}>
+        tick
+      </button>
+      <SessionComposer session={session} running={false} />
+    </>
+  );
+}
+
+it("keeps the help hidden past 30s once the blocked account is turned back on", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const { client, session } = await chat("claude");
+    const listed = await client.providerAccounts.list();
+    const [first] = listed.accounts;
+    if (!first) throw new Error("no mock account");
+    let enabled = false;
+    client.providerAccounts.list = vi.fn(async () => ({
+      ...listed,
+      accounts: [
+        {
+          ...first,
+          account: {
+            ...first.account,
+            id: "gone",
+            providerKind: "claude" as typeof first.account.providerKind,
+            enabled,
+            archivedAt: null,
+          },
+        },
+      ],
+    }));
+    client.sendMessage = vi.fn(async () => {
+      throw new ApiRequestError(409, "account_unavailable", "server words");
+    });
+    act(() => useComposerStore.getState().setText(session.id, "이어서 해 줘"));
+    const { queryClient } = renderWithClient(<Tickable session={session} />, client, {
+      withRouter: true,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /^(Send|전송)$/ }));
+    await screen.findByRole("alert");
+
+    enabled = true;
+    await act(async () => {
+      vi.advanceTimersByTime(10);
+      await queryClient.invalidateQueries({ queryKey: providerAccountsKey });
+    });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+
+    await act(async () => {
+      vi.advanceTimersByTime(31_000);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "tick" }));
+    expect(
+      Date.now() - (queryClient.getQueryState(providerAccountsKey)?.dataUpdatedAt ?? 0),
+    ).toBeGreaterThan(30_000);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    enabled = false;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: providerAccountsKey });
+    });
+    expect((await screen.findByRole("alert")).textContent).toContain(HELP);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows the help and keeps the draft when a decision reply gets 409", async () => {
+  const { client, session } = await chat("claude");
+  client.sendMessage = vi.fn(async () => {
+    throw new ApiRequestError(409, "account_unavailable", "server words");
+  });
+  act(() => useComposerStore.getState().setText(session.id, "적던 글"));
+  const { queryClient } = renderWithClient(
+    <>
+      <SessionDecisionSurfaces
+        sessionId={session.id}
+        current
+        rendered={[
+          {
+            entry: {
+              blockId: "b1",
+              fenceIndex: 0,
+              block: {
+                kind: "choice_list",
+                title: "방식 선택",
+                content: { options: [{ id: "a", title: "안 A" }] },
+              },
+            },
+            generic: null,
+          },
+        ]}
+      />
+      <SessionComposer session={session} running={false} />
+    </>,
+    client,
+    { withRouter: true },
+  );
+  await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeTruthy());
+  fireEvent.click(await screen.findByRole("button", { name: "안 A" }));
+  fireEvent.click(screen.getByRole("button", { name: "선택" }));
+
+  expect((await screen.findByRole("alert")).textContent).toContain(HELP);
+  expect(getDraft(useComposerStore.getState(), session.id).text).toBe("적던 글");
+  expect(screen.queryByText("전송하지 못했습니다. 다시 선택해 주세요.")).toBeNull();
+});
+
+it("navigates to the session screen when Pick account is clicked outside main view", async () => {
+  const { client, session } = await chat("claude");
+  act(() => useLayoutStore.setState({ activeRightSessionId: "other-session" }));
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const rootRoute = createRootRoute();
+  const homeRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/",
+    component: () => <AccountUnavailableNotice sessionId={session.id} />,
+  });
+  const sessionRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/sessions/$sessionId",
+    component: () => null,
+  });
+  const history = createMemoryHistory({ initialEntries: ["/"] });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([homeRoute, sessionRoute]),
+    history,
+  });
+  render(
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByRole("button", { name: "계정 고르기" }));
+  await waitFor(() => expect(history.location.pathname).toBe(`/sessions/${session.id}`));
+  expect(useUiStore.getState().accountPickerRequest).toBeNull();
 });
