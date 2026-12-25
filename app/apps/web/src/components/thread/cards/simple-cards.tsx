@@ -20,6 +20,11 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import {
+  AccountUnavailableNotice,
+  reportAccountUnavailable,
+  useChatAccountUnavailableForTurn,
+} from "@/components/composer/account-unavailable";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
@@ -34,6 +39,7 @@ import { useProjectArchived, useSession, useSetupStatus, useSnapshotData } from 
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
+import { useUiStore } from "@/stores/ui";
 import { Markdown } from "../markdown";
 import { UsageLimitCard } from "./usage-limit-card";
 
@@ -263,8 +269,13 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       await client.sendMessage(sessionId, { text, attachments }, "send");
     },
+    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
     onError: (error) => {
       sending.current = false;
+      if (
+        reportAccountUnavailable(queryClient, sessionId, verifiedSession?.accountId ?? null, error)
+      )
+        return;
       toast.error(t("role.sendError"), { description: error.message });
     },
   });
@@ -370,9 +381,68 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   );
 }
 
+function PlainErrorCard({
+  item,
+  pending,
+  onRetry,
+}: {
+  item: ItemOf<"error">;
+  pending: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">
+      <div className="flex items-start gap-2.5">
+        <OctagonX className="mt-0.5 size-4 shrink-0 text-status-failed" />
+        <div className="min-w-0 flex-1">
+          <p className="text-[length:var(--t-ui)] font-medium text-foreground">
+            {item.error.message}
+          </p>
+          {item.error.detail && (
+            <pre className="mt-1.5 font-mono text-2xs whitespace-pre-wrap text-muted-foreground">
+              {item.error.detail}
+            </pre>
+          )}
+        </div>
+        {item.error.retryable && (
+          <Button size="xs" variant="outline" onClick={onRetry} disabled={pending}>
+            <RotateCcw /> Retry
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AccountUnavailableCard({
+  item,
+  sessionId,
+  retryTurnId,
+  pending,
+  onRetry,
+}: {
+  item: ItemOf<"error">;
+  sessionId: string;
+  retryTurnId: string;
+  pending: boolean;
+  onRetry: () => void;
+}) {
+  const unavailable = useChatAccountUnavailableForTurn(sessionId, retryTurnId);
+  if (!unavailable) {
+    return <PlainErrorCard item={item} pending={pending} onRetry={onRetry} />;
+  }
+  return (
+    <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06]">
+      <AccountUnavailableNotice sessionId={sessionId} />
+    </div>
+  );
+}
+
 /** Inline error with a retry when the provider says it may succeed. */
 export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
   const client = useClient();
+  const queryClient = useQueryClient();
+  const session = useSession(sessionId);
   const { lang, t } = useI18n();
   const retryInFlightRef = useRef(false);
   const retry = useMutation({
@@ -384,7 +454,11 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       }
       return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send");
     },
-    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
+    onError: (e) => {
+      if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
+      toast.error(t("role.sendError"), { description: e.message });
+    },
     onSettled: () => {
       retryInFlightRef.current = false;
     },
@@ -408,6 +482,17 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       />
     );
   }
+  if (item.error.code === "account_unavailable" && retryTurnId) {
+    return (
+      <AccountUnavailableCard
+        item={item}
+        sessionId={sessionId}
+        retryTurnId={retryTurnId}
+        pending={retry.isPending}
+        onRetry={handleRetry}
+      />
+    );
+  }
   if (item.error.code === "usage_limit_reached") {
     return (
       <UsageLimitCard
@@ -418,24 +503,5 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       />
     );
   }
-  return (
-    <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">
-      <div className="flex items-start gap-2.5">
-        <OctagonX className="mt-0.5 size-4 shrink-0 text-status-failed" />
-        <div className="min-w-0 flex-1">
-          <p className="text-[13px] font-medium text-foreground">{item.error.message}</p>
-          {item.error.detail && (
-            <pre className="mt-1.5 font-mono text-2xs whitespace-pre-wrap text-muted-foreground">
-              {item.error.detail}
-            </pre>
-          )}
-        </div>
-        {item.error.retryable && (
-          <Button size="xs" variant="outline" onClick={handleRetry} disabled={retry.isPending}>
-            <RotateCcw /> Retry
-          </Button>
-        )}
-      </div>
-    </div>
-  );
+  return <PlainErrorCard item={item} pending={retry.isPending} onRetry={handleRetry} />;
 }

@@ -1,6 +1,12 @@
 import type { enPages } from "./en-pages";
 
 export const koPages: Record<keyof typeof enPages, string> = {
+  "account.unavailable": "이 대화에서 쓰던 계정을 사용할 수 없어요. 계정을 골라 다시 보내 주세요.",
+  "account.pick": "계정 고르기",
+  "account.manage": "계정 관리",
+  "account.none": "이 대화에서 쓰던 계정을 사용할 수 없고, 지금 켜진 계정이 없어요.",
+  "account.add": "계정 추가",
+  "account.showOff": "꺼 둔 계정 보기",
   "bots.send.sent": "{channel}의 {target}에 보냈어요.",
   "bots.send.retry": "아직 보내지 않았어요. 원인을 고친 뒤 다시 승인하면 보내요. ({reason})",
   "bots.send.rejected":
