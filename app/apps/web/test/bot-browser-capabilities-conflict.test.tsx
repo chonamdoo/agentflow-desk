@@ -140,14 +140,16 @@ describe("bot browser capability conflicts", () => {
     const onRefresh = vi.fn();
     renderWithClient(<Harness onRefresh={onRefresh} />, createMockClient(), { withRouter: true });
 
-    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
     const readToggle = await screen.findByTestId("settings-browser-read-toggle");
     expect(readToggle.getAttribute("aria-pressed")).toBe("false");
 
     fireEvent.click(readToggle);
 
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("다른 화면에서 이 봇의 권한이 바뀌어 저장하지 않았어요.");
+    const notice = await screen.findByText(
+      /다른 화면에서 이 봇의 권한이 바뀌어 저장하지 않았어요\./,
+    );
+    expect(notice.closest('[role="alert"]')).not.toBeNull();
     await waitFor(() => {
       expect(readToggle.getAttribute("aria-pressed")).toBe("true");
     });
