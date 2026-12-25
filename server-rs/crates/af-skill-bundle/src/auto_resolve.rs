@@ -272,13 +272,13 @@ const AFFINITIES: &[SkillAffinity] = &[
         id: "code-generation-discipline",
         stacks: &[],
         primary_for: &[],
-        coding_core: true,
+        coding_core: false,
         review_core: false,
         review_boost: false,
-        niche: false,
-        skip_slug_segment_matching: false,
-        query_primary: false,
-        keywords: &["coding", "implement", "refactor", "discipline", "rust"],
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &["code-generation-discipline"],
     },
     SkillAffinity {
         id: "comment-authoring-discipline",
@@ -287,10 +287,10 @@ const AFFINITIES: &[SkillAffinity] = &[
         coding_core: false,
         review_core: false,
         review_boost: false,
-        niche: false,
-        skip_slug_segment_matching: false,
-        query_primary: false,
-        keywords: &["comment", "doc", "lint", "suppress", "no-comments"],
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &["comment-authoring-discipline"],
     },
     SkillAffinity {
         id: "code-review",
@@ -2051,14 +2051,24 @@ fn requests_solid_architecture_review(query: &str) -> bool {
     (has_exact_solid_acronym && has_solid_context) || has_explicit_principle_name
 }
 
-/// Extracts explicit opt-in hints for skills removed from default auto-injection (`tdd`, `solid-architecture-review`).
+fn requests_named_opt_in_skill(query_lower: &str, skill_id: &str) -> bool {
+    !declines_named_skill(query_lower, skill_id) && contains_ascii_bounded(query_lower, skill_id)
+}
+
+/// Extracts explicit opt-in hints for skills removed from default auto-injection (`tdd`, `solid-architecture-review`, `code-generation-discipline`, `comment-authoring-discipline`).
 pub fn explicit_opt_in_skill_hints(query: &str) -> Vec<String> {
+    let lowered = query.to_ascii_lowercase();
     let mut hints = Vec::new();
     if requests_tdd(query) {
         hints.push("tdd".to_string());
     }
     if requests_solid_architecture_review(query) {
         hints.push("solid-principles".to_string());
+    }
+    for skill_id in ["code-generation-discipline", "comment-authoring-discipline"] {
+        if requests_named_opt_in_skill(&lowered, skill_id) {
+            hints.push(skill_id.to_string());
+        }
     }
     hints
 }
@@ -2201,11 +2211,18 @@ fn tokenize_query(query: &str) -> Vec<String> {
     tokens.remove("tdd");
     tokens.remove("solid-principles");
     tokens.remove("solid-architecture-review");
+    tokens.remove("code-generation-discipline");
+    tokens.remove("comment-authoring-discipline");
     if requests_tdd(query) {
         tokens.insert("tdd".to_string());
     }
     if requests_solid_architecture_review(query) {
         tokens.insert("solid-principles".to_string());
+    }
+    for skill_id in ["code-generation-discipline", "comment-authoring-discipline"] {
+        if requests_named_opt_in_skill(&lowered_full, skill_id) {
+            tokens.insert(skill_id.to_string());
+        }
     }
     tokens.into_iter().collect()
 }
@@ -2240,6 +2257,13 @@ fn score_candidate(
     }
     if candidate.id == "solid-architecture-review"
         && !query_tokens.iter().any(|t| t == "solid-principles")
+    {
+        return None;
+    }
+    if matches!(
+        candidate.id,
+        "code-generation-discipline" | "comment-authoring-discipline"
+    ) && !query_tokens.iter().any(|t| t == candidate.id)
     {
         return None;
     }

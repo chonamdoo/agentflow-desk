@@ -832,6 +832,7 @@ fn check_ids_for_skill(skill_id: &str) -> &'static [&'static str] {
     match skill_id {
         "coding-and-review-principles" => &[
             CHECK_NO_LINT_SUPPRESSION,
+            CHECK_TEST_EVIDENCE,
             CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN,
         ],
         "comment-authoring-discipline" => &[CHECK_NO_LINT_SUPPRESSION],

@@ -54,7 +54,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 97);
+    assert_eq!(releases.len(), 99);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -140,7 +140,7 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
     );
     assert!(coding_ids.contains(&"android-guides"), "{coding_ids:?}");
     assert!(
-        coding_ids.contains(&"code-generation-discipline"),
+        !coding_ids.contains(&"code-generation-discipline"),
         "{coding_ids:?}"
     );
     assert!(
@@ -197,7 +197,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     .expect("resolve rust coding");
     let coding_ids: Vec<&str> = coding.skills.iter().map(|s| s.id.as_str()).collect();
     assert!(
-        coding_ids.contains(&"code-generation-discipline"),
+        !coding_ids.contains(&"code-generation-discipline"),
         "{coding_ids:?}"
     );
     assert!(
@@ -1027,7 +1027,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         .rev()
         .find(|r| r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
         .expect("embedded coding-and-review-principles release");
-    assert_eq!(embedded.release.version, "1.2.0");
+    assert_eq!(embedded.release.version, "2.0.0");
     let expected_pin = format!(
         "{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:{}",
         embedded.release.tree.sha256
@@ -1046,6 +1046,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
             .instructions_md
             .contains("No Over-Testing and Test Lifecycle")
     );
+    assert!(embedded.parsed.instructions_md.contains("Mock boundaries"));
     assert!(
         embedded
             .parsed
@@ -1089,7 +1090,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
     let verified = verify_diff_text(
         "mandatory-receipt-check",
         &coding_empty,
-        "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() -> bool { true }\n",
+        "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() -> bool { true }\n+++ b/tests/ok_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn ok_works() { assert!(ok()); }\n",
         &VerifyOptions {
             require_loaded_receipt: true,
             loaded_receipt: vec![receipt],
@@ -1554,8 +1555,8 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
 }
 
 #[test]
-fn comment_authoring_discipline_is_not_auto_injected_but_remains_keyword_discoverable() {
-    let ws = TempWorkspace::new("comment-authoring-unship");
+fn unhooked_discipline_skills_require_explicit_opt_in_with_negation_guard() {
+    let ws = TempWorkspace::new("discipline-opt-in");
     ws.write(
         "Cargo.toml",
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -1570,20 +1571,61 @@ fn comment_authoring_discipline_is_not_auto_injected_but_remains_keyword_discove
             !auto_ids.contains(&"comment-authoring-discipline"),
             "{task_kind:?}: {auto_ids:?}"
         );
+        assert!(
+            !auto_ids.contains(&"code-generation-discipline"),
+            "{task_kind:?}: {auto_ids:?}"
+        );
     }
 
-    let queried = resolve_auto_skills(
-        &ws.root,
-        AutoSkillTaskKind::Coding,
-        Some("comment doc lint suppress"),
-        DEFAULT_MAX_AUTO_SKILLS,
-    )
-    .expect("resolve keyword query");
-    let queried_ids: Vec<&str> = queried.skills.iter().map(|s| s.id.as_str()).collect();
-    assert!(
-        queried_ids.contains(&"comment-authoring-discipline"),
-        "{queried_ids:?}"
-    );
+    for generic_query in [
+        "comment doc lint suppress",
+        "coding implement refactor discipline rust",
+        "do not use code-generation-discipline",
+        "code-generation-discipline 없이 구현해줘",
+        "do not use comment-authoring-discipline",
+        "comment-authoring-discipline 제외",
+    ] {
+        let res = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::Coding,
+            Some(generic_query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve generic or declined query");
+        let ids: Vec<&str> = res.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"code-generation-discipline"),
+            "query={generic_query:?}: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"comment-authoring-discipline"),
+            "query={generic_query:?}: {ids:?}"
+        );
+        assert!(
+            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(generic_query).is_empty(),
+            "query={generic_query:?} must yield empty hints"
+        );
+    }
+
+    for skill_id in ["code-generation-discipline", "comment-authoring-discipline"] {
+        let query = format!("Apply {skill_id} for this change");
+        let queried = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::Coding,
+            Some(&query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve explicit skill id query");
+        let queried_ids: Vec<&str> = queried.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            queried_ids.contains(&skill_id),
+            "skill_id={skill_id}: {queried_ids:?}"
+        );
+        assert_eq!(
+            af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(&query),
+            vec![skill_id]
+        );
+    }
 }
 
 #[test]

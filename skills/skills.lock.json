@@ -792,6 +792,36 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.2.0",
+          "source": {
+            "path": "skills/desk/code-review/1.2.0",
+            "baseCommit": "25660d47a48cee79b16bac0bb597e467d78d343b"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "6291f7fe16f810d7b739b6ac6ab315bae606945fc68fda287b9f464105633749",
+              "bytes": 5086
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "2cb30ee02d681680d9f498f08e5ecc0ae18ee90374199821eb793fa80a98fbc0"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "9cc05285a73d6756122ead6ac0db78b6e389ef48c9597f26fe22dad6808f5a69",
+            "bytes": 4831
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },
@@ -967,6 +997,36 @@
             "algo": "desk-body-v1",
             "sha256": "ab7b3c656fe963237caff150836fc17be8dd876415b666cfeb451acd59f3e29f",
             "bytes": 6060
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        },
+        {
+          "version": "2.0.0",
+          "source": {
+            "path": "skills/desk/coding-and-review-principles/2.0.0",
+            "baseCommit": "25660d47a48cee79b16bac0bb597e467d78d343b"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "1a258f7bf75258b02b9086fae9444c9dd9475594da1586573ab5435db3c5fbec",
+              "bytes": 4955
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "2e68ca9518af59cc1ce61c789adf8ee32fabc8dbec41aa1da61dfacfa60f7754"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "9fa35c5f1a8a2112c8a7619e822faaa0265568e1970f4b777e47cda46d4f377f",
+            "bytes": 4631
           },
           "toolPolicy": [],
           "license": "MIT",
