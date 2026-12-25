@@ -9,6 +9,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
+import { isReadOnlyChat, isReadOnlyRefusal, shownAutonomy } from "@/lib/fork-origin";
 import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
@@ -80,6 +81,7 @@ export function SessionOptions({
   const setHandoff = useUiStore((s) => s.setHandoff);
   const handoffBlocked = useHandoffBlocked(session);
   const role = session.role;
+  const autonomy = shownAutonomy(session);
   const roleChat = role === "orchestrator" || role === "pm";
   const scope = { id: `session-options-${session.id}` };
   const account = useMutation({
@@ -117,7 +119,10 @@ export function SessionOptions({
         description: appliesFrom(patch, running, liveAutonomy),
       });
     },
-    onError: (e) => toast.error("Couldn't change the session", { description: e.message }),
+    onError: (e) =>
+      toast.error("Couldn't change the session", {
+        description: isReadOnlyRefusal(e) ? t("composer.readOnlyChat") : e.message,
+      }),
   });
   const save = (patch: UpdateSessionRequest) => update.mutate(patch);
 
@@ -126,10 +131,11 @@ export function SessionOptions({
       {session.role === "agent" && (
         <div className="message-settings">
           <AutonomyPicker
-            value={session.autonomy}
+            value={autonomy}
             readOnlySupported={supportsReadOnly(providerInfo)}
-            onChange={(autonomy) => {
-              if (autonomy !== session.autonomy) save({ autonomy });
+            lockedReason={isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined}
+            onChange={(next) => {
+              if (next !== autonomy) save({ autonomy: next });
             }}
           />
           {providerInfo && (
@@ -143,17 +149,15 @@ export function SessionOptions({
               onChange={(planMode) => save({ planMode })}
             />
           )}
-          {session.checks &&
-            session.checks.commands.length > 0 &&
-            session.autonomy !== "read_only" && (
-              <ChecksToggle
-                checks={session.checks.commands}
-                value={session.checks}
-                onChange={(next) =>
-                  save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
-                }
-              />
-            )}
+          {session.checks && session.checks.commands.length > 0 && autonomy !== "read_only" && (
+            <ChecksToggle
+              checks={session.checks.commands}
+              value={session.checks}
+              onChange={(next) =>
+                save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
+              }
+            />
+          )}
         </div>
       )}
       <ModelPicker

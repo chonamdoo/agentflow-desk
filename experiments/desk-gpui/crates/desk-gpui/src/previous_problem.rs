@@ -115,6 +115,7 @@ impl PreviousProblems {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         Self {
+            off: desk_protocol::is_oncall_repro_disabled(),
             file,
             hidden,
             ..Self::default()
@@ -166,7 +167,7 @@ impl PreviousProblems {
     }
 
     pub(crate) fn set_off(&mut self, off: bool) {
-        self.off = off;
+        self.off = off || desk_protocol::is_oncall_repro_disabled();
     }
 
     pub(crate) fn can_hide(&self) -> bool {
@@ -220,7 +221,7 @@ impl PreviousProblems {
         } else {
             match self.answers.get(&known.id) {
                 None => return Some(Next::Ask(known.read())),
-                Some((_, None)) => return None,
+                Some((_, None)) => return Some(Next::Nothing),
                 Some((_, Some(LastTurn::Failed { turn_id, code }))) => {
                     (turn_id.clone(), reason_line(code.as_deref()))
                 }
@@ -581,6 +582,58 @@ mod tests {
         assert_eq!(kept.len(), HIDDEN_LIMIT);
         assert!(!kept.contains(&"turn-1".to_string()));
         fs::remove_dir_all(&home).expect("clean up");
+    }
+
+    #[test]
+    fn a_lower_priority_problem_waits_for_an_earlier_read_in_flight() {
+        let mut problems = problems(&[
+            session("failed-a", "failed", 2),
+            session("failed-c", "failed", 1),
+            session("waiting-b", "waiting", 3),
+        ]);
+        let Next::Ask(read) = problems.next(PROJECT, None) else {
+            panic!("failed-a was not asked");
+        };
+        assert_eq!(read.session_id(), "failed-a");
+        problems.asked(&read);
+        assert_eq!(problems.next(PROJECT, None), Next::Nothing);
+        problems.hide("turn-a".to_string()).expect("hide");
+        problems.answered(read, failed("turn-a", None));
+        answer(&mut problems, "failed-c", failed("turn-c", None));
+        problems.hide("turn-c".to_string()).expect("hide");
+        assert_eq!(
+            shown(&problems),
+            Some(("waiting-b".into(), "확인을 기다리고 있어요".into()))
+        );
+    }
+
+    #[test]
+    fn an_unseen_provider_without_login_uses_the_same_plain_words() {
+        let unseen = |id: &str, status: &str| -> Session {
+            serde_json::from_value(json!({
+                "id": id, "projectId": PROJECT, "role": "pm",
+                "provider": "my-local-llm", "status": status,
+                "updatedAt": "2026-12-23T05:01:00+00:00",
+            }))
+            .expect("unseen provider session")
+        };
+        let mut problems_idle = problems(&[unseen("local", "idle")]);
+        answer(&mut problems_idle, "local", failed("local-turn", None));
+        assert_eq!(
+            shown(&problems_idle),
+            Some(("local".into(), UNKNOWN_REASON.into()))
+        );
+        remember(&mut problems_idle, &[unseen("local", "waiting")]);
+        assert_eq!(
+            shown(&problems_idle),
+            Some(("local".into(), "확인을 기다리고 있어요".into()))
+        );
+        let mut failed_local = problems(&[unseen("local", "failed")]);
+        answer(&mut failed_local, "local", LastTurn::Fine);
+        assert_eq!(
+            shown(&failed_local),
+            Some(("local".into(), UNKNOWN_REASON.into()))
+        );
     }
 
     #[test]

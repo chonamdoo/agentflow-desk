@@ -11,11 +11,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::feature_map::is_rust_test_file;
+use crate::test_binaries::{TestBinaries, remove_cargo_package_env};
 
 pub const DEFAULT_SETTINGS_SOURCE_PATH: &str = "server-rs/crates/af-desk-db/src/settings.rs";
 pub const DEFAULT_SETTINGS_FN_NAME: &str = "default_settings_json";
 pub const REGISTRY_PATH: &str = "tools/g3-settings-registry.json";
 pub const PENDING_PATH: &str = "tools/g3-settings-pending.txt";
+const MERGED_TARGET: &str = "all";
 
 const JS_TEST_EXTS: [&str; 12] = [
     ".test.ts",
@@ -55,7 +57,8 @@ const BLOCK_KWS: [&str; 19] = [
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-type RustCache = BTreeMap<(String, CargoTargetKind, Option<String>, String), Result<(), String>>;
+pub(crate) type RustCase = (String, CargoTargetKind, Option<String>, String);
+pub(crate) type RustCache = BTreeMap<RustCase, Result<(), String>>;
 type JsCache = BTreeMap<(String, String), Result<(), String>>;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,6 +124,11 @@ pub struct GateReport {
     pub executed_rust_tests: usize,
     pub executed_js_tests: usize,
     pub errors: Vec<String>,
+}
+
+enum BehaviorTest {
+    Cargo(RustCase),
+    Vitest(String, PathBuf),
 }
 
 struct TempGuard(PathBuf);
@@ -212,6 +220,14 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
 }
 
 pub fn check_repo_with_options(repo_root: &Path, options: &GateOptions) -> GateReport {
+    check_repo_with_test_binaries(repo_root, options, None)
+}
+
+pub fn check_repo_with_test_binaries(
+    repo_root: &Path,
+    options: &GateOptions,
+    test_binaries: Option<&TestBinaries>,
+) -> GateReport {
     let mut report = GateReport {
         ok: false,
         total_keys: 0,
@@ -264,6 +280,17 @@ pub fn check_repo_with_options(repo_root: &Path, options: &GateOptions) -> GateR
         if reg.schema_function != DEFAULT_SETTINGS_FN_NAME {
             errors.push(format!("{REGISTRY_PATH}: schemaFunction mismatch"));
         }
+        let mut planned_keys = BTreeSet::new();
+        let cases: BTreeSet<RustCase> = reg
+            .entries
+            .iter()
+            .filter(|e| planned_keys.insert(&e.key) && e.status == EntryStatus::Verified)
+            .filter_map(|e| match plan_behavior_test(&canon_root, repo_root, e) {
+                Ok(BehaviorTest::Cargo(case)) => Some(case),
+                _ => None,
+            })
+            .collect();
+        rust_cache = run_cargo_tests(&canon_root, &cases, test_binaries);
         for entry in &reg.entries {
             if !seen_keys.insert(entry.key.clone()) {
                 errors.push(format!("{REGISTRY_PATH}: duplicate entry `{}`", entry.key));
@@ -277,7 +304,7 @@ pub fn check_repo_with_options(repo_root: &Path, options: &GateOptions) -> GateR
                         repo_root,
                         options,
                         entry,
-                        &mut rust_cache,
+                        &rust_cache,
                         &mut js_cache,
                     ) {
                         errors.push(err);
@@ -414,9 +441,35 @@ fn verify_verified_entry(
     repo_root: &Path,
     options: &GateOptions,
     entry: &RegistryEntry,
-    rust_cache: &mut RustCache,
+    rust_cache: &RustCache,
     js_cache: &mut JsCache,
 ) -> Result<(), String> {
+    let key = &entry.key;
+    let behavior = plan_behavior_test(canon_root, repo_root, entry)?;
+    let test_id = req_field(&entry.behavior_test_id, key, "behaviorTestId")?;
+    let result = match behavior {
+        BehaviorTest::Cargo(case) => cargo_test_result(rust_cache, &case),
+        BehaviorTest::Vitest(canon_rel, canon_abs) => js_cache
+            .entry((canon_rel.clone(), test_id.to_string()))
+            .or_insert_with(|| {
+                run_vitest_test(
+                    canon_root,
+                    options.vitest_bin.as_deref(),
+                    &canon_rel,
+                    &canon_abs,
+                    test_id,
+                )
+            })
+            .clone(),
+    };
+    result.map_err(|m| format!("key `{key}` test `{test_id}` failed: {m}"))
+}
+
+fn plan_behavior_test(
+    canon_root: &Path,
+    repo_root: &Path,
+    entry: &RegistryEntry,
+) -> Result<BehaviorTest, String> {
     let key = &entry.key;
     if entry.g_id.is_some() || entry.reason.is_some() {
         return Err(format!(
@@ -499,19 +552,12 @@ fn verify_verified_entry(
                     Some(name.to_string())
                 }
             };
-            let ck = (
+            Ok(BehaviorTest::Cargo((
                 pkg.to_string(),
                 kind,
-                target_name.clone(),
+                target_name,
                 test_id.to_string(),
-            );
-            let res = rust_cache.entry(ck).or_insert_with(|| {
-                run_cargo_test(canon_root, pkg, kind, target_name.as_deref(), test_id)
-            });
-            if let Err(m) = res {
-                return Err(format!("key `{key}` test `{test_id}` failed: {m}"));
-            }
-            Ok(())
+            )))
         }
         BehaviorRunner::Vitest => {
             if entry.behavior_target_kind.is_some() || entry.behavior_target_name.is_some() {
@@ -524,20 +570,7 @@ fn verify_verified_entry(
                     "{REGISTRY_PATH}: vitest path `{test_path}` must be JS/TS test"
                 ));
             }
-            let ck = (canon_rel.clone(), test_id.to_string());
-            let res = js_cache.entry(ck).or_insert_with(|| {
-                run_vitest_test(
-                    canon_root,
-                    options.vitest_bin.as_deref(),
-                    &canon_rel,
-                    &canon_abs,
-                    test_id,
-                )
-            });
-            if let Err(m) = res {
-                return Err(format!("key `{key}` test `{test_id}` failed: {m}"));
-            }
-            Ok(())
+            Ok(BehaviorTest::Vitest(canon_rel, canon_abs))
         }
     }
 }
@@ -558,91 +591,298 @@ pub(crate) fn rust_test_path_matches_target(canon_rel: &str, target_name: &str) 
     matches!(file_name, Some("main.rs" | "mod.rs")) && parent_name == Some(target_name)
 }
 
-pub(crate) fn run_cargo_test(
+pub(crate) fn run_cargo_tests(
+    canon_root: &Path,
+    cases: &BTreeSet<RustCase>,
+    test_binaries: Option<&TestBinaries>,
+) -> RustCache {
+    let mut groups: BTreeMap<(&str, CargoTargetKind, Option<&str>), Vec<&str>> = BTreeMap::new();
+    for (package, kind, target_name, test_id) in cases {
+        groups
+            .entry((package.as_str(), *kind, target_name.as_deref()))
+            .or_default()
+            .push(test_id.as_str());
+    }
+    let mut results = RustCache::new();
+    for ((package, kind, target_name), test_ids) in groups {
+        let verdicts = run_cargo_test_group(
+            canon_root,
+            package,
+            kind,
+            target_name,
+            &test_ids,
+            test_binaries,
+        )
+        .unwrap_or_else(|e| vec![Err(e); test_ids.len()]);
+        for (test_id, verdict) in test_ids.into_iter().zip(verdicts) {
+            let case = (
+                package.to_string(),
+                kind,
+                target_name.map(str::to_string),
+                test_id.to_string(),
+            );
+            results.insert(case, verdict);
+        }
+    }
+    results
+}
+
+pub(crate) fn cargo_test_result(results: &RustCache, case: &RustCase) -> Result<(), String> {
+    results
+        .get(case)
+        .cloned()
+        .unwrap_or_else(|| Err("cargo test was not executed".to_string()))
+}
+
+fn run_cargo_test_group(
     canon_root: &Path,
     package: &str,
     target_kind: CargoTargetKind,
     target_name: Option<&str>,
-    test_id: &str,
-) -> Result<(), String> {
+    test_ids: &[&str],
+    test_binaries: Option<&TestBinaries>,
+) -> Result<Vec<Result<(), String>>, String> {
     let manifest_path = canon_root.join("server-rs/Cargo.toml");
+    let merged_module = match (target_kind, target_name) {
+        (CargoTargetKind::Test, Some(name)) => merged_test_modules(canon_root, package)?
+            .contains(name)
+            .then_some(name),
+        _ => None,
+    };
+    let filters: Vec<String> = test_ids
+        .iter()
+        .map(|id| merged_module.map_or_else(|| id.to_string(), |module| format!("{module}::{id}")))
+        .collect();
     if !manifest_path.is_file() {
         return Err(format!("missing `{}`", manifest_path.display()));
     }
+    let test_target = match target_kind {
+        CargoTargetKind::Lib => None,
+        CargoTargetKind::Test if merged_module.is_some() => Some(MERGED_TARGET),
+        CargoTargetKind::Test => Some(target_name.ok_or("missing target name")?),
+    };
+    let prebuilt = test_binaries.and_then(|list| list.find(package, test_target));
+    let (mut cmd, runner, launcher) = match prebuilt {
+        Some(binary) => (
+            binary.command(&canon_root.join("server-rs/crates").join(package))?,
+            "test binary",
+            "test binary",
+        ),
+        None => (
+            cargo_test_command(&manifest_path, package, test_target),
+            "cargo",
+            "cargo test",
+        ),
+    };
+    let out = cmd
+        .arg("--exact")
+        .arg("--test-threads=1")
+        .args(&filters)
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .output()
+        .map_err(|e| format!("{launcher} exec failed: {e}"))?;
+    let exit_error = (!out.status.success()).then(|| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(4).collect();
+        format!(
+            "{runner} exited {} for `{package}`: {}",
+            out.status,
+            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+        )
+    });
+    let filter_refs: Vec<&str> = filters.iter().map(String::as_str).collect();
+    let verdicts = judge_cargo_test_output(
+        &String::from_utf8_lossy(&out.stdout),
+        exit_error.as_deref(),
+        &filter_refs,
+    );
+    Ok(verdicts
+        .into_iter()
+        .zip(filter_refs.iter().zip(test_ids))
+        .map(|(verdict, (filter, id))| verdict.map_err(|message| message.replace(filter, id)))
+        .collect())
+}
+
+fn cargo_test_command(manifest_path: &Path, package: &str, test_target: Option<&str>) -> Command {
     let mut cmd = Command::new("cargo");
+    remove_cargo_package_env(&mut cmd);
     cmd.arg("test")
         .arg("--manifest-path")
-        .arg(&manifest_path)
+        .arg(manifest_path)
         .arg("--locked")
         .arg("-p")
         .arg(package);
     if package == "af-desk-server" {
         cmd.args(["--features", "test-support"]);
     }
-    match target_kind {
-        CargoTargetKind::Lib => {
-            cmd.arg("--lib");
-        }
-        CargoTargetKind::Test => {
-            cmd.arg("--test")
-                .arg(target_name.ok_or("missing target name")?);
-        }
-    }
-    let out = cmd
-        .arg(test_id)
-        .arg("--")
-        .arg("--exact")
-        .arg("--nocapture")
-        .output()
-        .map_err(|e| format!("cargo test exec failed: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(4).collect();
-        return Err(format!(
-            "cargo exited {} for `{package}`: {}",
-            out.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        ));
-    }
-    verify_cargo_test_stdout(&String::from_utf8_lossy(&out.stdout), test_id)
+    match test_target {
+        None => cmd.arg("--lib"),
+        Some(name) => cmd.arg("--test").arg(name),
+    };
+    cmd.arg("--");
+    cmd
 }
 
-fn verify_cargo_test_stdout(stdout: &str, test_id: &str) -> Result<(), String> {
-    let expected = format!("test {test_id} ... ok");
-    if !stdout.lines().any(|l| l.trim_end_matches('\r') == expected) {
-        return Err(format!("missing `{expected}`"));
+fn merged_test_modules(canon_root: &Path, package: &str) -> Result<BTreeSet<String>, String> {
+    let rel = format!("server-rs/crates/{package}/tests/suite/{MERGED_TARGET}.rs");
+    let source = match fs::read_to_string(canon_root.join(&rel)) {
+        Ok(source) => source,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("read `{rel}` failed: {e}")),
+    };
+    parse_merged_test_modules(&source)
+        .map_err(|line| format!("unrecognized merged test list `{rel}` at line {line}"))
+}
+
+fn parse_merged_test_modules(source: &str) -> Result<BTreeSet<String>, usize> {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut modules = BTreeSet::new();
+    let mut pending_path = None;
+    for (index, line) in source.lines().enumerate() {
+        let number = index + 1;
+        if let Some(path) = line
+            .strip_prefix("#[path = \"../")
+            .and_then(|rest| rest.strip_suffix(".rs\"]"))
+        {
+            if pending_path.is_some()
+                || path.is_empty()
+                || !path.bytes().all(|b| is_word(b) || b == b'/')
+            {
+                return Err(number);
+            }
+            pending_path = Some(path);
+        } else if let Some(name) = line
+            .strip_prefix("mod ")
+            .and_then(|rest| rest.strip_suffix(';'))
+        {
+            let path = pending_path.take().ok_or(number)?;
+            if name.is_empty() || !name.bytes().all(is_word) {
+                return Err(number);
+            }
+            if !path.contains('/') {
+                if path != name {
+                    return Err(number);
+                }
+                modules.insert(name.to_string());
+            }
+        } else if !line.is_empty() || pending_path.is_some() {
+            return Err(number);
+        }
     }
-    let summaries: Vec<&str> = stdout
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
+    if pending_path.is_some() {
+        return Err(source.lines().count());
+    }
+    Ok(modules)
+}
+
+fn judge_cargo_test_output(
+    stdout: &str,
+    exit_error: Option<&str>,
+    test_ids: &[&str],
+) -> Vec<Result<(), String>> {
+    let mut text = stdout.to_string();
+    for id in test_ids {
+        text = text.replace(
+            &format!("test {id} has been running for over 60 seconds\n"),
+            "",
+        );
+    }
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let results = lines
+        .split(|l| *l == "failures:")
+        .next()
+        .unwrap_or_default();
+    let has_result = |id: &str, word: &str| {
+        let expected = format!("test {id} ... {word}");
+        results.contains(&expected.as_str())
+    };
+    let passed: Vec<bool> = test_ids.iter().map(|id| has_result(id, "ok")).collect();
+    let ok_count = passed.iter().filter(|ok| **ok).count();
+    let summaries: Vec<&str> = lines
+        .iter()
+        .copied()
         .filter(|l| l.starts_with("test result: "))
         .collect();
-    let [summary] = summaries.as_slice() else {
+    let integrity = if ok_count == test_ids.len() {
+        exit_error.map_or_else(
+            || verify_clean_summary(&summaries, ok_count),
+            |e| Err(e.to_string()),
+        )
+    } else {
+        match summaries.last() {
+            Some(summary) if summary_counts(summary)[0].is_none_or(|p| p < ok_count) => {
+                Err(format!("unexpected counts in `{summary}`"))
+            }
+            _ => Ok(()),
+        }
+    };
+    if let Err(message) = integrity {
+        return vec![Err(message); test_ids.len()];
+    }
+    test_ids
+        .iter()
+        .zip(passed)
+        .map(|(id, ok)| {
+            if ok {
+                return Ok(());
+            }
+            Err(match exit_error {
+                Some(exit) if summaries.is_empty() || has_result(id, "FAILED") => {
+                    captured_tail(&lines, id)
+                        .map_or_else(|| exit.to_string(), |tail| format!("{exit} | {tail}"))
+                }
+                _ => format!("missing `test {id} ... ok`"),
+            })
+        })
+        .collect()
+}
+
+fn verify_clean_summary(summaries: &[&str], passed: usize) -> Result<(), String> {
+    let [summary] = summaries else {
         return Err(format!(
             "expected 1 summary line, found {}",
             summaries.len()
         ));
     };
-    let rest = summary
-        .strip_prefix("test result: ok. ")
-        .ok_or_else(|| format!("bad summary `{summary}`"))?;
-    let (mut p, mut f, mut i, mut m) = (None, None, None, None);
-    for part in rest.split(';') {
-        let mut w = part.split_whitespace();
-        if let (Some(n), Some(lbl)) = (w.next().and_then(|s| s.parse::<usize>().ok()), w.next()) {
-            match lbl {
-                "passed" => p = Some(n),
-                "failed" => f = Some(n),
-                "ignored" => i = Some(n),
-                "measured" => m = Some(n),
-                _ => {}
-            }
-        }
+    if !summary.starts_with("test result: ok. ") {
+        return Err(format!("bad summary `{summary}`"));
     }
-    if (p, f, i, m) != (Some(1), Some(0), Some(0), Some(0)) {
+    if summary_counts(summary) != [Some(passed), Some(0), Some(0), Some(0)] {
         return Err(format!("unexpected counts in `{summary}`"));
     }
     Ok(())
+}
+
+fn summary_counts(summary: &str) -> [Option<usize>; 4] {
+    let mut counts = [None; 4];
+    let fields = summary.split_once(". ").map_or("", |(_, rest)| rest);
+    for part in fields.split(';') {
+        let mut w = part.split_whitespace();
+        if let (Some(n), Some(label)) = (w.next().and_then(|s| s.parse::<usize>().ok()), w.next())
+            && let Some(slot) = ["passed", "failed", "ignored", "measured"]
+                .iter()
+                .position(|name| *name == label)
+        {
+            counts[slot] = Some(n);
+        }
+    }
+    counts
+}
+
+fn captured_tail(lines: &[&str], test_id: &str) -> Option<String> {
+    let header = format!("---- {test_id} stdout ----");
+    let start = lines.iter().position(|l| *l == header)?;
+    let block: Vec<&str> = lines[start + 1..]
+        .iter()
+        .copied()
+        .take_while(|l| !l.starts_with("---- ") && *l != "failures:")
+        .filter(|l| !l.is_empty())
+        .collect();
+    let from = block
+        .iter()
+        .rposition(|l| l.contains("panicked at"))
+        .unwrap_or_else(|| block.len().saturating_sub(4));
+    Some(block[from..block.len().min(from + 4)].join(" | "))
 }
 
 fn escape_vitest_test_pattern(test_id: &str) -> String {
@@ -1467,4 +1707,101 @@ fn find_matching_delim(bytes: &[u8], open_pos: usize, open: u8, close: u8) -> Op
         pos += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::judge_cargo_test_output;
+
+    #[test]
+    fn slow_test_warning_does_not_turn_a_pass_into_a_failure() {
+        let stdout = "running 1 test\ntest slow ... test slow has been running for over 60 seconds\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.00s\n";
+        assert_eq!(
+            judge_cargo_test_output(stdout, None, &["slow"]),
+            vec![Ok(())]
+        );
+    }
+
+    #[test]
+    fn aborted_run_keeps_finished_tests_and_fails_the_rest() {
+        let stdout = "running 3 tests\ntest first ... ok\ntest second ... ";
+        let verdicts =
+            judge_cargo_test_output(stdout, Some("cargo exited"), &["first", "second", "third"]);
+        assert_eq!(
+            verdicts,
+            vec![
+                Ok(()),
+                Err("cargo exited".to_string()),
+                Err("cargo exited".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn more_ok_lines_than_counted_passes_fails_every_test() {
+        let stdout = "test first ... ok\ntest second ... ok\ntest third ... FAILED\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let verdicts =
+            judge_cargo_test_output(stdout, Some("cargo exited"), &["first", "second", "third"]);
+        assert_eq!(verdicts.len(), 3);
+        assert!(verdicts.iter().all(Result::is_err), "{verdicts:?}");
+    }
+
+    #[test]
+    fn exit_failure_after_every_ok_line_fails_every_test() {
+        let stdout = "test first ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        assert_eq!(
+            judge_cargo_test_output(stdout, Some("cargo exited"), &["first"]),
+            vec![Err("cargo exited".to_string())]
+        );
+    }
+
+    #[test]
+    fn clean_summary_rejects_every_count_that_differs_from_the_requested_tests() {
+        let summary = |counts: &str| format!("test result: ok. {counts}; 0 filtered out");
+        let clean = summary("2 passed; 0 failed; 0 ignored; 0 measured");
+        assert_eq!(super::verify_clean_summary(&[&clean], 2), Ok(()));
+        for counts in [
+            "1 passed; 0 failed; 0 ignored; 0 measured",
+            "3 passed; 0 failed; 0 ignored; 0 measured",
+            "2 passed; 1 failed; 0 ignored; 0 measured",
+            "2 passed; 0 failed; 1 ignored; 0 measured",
+            "2 passed; 0 failed; 0 ignored; 1 measured",
+        ] {
+            let line = summary(counts);
+            assert_eq!(
+                super::verify_clean_summary(&[&line], 2),
+                Err(format!("unexpected counts in `{line}`")),
+                "{counts}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_test_list_names_only_the_top_level_test_files() {
+        let source = "#[path = \"../common/codemode.rs\"]\nmod support;\n\n#[path = \"../foo_bar.rs\"]\nmod foo_bar;\n";
+        assert_eq!(
+            super::parse_merged_test_modules(source),
+            Ok(std::iter::once("foo_bar".to_string()).collect())
+        );
+    }
+
+    #[test]
+    fn merged_test_list_rejects_every_other_line_shape() {
+        for (source, line) in [
+            ("mod foo;\n", 1),
+            ("pub mod foo;\n", 1),
+            ("#[cfg(unix)]\n#[path = \"../foo.rs\"]\nmod foo;\n", 1),
+            ("#[path = \"../foo.rs\"]\n", 1),
+            ("#[path = \"../foo.rs\"]\n\nmod foo;\n", 2),
+            ("#[path = \"../foo.rs\"]\n#[path = \"../foo.rs\"]\n", 2),
+            ("#[path = \"../foo.rs\"]\nmod bar;\n", 2),
+            ("#[path = \"../foo.rs\"]\nmod foo {}\n", 2),
+        ] {
+            assert_eq!(
+                super::parse_merged_test_modules(source),
+                Err(line),
+                "{source:?}"
+            );
+        }
+    }
 }

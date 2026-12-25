@@ -87,3 +87,68 @@ test("editing the model of an account-linked binding saves and keeps the account
   expect(saved?.model).toBe("gpt-6.3");
   expect(saved?.accountId).toBe("acc-e2e-linked");
 });
+
+test("binding form names providers as the server does and keeps the chosen one after a reload", async ({
+  page,
+}) => {
+  await page.goto(server.launchUrl);
+  const setup = await page.request.fetch(`${server.url}/api/setup/complete`, {
+    method: "POST",
+    headers: auth(),
+    data: {},
+  });
+  expect(setup.status()).toBeLessThan(300);
+  const snapshot = await page.request.fetch(`${server.url}/api/snapshot`, { headers: auth() });
+  const { providers } = (await snapshot.json()) as {
+    providers: { id: string; displayName: string }[];
+  };
+  expect(providers.length).toBeGreaterThan(0);
+
+  const bot = await page.request.fetch(`${server.url}/api/bots`, {
+    method: "POST",
+    headers: auth(),
+    data: {
+      displayName: "Provider Name Bot",
+      slug: "provider-name-bot",
+      role: "engineer",
+      writeMode: "read_only",
+    },
+  });
+  expect(bot.status()).toBe(201);
+  const botId = ((await bot.json()) as { bot: { botId: string } }).bot.botId;
+  const openPanel = async () => {
+    await page.goto(`${server.url}/bots/${botId}`);
+    await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await page.getByTestId("toggle-inspector-btn").click();
+    const panel = page.getByTestId("bot-routing-panel");
+    await panel.getByText("프로바이더 바인딩과 라우트 단계").click();
+    return panel;
+  };
+
+  let panel = await openPanel();
+  const select = panel.getByTestId("binding-harness-select");
+  for (const provider of providers) {
+    await expect(
+      select.getByRole("option", { name: provider.displayName, exact: true, includeHidden: true }),
+    ).toHaveCount(1);
+    await panel.getByTestId("binding-id-input").fill(`by-name-${provider.id}`);
+    await select.selectOption({ label: provider.displayName });
+    await panel.getByTestId("binding-model-input").fill("default");
+    await panel.getByTestId("binding-save-btn").click();
+    await expect(
+      panel
+        .getByTestId("bot-bindings-list")
+        .getByText(`${provider.displayName} · default`, { exact: true }),
+    ).toBeVisible();
+  }
+
+  panel = await openPanel();
+  for (const provider of providers) {
+    await expect(
+      panel
+        .getByTestId("bot-bindings-list")
+        .getByText(`${provider.displayName} · default`, { exact: true }),
+    ).toBeVisible();
+  }
+  await panel.screenshot({ path: test.info().outputPath("bindings.png") });
+});
