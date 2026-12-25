@@ -1298,17 +1298,16 @@ object DeskMappers {
     }
 
     fun mapAfExit(approvalId: String, code: Int?, timedOut: Boolean): ApprovalOutcome {
-        val exit = when {
-            timedOut -> AfExitCode.BUSY
-            code == null -> return ApprovalOutcome(
+        if (code == null) {
+            return ApprovalOutcome(
                 approvalId,
                 false,
                 AfExitCode.IO_OR_CORRUPT,
                 awaitingSnapshot = true,
                 detail = "결과를 확인하지 못했어요. 접수됐을 수 있으니 새 상태를 확인해 주세요.",
             )
-            else -> AfExitCode.fromCode(code)
         }
+        val exit = if (timedOut) AfExitCode.BUSY else AfExitCode.fromCode(code)
         val accepted = exit == AfExitCode.OK || exit == AfExitCode.ACCEPTED_CLEANUP_PENDING
         val detail = when (exit) {
             AfExitCode.OK -> "접수됨 · 다음 스냅샷 대기"
