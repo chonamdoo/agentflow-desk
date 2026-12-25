@@ -604,4 +604,46 @@ fn file_db_search_runs_while_main_conn_is_held_and_reads_mixed_metadata() {
     db.close().expect("close db");
     drop(db);
     drop(dir);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let paused_db = db.clone();
+    let paused_search = thread::spawn(move || {
+        paused_db.search_transcripts_scoped(
+            "conc_needle",
+            af_desk_db::TranscriptSearchScope::default(),
+            1,
+            None,
+            |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                true
+            },
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("search reaches the visibility check");
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let closing_db = db.clone();
+    let closing = thread::spawn(move || {
+        let _ = closed_tx.send(closing_db.close());
+    });
+    assert!(
+        matches!(
+            closed_rx.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "close must wait for the running search"
+    );
+    drop(release_tx);
+    closed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("close finishes after the search")
+        .expect("close succeeds");
+    closing.join().expect("join close thread");
+    paused_search
+        .join()
+        .expect("join paused search")
+        .expect("paused search succeeds");
 }
