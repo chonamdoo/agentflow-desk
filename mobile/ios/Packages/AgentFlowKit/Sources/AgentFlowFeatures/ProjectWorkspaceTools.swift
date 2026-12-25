@@ -60,7 +60,10 @@ final class ProjectNotes {
     }
 
     func forget(_ sent: String, from editor: Editor) {
-        guard let scope, scope.profile == editor.scope.profile, saved[editor.project] == sent else { return }
+        guard let scope,
+              scope.profile == editor.scope.profile,
+              scope.generation == editor.scope.generation,
+              saved[editor.project] == sent else { return }
         save("", for: editor.project, in: scope)
     }
 

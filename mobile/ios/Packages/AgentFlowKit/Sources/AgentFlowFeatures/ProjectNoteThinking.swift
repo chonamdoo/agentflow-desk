@@ -74,6 +74,7 @@ final class ProjectNoteThinking {
     @ObservationIgnored var workspace: @MainActor (ConnectionStore) -> WorkspaceClient? = { $0.state.workspace }
     private var sending: Set<Slot> = []
     private var failures: [Notice: String] = [:]
+    private var reportSeq: [Notice: Int] = [:]
     private var closed: Set<Slot> = []
     private static let unsaved = "메모를 이 기기에 저장하지 못했어요."
 
@@ -101,7 +102,7 @@ final class ProjectNoteThinking {
         guard editor.scope == DirectoryScope(connection.state) else { return }
         guard let client = workspace(connection) else {
             notes.save(text, from: editor)
-            failures[Notice(editor)] = Self.unsaved
+            beginNotice(Notice(editor), message: Self.unsaved)
             return
         }
         report(notes.keep(text, from: editor, to: client), for: Notice(editor))
@@ -111,20 +112,28 @@ final class ProjectNoteThinking {
         guard editor.scope == DirectoryScope(connection.state) else { return }
         guard let client = workspace(connection) else {
             notes.save("", from: editor)
-            failures[Notice(editor)] = Self.unsaved
+            beginNotice(Notice(editor), message: Self.unsaved)
             return
         }
         report(notes.erase(from: editor, in: client), for: Notice(editor))
     }
 
+    @discardableResult
+    private func beginNotice(_ notice: Notice, message: String? = nil) -> Int {
+        let seq = (reportSeq[notice] ?? 0) &+ 1
+        reportSeq[notice] = seq
+        failures[notice] = message
+        return seq
+    }
+
     private func report(_ step: Task<Void, Error>, for notice: Notice) {
-        failures[notice] = nil
+        let seq = beginNotice(notice)
         Task {
             do {
                 try await step.value
-                if failures[notice] == Self.unsaved { failures[notice] = nil }
+                if reportSeq[notice] == seq, failures[notice] == Self.unsaved { failures[notice] = nil }
             } catch {
-                failures[notice] = Self.unsaved
+                if reportSeq[notice] == seq { failures[notice] = Self.unsaved }
             }
         }
     }
@@ -144,7 +153,7 @@ final class ProjectNoteThinking {
               editor.scope == DirectoryScope(connection.state),
               let client = workspace(connection),
               sending.insert(slot).inserted else { return }
-        failures[notice] = nil
+        beginNotice(notice)
         let stored = notes.keep(text, from: editor, to: client)
         Task {
             defer { sending.remove(slot) }
@@ -156,7 +165,10 @@ final class ProjectNoteThinking {
             }
             do {
                 let sessionId = try await client.startThinking(prompt)
-                await notes.clear(ifStill: text, from: editor, to: client)
+                let current = DirectoryScope(connection.state)
+                if editor.scope.profile != current.profile || editor.scope.generation == current.generation {
+                    await notes.clear(ifStill: text, from: editor, to: client)
+                }
                 guard Self.isSameComputer(editor, connection) else { return }
                 opened(sessionId)
             } catch {
@@ -170,7 +182,8 @@ final class ProjectNoteThinking {
     }
 
     private static func isSameComputer(_ editor: ProjectNotes.Editor, _ connection: ConnectionStore) -> Bool {
-        editor.scope.profile == DirectoryScope(connection.state).profile
+        let current = DirectoryScope(connection.state)
+        return editor.scope.profile == current.profile && editor.scope.generation == current.generation
     }
 
     private static func message(for error: Error) -> String {

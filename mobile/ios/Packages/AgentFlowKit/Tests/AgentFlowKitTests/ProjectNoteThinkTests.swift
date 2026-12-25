@@ -547,8 +547,14 @@ final class ProjectNoteThinkTests: XCTestCase {
         let phone = try await phone()
         phone.desk.server.reply(create, status: 502, "")
         phone.desk.server.hold(held)
-        start("아이디어", on: phone) { _ in XCTFail("앞 연결의 대화를 열었습니다") }
+        var reloaded = false
+        phone.notes.thinking.start(
+            "아이디어", from: phone.editor, notes: phone.notes, connection: phone.connection,
+            opened: { _ in XCTFail("앞 연결의 대화를 열었습니다") },
+            failedAfterClosing: { reloaded = true }
+        )
         await waitForScreen("요청이 서버에 닿음") { phone.desk.server.waiting(self.held) == 1 }
+        phone.notes.thinking.memoDisappeared(phone.editor)
         try await phone.profiles.saveProfile(phone.desk.profile, bearerToken: "new-token")
         let again = pairAgain(phone)
         XCTAssertTrue(phone.notes.thinking.isSending(again))
@@ -556,6 +562,7 @@ final class ProjectNoteThinkTests: XCTestCase {
         await waitForScreen("시작이 끝남") { !phone.notes.thinking.isSending(again) }
 
         XCTAssertNil(phone.notes.failure(again))
+        XCTAssertFalse(reloaded)
     }
 
     func testAStepThatSucceedsClearsTheErrorAnEarlierStepLeft() async throws {
