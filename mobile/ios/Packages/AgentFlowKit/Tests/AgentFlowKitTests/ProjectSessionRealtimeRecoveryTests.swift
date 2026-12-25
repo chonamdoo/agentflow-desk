@@ -978,13 +978,16 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                  .postMessageWithMaterial(let sid, let text, let token, _, _, _),
                  .postMessageWithRecall(let sid, let text, let token, _, _, _, _, _):
                 dispatch(.messageSent(sessionId: sid, sentText: text, sendToken: token))
+            case .deleteQueuedMessage(let sid, let messageId),
+                 .sendQueuedMessageNow(let sid, let messageId):
+                dispatch(.queueActionFailed(sessionId: sid, messageId: messageId, message: "unexpected"))
             case .postInterruptSession(let sid):
                 dispatch(.sessionInterrupted(sessionId: sid))
             case .postStopSubagent(let sid, let itemId, let controlId):
                 dispatch(.subagentStopAccepted(sessionId: sid, itemId: itemId, controlId: controlId, status: .requested))
             case .postQuestionResponse(let sid, let requestId, _):
                 dispatch(.questionSettled(sessionId: sid, requestId: requestId))
-            case .clearRealtimeConnectionId:
+            case .clearRealtimeConnectionId, .cancelPendingStopSubagents:
                 break
             }
         }
