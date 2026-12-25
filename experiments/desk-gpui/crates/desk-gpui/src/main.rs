@@ -16898,8 +16898,9 @@ impl DeskApp {
             modal.state.sync_workflow_defaults(af_wf_defaults);
             cx.notify();
         });
-        self.mcp_install_modal.update(cx, |modal, _| {
+        self.mcp_install_modal.update(cx, |modal, cx| {
             modal.state.set_registry(snap_registry.clone());
+            cx.notify();
         });
         self.add_account_modal.update(cx, |modal, _| {
             modal.state.set_registry(snap_registry);
