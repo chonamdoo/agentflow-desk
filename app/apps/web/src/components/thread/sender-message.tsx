@@ -3,6 +3,7 @@ import { Factory, Hexagon, type LucideIcon, Workflow } from "lucide-react";
 import { useMemo, useState } from "react";
 import { badgePill, RoleBadge } from "@/components/orchestration/role-badge";
 import { messageTimestamp } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { separateTagLines } from "@/lib/markdown-tags";
 import { usePrefersReducedMotion } from "@/lib/motion";
 import { cn } from "@/lib/utils";
@@ -59,12 +60,13 @@ export function SenderMessage({
   text: string;
   timestamp?: string;
 }) {
+  const { lang } = useI18n();
   const reducedMotion = usePrefersReducedMotion();
   const [expanded, setExpanded] = useState(false);
   const markdown = useMemo(() => separateTagLines(text), [text]);
   const long = text.split("\n").length > COLLAPSE_LINES || text.length > COLLAPSE_CHARS;
   const clipped = long && !expanded;
-  const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   return (
     <article
       aria-label={`Message from ${senderName[from]}`}

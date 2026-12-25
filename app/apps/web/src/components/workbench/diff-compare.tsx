@@ -8,17 +8,18 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { ForkRelation, RelatedSession } from "@/lib/fork-origin";
 import { ago } from "@/lib/format";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 
 /**
  * Comparing a session's code with a related session's (§12.3): the "Compare with" entries of
  * the Diff panel's view menu, and the legend that says which side is which.
  */
 
-const RELATION: Record<ForkRelation, string> = {
-  source: "source",
-  fork: "fork",
-  handoff: "hand-off",
-  sibling: "sibling",
+const RELATION: Record<ForkRelation, MessageKey> = {
+  source: "compare.source",
+  fork: "compare.fork",
+  handoff: "compare.handoff",
+  sibling: "compare.sibling",
 };
 
 /** How the Diff panel names a session: its title, else its purpose. */
@@ -33,18 +34,19 @@ export function CompareMenuItems({
   related: RelatedSession[];
   onPick: (sessionId: string) => void;
 }) {
+  const { t } = useI18n();
   if (related.length === 0) return null;
   return (
     <>
       <DropdownMenuSeparator />
-      <DropdownMenuLabel className="text-2xs">Compare with</DropdownMenuLabel>
+      <DropdownMenuLabel className="text-2xs">{t("compare.with")}</DropdownMenuLabel>
       {related.map(({ session, relation }) => (
         <DropdownMenuItem key={session.id} onSelect={() => onPick(session.id)}>
           <GitCompareArrows className="text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate">{sessionName(session)}</span>
           <span className="shrink-0 text-2xs text-muted-foreground">
-            {RELATION[relation]}
-            {session.archivedAt ? " · archived" : ""}
+            {t(RELATION[relation])}
+            {session.archivedAt ? ` · ${t("compare.archived")}` : ""}
           </span>
         </DropdownMenuItem>
       ))}
@@ -67,6 +69,8 @@ export function CompareLegend({
   /** Its checkpoint the diff starts from, once loaded. */
   against: DiffAgainst | undefined;
 }) {
+  const { lang, t } = useI18n();
+  const otherName = other ? sessionName(other) : t("compare.another");
   return (
     <div
       className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-border px-3 py-1.5 text-2xs text-muted-foreground"
@@ -80,13 +84,15 @@ export function CompareLegend({
           to="/sessions/$sessionId"
           params={{ sessionId }}
           className="min-w-0 truncate text-foreground hover:underline"
-          title={`Open ${sessionName(other)}`}
+          title={t("compare.open", { name: otherName })}
         >
-          {sessionName(other)}
+          {otherName}
         </Link>
         {against && (
           <span className="shrink-0">
-            {against.index === 0 ? "as it started" : "as of its last turn"}, {ago(against.at)}
+            {t(against.index === 0 ? "time.compareStart" : "time.compareLastTurn", {
+              ago: ago(against.at, lang),
+            })}
           </span>
         )}
       </span>
@@ -94,7 +100,7 @@ export function CompareLegend({
         <span className="font-mono text-diff-add" aria-hidden>
           +
         </span>
-        this session, now
+        {t("compare.now")}
       </span>
     </div>
   );

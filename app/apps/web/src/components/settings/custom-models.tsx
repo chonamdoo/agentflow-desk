@@ -9,6 +9,7 @@ import {
 import { useCustomModels } from "@/components/composer/model-picker/use-model-settings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useI18n } from "@/lib/i18n";
 import { useEnabledProviders } from "@/lib/queries";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
@@ -21,6 +22,7 @@ function ProviderCustomModels({
   custom: CustomModels;
   onChange: (providerId: string, list: CustomModels[string]) => void;
 }) {
+  const { t } = useI18n();
   const list = custom[provider.id] ?? [];
   const [id, setId] = useState("");
   const [label, setLabel] = useState("");
@@ -40,7 +42,7 @@ function ProviderCustomModels({
   return (
     <SettingRow
       label={provider.displayName}
-      help={list.length ? `${list.length} custom` : "None yet"}
+      help={list.length ? t("models.customCount", { count: list.length }) : t("models.customNone")}
       stacked
     >
       <div className="space-y-2" data-testid={`custom-models-${provider.id}`}>
@@ -57,7 +59,7 @@ function ProviderCustomModels({
                 )}
                 <button
                   type="button"
-                  aria-label={`Remove ${m.label ?? m.id}`}
+                  aria-label={t("models.customRemove", { name: m.label ?? m.id })}
                   onClick={() => onChange(provider.id, removeCustomModel(list, m.id))}
                   className="rounded text-muted-foreground hover:text-foreground"
                 >
@@ -74,21 +76,21 @@ function ProviderCustomModels({
               setId(e.target.value);
               setError(null);
             }}
-            placeholder="Model id"
-            aria-label={`${provider.displayName} custom model id`}
+            placeholder={t("models.customId")}
+            aria-label={t("models.customIdFor", { name: provider.displayName })}
             aria-invalid={error ? true : undefined}
             className="h-7 w-56 font-mono text-xs"
           />
           <Input
             value={label}
             onChange={(e) => setLabel(e.target.value)}
-            placeholder="Label (optional)"
-            aria-label={`${provider.displayName} custom model label`}
+            placeholder={t("models.customLabel")}
+            aria-label={t("models.customLabelFor", { name: provider.displayName })}
             className="h-7 w-44 text-xs"
           />
           <Button type="submit" variant="outline" size="sm" className="h-7 gap-1 text-xs">
             <Plus className="size-3" aria-hidden />
-            Add
+            {t("models.customAdd")}
           </Button>
         </form>
         {error && (
@@ -108,12 +110,10 @@ function ProviderCustomModels({
 export function CustomModelSettings() {
   const providers = useEnabledProviders();
   const { custom, set } = useCustomModels();
+  const { t } = useI18n();
   if (providers.length === 0) return null;
   return (
-    <SettingsSection
-      title="Custom models"
-      description="Add a model id a provider doesn't list yet, such as a new model. It is sent to the provider as is; if the provider doesn't know it, the turn fails with the provider's error. Its effort levels are those of the provider's default model."
-    >
+    <SettingsSection title={t("models.customTitle")} description={t("models.customDesc")}>
       {providers.map((p) => (
         <ProviderCustomModels key={p.id} provider={p} custom={custom} onChange={set} />
       ))}

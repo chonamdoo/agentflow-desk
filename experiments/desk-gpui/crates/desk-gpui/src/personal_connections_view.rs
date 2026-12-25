@@ -2284,7 +2284,10 @@ impl Render for PersonalConnectionsView {
                     }
                     let is_busy = self.actions_panel.busy_action_id.as_deref()
                         == Some(action.action_id.as_str());
-                    let can_use = self.personal_action_cap_allowed && !self.gate_blocked;
+                    let can_use = desk_protocol::is_capability_available(
+                        self.personal_action_caps.as_ref(),
+                        desk_protocol::CapabilityId::PersonalAssistAction,
+                    ) && !self.gate_blocked;
                     let mut action_btns = div().flex().flex_wrap().gap(px(space::S2U));
                     if can_use && action.can_execute() && !is_busy {
                         let aid_exec = action.action_id.clone();

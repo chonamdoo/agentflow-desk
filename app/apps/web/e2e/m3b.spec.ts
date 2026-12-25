@@ -82,6 +82,7 @@ test("switch a GitHub project to the software factory with a vision and limits; 
     await dialog.getByRole("button", { name: /^Software factory/ }).click();
     await dialog.getByLabel("Daily budget (USD)").fill("5");
     await dialog.getByLabel("Agents at once").fill("2");
+    await dialog.getByRole("switch", { name: "Approve specs before building" }).click();
     await expect(dialog.getByTestId("mode-requirements").locator("li[data-ok=false]")).toHaveCount(
       0,
     );
@@ -95,6 +96,7 @@ test("switch a GitHub project to the software factory with a vision and limits; 
     expect(response.request().postDataJSON().limits).toMatchObject({
       dailyBudgetUsd: 5,
       maxConcurrentBuilds: 2,
+      specApproval: true,
     });
     expect(response.status(), await response.text()).toBe(200);
     expect(await response.json()).toMatchObject({
@@ -102,6 +104,17 @@ test("switch a GitHub project to the software factory with a vision and limits; 
       mode: "software_factory",
     });
     await expect(page.getByText("is now in Software factory mode")).toBeVisible();
+
+    const status = await page.request.get(`${base}/api/projects/${project.id}/factory`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    expect((await status.json()).loop.loop.limits).toMatchObject({ specApproval: true });
+    await page.reload();
+    await page.getByTestId("autonomy-mode-button").click();
+    await expect(
+      page.getByRole("switch", { name: "Approve specs before building" }),
+    ).toHaveAttribute("aria-checked", "true");
+    await page.keyboard.press("Escape");
   });
 
   await test.step("the factory panel shows the pipelines, the loop, its limits and controls", async () => {

@@ -50,6 +50,8 @@ card_state_of() {
     printf CANCELLED
   elif [ "$desired" = done ]; then
     printf READY_TO_MERGE
+  elif [ "$(read_file "$d/waiting_kind" "")" = human ]; then
+    printf NEEDS_YOU
   elif [ -d "$d/lock" ]; then
     printf WORKING
   else
@@ -114,6 +116,67 @@ join_json() {
   done
 }
 
+json_text() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+start_args_json() {
+  sep=""; skip=0
+  printf '['
+  for a in "$@"; do
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    case "$a" in --request-id|--origin|--host) skip=1; continue ;; esac
+    printf '%s"%s"' "$sep" "$(json_text "$a")"
+    sep=","
+  done
+  printf ']'
+}
+
+queued_requests() {
+  [ -f "$st/queue_order" ] || return 0
+  while IFS= read -r q; do
+    [ -d "$st/queue/$q" ] && printf '%s\n' "$q"
+  done < "$st/queue_order"
+}
+
+request_json() {
+  q="$st/queue/$1"
+  refused=null
+  [ -f "$q/refused" ] && refused="\"$(cat "$q/refused")\""
+  state=$(read_file "$q/state" queued)
+  card_state=QUEUED
+  [ "$state" = cancelled ] && card_state=CANCELLED
+  [ "${all:-0}" -eq 0 ] && [ -f "$st/project_board_running" ] && state=running
+  printf '{"request_id":"%s","origin":"%s","run":"pending-%s","host":"%s","start_args":%s,"exec_args":[],"state":"%s","refused":%s,"card_state":"%s"}' \
+    "$1" "$(cat "$q/origin")" "$1" "$(cat "$q/host")" "$(cat "$q/start_args")" "$state" "$refused" "$card_state"
+}
+
+counted_runs() {
+  count=0
+  for r in $(all_runs); do
+    d="$st/runs/$r"
+    if [ "$(read_file "$d/desired" live)" = live ] && [ "$(read_file "$d/waiting_kind" "")" != human ]; then
+      count=$((count + 1))
+    fi
+  done
+  printf '%s' "$count"
+}
+
+board_extra() {
+  if [ -f "$st/max_live_runs" ] && [ ! -f "$st/capacity_unknown" ]; then
+    printf ',"capacity":{"max_live_runs":%s,"counted":%s}' "$(cat "$st/max_live_runs")" "$(counted_runs)"
+  fi
+  if [ -f "$st/hold" ]; then
+    printf ',"control":{"hold":{"gen":1,"mode":"pause","scope":"repo","drained":true}}'
+  fi
+}
+
+refuse_start() {
+  printf '{"refused":"%s"}\n' "$1"
+  printf 'af: %s\n' "$1" >&2
+  exit "$2"
+}
+
 refuse_scope() {
   if [ -n "$status_file" ]; then
     write_atomic_line "$status_file" "$(printf '{"scope":"refused","code":"%s"}' "$1")"
@@ -150,6 +213,7 @@ case "$cmd" in
     exit 2
     ;;
   start)
+    args_json=$(start_args_json "$@")
     request=""; origin=""; host=""; task=""; exec_args=""; provider=""
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -183,6 +247,39 @@ case "$cmd" in
       printf 'af: kit_too_old: installed kit lacks required capability "afdesk/2"\n' >&2
       exit 78
     fi
+    [ -f "$st/hold" ] && refuse_start on_hold 2
+    if [ -n "$request" ]; then
+      for r in $(all_runs); do
+        if [ "$(read_file "$st/runs/$r/request" "")" = "$request" ]; then
+          printf '{"requested":"%s","origin":"%s","run":"%s"}\n' "$request" "$origin" "$r"
+          printf '{"run":"%s","branch":"af/%s","worktree":"%s"}\n' "$r" "$r" "$st/wt/$r"
+          exit 0
+        fi
+      done
+      if [ -d "$st/queue/$request" ]; then
+        [ "$(read_file "$st/queue/$request/state" queued)" = cancelled ] && refuse_start start_cancelled 2
+        [ "$(cat "$st/queue/$request/start_args")" = "$args_json" ] || refuse_start conflict_state 2
+        [ -f "$st/start_busy" ] && refuse_start busy 3
+      else
+        for q in $(queued_requests); do
+          if [ "$(read_file "$st/queue/$q/origin" "")" = "$origin" ] && [ "$(read_file "$st/queue/$q/state" queued)" != cancelled ] && [ ! -f "$st/queue/$q/refused" ]; then
+            refuse_start conflict_state 2
+          fi
+        done
+        [ -f "$st/start_busy_unrecorded" ] && refuse_start busy 3
+      fi
+      if [ "$(read_file "$st/max_live_runs" 0)" -gt 0 ] && [ "$(counted_runs)" -ge "$(cat "$st/max_live_runs")" ]; then
+        if [ ! -d "$st/queue/$request" ]; then
+          mkdir -p "$st/queue/$request"
+          write_atomic "$st/queue/$request/origin" "$origin"
+          write_atomic "$st/queue/$request/host" "$host"
+          write_atomic "$st/queue/$request/start_args" "$args_json"
+          printf '%s\n' "$request" >> "$st/queue_order"
+        fi
+        refuse_start at_capacity 2
+      fi
+      rm -rf "$st/queue/$request"
+    fi
     n=$(( $(read_file "$st/seq" 0) + 1 ))
     write_atomic "$st/seq" "$n"
     run=$(printf '0190a1b2-c3d4-7e5f-8a9b-%012d' "$n")
@@ -209,10 +306,11 @@ case "$cmd" in
     exit 0
     ;;
   status)
-    all=0; run=""; summary=0; watch=0; project=""
+    all=0; run=""; summary=0; watch=0; project=""; board=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --all) all=1; shift ;;
+        --board) board=1; shift ;;
         --run) run="$2"; shift 2 ;;
         --project) project="$2"; shift 2 ;;
         --after-seq) shift 2 ;;
@@ -224,8 +322,20 @@ case "$cmd" in
     if [ "$all" -eq 1 ]; then
       [ -f "$st/status_delay" ] && sleep "$(cat "$st/status_delay")"
       runs=$(all_runs)
-      printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s]}}],"global":{}}\n' \
-        "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")"
+      broken=""
+      if [ -f "$st/unreadable_project" ]; then
+        broken=$(printf ',{"id":"%s","path":"/nowhere","error":"cannot read"}' "$(cat "$st/unreadable_project")")
+      fi
+      printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s],"requests":[%s]%s}}%s],"global":{}}\n' \
+        "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")" \
+        "$(join_json request_json "$(queued_requests)")" "$(board_extra)" "$broken"
+      exit 0
+    fi
+    if [ -z "$run" ] && [ "$board" -eq 1 ]; then
+      runs=$(all_runs)
+      printf '{"schema":"af-board/1","runs":[%s],"cards":[%s],"requests":[%s]%s}\n' \
+        "$(join_json run_json "$runs")" "$(join_json card_json "$runs")" \
+        "$(join_json request_json "$(queued_requests)")" "$(board_extra)"
       exit 0
     fi
     if [ -z "$run" ] || [ ! -d "$st/runs/$run" ]; then
@@ -255,13 +365,25 @@ case "$cmd" in
     exit 0
     ;;
   abort)
-    run=""
+    run=""; request=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --run) run="$2"; shift 2 ;;
+        --request) request="$2"; shift 2 ;;
         *) shift ;;
       esac
     done
+    if [ -n "$request" ]; then
+      for r in $(all_runs); do
+        [ "$(read_file "$st/runs/$r/request" "")" = "$request" ] && run="$r"
+      done
+      if [ -z "$run" ]; then
+        [ -d "$st/queue/$request" ] || refuse_start request_not_found 2
+        write_atomic "$st/queue/$request/state" cancelled
+        printf '{"aborted_request":"%s","converged":true,"tombstoned":true}\n' "$request"
+        exit 0
+      fi
+    fi
     if [ -n "$run" ] && [ -d "$st/runs/$run" ]; then
       write_atomic "$st/runs/$run/desired" "aborted"
       if [ -f "$st/runs/$run/worker_pid" ]; then

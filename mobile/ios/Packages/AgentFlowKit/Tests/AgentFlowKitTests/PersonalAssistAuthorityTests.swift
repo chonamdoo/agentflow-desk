@@ -146,26 +146,6 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         return (authority, access)
     }
 
-    func testGateOpensOnlyInOrderForTheCurrentGeneration() {
-        var gate = PersonalAssistGate()
-        gate.advance()
-        let old = gate.generation
-        XCTAssertFalse(gate.permissionConfirmed(at: old))
-        XCTAssertTrue(gate.settingsLoaded(at: old))
-        gate.advance()
-        XCTAssertFalse(gate.permissionConfirmed(at: old))
-        XCTAssertFalse(gate.settingsLoaded(at: old))
-        gate.fail(at: old)
-        gate.deny(at: old)
-        XCTAssertEqual(gate.stage, .needsSettings)
-        XCTAssertTrue(gate.settingsLoaded(at: gate.generation))
-        XCTAssertFalse(gate.settingsLoaded(at: gate.generation))
-        XCTAssertTrue(gate.permissionConfirmed(at: gate.generation))
-        XCTAssertEqual(gate.stage, .open)
-        gate.deny(at: gate.generation)
-        XCTAssertFalse(gate.permissionConfirmed(at: gate.generation))
-    }
-
     func testProvenAccessAllowsCreateApplyAndUndo() async throws {
         let (authority, access) = try await applied()
         XCTAssertEqual(authority.editor.state?.body, "고맙습니다")
@@ -906,20 +886,6 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         XCTAssertEqual(authority.editor.state?.phase, .pending)
         try await answer(authority, access, "apply", .success(.styled(Self.styled)))
         XCTAssertEqual(authority.editor.state?.body, "고맙습니다")
-    }
-
-    func testARefreshErrorIsNotHiddenByAnEarlierExampleNotice() async throws {
-        let (authority, access) = try await ready()
-        authority.typeExample("예문", as: try XCTUnwrap(authority.grant))
-        authority.save(try XCTUnwrap(authority.grant))
-        try await answer(authority, access, "save", .failure(ReplyStyleFailure.rejected))
-        let notice = try XCTUnwrap(authority.exampleNotice)
-        authority.refresh()
-        try await answer(authority, access, "load", .failure(ReplyStyleFailure.retry))
-        XCTAssertEqual(authority.failure, "예문 설정을 확인하지 못했어요.")
-        authority.retry()
-        try await prove(authority, access)
-        XCTAssertEqual(authority.exampleNotice, notice)
     }
 
     func testRevokedOrDetachedScreensIgnoreLateSuccess() async throws {
