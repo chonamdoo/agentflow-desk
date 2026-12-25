@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
 import { AmbientStatusFooter, AmbientTopBar } from "@/components/shell/ambient-bar";
-import { BotGlyph } from "@/components/shell/bot-glyph";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { Logo } from "@/components/shell/logo";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
@@ -304,18 +303,6 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(screen.queryByTestId("sidebar-toggle-orchestrator")).toBeNull();
     expect(screen.queryByTestId("af-global-hold-button")).toBeNull();
     expect(screen.queryByTestId("statusbar-stop-trigger")).toBeNull();
-  });
-
-  it("consolidates BotGlyph onto canonical notched BotCharacter with small optical master", () => {
-    const view = renderWithClient(
-      <BotGlyph silhouette="triangle" eyeState="needs" size={18} showPip />,
-    );
-    const root = view.container.querySelector('[data-slot="bot-character"]');
-    expect(root?.getAttribute("data-silhouette")).toBe("tri");
-    expect(root?.getAttribute("data-state")).toBe("NEEDS_YOU");
-    expect(root?.getAttribute("data-compact")).toBe("true");
-    expect(view.container.querySelector("svg")?.getAttribute("data-master")).toBe("small");
-    expect(view.container.querySelectorAll("svg")).toHaveLength(1);
   });
 
   it("renders Inbox 3-pane inspector, 9 kinds breakdown, and strict authority vs bot-prose separation", async () => {

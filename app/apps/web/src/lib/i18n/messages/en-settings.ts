@@ -1,6 +1,5 @@
 export const enSettings = {
   "settings.title": "Settings",
-  "settings.sectionPicker": "Settings section",
   "settings.sectionNav": "Settings sections",
   "settings.exitToWork": "Back to work",
   "settings.searchPlaceholder": "Search settings",
@@ -51,12 +50,10 @@ export const enSettings = {
   "settings.cap.failed": "Could not change: {count}",
   "settings.desc.codeReview": "Parallel review policy, reviewer slots, and backup order",
   "settings.desc.github": "GitHub repository and pull request integration",
-  "settings.desc.voice": "Voice input, dictation language, and local transcription",
   "settings.desc.images": "Image generation models and output options",
   "settings.desc.utility": "Auxiliary models used for summaries and lightweight tasks",
   "settings.desc.memory": "Past instructions you approved for next chats",
   "settings.desc.notifications": "Notification sounds, quiet hours and voice input",
-  "settings.desc.network": "Connected devices, mobile pairing, and remote access",
   "settings.desc.updates": "Connected devices, network, and updates",
   "settings.desc.desktop": "Desktop application behavior and OS integration",
   "settings.desc.shortcuts": "Keyboard shortcuts used across workspaces and chats",
@@ -896,7 +893,6 @@ export const enSettings = {
   "settings.features.reasonMissingRuntime": "required runtime or system sandbox is missing",
   "settings.features.reasonUnsupportedPlatform": "unsupported on this operating system",
   "settings.features.reasonReleasePrerequisiteUnmet": "release prerequisites are not met",
-  "settings.features.reasonUnknown": "unavailable on this server",
   "settings.utility.title": "Utility model",
   "settings.utility.desc":
     "A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped.",
