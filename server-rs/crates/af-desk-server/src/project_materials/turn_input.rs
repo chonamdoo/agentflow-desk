@@ -11,8 +11,8 @@ use super::{
 };
 use crate::chat_attachments::{encode_base64, validate_chat_attachments};
 use crate::conversation_recall::{escape_xml_attr, escape_xml_text, prepend_one_shot_quote_block};
-use crate::providers::TurnExecutionEvidenceSink;
 use crate::http_primitives::run_db;
+use crate::providers::TurnExecutionEvidenceSink;
 use crate::session_runner::CliTurnError;
 
 const MATERIAL_ZONE_HEADER: &str = "<untrusted_reference_data type=\"project_material\" authority=\"reference_only\" allow_tool_grant=\"false\">\n\
@@ -112,11 +112,7 @@ impl TurnMaterial {
         &self.block
     }
 
-    pub async fn recheck(
-        &self,
-        db: &Arc<DeskDb>,
-        data_dir: &Path,
-    ) -> Result<(), CliTurnError> {
+    pub async fn recheck(&self, db: &Arc<DeskDb>, data_dir: &Path) -> Result<(), CliTurnError> {
         recheck_material(
             db,
             data_dir,

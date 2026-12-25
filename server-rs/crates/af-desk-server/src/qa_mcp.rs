@@ -184,7 +184,7 @@ async fn dispatch(state: &mut Option<UiRecording>, request: &Value) -> Option<Va
     let params = &request["params"];
     let result = match request["method"].as_str() {
         Some("initialize") => {
-            pub use crate::readonly_brief_mcp::{LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS};
+            use crate::readonly_brief_mcp::{LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS};
             let version = params["protocolVersion"]
                 .as_str()
                 .filter(|v| PROTOCOL_VERSIONS.contains(v))

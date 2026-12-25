@@ -78,17 +78,43 @@ impl TurnWake {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeGrant {
-    pub home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
-    pub target: RoleTarget,
-    pub provenance: WakeProvenance,
-    pub estop_epoch: i64,
-    pub binding_id: Option<String>,
-    pub pending_consume: Option<String>,
-    pub turn_index: i64,
-    pub may_start_sessions: bool,
+    home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
+    target: RoleTarget,
+    provenance: WakeProvenance,
+    estop_epoch: i64,
+    binding_id: Option<String>,
+    pending_consume: Option<String>,
+    turn_index: i64,
+    may_start_sessions: bool,
 }
 
 impl WakeGrant {
+    pub fn new(
+        target: RoleTarget,
+        provenance: WakeProvenance,
+        estop_epoch: i64,
+        binding_id: Option<String>,
+        pending_consume: Option<String>,
+        turn_index: i64,
+        may_start_sessions: bool,
+    ) -> Self {
+        Self {
+            home_relay: None,
+            target,
+            provenance,
+            estop_epoch,
+            binding_id,
+            pending_consume,
+            turn_index,
+            may_start_sessions,
+        }
+    }
+
+    pub fn with_home_relay(mut self, home_relay: af_desk_db::pm_swarm::HomeRelay) -> Self {
+        self.home_relay = Some(home_relay);
+        self
+    }
+
     pub fn target(&self) -> &RoleTarget {
         &self.target
     }

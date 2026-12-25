@@ -441,6 +441,12 @@ pub struct P256Curve {
     pub n_minus_2: BigUint,
 }
 
+impl Default for P256Curve {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl P256Curve {
     pub fn new() -> Self {
         let p = BigUint::from_be_bytes(&[

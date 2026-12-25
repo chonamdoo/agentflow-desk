@@ -1047,7 +1047,7 @@ fn decode_project_id(
     ctx: &MaterialRouteContext<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
+        .map_err(|_| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
     let trimmed = decoded.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
@@ -1075,7 +1075,7 @@ fn match_materials_route(
     if let Some(raw_material_id) = tail.strip_prefix("materials/") {
         return Some(decode_project_id(raw_pid, ctx).map(|project_id| {
             let material_id = crate::auth::decode_uri_component_strict(raw_material_id.as_bytes())
-                .unwrap_or_else(|()| raw_material_id.to_string());
+                .unwrap_or_else(|_| raw_material_id.to_string());
             MaterialsRoute::Detail {
                 project_id,
                 material_id,

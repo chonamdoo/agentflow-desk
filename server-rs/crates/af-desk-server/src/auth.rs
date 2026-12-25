@@ -1610,7 +1610,10 @@ pub fn percent_decode(input: &str) -> String {
     decode_percent_bytes(input, true)
 }
 
-pub fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidUriEncoding;
+
+pub fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, InvalidUriEncoding> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
@@ -1622,12 +1625,12 @@ pub fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
                 idx += 3;
                 continue;
             }
-            return Err(());
+            return Err(InvalidUriEncoding);
         }
         out.push(bytes[idx]);
         idx += 1;
     }
-    String::from_utf8(out).map_err(|_| ())
+    String::from_utf8(out).map_err(|_| InvalidUriEncoding)
 }
 
 pub fn try_decode_uri_component(input: &str) -> String {
@@ -1656,7 +1659,7 @@ pub fn try_decode_uri_component(input: &str) -> String {
             }
             match decode_uri_component_strict(&bytes[run_start..idx]) {
                 Ok(decoded) => out.push_str(&decoded),
-                Err(()) => out.push_str(&input[run_start..idx]),
+                Err(_) => out.push_str(&input[run_start..idx]),
             }
             continue;
         }

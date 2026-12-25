@@ -34,7 +34,9 @@ pub use crate::process_group::is_process_group_alive;
 pub use crate::process_group::is_safe_child_pgid;
 #[cfg(unix)]
 pub use crate::process_group::reap_process_group_async;
-pub use crate::process_group::{ProcessGroupGuard, reap_child_process_group, reap_held_process_group};
+pub use crate::process_group::{
+    ProcessGroupGuard, reap_child_process_group, reap_held_process_group,
+};
 #[cfg(unix)]
 pub use crate::process_group::{signal_process, signal_process_group};
 use crate::providers::agy::process_agy_auth_records;

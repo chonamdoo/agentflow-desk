@@ -8,8 +8,8 @@ use af_desk_db::{DbError, DeskDb};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::http_primitives::run_db;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::run_db;
 use crate::timezone::budget_periods;
 
 static ONE_CHECK_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -49,10 +49,7 @@ pub fn budget_storage_ids(
     Ok(Registry::aliases(db)?.storage_ids().clone())
 }
 
-pub fn budget_periods_in(
-    data_dir: &Path,
-    now: DateTime<Utc>,
-) -> Result<BudgetPeriods, DbError> {
+pub fn budget_periods_in(data_dir: &Path, now: DateTime<Utc>) -> Result<BudgetPeriods, DbError> {
     let settings = read_usage_settings_json(data_dir);
     budget_periods(settings.get("timezone").and_then(Value::as_str), now)
 }

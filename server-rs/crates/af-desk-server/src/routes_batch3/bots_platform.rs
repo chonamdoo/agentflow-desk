@@ -5241,7 +5241,7 @@ pub async fn handle(
             return Some(match res {
                 Ok(Ok(v)) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Ok(Err(err)) => {
-                    pub use crate::direct_api::DirectApiErrorDetails as _;
+                    use crate::direct_api::DirectApiErrorDetails as _;
                     json_error_opts(
                         StatusCode::SERVICE_UNAVAILABLE,
                         err.code(),
@@ -8312,7 +8312,7 @@ async fn handle_bot_subroute(
 
 fn decode_routine_path_id(raw: &str) -> Result<String, &'static str> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| "Invalid percent-encoding in routine id")?;
+        .map_err(|_| "Invalid percent-encoding in routine id")?;
     if decoded.trim().is_empty()
         || decoded.contains('/')
         || decoded.contains('\\')

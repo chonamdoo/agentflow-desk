@@ -5368,7 +5368,7 @@ fn persist_secret_entry_with_previous(
         .secrets_lock
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_secrets_map_strict(ctx.data_dir)?;
+    let mut map = read_secrets_map_strict(ctx.data_dir).map_err(|_| ())?;
     let previous = map.insert(key.to_string(), value.to_string());
     write_secrets_map(ctx.data_dir, &map)?;
     Ok((map, previous))
@@ -5423,7 +5423,7 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
         .secrets_lock
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_secrets_map_strict(ctx.data_dir)?;
+    let mut map = read_secrets_map_strict(ctx.data_dir).map_err(|_| ())?;
     if map.remove(key).is_none() {
         return Ok(());
     }
@@ -5437,6 +5437,7 @@ fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<
         crate::provider_secrets_store::SECRETS_FILE_NAME,
         &encoded,
     )
+    .map_err(|_| ())
 }
 
 #[cfg(test)]

@@ -390,6 +390,7 @@ pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str
     LoginGuard::for_home(data_dir, home).into_dirs()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option<&str>) -> bool {
     let guard = LoginGuard::for_home(data_dir, home);
     if guard.blocks_by_name(target) {
@@ -413,13 +414,13 @@ pub struct LoginDenyRun<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
     use crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext;
     use crate::providers::drivers::ProviderCli;
     use crate::providers::{
         AccountRuntimeEnv, EffectiveInstructions, ProcessSpec, ResolvedPermission,
         TurnInstructions, TurnRequest, TurnTransport,
     };
-    use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
     use serde_json::{Value, json};
     use std::os::unix::fs::{PermissionsExt, symlink};
 

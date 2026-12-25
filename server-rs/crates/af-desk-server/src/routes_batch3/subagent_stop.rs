@@ -561,7 +561,7 @@ async fn execute_stop_critical_section(
                         | Ok(Err(_))
                         | Err(_) => SubagentStopState::Unknown,
                     },
-                    Err(()) => SubagentStopState::Unknown,
+                    Err(_) => SubagentStopState::Unknown,
                 };
                 let sid_for_db = settle_sid.clone();
                 let iid_for_db = settle_iid.clone();

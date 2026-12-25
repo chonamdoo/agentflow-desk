@@ -72,8 +72,15 @@ pub fn select_active_account_for_provider(
         .cloned()
 }
 
-pub fn write_private_json_file(data_dir: &Path, file_name: &str, encoded: &[u8]) -> Result<(), ()> {
-    fs::create_dir_all(data_dir).map_err(|_| ())?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateJsonWriteError;
+
+pub fn write_private_json_file(
+    data_dir: &Path,
+    file_name: &str,
+    encoded: &[u8],
+) -> Result<(), PrivateJsonWriteError> {
+    fs::create_dir_all(data_dir).map_err(|_| PrivateJsonWriteError)?;
     let file = data_dir.join(file_name);
     let tmp = file.with_extension(format!("{}.tmp", new_uuid()));
     let mut opts = fs::OpenOptions::new();
@@ -99,7 +106,7 @@ pub fn write_private_json_file(data_dir: &Path, file_name: &str, encoded: &[u8])
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(());
+        return Err(PrivateJsonWriteError);
     }
     Ok(())
 }

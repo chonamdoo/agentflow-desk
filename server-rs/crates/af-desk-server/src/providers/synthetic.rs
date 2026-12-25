@@ -17,9 +17,8 @@ use crate::providers::{
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
     ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
     QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, SkillSpec,
-    StartupTimeout, StreamDialect, StructuredProgressSupport, SubscriptionGuard,
-    SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport,
-    VisualDecisionSupport,
+    StartupTimeout, StreamDialect, StructuredProgressSupport, SubscriptionGuard, SupportedProvider,
+    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, locate_provider_binary,

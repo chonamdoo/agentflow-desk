@@ -1046,7 +1046,7 @@ async fn handle_triage_route(
 
 fn decode_triage_item_id(raw: &str) -> Result<String, &'static str> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| "Invalid percent-encoding in triage item id")?;
+        .map_err(|_| "Invalid percent-encoding in triage item id")?;
     if decoded.trim().is_empty()
         || decoded.contains('/')
         || decoded.contains('\\')
@@ -2654,7 +2654,7 @@ fn decode_path_id(
     allow_slash: bool,
     ctx: &Batch2Context<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
-    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|()| {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|_| {
         Box::new(gh_bad_req(
             &format!("Invalid percent-encoding in {label}"),
             ctx,

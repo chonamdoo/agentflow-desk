@@ -17,9 +17,7 @@ use crate::provider_headroom::session_has_headroom_selection_confirmed;
 use crate::provider_update::{
     PROVIDER_UPDATE_IN_PROGRESS_CODE, PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
 };
-pub use crate::session_extensions::{
-    PendingLimitResume, known_reset, limit_resume_view as view,
-};
+pub use crate::session_extensions::{PendingLimitResume, known_reset};
 use crate::session_runner::{
     SpawnTurnParams, next_turn_account, resolve_raw_session_autonomy_on_db,
     resolve_session_auto_retry_delays_override, spawn_session_turn_with_provenance,
@@ -68,10 +66,7 @@ impl Pause {
     }
 }
 
-pub fn spawn_limit_resume_loop(
-    runtime: LimitResumeRuntime,
-    mut shutdown: watch::Receiver<bool>,
-) {
+pub fn spawn_limit_resume_loop(runtime: LimitResumeRuntime, mut shutdown: watch::Receiver<bool>) {
     tokio::spawn(async move {
         let mut queue = LimitResumeQueue::default();
         while !*shutdown.borrow() {

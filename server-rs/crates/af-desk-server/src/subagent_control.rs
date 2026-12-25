@@ -75,6 +75,9 @@ pub(crate) fn claude_control_channel() -> (ClaudeControlChannelSender, ClaudeCon
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchError;
+
 impl ClaudeControlChannelSender {
     pub(crate) fn is_available(&self) -> bool {
         !self.cmd_tx.is_closed() && self.stdin_alive.load(Ordering::Acquire)
@@ -89,7 +92,7 @@ impl ClaudeControlChannelSender {
         request_id: String,
         task_id: String,
         response_timeout: Duration,
-    ) -> Result<oneshot::Receiver<StopTaskWireOutcome>, ()> {
+    ) -> Result<oneshot::Receiver<StopTaskWireOutcome>, DispatchError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .try_send(ClaudeStopTaskCommand {
@@ -98,7 +101,7 @@ impl ClaudeControlChannelSender {
                 response_timeout,
                 reply_tx,
             })
-            .map_err(|_| ())?;
+            .map_err(|_| DispatchError)?;
         Ok(reply_rx)
     }
 }

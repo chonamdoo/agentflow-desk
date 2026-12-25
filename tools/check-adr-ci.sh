@@ -384,6 +384,7 @@ SERVER_LIB_TEST_FILTERS=(
   "tests::core::t_ref_corpus_server_side_matches_shared_fixture"
   "tests::routes3::real_http_router_returns_503_by_default"
   "tests::sessions::running_server_guards_every_provider_login_path"
+  "tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder"
 )
 
 G1_SERVER_PKGS=(

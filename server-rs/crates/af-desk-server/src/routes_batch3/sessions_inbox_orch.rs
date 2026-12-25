@@ -1654,19 +1654,21 @@ impl SessionInboxHost for RouteSessionInbox {
     }
 }
 
+type BoxedPmTurnFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Option<Box<dyn crate::session_runner::PmTurnHandle>>>
+            + Send
+            + 'a,
+    >,
+>;
+
 pub fn start_boxed_pm_turn<'a>(
     state: &'a Arc<crate::session_state::SessionRuntimeState>,
     db: &'a Arc<DeskDb>,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     spec: crate::role_turn_types::PmTurnSpec<'a>,
-) -> std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Option<Box<dyn crate::session_runner::PmTurnHandle>>>
-            + Send
-            + 'a,
-    >,
-> {
+) -> BoxedPmTurnFuture<'a> {
     Box::pin(async move {
         crate::orchestration::pm_runtime::start_pm_turn_mcp(
             db,
@@ -2288,10 +2290,7 @@ pub async fn handle(
             model: String,
             #[serde(default, deserialize_with = "sent")]
             effort: Option<Option<String>>,
-            #[serde(
-                default,
-                deserialize_with = "crate::orchestration::pm_workflow::sent_choice"
-            )]
+            #[serde(default, deserialize_with = "sent")]
             composition: Option<Option<String>>,
         }
         #[derive(serde::Deserialize)]
@@ -3916,7 +3915,8 @@ pub async fn handle(
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
                 af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
-                let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
+                let checks_enabled =
+                    crate::completion_checks::is_feature_enabled(&ctx.state.session);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
@@ -4066,7 +4066,8 @@ pub async fn handle(
                 };
                 let sid_c = sid.clone();
                 let data_dir_archive = ctx.data_dir.to_path_buf();
-                let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
+                let checks_enabled =
+                    crate::completion_checks::is_feature_enabled(&ctx.state.session);
                 let res = run_db(ctx.db, move |db| {
                     let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
                     if archive {
@@ -4122,8 +4123,11 @@ pub async fn handle(
                     }
                 };
                 if archive {
-                    crate::completion_checks::abort_running_checks_if_stopped(ctx.db, &ctx.state.session)
-                        .await;
+                    crate::completion_checks::abort_running_checks_if_stopped(
+                        ctx.db,
+                        &ctx.state.session,
+                    )
+                    .await;
                 }
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),

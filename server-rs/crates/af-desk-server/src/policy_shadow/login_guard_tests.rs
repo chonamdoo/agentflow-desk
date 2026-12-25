@@ -607,7 +607,6 @@ fn home_and_root_folders_are_recognized_in_every_spelling() {
     });
 }
 
-
 #[test]
 fn protected_folder_message_names_no_provider_folder() {
     let message = super::stop_deny_message(af_protocol::policy::PolicyDenyReason::ProtectedPath);

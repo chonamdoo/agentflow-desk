@@ -17,7 +17,7 @@ pub(super) mod personal;
 
 fn decode_wf_id(raw: &str) -> Result<String, &'static str> {
     let dec =
-        crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|()| "Bad encoding")?;
+        crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|_| "Bad encoding")?;
     let t = dec.trim();
     if t.is_empty() || matches!(t, "." | "..") || t.contains(['/', '\\', '\0']) {
         return Err("Invalid workflow id");

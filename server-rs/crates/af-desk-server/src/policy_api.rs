@@ -339,7 +339,7 @@ impl Context<'_> {
             if matches!(decision, PolicyDecision::Allow { .. })
                 && let Some(model) = model_clean
             {
-                pub use crate::direct_api::DirectApiErrorDetails as _;
+                use crate::direct_api::DirectApiErrorDetails as _;
                 let pricing_err = match (
                     crate::direct_api::DirectApiRuntime::from_harness(runtime_id),
                     self.direct_api.pricing,

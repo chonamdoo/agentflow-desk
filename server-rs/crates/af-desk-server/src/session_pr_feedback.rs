@@ -1618,7 +1618,7 @@ pub async fn flush_pending_pr_feedback_dispatches(
     runtime: &impl PrFeedbackRuntime,
     observed: &ObservedPrFeedback,
 ) -> usize {
-    let db_estop = Arc::clone(&runtime.db());
+    let db_estop = Arc::clone(runtime.db());
     let host_mode = runtime.state().current_host_mode();
     let estop_blocked = tokio::task::spawn_blocking(move || {
         crate::policy_shadow::enforce_stop_policy(&db_estop, host_mode, false, false).is_err()
@@ -1628,12 +1628,12 @@ pub async fn flush_pending_pr_feedback_dispatches(
     if estop_blocked {
         return 0;
     }
-    let db_sup = Arc::clone(&runtime.db());
+    let db_sup = Arc::clone(runtime.db());
     let _ = tokio::task::spawn_blocking(move || {
         supersede_stale_pending_pr_feedback_dispatches(&db_sup)
     })
     .await;
-    let db_load = Arc::clone(&runtime.db());
+    let db_load = Arc::clone(runtime.db());
     let Ok(Ok(pending)) =
         tokio::task::spawn_blocking(move || load_pending_pr_feedback_dispatches(&db_load)).await
     else {
@@ -1674,7 +1674,7 @@ pub async fn flush_pending_pr_feedback_dispatches(
                 continue;
             }
         }
-        let db_mark = Arc::clone(&runtime.db());
+        let db_mark = Arc::clone(runtime.db());
         let sid = row.session_id;
         let repo = row.repository;
         let head = row.head_sha;
@@ -1703,8 +1703,8 @@ pub(crate) async fn poll_session_pr_feedback_once(
     now_ms: i64,
 ) -> PrFeedbackPollReport {
     let util_exec = make_utility_executor(
-        Arc::clone(&runtime.db()),
-        Arc::clone(&runtime.state()),
+        Arc::clone(runtime.db()),
+        Arc::clone(runtime.state()),
         runtime.data_dir().to_path_buf(),
     );
     poll_session_pr_feedback_once_with_executor(
@@ -1725,12 +1725,12 @@ pub async fn poll_session_pr_feedback_once_with_executor(
     util_executor: Option<&Arc<dyn UtilityModelExecutor>>,
 ) -> PrFeedbackPollReport {
     let mut report = PrFeedbackPollReport::default();
-    let settings = read_settings_json(&runtime.data_dir());
+    let settings = read_settings_json(runtime.data_dir());
     if !read_sessions_settings(&settings).pr_feedback {
         report.disabled = true;
         return report;
     }
-    let db_estop = Arc::clone(&runtime.db());
+    let db_estop = Arc::clone(runtime.db());
     let host_mode = runtime.state().current_host_mode();
     let estop_blocked = tokio::task::spawn_blocking(move || {
         crate::policy_shadow::enforce_stop_policy(&db_estop, host_mode, false, false).is_err()
@@ -1747,7 +1747,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
         return report;
     }
 
-    let db_for_list = Arc::clone(&runtime.db());
+    let db_for_list = Arc::clone(runtime.db());
     let Ok(Ok((links, registered_repos))) = tokio::task::spawn_blocking(move || {
         let links = db_for_list.list_active_session_pr_links(None)?;
         let repos = parse_registered_repos(&db_for_list);
@@ -1796,7 +1796,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
         let shared_lock = shared_pr_delivery_lock(&repo_slug, pr_number);
         let _delivery_guard = shared_lock.lock().await;
 
-        let db_reval = Arc::clone(&runtime.db());
+        let db_reval = Arc::clone(runtime.db());
         let repo_reval = repo_slug.clone();
         let sids_reval = session_ids.clone();
         let Ok(Ok(valid_sids)) = tokio::task::spawn_blocking(move || {
@@ -1841,7 +1841,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
                 continue;
             }
             Err(PrFeedbackFetchError::NotFound(_)) => {
-                let db_close = Arc::clone(&runtime.db());
+                let db_close = Arc::clone(runtime.db());
                 let repo_c = repo_slug.clone();
                 let sids = valid_sids.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1860,7 +1860,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
         };
 
         if matches!(snapshot.state.as_str(), "closed" | "merged") {
-            let db_close = Arc::clone(&runtime.db());
+            let db_close = Arc::clone(runtime.db());
             let repo_c = repo_slug.clone();
             let sids = valid_sids.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1889,7 +1889,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
             continue;
         };
         let Some(mut elig) = load_delivery_eligibility(
-            &runtime.db(),
+            runtime.db(),
             &repo_slug,
             pr_number,
             &snapshot.head_sha,
@@ -1906,7 +1906,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
             snapshot.changes_requested_reviews.clear();
             if let Some(conflict) = classify_pr_feedback(&repo_slug, pr_number, &snapshot) {
                 let Some(conflict_elig) = load_delivery_eligibility(
-                    &runtime.db(),
+                    runtime.db(),
                     &repo_slug,
                     pr_number,
                     &snapshot.head_sha,
@@ -1929,7 +1929,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
 
         let mut created: Vec<(String, Option<String>, String)> = Vec::new();
         for sid in elig.eligible_session_ids {
-            let db_rec = Arc::clone(&runtime.db());
+            let db_rec = Arc::clone(runtime.db());
             let repo_c = repo_slug.clone();
             let head_c = snapshot.head_sha.clone();
             let title_c = classified.title.clone();
@@ -1991,7 +1991,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
         .await;
         if let Some(summary) = notice_summary {
             for (sid, _, inbox_item_id) in &created {
-                let db_enrich = Arc::clone(&runtime.db());
+                let db_enrich = Arc::clone(runtime.db());
                 let sid_en = sid.clone();
                 let repo_en = repo_slug.clone();
                 let head_en = snapshot.head_sha.clone();
@@ -2013,7 +2013,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
             }
         }
 
-        sync_db_events_and_notify(&runtime.db(), &runtime.realtime()).await;
+        sync_db_events_and_notify(runtime.db(), runtime.realtime()).await;
     }
 
     let _ = flush_pending_pr_feedback_dispatches(runtime, &observed).await;

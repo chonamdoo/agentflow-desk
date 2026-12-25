@@ -50,6 +50,7 @@ impl AgyPmSandboxSupport {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn is_workaround_disabled_values(afdesk_b_off: Option<&str>, af_b_off: Option<&str>) -> bool {
     crate::mcp_schema_compat::is_class_b_off_value(afdesk_b_off)
         || crate::mcp_schema_compat::is_class_b_off_value(af_b_off)
@@ -96,6 +97,7 @@ fn probe_host(
     AgyPmSandboxSupport::Supported
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn probe_agy_pm_sandbox_support_with(
     is_macos: bool,
     sandbox_exec_path: &Path,

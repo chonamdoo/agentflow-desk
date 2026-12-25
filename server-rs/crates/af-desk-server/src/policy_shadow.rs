@@ -1371,9 +1371,11 @@ impl WriteTargetsInput {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::providers::login_dirs::is_protected_path_for_policy;
 pub use crate::providers::login_dirs::{
-    LoginGuard, collect_protected_login_dirs_with_home, is_protected_path_for_policy,
-    login_name_key, registered_provider_home_env_vars,
+    LoginGuard, collect_protected_login_dirs_with_home, login_name_key,
+    registered_provider_home_env_vars,
 };
 
 pub fn build_protected_path_input(

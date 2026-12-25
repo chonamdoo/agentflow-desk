@@ -340,7 +340,7 @@ fn decode_project_id(
     raw: &str,
     ctx: &CompletionChecksContext<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
-    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|()| {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|_| {
         Box::new(with_no_store(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_completion_checks",

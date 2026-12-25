@@ -673,9 +673,9 @@ impl GhCli {
         for page in 1..=MAX_PAGES {
             let path = format!("{path}{joint}per_page={PAGE_SIZE}&page={page}");
             let raw = self.run_gh_json(&["api", &path], label).await?;
-            let found = raw
-                .as_array()
-                .ok_or_else(|| PortError::ParseError(format!("gh returned an unreadable {label}")))?;
+            let found = raw.as_array().ok_or_else(|| {
+                PortError::ParseError(format!("gh returned an unreadable {label}"))
+            })?;
             rows.extend(found.iter().cloned());
             if found.len() < PAGE_SIZE {
                 return Ok(rows);

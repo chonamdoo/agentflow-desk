@@ -39,7 +39,7 @@ fn decode_checklist_segment(
     field: &str,
     ctx: &Batch3Context<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
-    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|()| {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|_| {
         Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             ERR_INVALID_CHECKLIST_INPUT,

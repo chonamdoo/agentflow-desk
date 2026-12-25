@@ -89,8 +89,7 @@ pub fn authorize_role_wake_with_host_mode(
     };
     let may_start_sessions =
         provenance == WakeProvenance::User && !matches!(origin, WakeOrigin::SharedTurn { .. });
-    Ok(WakeGrant {
-        home_relay: None,
+    Ok(WakeGrant::new(
         target,
         provenance,
         estop_epoch,
@@ -98,7 +97,7 @@ pub fn authorize_role_wake_with_host_mode(
         pending_consume,
         turn_index,
         may_start_sessions,
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -257,7 +256,7 @@ pub async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
     project_id: String,
     message: String,
 ) -> Result<WakeOutcome, P::Error> {
-    if parent.grant.target != RoleTarget::Orchestrator || !parent.grant.may_start_sessions {
+    if parent.grant.target() != &RoleTarget::Orchestrator || !parent.grant.may_start_sessions() {
         return Err(DbError::Forbidden {
             code: "provenance_not_user",
             message: "Only a user Home turn can relay a request".into(),
@@ -266,7 +265,7 @@ pub async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
     }
     let project = project_id.clone();
     let home_turn = parent.user_turn_id.clone();
-    let epoch = parent.grant.estop_epoch;
+    let epoch = parent.grant.estop_epoch();
     let (session_id, turn_no) = run_db(db, move |db| {
         db.recheck_estop_epoch(epoch)?;
         let sid = db
@@ -285,22 +284,22 @@ pub async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
         Ok((sid, next))
     })
     .await?;
-    let grant = WakeGrant {
-        home_relay: Some(af_desk_db::pm_swarm::HomeRelay {
-            home_session,
-            home_turn: parent.user_turn_id.clone(),
-            project_id: project_id.clone(),
-            turn_no,
-            original_message: message.clone(),
-        }),
-        target: RoleTarget::Pm(project_id),
-        provenance: parent.grant.provenance,
-        estop_epoch: epoch,
-        binding_id: None,
-        pending_consume: None,
-        turn_index: turn_no,
-        may_start_sessions: false,
-    };
+    let grant = WakeGrant::new(
+        RoleTarget::Pm(project_id.clone()),
+        parent.grant.provenance(),
+        epoch,
+        None,
+        None,
+        turn_no,
+        false,
+    )
+    .with_home_relay(af_desk_db::pm_swarm::HomeRelay {
+        home_session,
+        home_turn: parent.user_turn_id.clone(),
+        project_id,
+        turn_no,
+        original_message: message.clone(),
+    });
     deliver_granted_role(
         port,
         db,

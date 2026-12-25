@@ -191,7 +191,7 @@ pub fn evaluate_new_task_headroom_from_db(
     };
     let probes = match read_probes_map_strict(data_dir) {
         Ok(map) => map,
-        Err(()) => return Ok(unavailable_headroom(now)),
+        Err(_) => return Ok(unavailable_headroom(now)),
     };
     let (limits, _) = db.usage_limits_with_accounts()?;
     let accounts = db.list_provider_accounts()?;

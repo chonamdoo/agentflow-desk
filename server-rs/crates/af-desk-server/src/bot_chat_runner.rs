@@ -3426,7 +3426,7 @@ impl BotCliTurn {
         enum BotPassOutcome {
             Cancelled,
             Stopped(CliTurnError),
-            Finished(Result<ProviderCliOutput, CliTurnError>),
+            Finished(Box<Result<ProviderCliOutput, CliTurnError>>),
         }
         let _write_lease = if effective_permission.is_workspace_writable() {
             let lease_outcome =
@@ -3700,7 +3700,7 @@ impl BotCliTurn {
                     let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                     BotPassOutcome::Stopped(error)
                 }
-                result = &mut cli_fut => BotPassOutcome::Finished(result),
+                result = &mut cli_fut => BotPassOutcome::Finished(Box::new(result)),
             }
         };
         if let Some(session) = readonly_mcp_session {
@@ -3709,7 +3709,7 @@ impl BotCliTurn {
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
         }
-        if !matches!(pass_outcome, BotPassOutcome::Finished(Ok(_))) {
+        if !matches!(&pass_outcome, BotPassOutcome::Finished(result) if result.is_ok()) {
             withdraw_unused_start(
                 &cancel_ctx.runtime.db,
                 cancel_ctx.material,
@@ -3748,56 +3748,59 @@ impl BotCliTurn {
                 }
                 Err((err, snapshot_evidence(&evidence_sink)))
             }
-            BotPassOutcome::Finished(Ok(mut output)) => {
-                if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
-                    self.persist_pass_usage(target, output.usage.as_ref()).await;
-                    persisted.store(true, Ordering::Release);
+            BotPassOutcome::Finished(result) => match *result {
+                Ok(mut output) => {
+                    if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
+                        self.persist_pass_usage(target, output.usage.as_ref()).await;
+                        persisted.store(true, Ordering::Release);
+                    }
+                    let empty_reply =
+                        output.machine_fallback || output.parsed.text.trim().is_empty();
+                    if empty_reply && output.routing_call.is_none() {
+                        return Err((
+                            CliTurnError::new(
+                                "empty_cli_response",
+                                "모델이 답변을 반환하지 않았습니다.",
+                            ),
+                            snapshot_evidence(&evidence_sink),
+                        ));
+                    }
+                    crate::session_runner::merge_activity_events(
+                        &mut output.parsed.tool_events,
+                        &skill_context.events,
+                    );
+                    Ok(BotPassOutput {
+                        text: output.parsed.text,
+                        resume_token: output.parsed.resume_token.filter(|_| {
+                            memory.is_none()
+                                || matches!(self.bound_memory, BoundDirectMemory::DirectLoaded(_))
+                        }),
+                        tool_events: output.parsed.tool_events,
+                        routing_call: output.routing_call.map(|call| *call),
+                    })
                 }
-                let empty_reply = output.machine_fallback || output.parsed.text.trim().is_empty();
-                if empty_reply && output.routing_call.is_none() {
-                    return Err((
-                        CliTurnError::new(
-                            "empty_cli_response",
-                            "모델이 답변을 반환하지 않았습니다.",
-                        ),
-                        snapshot_evidence(&evidence_sink),
-                    ));
+                Err(mut err) => {
+                    if let Some(tok) = pass.resume_token.map(str::trim).filter(|s| !s.is_empty()) {
+                        err.message = err.message.replace(tok, "[session]");
+                    }
+                    let fallback = err
+                        .usage
+                        .as_deref()
+                        .cloned()
+                        .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                    if let Some(u) = fallback.as_ref() {
+                        let mut guard = evidence_sink
+                            .lock()
+                            .unwrap_or_else(|lock_err| lock_err.into_inner());
+                        guard.absorb_usage(u);
+                    }
+                    if !persisted.load(Ordering::Acquire) && fallback.is_some() {
+                        self.persist_pass_usage(target, fallback.as_ref()).await;
+                        persisted.store(true, Ordering::Release);
+                    }
+                    Err((err, snapshot_evidence(&evidence_sink)))
                 }
-                crate::session_runner::merge_activity_events(
-                    &mut output.parsed.tool_events,
-                    &skill_context.events,
-                );
-                Ok(BotPassOutput {
-                    text: output.parsed.text,
-                    resume_token: output.parsed.resume_token.filter(|_| {
-                        memory.is_none()
-                            || matches!(self.bound_memory, BoundDirectMemory::DirectLoaded(_))
-                    }),
-                    tool_events: output.parsed.tool_events,
-                    routing_call: output.routing_call.map(|call| *call),
-                })
-            }
-            BotPassOutcome::Finished(Err(mut err)) => {
-                if let Some(tok) = pass.resume_token.map(str::trim).filter(|s| !s.is_empty()) {
-                    err.message = err.message.replace(tok, "[session]");
-                }
-                let fallback = err
-                    .usage
-                    .as_deref()
-                    .cloned()
-                    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-                if let Some(u) = fallback.as_ref() {
-                    let mut guard = evidence_sink
-                        .lock()
-                        .unwrap_or_else(|lock_err| lock_err.into_inner());
-                    guard.absorb_usage(u);
-                }
-                if !persisted.load(Ordering::Acquire) && fallback.is_some() {
-                    self.persist_pass_usage(target, fallback.as_ref()).await;
-                    persisted.store(true, Ordering::Release);
-                }
-                Err((err, snapshot_evidence(&evidence_sink)))
-            }
+            },
         }
     }
 
@@ -13208,8 +13211,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
     #[tokio::test]
     async fn run_direct_api_executor_call_pre_cancelled_oneshot_does_not_panic() {
-        pub use crate::direct_api::DirectApiErrorDetails as _;
-        pub use crate::direct_api::LoopbackTransportBuilder as _;
+        use crate::direct_api::DirectApiErrorDetails as _;
+        use crate::direct_api::LoopbackTransportBuilder as _;
         use af_desk_db::DirectApiCallLedger as _;
 
         let (root, data_dir, db, state) =
@@ -13332,8 +13335,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
     #[tokio::test]
     async fn run_direct_api_executor_call_in_flight_deadline_marks_unknown_outcome() {
-        pub use crate::direct_api::DirectApiErrorDetails as _;
-        pub use crate::direct_api::LoopbackTransportBuilder as _;
+        use crate::direct_api::DirectApiErrorDetails as _;
+        use crate::direct_api::LoopbackTransportBuilder as _;
         use af_desk_db::DirectApiCallLedger as _;
 
         let (root, data_dir, db, state) =

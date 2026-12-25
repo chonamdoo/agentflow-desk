@@ -2043,7 +2043,8 @@ async fn start_scope_fixture(label: &str) -> ScopeFixture {
         start_test_server_prepared(label, install_fake_board_af).await;
     *state
         .batch3_state
-        .env.test_provider_bin
+        .env
+        .test_provider_bin
         .lock()
         .expect("test provider bin") = Some(root.join("bin").join("claude"));
     let db = Arc::clone(state.db.as_ref().expect("db"));

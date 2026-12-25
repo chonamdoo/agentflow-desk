@@ -127,7 +127,8 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
 echo "==> [1/4] Verifying skill bundle tests and building overlap & MCP catalog binaries"
 if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
   cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-skill-bundle -p af-skills-mcp
-  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-server --features test-support --lib -- skill_mcp:: prompt_compaction::
+  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-providers --features test-support --lib -- skill_mcp::
+  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-sessions --features test-support --lib -- prompt_compaction::
   cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-server --features test-support \
     --test skill_mcp_bridge_e2e --test room_skill_mcp_e2e --test skills_auto_loader_e2e \
     --test bot_resume_reseed_e2e --test history_paging \

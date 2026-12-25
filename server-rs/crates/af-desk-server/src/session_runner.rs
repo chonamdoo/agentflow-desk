@@ -19988,7 +19988,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[tokio::test]
     async fn codex_session_not_found_clears_stale_resume_token_and_reseeds_once() {
-        pub use crate::providers::codex::session_not_found_class_b;
+        use crate::providers::codex::session_not_found_class_b;
         use std::os::unix::fs::PermissionsExt;
 
         assert!(session_not_found_class_b::is_class_b_off_value(Some("1")));

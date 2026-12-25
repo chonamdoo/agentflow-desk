@@ -281,8 +281,8 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::*;
-    use crate::event_hub::sync_db_events_and_notify;
     use crate::batch2_state::PairExchangeInput;
+    use crate::event_hub::sync_db_events_and_notify;
     use crate::routes_batch3::mobile_parity::{
         ApnsConfig, PushConfig, PushDispatcher, PushHttpClient, PushHttpFuture,
     };
