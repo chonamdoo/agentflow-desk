@@ -63,6 +63,14 @@ public struct ProjectSessionView: View {
         self.recallClient = recallClient
     }
 
+    private var focus: TranscriptFocus?
+
+    func focusing(_ focus: TranscriptFocus) -> ProjectSessionView {
+        var view = self
+        view.focus = focus
+        return view
+    }
+
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
     @State private var workItemsRefreshToken: UInt64 = 0
@@ -85,6 +93,17 @@ public struct ProjectSessionView: View {
     }
 
     public var body: some View {
+        ScrollViewReader { proxy in
+            conversation.modifier(SearchHitScroll(
+                focus: focus,
+                proxy: proxy,
+                isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
+            ))
+        }
+    }
+
+    @ViewBuilder
+    private var conversation: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
         let session = state.session ?? cachedSession
@@ -92,6 +111,8 @@ public struct ProjectSessionView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if focus?.hasEarlierTurns == true { SearchHitWindowLine() }
+
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
                         Text(projectName)
@@ -189,20 +210,22 @@ public struct ProjectSessionView: View {
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
                 let disconnected = connectionStore.map { $0.state.activeProfile == nil || $0.state.requiresRepair } ?? false
-                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
+                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSendBusy || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
+                    if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
                     messageCard(
                         message,
                         palette: palette,
                         canChoose: isLatest && canCompose && !choiceBlocked
                     )
+                    .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
                 }
 
                 let isTurnInFlight = state.isTurnInFlight
                     || (state.session == nil && cachedSession?.isActiveTurn == true)
-                if state.isSending {
+                if state.isSendBusy {
                     let uploadLabel = state.sendingAttachmentCount > 0
                         ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
                         : "메시지 전송 중…"
@@ -242,7 +265,10 @@ public struct ProjectSessionView: View {
             .padding(.top, AgentFlowSpace.u3)
             .padding(.bottom, AgentFlowSpace.u4)
             #if os(iOS)
-            .background(ChatBottomAnchor(snapToBottomToken: state.nextSendToken))
+            .background(ChatBottomAnchor(
+                snapToBottomToken: state.nextSendToken,
+                isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true
+            ))
             #endif
         }
         .refreshable {
@@ -255,6 +281,9 @@ public struct ProjectSessionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let focus { SearchHitNotice(focus: focus) }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composerBar(state: state, palette: palette)
         }
@@ -473,7 +502,7 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let canSend = canCompose && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose || isArchived {
             let notice = estopActive

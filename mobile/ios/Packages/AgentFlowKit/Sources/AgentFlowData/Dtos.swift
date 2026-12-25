@@ -520,7 +520,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         return try decode(stored?.envelope ?? data).keepingGenuiSources(stored?.sources ?? [])
     }
 
-    private func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
+    func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
