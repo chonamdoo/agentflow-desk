@@ -420,7 +420,7 @@ pub fn run() {
             .build()
             .expect("tokio runtime"),
     );
-    let client = DeskClient::new(DeskConfig::new(&server.url(), HOST_TOKEN).expect("config"))
+    let client = DeskClient::new(DeskConfig::new(server.url(), HOST_TOKEN).expect("config"))
         .expect("client");
     let bot = runtime
         .block_on(client.create_bot(&CreateBotRequest {
@@ -438,7 +438,7 @@ pub fn run() {
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
     backend.connect_client(
-        DeskClient::new(DeskConfig::new(&server.url(), HOST_TOKEN).expect("config"))
+        DeskClient::new(DeskConfig::new(server.url(), HOST_TOKEN).expect("config"))
             .expect("client"),
     );
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
