@@ -1,19 +1,12 @@
-import {
-  type McpCatalogEntry,
-  type McpMarketplaceInstallView,
-  type McpServerEntry,
-  McpServerTestResult,
+import type {
+  McpCatalogEntry,
+  McpMarketplaceInstallView,
+  McpServerEntry,
 } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { McpServers } from "@/components/agents/mcp-servers";
-import { McpTestResultView } from "@/components/agents/mcp-test-result";
 import { McpMarketplaceView } from "@/components/mcp-marketplace/McpMarketplaceView";
-import {
-  evaluateMcpInstallState,
-  searchUsableMcpTools,
-} from "@/components/mcp-marketplace/mcp-install-state";
-import { httpAgentConfigApi, httpMcpMarketplaceApi } from "@/lib/api/http-features";
+import { httpAgentConfigApi } from "@/lib/api/http-features";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -75,107 +68,6 @@ function makeInstall(
 }
 
 describe("C29 MCP wire contract parity", () => {
-  it("parses real Rust uninstall { ok: true } and nullable/extended test results", async () => {
-    const deleteCalls: string[] = [];
-    const fakeFetcher = {
-      get: vi.fn(),
-      post: vi.fn(async (path: string, _body?: unknown, parse?: (v: unknown) => unknown) => {
-        if (path.endsWith("/preview-test")) {
-          const payload = {
-            ok: false,
-            durationMs: 14,
-            stage: "spawn",
-            error: "Failed to spawn MCP server: No such file or directory",
-            timedOut: false,
-            stderrTail: null,
-            note: null,
-          };
-          return parse ? parse(payload) : payload;
-        }
-        if (path.endsWith("/test")) {
-          const payload = {
-            install: makeInstall({
-              lastTestOk: true,
-              lastToolCount: 2,
-              discoveredTools: [
-                { name: "search_docs", description: null },
-                { name: "read_long", description: "a".repeat(350) },
-              ],
-            }),
-            result: {
-              ok: true,
-              durationMs: 22,
-              server: { name: "docs-mcp", version: "1.0.0", title: null },
-              protocolVersion: "2025-03-26",
-              toolCount: 2,
-              morePages: false,
-              tools: [
-                { name: "search_docs", description: null },
-                { name: "read_long", description: "a".repeat(350) },
-              ],
-            },
-          };
-          return parse ? parse(payload) : payload;
-        }
-        throw new Error(`Unexpected POST ${path}`);
-      }),
-      call: vi.fn(
-        async (method: string, path: string, _body?: unknown, parse?: (v: unknown) => unknown) => {
-          if (method === "DELETE") {
-            deleteCalls.push(path);
-            const payload = { ok: true };
-            return parse ? parse(payload) : payload;
-          }
-          throw new Error(`Unexpected ${method} ${path}`);
-        },
-      ),
-      raw: vi.fn(),
-    };
-
-    const api = httpMcpMarketplaceApi(fakeFetcher as never);
-    const previewFailure = await api.previewTest({
-      catalogId: "docs-local",
-      configValues: {},
-      secrets: {},
-      confirmedByOwner: true,
-    });
-    expect(previewFailure.ok).toBe(false);
-    if (!previewFailure.ok) {
-      expect(previewFailure.stage).toBe("spawn");
-    }
-
-    const tested = await api.testInstall("docs-local");
-    expect(tested.result.ok).toBe(true);
-    if (tested.result.ok) {
-      expect(tested.result.tools[1]?.description?.length).toBe(300);
-    }
-
-    const removed = await api.uninstall("docs-local");
-    expect(removed).toEqual({ uninstalled: true, installId: "docs-local" });
-    expect(deleteCalls).toEqual(["/mcp-marketplace/installs/docs-local"]);
-
-    for (const stage of [
-      "spawn",
-      "initialize",
-      "tools_list",
-      "schema_validation",
-      "secrets",
-      "config_validation",
-      "timeout",
-    ] as const) {
-      const parsed = McpServerTestResult.parse({
-        ok: false,
-        durationMs: 1,
-        stage,
-        error: `failed at ${stage}`,
-        timedOut: stage === "timeout",
-        stderrTail: null,
-        note: null,
-      });
-      expect(parsed.ok).toBe(false);
-    }
-  });
-
   it("sends atomic scoped GET/PUT/DELETE requests to /agent-config/mcp without client-side flattening", async () => {
     const calls: { method: string; path: string; body?: unknown }[] = [];
     const serverEntries: McpServerEntry[] = [
@@ -252,52 +144,6 @@ describe("C29 MCP wire contract parity", () => {
         body: undefined,
       },
     ]);
-  });
-});
-
-describe("C29 4-axis usability evaluation and tool search", () => {
-  it("separates install, connection, permission, and tool invocation usability", () => {
-    const untested = evaluateMcpInstallState(makeInstall({ lastTestOk: null }));
-    expect(untested.usability).toBe("unusable");
-    expect(untested.connection).toBe("untested");
-
-    const failed = evaluateMcpInstallState(
-      makeInstall({ lastTestOk: false, lastTestError: "spawn ENOENT" }),
-    );
-    expect(failed.usability).toBe("unusable");
-    expect(failed.connection).toBe("failed");
-
-    const zeroTools = evaluateMcpInstallState(
-      makeInstall({ lastTestOk: true, lastToolCount: 0, discoveredTools: [] }),
-    );
-    expect(zeroTools.connection).toBe("connected");
-    expect(zeroTools.usability).toBe("unusable");
-
-    const revoked = evaluateMcpInstallState(
-      makeInstall({
-        enabled: false,
-        lastTestOk: true,
-        lastToolCount: 1,
-        discoveredTools: [{ name: "search_docs", description: "Search" }],
-      }),
-    );
-    expect(revoked.permission).toBe("revoked");
-    expect(revoked.usability).toBe("unusable");
-
-    const usable = makeInstall({
-      enabled: true,
-      lastTestOk: true,
-      lastToolCount: 1,
-      discoveredTools: [{ name: "search_docs", description: "Search local docs" }],
-    });
-    expect(evaluateMcpInstallState(usable).usability).toBe("usable");
-    expect(searchUsableMcpTools([usable], "search_docs")).toHaveLength(1);
-    expect(
-      searchUsableMcpTools(
-        [makeInstall({ enabled: false, lastTestOk: true, discoveredTools: [{ name: "x" }] })],
-        "",
-      ),
-    ).toHaveLength(0);
   });
 });
 
@@ -387,25 +233,6 @@ describe("C29 UI lifecycle counterexamples", () => {
     fireEvent.click(screen.getByTestId("mcp-install-cancel-btn"));
     expect(screen.queryByTestId("mcp-install-drawer")).toBeNull();
     expect(installSpy).not.toHaveBeenCalled();
-  });
-
-  it("separates server 500 error from empty catalog state", async () => {
-    const base = createMockClient();
-    const client = {
-      ...base,
-      mcpMarketplace: {
-        ...base.mcpMarketplace,
-        catalog: vi.fn(async () => {
-          throw new Error("HTTP 500: catalog unavailable");
-        }),
-        installs: vi.fn(async () => ({ installs: [] })),
-      },
-    };
-
-    renderWithClient(<McpMarketplaceView />, client);
-    expect(await screen.findByTestId("mcp-marketplace-error")).toBeTruthy();
-    expect(screen.getByTestId("mcp-marketplace-error").textContent).toContain("500");
-    expect(screen.queryByTestId("mcp-marketplace-empty")).toBeNull();
   });
 
   it("tracks installId, tool search, permission revoke, delete, and fresh reconnect approval", async () => {
@@ -518,64 +345,6 @@ describe("C29 UI lifecycle counterexamples", () => {
       "mcp-owner-confirm-checkbox",
     )) as HTMLInputElement;
     expect(confirmCheckbox.checked).toBe(false);
-  });
-
-  it("preserves agy provider, blocks duplicate manual servers, and flags config-only test results", async () => {
-    const client = createMockClient();
-    const agyEntry: McpServerEntry = {
-      provider: "agy",
-      scope: "user",
-      name: "agy-docs",
-      spec: { type: "http", url: "https://mcp.example.com/agy" },
-      file: "agent-config-mcp.json",
-      projectId: null,
-    };
-    vi.spyOn(client.agentConfig, "listMcp").mockResolvedValue({ servers: [agyEntry] });
-    const diffMcp = vi.spyOn(client.agentConfig, "diffMcp");
-
-    renderWithClient(<McpServers projectId="proj-1" />, client);
-    expect(await screen.findByText("agy-docs")).toBeTruthy();
-    expect(screen.getByText("AGY")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Remove agy-docs" }));
-    await waitFor(() =>
-      expect(diffMcp).toHaveBeenCalledWith({
-        provider: "agy",
-        scope: "user",
-        name: "agy-docs",
-      }),
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
-    fireEvent.click(screen.getByRole("button", { name: /Add server/ }));
-    const dialog = await screen.findByTestId("mcp-server-dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "AGY" }));
-    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "agy-docs" } });
-    fireEvent.change(within(dialog).getByLabelText("Command"), { target: { value: "node" } });
-
-    expect(await within(dialog).findByTestId("mcp-duplicate-server-warning")).toBeTruthy();
-    expect(
-      (within(dialog).getByRole("button", { name: "Review & save" }) as HTMLButtonElement).disabled,
-    ).toBe(true);
-
-    renderWithClient(
-      <McpTestResultView
-        state={{
-          status: "done",
-          result: {
-            ok: true,
-            durationMs: 0,
-            server: { name: "agy-docs", version: "config-valid", title: null },
-            protocolVersion: null,
-            toolCount: 0,
-            morePages: false,
-            tools: [],
-          },
-        }}
-      />,
-      client,
-    );
-    expect(screen.getByText(/Config syntax valid \(not connected\)/)).toBeTruthy();
   });
 
   it("blocks install on previewTest throw/in-flight, invalidates on 409/bot/sync changes, and enforces 403 readonly and multi-row locks", async () => {

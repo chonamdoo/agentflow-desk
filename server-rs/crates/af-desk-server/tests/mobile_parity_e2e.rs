@@ -5,28 +5,33 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, KNOWN_PROVIDER_IDS};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch3::mobile_crypto::{
     base64_decode, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
 };
-use af_desk_server::routes_batch3::mobile_parity::{ApnsConfig, FcmConfig, PushConfig};
 use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{Request, Response, StatusCode};
+use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "support/fake_push.rs"]
+mod fake_push;
+
+use fake_push::{Pushes, start_fake_push};
+
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const UNSEEN_PROVIDER: &str = "unseen-provider";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TestHarness {
@@ -45,6 +50,16 @@ impl TestHarness {
             "af-mobile-parity-e2e-{label}-{}-{seq}-{nanos}",
             std::process::id()
         ));
+        Self::open(root).await
+    }
+
+    async fn restart(self) -> Self {
+        self.srv.shutdown().await;
+        Self::open(self.root).await
+    }
+
+    async fn open(root: PathBuf) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let data_dir = root.join("data");
         let lock_dir = root.join("lock");
         fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -77,6 +92,42 @@ impl TestHarness {
 
     fn root(&self) -> &Path {
         &self.root
+    }
+
+    async fn new_inbox_item(&self, pushes: &Pushes, id: &str) -> Vec<String> {
+        DeskDb::open(
+            &self.root.join("data/agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+        .append_event(
+            None,
+            "inbox.created",
+            &json!({ "item": { "id": id, "kind": "message", "notify": "needs_you" } }),
+        )
+        .expect("append event");
+        let (st, saved) = send_http(
+            self.port(),
+            "PATCH",
+            "/api/settings",
+            Some(TEST_TOKEN),
+            Some(&json!({ "notifications": { "sound": true } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pushes.lock().expect("pushes").is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no push for {id}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::mem::take(&mut *pushes.lock().expect("pushes"))
+            .into_iter()
+            .map(|(_, push)| {
+                let delivery = push["deliveryId"].as_str().expect("deliveryId");
+                delivery.split_once(':').expect("seq:id").1.to_string()
+            })
+            .collect()
     }
 
     async fn stop(self) {
@@ -762,137 +813,161 @@ fn openssl_cross_checks_p256_verify_es256_sign_and_rs256_sign() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+async fn capture_pushes(h: &TestHarness) -> Pushes {
+    let (push_config, captured) = start_fake_push(h.root(), Arc::default()).await;
+    h.srv.set_mobile_push_config_override(Some(push_config));
+    captured
+}
+
+#[tokio::test]
+async fn a_script_approval_is_pushed_only_to_phones_that_may_see_it() {
+    let h = TestHarness::start("push-script").await;
+    let captured = capture_pushes(&h).await;
+
+    let owner = async |method: &str, path: &str, body: Value, expected: StatusCode| {
+        let (st, payload) = send_http(h.port(), method, path, Some(TEST_TOKEN), Some(&body)).await;
+        assert_eq!(st, expected, "{path}: {payload}");
+        payload
+    };
+    let skill_dir = h.root().join("data/skill-sources/script-skill");
+    fs::create_dir_all(skill_dir.join("scripts")).expect("skill dir");
+    fs::write(skill_dir.join("SKILL.md"), "# Script Skill\n").expect("SKILL.md");
+    fs::write(skill_dir.join("scripts/run.sh"), "echo 1\n").expect("run.sh");
+    let (tree_sha256, manifest) =
+        af_desk_db::bot_home_skills::compute_skill_tree_sha256(&skill_dir).expect("tree sha");
+
+    let mut projects = Vec::new();
+    for (bot, in_project) in [
+        ("bot-allowed", true),
+        ("bot-other", true),
+        ("bot-free", false),
+    ] {
+        let project_id = if in_project {
+            let repo = h.root().join(bot);
+            fs::create_dir_all(repo.join(".git")).expect("create repo");
+            let created = owner(
+                "POST",
+                "/api/projects",
+                json!({ "path": repo.to_string_lossy() }),
+                StatusCode::CREATED,
+            )
+            .await;
+            let id = created["project"]["id"].as_str().expect("project id");
+            Some(id.to_string())
+        } else {
+            None
+        };
+        owner(
+            "POST",
+            "/api/bots",
+            json!({
+                "botId": bot, "slug": bot, "displayName": bot, "agentHarness": "codex",
+                "subagentConfig": { "mode": "off" }, "projectId": project_id
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        owner(
+            "POST",
+            &format!("/api/bots/{bot}/skills"),
+            json!({
+                "skillId": "sk-script",
+                "gitCommit": "0123456789abcdef0123456789abcdef01234567",
+                "treeSha256": tree_sha256,
+                "name": "Script Skill",
+                "description": "Runs helper",
+                "manifest": manifest,
+                "instructionsBytes": 16,
+                "origin": "owner"
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        projects.extend(project_id);
+    }
+
+    for (device, project_ids) in [("all", vec![]), ("limited", vec![projects[0].clone()])] {
+        let mut request = json!({ "allowLoopback": true, "scope": "mobile:standard" });
+        if !project_ids.is_empty() {
+            request["projectIds"] = json!(project_ids);
+        }
+        let issued = owner("POST", "/api/network/mobile-pair", request, StatusCode::OK).await;
+        let (st, exchanged) = send_http(
+            h.port(),
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            Some(&json!({
+                "code": issued["code"], "deviceId": device, "deviceName": device, "platform": "ios"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        let (st, registered) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            exchanged["sessionToken"].as_str(),
+            Some(&json!({ "platform": "apns", "token": format!("apns-{device}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{registered}");
+    }
+
+    for (bot, expected) in [
+        ("bot-other", vec!["/3/device/apns-all"]),
+        (
+            "bot-allowed",
+            vec!["/3/device/apns-all", "/3/device/apns-limited"],
+        ),
+        ("bot-free", vec!["/3/device/apns-all"]),
+    ] {
+        captured.lock().expect("cap").clear();
+        let run = owner(
+            "POST",
+            &format!("/api/bots/{bot}/runs"),
+            json!({ "domain": "custom" }),
+            StatusCode::CREATED,
+        )
+        .await;
+        let asked = owner(
+            "POST",
+            &format!("/api/bots/{bot}/skills/activate"),
+            json!({
+                "runId": run["runId"],
+                "skillId": "sk-script",
+                "skillDir": skill_dir.to_string_lossy()
+            }),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let card = format!(
+            "apr:{}",
+            asked["approval"]["approvalId"]
+                .as_str()
+                .expect("approvalId")
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while captured.lock().expect("cap").len() < expected.len() {
+            assert!(tokio::time::Instant::now() < deadline, "{bot}: no push");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pushes = captured.lock().expect("cap").clone();
+        let mut reached: Vec<&str> = pushes.iter().map(|(path, _)| path.as_str()).collect();
+        reached.sort_unstable();
+        assert_eq!(reached, expected, "{bot}");
+        assert!(pushes.iter().all(|(_, push)| push["cardId"] == card));
+    }
+
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
     let h = TestHarness::start("push-live").await;
 
-    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind mock push");
-    let push_port = listener.local_addr().expect("addr").port();
-    let captured_srv = Arc::clone(&captured);
-    let mock_task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let cap = Arc::clone(&captured_srv);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let cap_inner = Arc::clone(&cap);
-                    async move {
-                        let path = req.uri().path().to_string();
-                        let body = req
-                            .into_body()
-                            .collect()
-                            .await
-                            .map(|b| b.to_bytes())
-                            .unwrap_or_default();
-                        if path == "/oauth/token" {
-                            let body_json = json!({
-                                "access_token": "mock-fcm-access-token",
-                                "expires_in": 3600
-                            })
-                            .to_string();
-                            return Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(
-                                body_json,
-                            ))));
-                        }
-                        let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                        let gone = path == "/3/device/apns-gone-410";
-                        if let Ok(mut list) = cap_inner.lock() {
-                            list.push((path, val));
-                        }
-                        if gone {
-                            let resp = Response::builder()
-                                .status(StatusCode::GONE)
-                                .body(Full::new(Bytes::from(r#"{"reason":"Unregistered"}"#)))
-                                .expect("410 resp");
-                            return Ok(resp);
-                        }
-                        Ok(Response::new(Full::new(Bytes::from("{}"))))
-                    }
-                });
-                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-
-    let ec_raw = h.root().join("apns_raw.pem");
-    let ec_p8 = h.root().join("apns.p8");
-    assert!(
-        Command::new("openssl")
-            .args([
-                "ecparam",
-                "-name",
-                "prime256v1",
-                "-genkey",
-                "-noout",
-                "-out"
-            ])
-            .arg(&ec_raw)
-            .status()
-            .expect("ecparam")
-            .success()
-    );
-    assert!(
-        Command::new("openssl")
-            .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
-            .arg(&ec_raw)
-            .arg("-out")
-            .arg(&ec_p8)
-            .status()
-            .expect("pkcs8")
-            .success()
-    );
-
-    let rsa_key = h.root().join("fcm_rsa.pem");
-    assert!(
-        Command::new("openssl")
-            .args([
-                "genpkey",
-                "-algorithm",
-                "RSA",
-                "-pkeyopt",
-                "rsa_keygen_bits:2048",
-                "-out",
-            ])
-            .arg(&rsa_key)
-            .status()
-            .expect("rsa")
-            .success()
-    );
-    let rsa_pem = fs::read_to_string(&rsa_key).expect("rsa pem");
-    let sa_path = h.root().join("fcm-sa.json");
-    fs::write(
-        &sa_path,
-        json!({
-            "client_email": "push@agentflow.iam.gserviceaccount.com",
-            "private_key": rsa_pem,
-            "project_id": "agentflow-push-test",
-        })
-        .to_string(),
-    )
-    .expect("write sa");
-
-    h.srv.set_mobile_push_config_override(Some(PushConfig {
-        apns: Some(ApnsConfig {
-            key_path: ec_p8.display().to_string(),
-            key_id: "APNSKEY1".to_string(),
-            team_id: "TEAMID1".to_string(),
-            topic: "ai.agentflow.ios".to_string(),
-            sandbox: false,
-            base_url_override: Some(format!("http://127.0.0.1:{push_port}")),
-        }),
-        fcm: Some(FcmConfig {
-            service_account_path: sa_path.display().to_string(),
-            token_url_override: Some(format!("http://127.0.0.1:{push_port}/oauth/token")),
-            send_url_override: Some(format!("http://127.0.0.1:{push_port}/fcm/send")),
-        }),
-    }));
+    let captured = capture_pushes(&h).await;
 
     let (sid_ios, tok_ios) = pair_mobile(h.port(), "dev-ios", None).await;
     let (_sid_and, tok_and) = pair_mobile(h.port(), "dev-android", None).await;
@@ -1192,8 +1267,202 @@ async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
         );
     }
 
-    mock_task.abort();
     h.stop().await;
+}
+
+#[tokio::test]
+async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
+    let h = TestHarness::start("push-send").await;
+    h.srv
+        .replace_test_vault(Arc::new(ServerVault::with_backends(
+            Some(h.root().join("data")),
+            Arc::new(InMemoryKeyStore::new()),
+            Arc::new(MapEnvLookup::empty()),
+        )));
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.expect("upstream");
+    h.srv.set_connector_egress_override(
+        "connector.test.example:80",
+        upstream.local_addr().expect("upstream addr"),
+    );
+    let captured = capture_pushes(&h).await;
+    for (device, platform) in [("dev-ios", "apns"), ("dev-android", "fcm")] {
+        let (_, bearer) = pair_mobile(h.port(), device, None).await;
+        let (st, registered) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            Some(&bearer),
+            Some(&json!({ "platform": platform, "token": format!("{platform}-send") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{registered}");
+    }
+    let (st, connector) = send_http(
+        h.port(),
+        "POST",
+        "/api/connectors",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "id": "slack-push",
+            "kind": "slack",
+            "label": "Slack Push",
+            "accountLabel": "AcmeOps",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "secrets": { "botToken": "xoxb-valid-slack-token-001" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{connector}");
+
+    let mut bots = Vec::new();
+    for provider in KNOWN_PROVIDER_IDS.iter().chain(&[UNSEEN_PROVIDER]) {
+        let unseen = *provider == UNSEEN_PROVIDER;
+        let name = format!("Send {provider}");
+        let (st, created) = send_http(
+            h.port(),
+            "POST",
+            "/api/bots",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "displayName": name,
+                "role": "engineer",
+                "agentHarness": if unseen { "claude" } else { *provider },
+                "model": "offline-model"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider}: {created}");
+        let bot = created["bot"]["botId"].as_str().expect("botId").to_string();
+        if unseen {
+            let renamed = DeskDb::open(&h.root().join("data").join("agentflow.db"), None)
+                .expect("open db")
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE desk_flags SET value = replace(value, '\"claude\"', ?1) \
+                         WHERE key = ?2 AND instr(value, '\"claude\"') > 0",
+                        [
+                            format!("\"{UNSEEN_PROVIDER}\""),
+                            format!("bot_provider_pref:{bot}"),
+                        ],
+                    )
+                    .map_err(af_desk_db::DbError::from)
+                })
+                .expect("rename the provider");
+            assert_eq!(renamed, 1);
+        }
+        let (st, bound) = send_http(
+            h.port(),
+            "PUT",
+            &format!("/api/connectors/bots/{bot}/bindings/slack-push"),
+            Some(TEST_TOKEN),
+            Some(&json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {bound}");
+        bots.push((name, bot));
+    }
+
+    let mut expected = Vec::new();
+    for (name, bot) in &bots {
+        let (st, asked) = send_http(
+            h.port(),
+            "POST",
+            "/api/connectors/slack-push/send-request",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "botId": bot,
+                "runId": format!("run-{bot}"),
+                "preview": {
+                    "connectorId": "slack-push",
+                    "kind": "slack",
+                    "accountLabel": "AcmeOps",
+                    "recipientsOrTarget": ["C_PRIVATE_TARGET"],
+                    "subject": "Private subject line",
+                    "bodyPreview": "Private body text",
+                    "attachmentCount": 0,
+                    "attachmentSha256s": []
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{name}: {asked}");
+        let card = format!("apr:{}", asked["approvalId"].as_str().expect("approvalId"));
+        for path in ["/3/device/apns-send", "/fcm/send"] {
+            expected.push((
+                path.to_string(),
+                card.clone(),
+                format!("{name}: 보내기 승인 필요"),
+            ));
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while captured.lock().expect("cap").len() < expected.len() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: {:?}",
+                captured.lock().expect("cap")
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let pushes = captured.lock().expect("cap").clone();
+    let mut delivered = Vec::new();
+    for (path, push) in &pushes {
+        let (card, text) = if path == "/fcm/send" {
+            (
+                &push["message"]["data"]["cardId"],
+                &push["message"]["notification"]["body"],
+            )
+        } else {
+            (&push["cardId"], &push["aps"]["alert"]["body"])
+        };
+        delivered.push((
+            path.clone(),
+            card.as_str().expect("cardId").to_string(),
+            text.as_str().expect("text").to_string(),
+        ));
+    }
+    delivered.sort();
+    expected.sort();
+    assert_eq!(delivered, expected);
+    let raw = json!(pushes).to_string();
+    for private in [
+        "C_PRIVATE_TARGET",
+        "Private subject line",
+        "Private body text",
+        "AcmeOps",
+    ] {
+        assert!(!raw.contains(private), "{private} leaked: {raw}");
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_does_not_push_old_things_again() {
+    let first = TestHarness::start("push-restart").await;
+    let (config, pushes) = start_fake_push(first.root(), Arc::default()).await;
+    first
+        .srv
+        .set_mobile_push_config_override(Some(config.clone()));
+    let (_, phone) = pair_mobile(first.port(), "dev-restart", None).await;
+    let (st, registered) = send_http(
+        first.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&phone),
+        Some(&json!({ "platform": "apns", "token": "apns-restart" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{registered}");
+
+    assert_eq!(first.new_inbox_item(&pushes, "before").await, ["before"]);
+    let second = first.restart().await;
+    second.srv.set_mobile_push_config_override(Some(config));
+    assert_eq!(second.new_inbox_item(&pushes, "after").await, ["after"]);
+    second.stop().await;
 }
 
 const FAKE_COMPUTER_HELPER: &str = r#"#!/usr/bin/env python3

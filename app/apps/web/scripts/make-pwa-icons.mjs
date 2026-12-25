@@ -5,8 +5,7 @@ const root = resolve(import.meta.dirname, "..");
 const colors = JSON.parse(
   readFileSync(resolve(root, "../../../design/tokens/colors.json"), "utf8"),
 );
-const darkColor = (id) =>
-  colors.tokens.find((token) => token.id === id).dark.web;
+const darkColor = (id) => colors.tokens.find((token) => token.id === id).dark.web;
 const background = darkColor("bg");
 const indexPath = resolve(root, "index.html");
 const manifestPath = resolve(root, "public/manifest.webmanifest");

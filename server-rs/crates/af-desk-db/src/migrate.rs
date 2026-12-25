@@ -22,6 +22,7 @@ const RETIRED_MIGRATIONS: &[&str] = &[
     "20261124183124_p4_p45_bot_platform",
     "20261217100000_provider_account_key_generations",
     "20261217110000_provider_account_key_registration_ids",
+    "20261222060000_completion_check_chains",
 ];
 const AF_DELEGATION_APPROVALS_MILLIS: i64 = 1_795_695_405_000;
 
@@ -85,6 +86,8 @@ impl DbError {
     }
 }
 
+pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
+
 #[derive(Clone)]
 pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
@@ -93,6 +96,7 @@ pub struct DeskDb {
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
     pub(crate) last_access_ms: Arc<AtomicI64>,
+    pub(crate) protected_login_dirs: Option<ProtectedLoginDirs>,
 }
 
 impl DeskDb {
@@ -117,6 +121,7 @@ impl DeskDb {
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
+            protected_login_dirs: None,
         })
     }
 
@@ -130,7 +135,12 @@ impl DeskDb {
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
+            protected_login_dirs: None,
         })
+    }
+
+    pub fn set_protected_login_dirs(&mut self, resolve: ProtectedLoginDirs) {
+        self.protected_login_dirs = Some(resolve);
     }
 
     pub fn data_dir(&self) -> Option<&Path> {

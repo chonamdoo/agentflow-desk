@@ -11,10 +11,13 @@ import {
   SquareTerminal,
   Wrench,
 } from "lucide-react";
+import { t } from "@/lib/i18n";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 import {
   clipText,
   errorSummaryFromOutput,
+  hidesWholeOutput,
+  isHiddenMarker,
   outputSummary,
   TOOL_ERROR_SUMMARY_MAX,
 } from "./tool-summary";
@@ -74,12 +77,17 @@ export function entryLabel(e: WorkEntry): { verb: string; target?: string; meta?
     case "mcp":
       if (isImageTool(e))
         return { verb: running ? "Generating image" : "Generated image", target: e.title };
-      return { verb: e.title ?? `${e.server} · ${e.tool}`, meta: outputSummary(e.output?.text) };
+      return { verb: e.title ?? `${e.server} · ${e.tool}`, meta: mcpOutputMeta(e) };
     case "browser":
       return { verb: e.title ?? `Browser ${e.action}`, target: e.url };
     default:
       return { verb: e.title ?? e.toolName };
   }
+}
+
+function mcpOutputMeta(e: WorkEntry & { kind: "tool_call" }): string | undefined {
+  if (!hidesWholeOutput(e.output?.text, e.error?.message)) return outputSummary(e.output?.text);
+  return toolErrorSummary(e) ? undefined : t("thread.work.outputHidden");
 }
 
 export function toolErrorSummary(e: WorkEntry): string | null {
@@ -90,9 +98,13 @@ export function toolErrorSummary(e: WorkEntry): string | null {
     e.status === "failed" || e.status === "declined" || Boolean(e.error) || nonZeroExit;
   if (!failed) return null;
 
+  const hidden = hidesWholeOutput(e.output?.text, e.error?.message);
   const rawErrorMsg = e.error?.message?.trim();
   if (rawErrorMsg) {
-    const cleanMsg = errorSummaryFromOutput(rawErrorMsg, TOOL_ERROR_SUMMARY_MAX) ?? rawErrorMsg;
+    const cleanMsg =
+      hidden && isHiddenMarker(rawErrorMsg)
+        ? t("thread.work.outputHidden")
+        : (errorSummaryFromOutput(rawErrorMsg, TOOL_ERROR_SUMMARY_MAX) ?? rawErrorMsg);
     const code = e.error?.code?.trim();
     const combined =
       code && !cleanMsg.toLowerCase().includes(code.toLowerCase())
@@ -100,6 +112,8 @@ export function toolErrorSummary(e: WorkEntry): string | null {
         : cleanMsg;
     return clipText(combined, TOOL_ERROR_SUMMARY_MAX);
   }
+
+  if (hidden) return t("thread.work.outputHidden");
 
   const fromOutput = errorSummaryFromOutput(e.output?.text, TOOL_ERROR_SUMMARY_MAX);
   if (fromOutput) return fromOutput;
