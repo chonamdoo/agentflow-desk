@@ -376,9 +376,11 @@ export function BotMemoryPanel({
                             size="sm"
                             variant="outline"
                             data-testid="bot-memory-conflict-confirm-btn"
-                            disabled={busy}
+                            disabled={busy || memoryQuery.isFetching}
                             onClick={() => {
                               setEditExpectedRev(note.rev);
+                              setEditPinned(note.pinned);
+                              setEditPriority(note.priority);
                               setEditScopeRef(note.scopeRef ?? null);
                               setEditSourceRef(note.sourceRef ?? null);
                               setEditExpiresAt(note.expiresAt ?? null);

@@ -411,6 +411,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.disconnect.manage": "관리로 돌아가기",
   "channels.disconnect.action": "연결 해제",
   "channels.disconnect.changed": "이 연결은 이미 변경되었습니다. 목록을 새로고침해 주세요.",
+  "channels.pairing.codeOnce":
+    "{name} 확인 코드는 지금 한 번만 보여 드려요. 아래 확인 코드 칸에 입력해 연결을 확정해 주세요.",
+  "channels.pairing.dismissCode": "닫기",
   "channels.inbound.title": "웹훅 및 테스트",
   "channels.inbound.endpoints": "웹훅 주소와 서명",
   "channels.inbound.none": "등록된 웹훅이 없습니다.",

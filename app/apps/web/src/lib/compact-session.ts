@@ -1,12 +1,15 @@
 import type { ProviderInfo, Session, UiLanguage } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
 import { ApiRequestError } from "./api/http";
 import { type MessageKey, type MessageParams, t, translate, useI18n } from "./i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "./offline-guard";
 import { useSnapshotData } from "./queries";
 import { checksRunning } from "./transcript/checks";
+import { VIEW_ONLY_CHANGE_REASON } from "./view-only";
 
 export const COMPACTION_SETTINGS_ANCHOR = "compaction";
 export const COMPACTION_THRESHOLD_MIN = 1;
@@ -98,6 +101,8 @@ export function useCompactSession(session: Session) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const client = useClient();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
   const provider = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider),
     undefined,
@@ -116,16 +121,23 @@ export function useCompactSession(session: Session) {
       }),
   });
   const supported = compactSupported(session, provider);
+  const blocked = supported
+    ? viewOnly
+      ? VIEW_ONLY_CHANGE_REASON
+      : disconnected
+        ? offlineActionErrorMessage(lang)
+        : compact.isPending
+          ? isKo
+            ? "압축 요청 중…"
+            : "Requesting compaction…"
+          : compactBlocked(session, checking, isKo)
+    : null;
   return {
     supported,
-    blocked: supported
-      ? compact.isPending
-        ? isKo
-          ? "압축 요청 중…"
-          : "Requesting compaction…"
-        : compactBlocked(session, checking, isKo)
-      : null,
+    blocked,
     pending: compact.isPending,
-    compact: () => compact.mutate(),
+    compact: () => {
+      if (blocked === null) compact.mutate();
+    },
   };
 }

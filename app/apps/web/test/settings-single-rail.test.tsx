@@ -256,4 +256,19 @@ describe("notification settings patch and permission persistence", () => {
       expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
     );
   });
+
+  it("saves browser:true when Check again sees a previously blocked permission become granted", async () => {
+    const client = createMockClient();
+    const updateSpy = vi.spyOn(client, "updateSettings");
+    const permSpy = vi.spyOn(platform, "notificationPermission").mockReturnValue("denied");
+
+    renderWithClient(<NotificationsRow />, client);
+    const checkBtn = await screen.findByRole("button", { name: "Check again" });
+    permSpy.mockReturnValue("granted");
+    fireEvent.click(checkBtn);
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
+    );
+    expect(await screen.findByText("Allowed")).toBeTruthy();
+  });
 });

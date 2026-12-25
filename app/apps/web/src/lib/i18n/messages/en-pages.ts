@@ -419,6 +419,9 @@ export const enPages = {
   "channels.disconnect.manage": "Back to management",
   "channels.disconnect.action": "Disconnect",
   "channels.disconnect.changed": "This connection has already changed. Refresh the list.",
+  "channels.pairing.codeOnce":
+    "The confirmation code for {name} is shown only once. Enter it in the confirmation code field below to confirm pairing.",
+  "channels.pairing.dismissCode": "Dismiss",
   "channels.inbound.title": "Webhooks & Test",
   "channels.inbound.endpoints": "Webhook URLs and signatures",
   "channels.inbound.none": "No registered webhooks.",

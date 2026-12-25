@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useI18n } from "@/lib/i18n";
 import {
   CHANNEL_SCOPES,
   type ChannelProvider,
@@ -47,6 +48,7 @@ export function PairingsPanel({
   onConfirmPairing,
   onRevokePairing,
 }: PairingsPanelProps) {
+  const { t } = useI18n();
   const [provider, setProvider] = useState<ChannelProvider>("telegram");
   const [senderId, setSenderId] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -183,8 +185,7 @@ export function PairingsPanel({
         >
           <div className="flex items-start justify-between gap-2">
             <span className="min-w-0 flex-1 font-semibold text-[var(--needs)]">
-              {entry.displayName} 확인 코드는 지금 한 번만 보여 드려요. 아래 확인 코드 칸에 입력해
-              연결을 확정해 주세요.
+              {t("channels.pairing.codeOnce", { name: entry.displayName })}
             </span>
             <Button
               type="button"
@@ -199,7 +200,7 @@ export function PairingsPanel({
                 })
               }
             >
-              닫기
+              {t("channels.pairing.dismissCode")}
             </Button>
           </div>
           <code

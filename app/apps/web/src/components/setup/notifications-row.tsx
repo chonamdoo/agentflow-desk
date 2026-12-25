@@ -18,13 +18,34 @@ export function NotificationsRow() {
   const insecure = typeof window !== "undefined" && window.isSecureContext === false;
   const unavailable = permission !== "granted" && insecure && !platform.capabilities.osIntegration;
   const blocked = !unavailable && permission === "denied";
-  const checkAgain = () => {
-    const next = platform.notificationPermission();
+  const applyPermission = async (next: NotificationPermission | "unsupported") => {
     setPermission(next);
-    if (next === "denied") {
-      toast("Notifications are still blocked", {
-        description: "If you just allowed them, reload the page.",
-      });
+    if (next === "granted") {
+      await updateAsync({ notifications: { browser: true } }).catch(() => undefined);
+    }
+  };
+  const checkAgain = async () => {
+    if (requesting) return;
+    setRequesting(true);
+    try {
+      const next = platform.notificationPermission();
+      await applyPermission(next);
+      if (next === "denied") {
+        toast("Notifications are still blocked", {
+          description: "If you just allowed them, reload the page.",
+        });
+      }
+    } finally {
+      setRequesting(false);
+    }
+  };
+  const requestPermission = async () => {
+    if (requesting) return;
+    setRequesting(true);
+    try {
+      await applyPermission(await platform.requestNotificationPermission());
+    } finally {
+      setRequesting(false);
     }
   };
   return (
@@ -50,7 +71,12 @@ export function NotificationsRow() {
         ) : blocked ? (
           <div className="flex items-center gap-2.5">
             <span className="t-2xs font-medium text-[var(--failed)]">Blocked</span>
-            <Button size="sm" variant="outline" onClick={checkAgain}>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={requesting}
+              onClick={() => void checkAgain()}
+            >
               <RotateCw /> Check again
             </Button>
           </div>
@@ -59,19 +85,7 @@ export function NotificationsRow() {
             size="sm"
             variant="outline"
             disabled={permission === "unsupported" || requesting}
-            onClick={async () => {
-              if (requesting) return;
-              setRequesting(true);
-              try {
-                const next = await platform.requestNotificationPermission();
-                setPermission(next);
-                if (next === "granted") {
-                  await updateAsync({ notifications: { browser: true } }).catch(() => undefined);
-                }
-              } finally {
-                setRequesting(false);
-              }
-            }}
+            onClick={() => void requestPermission()}
           >
             Allow
           </Button>

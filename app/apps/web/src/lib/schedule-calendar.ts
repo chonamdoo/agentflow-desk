@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isMockMode, serverOrigin } from "@/lib/api";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
 
 export const ScheduleCalendarRoutineSchema = z.object({
   routineId: z.string(),
@@ -51,6 +52,7 @@ export type ScheduleCalendarSnapshot = z.infer<typeof ScheduleCalendarSnapshotSc
 
 const CALENDAR_WINDOW_MS = 62 * 86_400_000;
 const CALENDAR_PAST_MS = 7 * 86_400_000;
+const scheduleHttp = createFetcher(serverOrigin);
 
 export const scheduleCalendarKey = () => ["schedules", "calendar"] as const;
 
@@ -79,18 +81,24 @@ export async function fetchScheduleCalendar(
     tzOffsetMinutes: String(tzOffsetMinutes),
     upcomingLimit: String(upcomingLimit),
   });
-  const res = await fetch(`${serverOrigin}/api/schedules/calendar?${params.toString()}`, {
-    credentials: "include",
-    cache: "no-store",
-    signal,
-  });
-  const payload = await res.json().catch(() => null);
-  if (!res.ok) {
-    const errObj =
-      payload && typeof payload === "object" && "error" in payload
-        ? (payload as { error?: { message?: string } }).error
-        : undefined;
-    throw new Error(errObj?.message || `Failed to load bot schedules (${res.status})`);
+  try {
+    return await scheduleHttp.get(
+      `/schedules/calendar?${params.toString()}`,
+      (payload) => ScheduleCalendarSnapshotSchema.parse(payload),
+      signal ? { signal } : undefined,
+    );
+  } catch (err) {
+    if (
+      err instanceof ApiRequestError &&
+      err.status > 0 &&
+      /^GET .+ failed \(\d+\)$/.test(err.message)
+    ) {
+      throw new ApiRequestError(
+        err.status,
+        err.code,
+        `Failed to load bot schedules (${err.status})`,
+      );
+    }
+    throw err;
   }
-  return ScheduleCalendarSnapshotSchema.parse(payload);
 }

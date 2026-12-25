@@ -1,5 +1,5 @@
 import { type Session, SessionUsage, type UsageTotals } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GeneralSettings } from "@/components/settings/sections-core";
@@ -9,6 +9,9 @@ import { SessionCostChip } from "@/components/usage/session-cost";
 import { DetailsPanel } from "@/components/workbench/details-panel";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { offlineActionErrorMessage } from "@/lib/offline-guard";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
@@ -336,6 +339,7 @@ describe("manual compaction", () => {
   const originalLanguage = useLocaleStore.getState().language;
   afterEach(() => {
     useLocaleStore.setState({ language: originalLanguage });
+    useConnectionStore.getState().resetHostConnection();
   });
 
   it("confirms the active conversation in Korean and never submits a cancelled request", async () => {
@@ -381,6 +385,113 @@ describe("manual compaction", () => {
       /Stop the running turn|실행 중인 답변을 멈추고/,
     );
     expect(compact).not.toHaveBeenCalled();
+  });
+
+  it.each(["claude", "acme-local"])(
+    "allows running and queued compaction when %s reports capabilities.compact=true and hides the button when false",
+    async (providerId) => {
+      useLocaleStore.setState({ language: "en" });
+      const makeProviderClient = (canCompact: boolean) => {
+        const client = createMockClient();
+        const origSnapshot = client.getSnapshot.bind(client);
+        vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+          const snap = await origSnapshot();
+          const template = snap.runner.providers[0];
+          if (!template) throw new Error("expected provider template in mock snapshot");
+          const entry = {
+            ...template,
+            id: providerId,
+            displayName: providerId,
+            capabilities: { ...template.capabilities, compact: canCompact },
+          };
+          const providers = snap.runner.providers.some((p) => p.id === providerId)
+            ? snap.runner.providers.map((p) => (p.id === providerId ? entry : p))
+            : [...snap.runner.providers, entry];
+          return { ...snap, runner: { ...snap.runner, providers } };
+        });
+        return client;
+      };
+
+      const clientTrue = makeProviderClient(true);
+      const compactSpy = vi.spyOn(clientTrue, "compactSession");
+      const runningView = renderWithClient(
+        <DetailsPanel
+          session={session({ provider: providerId, resumeToken: "ready", status: "running" })}
+        />,
+        clientTrue,
+        { withRouter: true },
+      );
+      const runningBtn = (await screen.findByTestId("compact-now")) as HTMLButtonElement;
+      expect(runningBtn.disabled).toBe(false);
+      fireEvent.click(runningBtn);
+      const runningDialog = await screen.findByRole("dialog");
+      expect(runningDialog.textContent).toContain("Stop the running turn");
+      fireEvent.click(within(runningDialog).getByRole("button", { name: "Cancel" }));
+      runningView.unmount();
+
+      const queuedView = renderWithClient(
+        <DetailsPanel
+          session={session({ provider: providerId, resumeToken: "ready", status: "queued" })}
+        />,
+        clientTrue,
+        { withRouter: true },
+      );
+      const queuedBtn = (await screen.findByTestId("compact-now")) as HTMLButtonElement;
+      expect(queuedBtn.disabled).toBe(false);
+      fireEvent.click(queuedBtn);
+      const queuedDialog = await screen.findByRole("dialog");
+      expect(queuedDialog.textContent).toContain("keeping waiting messages");
+      fireEvent.click(within(queuedDialog).getByRole("button", { name: "Cancel" }));
+      expect(compactSpy).not.toHaveBeenCalled();
+      queuedView.unmount();
+
+      const clientFalse = makeProviderClient(false);
+      renderWithClient(
+        <DetailsPanel
+          session={session({ provider: providerId, resumeToken: "ready", status: "running" })}
+        />,
+        clientFalse,
+        { withRouter: true },
+      );
+      await screen.findByText("Context window");
+      expect(screen.queryByTestId("compact-now")).toBeNull();
+    },
+  );
+
+  it("blocks compact and disables an open confirm dialog when view-only or disconnected", async () => {
+    useLocaleStore.setState({ language: "en" });
+    const client = createMockClient();
+    const compactSpy = vi.spyOn(client, "compactSession");
+    renderWithClient(
+      <DetailsPanel
+        session={session({ provider: "claude", resumeToken: "ready", status: "running" })}
+      />,
+      client,
+      { withRouter: true },
+    );
+
+    fireEvent.click(await screen.findByTestId("compact-now"));
+    const dialog = await screen.findByRole("dialog");
+    const confirmBtn = within(dialog).getByRole("button", {
+      name: "Confirm compaction",
+    }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+
+    act(() => {
+      useConnectionStore.getState().setViewOnly(useConnectionStore.getState().connectionPeriod);
+    });
+    expect(confirmBtn.disabled).toBe(true);
+    expect(dialog.textContent).toContain(VIEW_ONLY_CHANGE_REASON);
+    fireEvent.click(confirmBtn);
+
+    act(() => {
+      useConnectionStore.getState().resetHostConnection();
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    expect(confirmBtn.disabled).toBe(true);
+    expect(dialog.textContent).toContain(offlineActionErrorMessage("en"));
+    fireEvent.click(confirmBtn);
+    expect(compactSpy).not.toHaveBeenCalled();
   });
 });
 

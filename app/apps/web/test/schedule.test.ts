@@ -1,14 +1,18 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { fromCron, type ScheduleChoice, schedulePreview, toCron } from "@/lib/schedule";
+import { fetchScheduleCalendar } from "@/lib/schedule-calendar";
 import { SchedulesPage } from "@/routes/schedules";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  useConnectionStore.setState({ auth: "unknown" });
 });
 
 describe("human schedule choices", () => {
@@ -153,5 +157,23 @@ describe("SchedulesPage bot routine calendar", () => {
     fireEvent.click(screen.getByTestId("schedules-bot-retry"));
     await waitFor(() => expect(screen.queryByTestId("schedules-bot-error")).toBeNull());
     expect(calls).toBe(2);
+  });
+
+  it("marks auth unauthorized and throws ApiRequestError with the same fallback text on 401", async () => {
+    useConnectionStore.setState({ auth: "ok" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response("{}", { status: 401, headers: { "content-type": "application/json" } }),
+      ),
+    );
+
+    await expect(fetchScheduleCalendar()).rejects.toMatchObject({
+      name: ApiRequestError.name,
+      status: 401,
+      message: "Failed to load bot schedules (401)",
+    });
+    expect(useConnectionStore.getState().auth).toBe("unauthorized");
   });
 });
