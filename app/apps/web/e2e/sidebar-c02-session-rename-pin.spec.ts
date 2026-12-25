@@ -305,6 +305,9 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
         await activateControl(searchBtn, surface.isTouch);
         const paletteInput = page.locator("[cmdk-input]").first();
         await expect(paletteInput).toBeVisible({ timeout: 10_000 });
+        await paletteInput.blur();
+        await page.locator('[data-slot="input-group-addon"]').first().click();
+        await expect(paletteInput).toBeFocused();
         await paletteInput.fill(renamedTitle);
         await expect(page.getByRole("dialog").getByText(renamedTitle).first()).toBeVisible({
           timeout: 10_000,
