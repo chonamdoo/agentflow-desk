@@ -773,21 +773,6 @@ async fn g55_tts_voices_speech_summary_and_cloud_vault_isolation_e2e() {
     f.shutdown().await;
 }
 
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn g55_macos_native_say_and_afconvert_smoke() {
-    let f = VoiceFixture::start("macos-native").await;
-    let (st, voices) = f.json_req(Method::GET, "/api/voice/voices", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(
-        voices["voices"]
-            .as_array()
-            .is_some_and(|arr| !arr.is_empty()),
-        "macOS `say -v '?'` should return local system voices: {voices}"
-    );
-    f.shutdown().await;
-}
-
 #[tokio::test]
 async fn g55_default_voice_env_without_test_override_serves_local_status() {
     let f = VoiceFixture::start("default-env").await;

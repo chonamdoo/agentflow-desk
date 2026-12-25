@@ -7,7 +7,7 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRosterItem } from "@/components/bots/bot-workspace";
 import { BotsPage } from "@/routes/bots";
-import { renderWithClient } from "./utils";
+import { ClientWrapper, renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
 const HEX_B = "b".repeat(64);
@@ -228,7 +228,11 @@ describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and g
 
     await new Promise((resolve) => setTimeout(resolve, 20));
 
-    rerender(<BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-b" />);
+    rerender(
+      <ClientWrapper>
+        <BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-b" />
+      </ClientWrapper>,
+    );
 
     await waitFor(() => {
       expect(screen.getByText("Beta Only Report")).toBeTruthy();
@@ -299,7 +303,9 @@ describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and g
     });
 
     rerender(
-      <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-b" />,
+      <ClientWrapper>
+        <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-b" />
+      </ClientWrapper>,
     );
 
     expect(screen.queryByText("Alpha Only Report")).toBeNull();
@@ -311,14 +317,18 @@ describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and g
 
     botBMode = "empty";
     rerender(
-      <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-a" />,
+      <ClientWrapper>
+        <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-a" />
+      </ClientWrapper>,
     );
     await waitFor(() => {
       expect(screen.getByText("Alpha Only Report")).toBeTruthy();
     });
 
     rerender(
-      <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-b" />,
+      <ClientWrapper>
+        <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-b" />
+      </ClientWrapper>,
     );
     expect(screen.queryByText("Alpha Only Report")).toBeNull();
     await new Promise((resolve) => setTimeout(resolve, 40));

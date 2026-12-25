@@ -186,6 +186,7 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     },
     ...hooksApi,
     ...skillsApi,
+    cliDiff: () => delay({ changed: false, items: [] }, 80),
     syncCli: () => delay({ ok: true, outcomes: [] }, 80),
     loaded: async (sessionId) => {
       const files = configFiles.filter((f) => f.exists);

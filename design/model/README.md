@@ -371,7 +371,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 ## 스웜 보드 모델 (`src/bin/swarm_board_model.rs`, PM 스웜 WP-S1)
 
-프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장(`orchestration/fleet_runtime.rs`)·범위 코어(`swarm_scope_core.rs`)·정원 검사(`orchestration/fair_limits.rs`의 `check_attach`)도 구현됐다. 다만 `G1`·`G2`·`FL-L1`·`G3`과 `G5`의 drain 확인은 제품에서 지켜지지 않는다(#2579). 이유는 아래 "제품에서 지켜지지 않는 규칙" 표에 있다.
+프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장(`orchestration/fleet_runtime.rs`)·범위 코어(`swarm_scope_core.rs`)·정원 검사(`orchestration/fair_limits.rs`의 `check_attach`)도 구현됐다. 다만 `G1`은 일부만, `G2`·`FL-L1`과 `G5`의 drain 확인은 제품에서 지켜지지 않는다(#2579). 이유는 아래 "제품에서 지켜지지 않는 규칙" 표에 있다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
@@ -589,9 +589,10 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_
 | `W22` | 작업자는 사람 주체가 되지 않는다 | `MarkerInsteadOfAuthority` |
 | `W23` | 승인한 시작이 무인이라는 이유로 거절되지 않는다 | `ApprovedStaysUnattended` |
 | `W24` | 승인 없는 시작은 프로바이더가 허용할 때만 된다 | `UnattendedIgnoresProvider`, `OldCoreGetsAuthority` |
+| `W25` | 흐름 파일이 바뀌어 닫은 작업은 기다리는 작업도 함께 닫는다 | `RefusalKeepsDependents` |
 
 - **#2631이 요구한 변이 4개**: `UnapprovedCountsAsPerson`, `OldEpochCountsAsPerson`, `ApprovalStartsTwice`, `RevisedPlanKeepsApproval`. 바꾸기 전 계약의 반례는 `ApprovedStaysUnattended`로 남겼다.
-- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 594,448상태·2,805,002전이, 도달 17/17, 변이 33/33. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
+- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 687,088상태·3,295,812전이, 도달 17/17, 변이 34/34. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
 - **`swarm_board_model`과의 관계**: 17a의 승인 결속, 정지 재확인, `run` 하나 규칙은 그대로 쓴다. 17a는 이미 재기동 뒤 `APPROVED`를 남긴다. 그래서 17a의 전이를 바꾸지 않았다.
 - **모델이 말하지 않는 것**: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈, 커넥터 상대편의 중복 처리, 자리 계산의 정확성(17b, #2579), `checks` 작업의 진행과 완료, 화면.
 
@@ -617,9 +618,8 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 | 모델 | 규칙 | 상태 | 제품에서 일어나는 일 |
 |---|---|---|---|
-| `swarm_board_model` | `G2`, `FL-L1` | 없음 | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품은 `check_attach`에서 보류와, 마지막 조회 때의 실행 수로 센 정원만 검사한다(#2579). |
-| `swarm_board_model` | `G3` | 없음 | `capacity_snapshots_from_fleet`가 사람을 기다리는 run도 `attached: true`로 넣고 `check_attach`는 이 수만 센다. 그래서 기다리는 run이 자리를 차지한다. 변이 `waiting_human_holds_slot`과 같다. `WaitingKind::occupies_capacity`가 정한 값은 시험 전용 `select_next_admission`만 읽는다(#2579). |
-| `swarm_board_model` | `G1` | 일부 | `check_attach`는 마지막 조회 때의 실행 수를 정원과 비교할 뿐, 정원을 보장하지 않는다. (1) 조회 뒤에 시작한 run을 세지 않는다. 이를 메울 `in_flight_reservations`는 시험 전용 `select_next_admission`만 채워 제품에서는 늘 비어 있다. 쉬는 프로젝트의 조회 간격은 15–120초라, 그 사이 이어진 시작이 전역·프로바이더 정원을 넘을 수 있다. (2) 아직 한 번도 조회하지 않은 프로젝트도 정상으로 보고 0으로 센다. (3) 읽지 못한(stale) 프로젝트는 `host_live_children`으로 세야 하지만 제품 코드가 이 값을 채우지 않아 0으로 센다. 변이 `stale_counts_as_zero`와 같다(#2579). |
+| `swarm_board_model` | `G2`, `FL-L1` | 없음 | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품의 PM 시작은 `reserve_pm_start`에서 보류와 정원만 검사하고, 어느 프로젝트를 먼저 시작할지는 정하지 않는다. 정원을 세는 방법은 아래 `G1` 줄에 있다(#2579). |
+| `swarm_board_model` | `G1` | 일부 | PM 시작은 `reserve_pm_start`가 마지막 조회 때의 실행 수와 아직 조회에 나타나지 않은 PM 시작을 더해 전역·프로바이더 정원과 비교한다. 다음은 지켜지지 않는다. (1) 워커 붙이기는 정원을 보지 않는다. 답을 받은 run은 바로 이어지므로 그동안 정원을 넘을 수 있다. 정원 때문에 붙이기를 미루지 않는 것이 `5e0e359c5`의 동작이다. (2) 아직 한 번도 조회하지 않은 프로젝트도 정상으로 보고 0으로 센다. (3) 읽지 못한(stale) 프로젝트는 `host_live_children`으로 세야 하지만 제품 코드가 이 값을 채우지 않아 0으로 센다. 변이 `stale_counts_as_zero`와 같다. (2)와 (3)을 막으면 되던 시작이 거절되므로 그대로 둔다(#2579). |
 | `swarm_board_model` | `G5` | 일부 | 전체 정지로 생긴 보류 중에는 `admit_pm_slice`가 `hold_gate_denial`로 PM 슬라이스 입장을 거절한다. drain 확인 뒤 해제는 실행되지 않는다. `HoldMode::Cancel`을 만드는 곳과 `mark_project_drained`·`clear_global_hold`가 시험 전용이다. 제품은 전체 정지를 따라가는 일시정지 보류만 쓰고, drain 확인 없이 푼다(#2579). |
 | `review_gate_model` | `I3`, `I9` | 없음 | 실제 검토 경로(`tools/local-verification/verify.mjs` → `verify_change` → `review_pair`)는 `judge`에 빈 `RoundState`를 넘긴다. 이전 라운드의 반려 횟수와 지적을 보지 못한다. `apply_round_event`는 `af-review-gate` CLI에서만 불리고, 이 하위 명령을 부르는 서버·스크립트·CI가 없다(#2597). |
 | `review_gate_model` | `I6`, `I7`, `I8` | 없음 | `classify_tier_with_policy_sha`·`evaluate_eligibility`·`parse_principal`·`evaluate_breaker`도 `af-review-gate` CLI에서만 불린다. 부르는 서버·스크립트·CI가 없다(#2597). |
@@ -632,7 +632,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `policy_model` | `P10` | 없음 | 사람이 따르는 절차라 제품 코드가 없다. |
 | `policy_model` | `P11`·`P13`의 직접 API 부분, `P14`–`P16`, `P18`, `P20`, `P21` | 꺼짐 | `evaluate_pre_binding`·`verify_turn_pin`·`evaluate_selection_conflict`는 `DirectApiCallExecutor`만 부르고, 이 실행기는 제품 호출처가 없다(`#2421` 미병합). 지금은 `direct_api_selection_gate`가 봇의 직접 API 선택을 거절한다(#2597). |
 | `policy_model` | `P22` 연결 저장 | 꺼짐 | `owner_authorization`·`validate_owner_actor`·`upsert_verified_direct_api_binding`은 시험만 부른다. 제품의 저장 경로 `upsert_provider_binding_as`는 직접 API 연결을 `unsupported_harness`로 모두 거절한다(#2597). |
-| `worktree_retirement_model` | `T1` 열린 PR 제외 | 없음 | `has_open_pull_request`는 `sessions.pr`을 읽지만 이 열을 쓰는 제품 코드가 없다(시험만 쓴다). 열린 PR이 있는 작업 폴더도 보관하고 기한이 지나면 자동 정리 대상이 된다. 변이 `ttl_drop_pr`과 같다(#2596). |
+| `worktree_retirement_model` | `T1` 열린 PR 제외 | 일부 | 보관과 자동 정리는 지우기 직전에 `ensure_published`로 GitHub에 열린 PR을 묻는다. 열려 있거나 확인하지 못하면 폴더를 남긴다. 포크에서 연 PR은 원래 저장소가 리모트나 연결된 PR 기록에 없으면 보지 못한다. 이때도 커밋은 포크에 푸시된 상태다(#2596). |
 | `direct_api_call_model` | 호출 전체 | 꺼짐 | `#2421` 미병합이라 `DirectApiCallExecutor`의 제품 호출처가 없다. |
 | `completion_check_model` | 전체 | 없음 | `#2526` 미병합이라 구현 전이다. |
 | `server_release_model` | 전체 | 없음 | `#2576` 미병합이라 구현 전이다. |
@@ -660,7 +660,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `workflow_predicate_model` | `0fd53b98f` | `94419b85c`(#2333)·`a1aab8bc2`(#2334)·`109270d5f`(#2335)·`3ada2ee2a`(#2515)가 엄격 조건식 검증과 `decide_rule` 이동 번호 오류 거절을 반영했다. |
 | `direct_api_call_model` | `0fd53b98f` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** 정지·정책 판정을 정의한 `af-policy/src/lib.rs`(`stop_decision`, `effective_policy`)를 추가했다. |
 | `completion_check_model` | `0fd53b98f` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
-| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
+| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. #2568이 `branch_ci`를 `commit_runs`로 바꾸고 감시와 정지를 연결해 새 파일 3개와 심볼 9개를 `coverage.tsv`에 더했다. #2569가 되돌리기 초안의 생성, 확인, 관측을 연결해 새 파일 3개와 심볼 13개를 더하고 `handle_watch_needs_human`을 `change_failed_watch`로 바꿨다. #2570이 배포 결과와 상태 확인 주소 읽기를 연결해 새 파일 3개와 심볼 9개를 더했다. `sync_commit`은 #2570 병합 뒤에 갱신한다. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
 | `server_release_model` | `b4035f3b2` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. |
 
 ## Rust 모델(pstack) 작성·유지 절차

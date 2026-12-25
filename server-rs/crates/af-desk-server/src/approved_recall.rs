@@ -54,17 +54,137 @@ impl RecallProjectScope {
         }
     }
 
-    pub(crate) fn allows(&self, storage_project_id: Option<&str>, aliases: &Registry) -> bool {
+    pub(crate) fn nothing() -> Self {
+        Self::Projects(Vec::new())
+    }
+
+    pub(crate) fn is_restricted(&self) -> bool {
+        matches!(self, Self::Projects(_))
+    }
+
+    pub(crate) fn allows(&self, project_id: Option<&str>, aliases: &Registry) -> bool {
         match self {
             Self::Unrestricted => true,
-            Self::Projects(allowed) => storage_project_id.is_some_and(|storage| {
-                let mut public = storage.to_string();
+            Self::Projects(allowed) => project_id.is_some_and(|raw| {
+                let mut stored = raw.to_string();
+                aliases.storage_id(&mut stored);
+                let mut public = stored.clone();
                 aliases.public_id(&mut public);
-                allowed
-                    .iter()
-                    .any(|candidate| candidate == storage || *candidate == public)
+                allowed.iter().any(|candidate| {
+                    let mut candidate_stored = candidate.clone();
+                    aliases.storage_id(&mut candidate_stored);
+                    let mut candidate_public = candidate_stored.clone();
+                    aliases.public_id(&mut candidate_public);
+                    candidate == raw
+                        || candidate == &stored
+                        || candidate == &public
+                        || candidate_stored == stored
+                        || candidate_public == public
+                })
             }),
         }
+    }
+
+    pub(crate) fn allows_projectless(&self) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Projects(allowed) => !allowed.is_empty(),
+        }
+    }
+
+    pub(crate) fn allows_or_projectless(
+        &self,
+        project_id: Option<&str>,
+        aliases: &Registry,
+    ) -> bool {
+        match project_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => self.allows(Some(id), aliases),
+            None => self.allows_projectless(),
+        }
+    }
+
+    pub(crate) fn same_project_id(a: &str, b: &str, aliases: &Registry) -> bool {
+        if a == b {
+            return true;
+        }
+        let mut a_stored = a.to_string();
+        aliases.storage_id(&mut a_stored);
+        let mut b_stored = b.to_string();
+        aliases.storage_id(&mut b_stored);
+        a_stored == b_stored
+    }
+
+    pub(crate) fn allows_requested(
+        &self,
+        requested: Option<&str>,
+        project_id: Option<&str>,
+        aliases: &Registry,
+    ) -> bool {
+        if !self.is_restricted() {
+            return requested.is_none_or(|wanted| project_id == Some(wanted));
+        }
+        self.allows_or_projectless(project_id, aliases)
+            && requested.is_none_or(|wanted| {
+                project_id.is_some_and(|id| Self::same_project_id(wanted, id, aliases))
+            })
+    }
+
+    pub(crate) fn allowed_ids(
+        &self,
+        requested: Option<&str>,
+        aliases: &Registry,
+    ) -> Option<Vec<String>> {
+        let mut ids = self.owned_ids(requested, aliases)?;
+        if requested.is_none() && self.allows_projectless() {
+            ids.push(String::new());
+        }
+        Some(ids)
+    }
+
+    pub(crate) fn owned_ids(
+        &self,
+        requested: Option<&str>,
+        aliases: &Registry,
+    ) -> Option<Vec<String>> {
+        let Self::Projects(allowed) = self else {
+            return None;
+        };
+        let visible: Vec<&str> = match requested {
+            Some(id) if self.allows(Some(id), aliases) => vec![id],
+            Some(_) => Vec::new(),
+            None => allowed.iter().map(String::as_str).collect(),
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for id in visible {
+            let mut stored = id.to_string();
+            aliases.storage_id(&mut stored);
+            let mut public = stored.clone();
+            aliases.public_id(&mut public);
+            ids.extend([id.to_string(), stored, public]);
+        }
+        Some(ids.into_iter().collect())
+    }
+
+    pub(crate) fn aliases_in(&self, db: &DeskDb) -> Result<Registry, DbError> {
+        if self.is_restricted() {
+            Registry::aliases(db)
+        } else {
+            Ok(Registry::default())
+        }
+    }
+
+    pub(crate) fn allowed_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
+        if !self.is_restricted() {
+            return Ok(None);
+        }
+        Ok(self.allowed_ids(None, &Registry::aliases(db)?))
+    }
+
+    pub(crate) fn owned_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
+        if !self.is_restricted() {
+            return Ok(None);
+        }
+        Ok(self.owned_ids(None, &Registry::aliases(db)?))
     }
 
     pub(crate) fn project_filter(
@@ -75,11 +195,7 @@ impl RecallProjectScope {
             Self::Unrestricted => Registry::default(),
             Self::Projects(_) => Registry::aliases(db)?,
         };
-        Ok(move |project_id: &str| {
-            let mut stored = project_id.to_string();
-            aliases.storage_id(&mut stored);
-            self.allows(Some(&stored), &aliases)
-        })
+        Ok(move |project_id: &str| self.allows(Some(project_id), &aliases))
     }
 }
 
@@ -1513,6 +1629,16 @@ mod tests {
         )
     }
 
+    fn launch_text(transport: &crate::providers::TurnTransport) -> String {
+        let spec = transport.spawn_spec();
+        spec.args
+            .iter()
+            .chain(spec.input.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn claude_auto_transport(prompt: &str) -> crate::providers::TurnTransport {
         provider_transport(
             crate::providers::SupportedProvider::Claude,
@@ -1569,7 +1695,7 @@ mod tests {
         let counter = dir.join("codex-count");
         let cli = dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nn=$(cat \"{count}\" 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > \"{count}\"\nprintf 'CALL%s:%s' \"$n\" \"$*\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$n\" = \"1\" ]; then\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"retry-thread\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"retried ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}'\nexit 0\n",
+            "#!/bin/sh\nn=$(cat \"{count}\" 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > \"{count}\"\naf_in=$(/bin/cat)\ncase \" $* \" in *\" exec \"*\" - \") if [ -z \"$af_in\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi ;; esac\nprintf 'CALL%s:%s %s' \"$n\" \"$*\" \"$af_in\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$n\" = \"1\" ]; then\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"retry-thread\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"retried ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}'\nexit 0\n",
             count = counter.display(),
             log = prompt_log.display(),
         );
@@ -1827,7 +1953,7 @@ mod tests {
         let calls = dir.join("claude-calls.log");
         let cli = dir.join("claude");
         let script = format!(
-            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf 'MODE=%s ARGS=%s' \"$mode\" \"$*\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
+            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$*\" in *--input-format*) input='' ;; *) input=$(/bin/cat) ;; esac\ncase \" $* \" in *--input-format*) ;; \" -p \"*) if [ -z \"$input\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi ;; esac\nprintf 'MODE=%s ARGS=%s %s' \"$mode\" \"$*\" \"$input\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
             log = calls.display(),
         );
         std::fs::write(&cli, script).expect("script");
@@ -2111,7 +2237,7 @@ mod tests {
 
         let active = claude_auto_transport(&first_launch);
         let memory_free = claude_auto_transport(retry_prompt);
-        let active_args = active.spawn_spec().args.join("\n");
+        let active_args = launch_text(&active);
         assert!(active_args.contains("SYNTH_MEMORY_ONLY_ONCE"));
         assert!(active_args.contains("auto"));
 
@@ -2119,7 +2245,7 @@ mod tests {
             .expect("memory-free fallback base");
         let fallback = crate::providers::claude::transport_with_claude_accept_edits_fallback(base)
             .expect("acceptEdits fallback");
-        let fallback_args = fallback.spawn_spec().args.join("\n");
+        let fallback_args = launch_text(&fallback);
         assert!(fallback_args.contains("acceptEdits"));
         assert!(!fallback_args.contains("SYNTH_MEMORY_ONLY_ONCE"));
 
@@ -2178,7 +2304,7 @@ mod tests {
         record_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
         let (launched, session) = decided_auto.apply(claude_auto_transport(&first_launch));
         assert!(session.is_some());
-        let launched_args = launched.spawn_spec().args.join("\n");
+        let launched_args = launch_text(&launched);
         assert!(!launched_args.contains("acceptEdits"), "{launched_args}");
         assert!(launched_args.contains(memory_text));
 

@@ -89,6 +89,7 @@ describe("capability contract", () => {
       "af.unverified_start_models",
       "sessions.conversation_quote",
       "sessions.approved_recall",
+      "sessions.delete",
       "sessions.pm_work_tasks",
       "lsp.manager",
       "lsp.bridge",
@@ -111,6 +112,12 @@ describe("capability contract", () => {
       items: { "voice.speech": { state: "available" } },
     });
     expect(capabilityState(future, "voice.speech")).toEqual(closed);
+  });
+
+  it.each(["login", "", null])("reads a provider whose sign-in command is %j", (loginCommand) => {
+    const provider = { id: "local-llm", displayName: "Local LLM", loginCommand };
+    const parsed = Snapshot.parse({ ...baseSnapshot, providers: [provider] });
+    expect(parsed.providers).toEqual([provider]);
   });
 
   it("does not let an unreadable capabilities value break the snapshot", () => {

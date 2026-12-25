@@ -73,7 +73,7 @@ export function NewAutomationPage({
     if (sessionId) {
       if (source.data) setDraft(draftFromSession(source.data.session, source.data.items));
       else if (source.error) {
-        toast.error("Couldn't read that session", { description: source.error.message });
+        toast.error(t("automations.new.sessionFailed"), { description: source.error.message });
         setDraft(blankDraft(defaultAutonomy));
       }
       return;
@@ -89,6 +89,7 @@ export function NewAutomationPage({
     templates.isSuccess,
     draft,
     defaultAutonomy,
+    t,
   ]);
 
   const create = useMutation({
@@ -117,12 +118,15 @@ export function NewAutomationPage({
       setPrecheckError(null);
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
       toast.success(
-        `${item.automation.name} saved${item.automation.enabled ? " and on" : ", off"}`,
+        t(item.automation.enabled ? "automations.new.savedOn" : "automations.new.savedOff", {
+          name: item.automation.name,
+        }),
       );
-      if (run instanceof Error) toast.error("Couldn't run it", { description: run.message });
+      if (run instanceof Error)
+        toast.error(t("automations.new.runFailed"), { description: run.message });
       else if (run?.status === "conflict") {
-        toast.warning("Not run: matching work is already running", {
-          description: "Use Run now on the automation to wait, join or run anyway.",
+        toast.warning(t("automations.new.conflict"), {
+          description: t("automations.new.conflictHint"),
         });
       } else if (run) toast.success(runResultText(run));
       void navigate({
@@ -137,13 +141,13 @@ export function NewAutomationPage({
       } else {
         setPrecheckError(e.message);
       }
-      toast.error("Couldn't save", { description: e.message });
+      toast.error(t("automations.new.saveFailed"), { description: e.message });
     },
   });
 
   if (!project) return null;
   const tz = project.timezone ?? localTimezone();
-  const problems = draft ? draftProblems(draft, tz) : ["Loading"];
+  const problems = draft ? draftProblems(draft, tz) : [t("automations.problem.loading")];
   const submit = (run: boolean) => draft && create.mutate({ draft, run });
 
   return (
@@ -161,10 +165,10 @@ export function NewAutomationPage({
             </Link>
             <span className="text-muted-foreground">/</span>
             {template
-              ? `New from ${template.name}`
+              ? t("automations.new.from", { name: template.name })
               : fromSession
-                ? `New from ${fromSession.title ?? fromSession.purpose}`
-                : "New automation"}
+                ? t("automations.new.from", { name: fromSession.title ?? fromSession.purpose })
+                : t("automations.new.title")}
           </span>
         }
         actions={
@@ -173,9 +177,9 @@ export function NewAutomationPage({
               <ToggleSwitch
                 checked={enabled}
                 onCheckedChange={setEnabled}
-                aria-label="Start enabled"
+                aria-label={t("automations.new.startEnabled")}
               />
-              {enabled ? "Starts on" : "Starts off"}
+              {t(enabled ? "automations.new.startsOn" : "automations.new.startsOff")}
             </span>
             <Button
               size="sm"
@@ -184,7 +188,7 @@ export function NewAutomationPage({
               disabled={problems.length > 0 || create.isPending}
               onClick={() => submit(true)}
             >
-              <Play /> Save and run now
+              <Play /> {t("automations.new.saveAndRun")}
             </Button>
             <Button
               size="sm"
@@ -194,7 +198,7 @@ export function NewAutomationPage({
               title={problems.join(" ")}
               onClick={() => submit(false)}
             >
-              <Save /> {create.isPending ? "Saving…" : "Save"}
+              <Save /> {t(create.isPending ? "automations.new.saving" : "automations.new.save")}
             </Button>
           </>
         }
@@ -227,7 +231,7 @@ export function NewAutomationPage({
               )}
               {problems.length > 0 && (
                 <p className="text-2xs text-muted-foreground" data-testid="draft-problems">
-                  To save: {problems.join(" ")}
+                  {t("automations.new.toSave", { problems: problems.join(" ") })}
                 </p>
               )}
             </>

@@ -1038,6 +1038,7 @@ async fn a_plan_is_asked_and_approved(
             request.plan_sha,
             request.action,
             request.generation,
+            request.compositions_shown,
         );
     })?;
     stage

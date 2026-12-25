@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
@@ -56,7 +57,11 @@ for i, arg in enumerate(argv):
             servers.setdefault(name, {})["url"] = json.loads(value)
         if prop == "bearer_token_env_var":
             servers.setdefault(name, {})["headers"] = {"Authorization": "Bearer " + os.environ[json.loads(value)]}
-prompt = (sys.stdin.read() if argv[-1] == "-" else argv[-1]) if codex else argv[argv.index("-p") + 1]
+at = -1 if codex else argv.index("-p") + 1
+piped = argv[at] == "-" if codex else argv[at].startswith("--") and "--input-format" not in argv
+prompt = sys.stdin.read() if piped else argv[at]
+if not prompt:
+    sys.exit("fake cli: empty input")
 said = prompt.rsplit("\n[User Message]\n", 1)[-1]
 
 def rpc(name, method, params):
@@ -135,6 +140,10 @@ case "${1:-}" in
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
   state-root) exit 1 ;;
   start)
+    if [ -f "__ROOT__/full" ]; then
+      printf '%s\n' 'af: at_capacity' >&2
+      exit 2
+    fi
     if [ -f "__ROOT__/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "__ROOT__/af.log")
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
@@ -143,6 +152,13 @@ case "${1:-}" in
     if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then cat "__ROOT__/board.json"; else
       printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}'
     fi
+    ;;
+  project)
+    if [ "${2:-}" = "add" ]; then cat "__ROOT__/project-add.json"; fi
+    ;;
+  --version) printf '%s\n' 'af 2.5.0' ;;
+  decl)
+    printf '%s\n' '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}'
     ;;
 esac
 "#;
@@ -183,6 +199,7 @@ fn python3_path() -> String {
 #[derive(Default)]
 struct Outbox {
     bodies: Mutex<Vec<Value>>,
+    answer: Mutex<Option<(&'static str, &'static str)>>,
 }
 
 async fn spawn_fake_slack() -> (SocketAddr, Arc<Outbox>) {
@@ -210,11 +227,15 @@ async fn spawn_fake_slack() -> (SocketAddr, Arc<Outbox>) {
             if let Some(body) = body {
                 seen.bodies.lock().expect("bodies").push(body);
             }
-            let answer = r#"{"ok":true,"ts":"1733600000.000100"}"#;
+            let (status, answer) = seen
+                .answer
+                .lock()
+                .expect("answer")
+                .unwrap_or(("200 OK", r#"{"ok":true,"ts":"1733600000.000100"}"#));
             let _ = sock
                 .write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        "HTTP/1.1 {status}\r\nlocation: http://connector.test.example/api/moved\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
                         answer.len()
                     )
                     .as_bytes(),
@@ -695,6 +716,46 @@ impl Fx {
             .iter()
             .find(|row| row["id"] == request_id)
             .cloned()
+    }
+
+    async fn send_approval_status(&self, db: &DeskDb, request_id: &str) -> String {
+        let listed = self
+            .ok(Method::GET, "/api/bots/publisher/approvals", None)
+            .await;
+        let approval_id = listed["approvals"]
+            .as_array()
+            .expect("approvals")
+            .iter()
+            .find(|row| row["runId"] == request_id)
+            .and_then(|row| row["approvalId"].as_str())
+            .unwrap_or_else(|| panic!("no approval for {request_id}: {listed}"));
+        db.load_outbound_send_approval(approval_id)
+            .expect("load approval")
+            .expect("send approval")
+            .send_status
+    }
+
+    async fn telegram_channel(&self) {
+        self.ok(
+            Method::POST,
+            "/api/connectors",
+            Some(json!({
+                "id": "team-telegram",
+                "kind": "telegram",
+                "label": "홍보 텔레그램",
+                "accountLabel": "홍보 텔레그램",
+                "apiBaseUrl": "http://connector.test.example/api",
+                "rememberSecrets": true,
+                "secrets": { "botToken": "123456789:synthetic-telegram-value" }
+            })),
+        )
+        .await;
+        self.ok(
+            Method::PUT,
+            "/api/connectors/bots/publisher/bindings/team-telegram",
+            Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+        )
+        .await;
     }
 
     async fn send_channel(&self) {
@@ -1623,7 +1684,7 @@ impl Fx {
 }
 
 #[tokio::test]
-async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
+async fn a_phone_reads_and_decides_plans_only_in_its_projects() {
     let fx = Fx::start("phone").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
@@ -1651,13 +1712,14 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         );
     }
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
-    let owner_only = (StatusCode::FORBIDDEN, Some("owner_required"));
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let read_only = (StatusCode::FORBIDDEN, Some("forbidden"));
     let unseen = (StatusCode::NOT_FOUND, Some("project_not_found"));
-    for (token, decision, answers) in [
-        (&phone, "approve", &[owner_only][..]),
-        (&phone, "reject", &[owner_only]),
-        (&stranger, "approve", &[owner_only, unseen]),
-        (&stranger, "reject", &[owner_only, unseen]),
+    for (token, decision, answer) in [
+        (&reader, "approve", read_only),
+        (&reader, "reject", read_only),
+        (&stranger, "approve", unseen),
+        (&stranger, "reject", unseen),
     ] {
         let (status, denied) = fx
             .call_as(
@@ -1667,13 +1729,19 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
                 Some(json!({ "planSha": plan["data"]["plan_sha"] })),
             )
             .await;
-        assert!(
-            answers.contains(&(status, denied["error"]["code"].as_str())),
-            "{decision}: {status} {denied}"
+        assert_eq!(
+            (status, denied["error"]["code"].as_str()),
+            answer,
+            "{decision}: {denied}"
         );
     }
     let kept = fx.ok(Method::GET, &batches, None).await;
     assert_eq!(kept["batches"][0]["batchId"], plan_id, "{kept}");
+    assert_eq!(
+        kept["batches"][0]["planSha"], plan["data"]["plan_sha"],
+        "{kept}"
+    );
+    assert!(fx.af_calls("start").is_empty());
     let conversation = format!("/api/sessions/{}", desk.pm);
     let (status, own) = fx.call_as(&phone, Method::GET, &conversation, None).await;
     assert_eq!(status, StatusCode::OK, "{own}");
@@ -1684,6 +1752,116 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
     assert!(hidden.get("workTasks").is_none(), "{hidden}");
     fx.hides(&stranger, Method::GET, &desk.tasks_path(), &desk.pm, None)
         .await;
+
+    let reject = format!("{batches}/{plan_id}/reject");
+    let seen = json!({ "planSha": plan["data"]["plan_sha"] });
+    let (status, rejected) = fx.call_as(&phone, Method::POST, &reject, Some(seen)).await;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    assert!(fx.af_calls("start").is_empty());
+
+    fx.rule("# one", json!([{ "hold": "one" }]));
+    let next = fx.plan(&desk, one_then_two()).await;
+    let next_id = next["data"]["plan_id"].as_str().expect("plan id");
+    let approve = format!("{batches}/{next_id}/approve");
+    let seen = json!({ "planSha": next["data"]["plan_sha"] });
+    let (status, approved) = fx
+        .call_as(&phone, Method::POST, &approve, Some(seen.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("one").await;
+    let (status, again) = fx.call_as(&phone, Method::POST, &approve, Some(seen)).await;
+    assert_eq!(
+        (status, again["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("plan_already_consumed")),
+        "{again}"
+    );
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "running", None),
+            ("two", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let starts = fx
+        .turns()
+        .iter()
+        .filter(|turn| {
+            turn["prompt"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("# one"))
+        })
+        .count();
+    assert_eq!(starts, 1);
+    fx.release("one");
+}
+
+#[tokio::test]
+async fn a_revision_checks_the_plan_is_this_projects_before_reading_it() {
+    let fx = Fx::start("revise").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let plan = fx.plan(&other, one_then_two()).await;
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan id");
+    let phone = fx.phone("mobile:standard", &desk.project_id).await;
+    let holder = fx.phone("mobile:standard", &other.project_id).await;
+    let batch =
+        |desk: &Desk, id: &str| format!("/api/projects/{}/swarm/batches/{id}", desk.project_id);
+    let checked = json!({
+        "planSha": plan["data"]["plan_sha"],
+        "slices": [
+            {
+                "ref": "one", "task": "one 작업을 다시 해요",
+                "ownedPaths": ["src/a.rs"], "acceptanceCommand": "cargo test",
+                "provider": "claude", "model": "claude-sonnet-4-5",
+            },
+            {
+                "ref": "two", "task": "two 작업을 다시 해요",
+                "ownedPaths": ["src/b.rs"], "acceptanceCommand": "cargo test",
+                "provider": "codex", "model": "gpt-5.5",
+            },
+        ],
+    });
+    let missing = "00000000-0000-4000-8000-000000000000";
+    let mut refused = Vec::new();
+    for enabled in [true, false] {
+        if !enabled {
+            let mut own = checked.clone();
+            for slice in own["slices"].as_array_mut().expect("slices") {
+                slice["ownedPaths"] = json!([]);
+                slice["acceptanceCommand"] = json!("");
+            }
+            let (status, revised) = fx
+                .call_as(&holder, Method::PATCH, &batch(&other, plan_id), Some(own))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{revised}");
+            assert_eq!(
+                revised["previousPlanSha"], plan["data"]["plan_sha"],
+                "{revised}"
+            );
+            fx.ok(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "sessions": { "pmWorkTasks": false } })),
+            )
+            .await;
+        }
+        for token in [TEST_TOKEN, &phone] {
+            for id in [plan_id, missing] {
+                let path = batch(&desk, id);
+                refused.push(
+                    fx.call_as(token, Method::PATCH, &path, Some(checked.clone()))
+                        .await,
+                );
+            }
+        }
+    }
+    let (status, first) = refused[0].clone();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{first}");
+    assert_eq!(first["error"]["code"], "plan_not_found", "{first}");
+    assert_eq!(refused, vec![(status, first); 8]);
 }
 
 #[tokio::test]
@@ -1886,6 +2064,28 @@ fn one_then_two() -> Value {
 }
 
 impl Fx {
+    async fn approve_check_commands(&self, desk: &Desk) {
+        self.server
+            .as_ref()
+            .expect("running")
+            .set_test_completion_checks_enabled(true);
+        let config = desk.dir.join(".codeden");
+        fs::create_dir_all(&config).expect("config dir");
+        fs::write(
+            config.join("project.json"),
+            json!({ "checks": ["true"] }).to_string(),
+        )
+        .expect("project config");
+        let path = format!("/api/projects/{}/completion-checks", desk.project_id);
+        let seen = self.ok(Method::GET, &path, None).await;
+        self.ok(
+            Method::PUT,
+            &path,
+            Some(json!({ "enabled": true, "approvedHash": seen["current"]["hash"] })),
+        )
+        .await;
+    }
+
     async fn run_plan(&self, desk: &Desk, slices: Value) {
         let plan = self.plan(desk, slices).await;
         let (status, approved) = self.approve(desk, &plan).await;
@@ -1899,11 +2099,18 @@ async fn putting_away_a_work_session_or_its_project_can_stop_its_tasks() {
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
     let other = fx.project("beta").await;
+    fx.approve_check_commands(&desk).await;
     fx.rule("# one", json!([{ "hold": "one" }]));
     fx.run_plan(&desk, one_then_two()).await;
     fx.held("one").await;
     let one = task(&fx.tasks(&desk).await, "one");
     let work = format!("/api/sessions/{}", one["sessionId"].as_str().unwrap());
+    let shown = fx.ok(Method::GET, &work, None).await;
+    assert_eq!(
+        shown["session"]["checks"]["commands"],
+        json!([{ "command": "true", "timeoutSec": 600 }]),
+        "{shown}"
+    );
 
     let archive = format!("{work}/archive");
     let removal = format!("/api/projects/{}", desk.project_id);
@@ -2096,6 +2303,58 @@ async fn requests_of_an_archived_conversation_stay_answerable() {
 }
 
 #[tokio::test]
+async fn a_message_for_a_removed_project_waits_until_it_returns() {
+    let fx = Fx::start("held-message").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# one",
+        json!([
+            { "hold": "one" },
+            work_tool("submit_result", json!({ "title": "보세요", "content": "첫 결과" })),
+        ]),
+    );
+    fx.rule("색을 바꿔", json!([{ "hold": "again" }]));
+    fx.run_plan(&desk, one_then_two()).await;
+    fx.held("one").await;
+    let removal = format!("/api/projects/{}", desk.project_id);
+    fx.ok(Method::DELETE, &removal, None).await;
+    fx.release("one");
+    let view = fx
+        .until_status(&desk, &[("one", "needs_review", Some("result"))])
+        .await;
+    let turns = fx.turns().len();
+
+    let (status, answered) = fx
+        .answer(
+            &task(&view, "one"),
+            json!({ "kind": "approval", "decision": "deny", "message": "색을 바꿔 주세요" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(fx.turns().len(), turns);
+    let still = fx.tasks(&desk).await;
+    assert_eq!(task(&still, "one")["status"], "waiting", "{still:#}");
+    assert_eq!(task(&still, "one")["reason"], "slot", "{still:#}");
+
+    let path = desk.dir.display().to_string();
+    fs::write(
+        fx.root.join("project-add.json"),
+        json!({ "project": { "id": desk.project_id, "path": path } }).to_string(),
+    )
+    .expect("registration");
+    fx.ok(
+        Method::POST,
+        "/api/af/project-add",
+        Some(json!({ "path": path })),
+    )
+    .await;
+    fx.held("again").await;
+}
+
+#[tokio::test]
 async fn a_removed_project_starts_nothing_new_and_goes_on_after_it_returns() {
     let fx = Fx::start("removed").await;
     fx.turn_on().await;
@@ -2142,10 +2401,16 @@ async fn a_removed_project_starts_nothing_new_and_goes_on_after_it_returns() {
     assert_eq!(task(&still, "two")["status"], "waiting", "{still:#}");
     assert!(task(&still, "two")["sessionId"].is_null(), "{still:#}");
 
+    let path = desk.dir.display().to_string();
+    fs::write(
+        fx.root.join("project-add.json"),
+        json!({ "project": { "id": desk.project_id, "path": path } }).to_string(),
+    )
+    .expect("registration");
     fx.ok(
         Method::POST,
-        "/api/projects",
-        Some(json!({ "name": "alpha", "path": desk.dir.display().to_string() })),
+        "/api/af/project-add",
+        Some(json!({ "path": path })),
     )
     .await;
     fx.held("two").await;
@@ -2327,4 +2592,442 @@ async fn a_run_of_a_removed_project_is_refused_before_the_core_resumes_it() {
     )
     .await;
     assert!(fx.af_calls("resume").is_empty());
+}
+
+enum SendVerdict {
+    Unknown,
+    NotSent(&'static str),
+    Sent,
+}
+
+#[tokio::test]
+async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
+    let fx = Fx::start("verdicts").await;
+    fx.turn_on().await;
+    fx.send_channel().await;
+    fx.telegram_channel().await;
+    let desk = fx.project("alpha").await;
+    let db = DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("server db");
+
+    let slack = ("team-channel", "C_PROMO", "channel");
+    let telegram = ("team-telegram", "-1001", "chat_id");
+    let cases = [
+        (
+            slack,
+            "하나",
+            "307 Temporary Redirect",
+            "{}",
+            SendVerdict::Unknown,
+        ),
+        (slack, "둘", "200 OK", "{}", SendVerdict::Unknown),
+        (
+            telegram,
+            "셋",
+            "200 OK",
+            r#"{"result":{"message_id":7}}"#,
+            SendVerdict::Unknown,
+        ),
+        (
+            slack,
+            "넷",
+            "200 OK",
+            r#"{"ok":false,"error":"internal_error"}"#,
+            SendVerdict::Unknown,
+        ),
+        (
+            slack,
+            "다섯",
+            "200 OK",
+            r#"{"ok":false}"#,
+            SendVerdict::Unknown,
+        ),
+        (
+            slack,
+            "여섯",
+            "200 OK",
+            r#"{"ok":false,"error":"channel_not_found"}"#,
+            SendVerdict::NotSent(
+                "발송하지 못했어요. 이유: delivery_failed: slack API error: channel_not_found\n다시 보내려면 승인을 새로 요청하세요.",
+            ),
+        ),
+        (
+            slack,
+            "여섯",
+            "200 OK",
+            r#"{"ok":true,"ts":"1733600000.000200"}"#,
+            SendVerdict::Sent,
+        ),
+    ];
+
+    let asks = |(connector, recipient, _): (&str, &str, &str), body: &str| {
+        json!([work_tool(
+            "request_send",
+            json!({ "connectorId": connector, "recipients": [recipient], "body": body })
+        )])
+    };
+    fx.rule("# post", asks(cases[0].0, cases[0].1));
+    fx.rule(
+        "# memo",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "보세요", "content": "첫 결과" })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "post",
+                    "claude",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+                slice("memo", "codex", json!({ "completion": "human_approval" }))
+            ]),
+        )
+        .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+
+    for (index, (channel, body, line, returned, verdict)) in cases.iter().enumerate() {
+        let waiting = fx
+            .until_status(&desk, &[("post", "needs_review", Some("send"))])
+            .await;
+        let post = task(&waiting, "post");
+        let detail = fx
+            .ok(
+                Method::GET,
+                &format!("{}/{}", desk.tasks_path(), post["id"].as_str().unwrap()),
+                None,
+            )
+            .await;
+        assert_eq!(detail["request"]["content"]["body"], *body, "{detail}");
+        assert_eq!(fx.outbox.bodies.lock().unwrap().len(), index, "{body}");
+
+        if let Some(next) = cases.get(index + 1) {
+            let woken_by = match verdict {
+                SendVerdict::NotSent(told) => *told,
+                _ => "사용자가 확인했어요. 발송은 되지 않았어요.",
+            };
+            fx.rule(woken_by, asks(next.0, next.1));
+        }
+        *fx.outbox.answer.lock().unwrap() = Some((*line, *returned));
+        let (status, reply) = fx
+            .answer(
+                &post,
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+
+        let (standing, reason, approval) = match verdict {
+            SendVerdict::Unknown => ("needs_review", Some("send_check"), "void"),
+            SendVerdict::NotSent(_) => ("needs_review", Some("send"), "void"),
+            SendVerdict::Sent => ("done", None, "executed"),
+        };
+        let settled = fx.until_status(&desk, &[("post", standing, reason)]).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        {
+            let arrived = fx.outbox.bodies.lock().unwrap();
+            assert_eq!(arrived.len(), index + 1, "{body}: {arrived:?}");
+            assert_eq!(
+                arrived[index],
+                json!({ (channel.2): channel.1, "text": body })
+            );
+        }
+        let request_id = post["request"]["id"].as_str().expect("request id");
+        assert_eq!(
+            fx.send_approval_status(&db, request_id).await,
+            approval,
+            "{body} {line} {returned}"
+        );
+        if matches!(verdict, SendVerdict::Unknown) {
+            let (status, reply) = fx
+                .answer(
+                    &task(&settled, "post"),
+                    json!({ "kind": "answer", "answers": { "choice": ["not_sent"] } }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        }
+    }
+}
+
+const AD_FLOW: &str = ".agent-flow/compositions/ad-copy.yaml";
+
+fn write_ad_flow(desk: &Desk, yaml: &str) {
+    fs::write(desk.dir.join(AD_FLOW), yaml).expect("flow");
+}
+
+fn add_ad_flow(desk: &mut Desk) {
+    let kit = desk.dir.join(".git/agent-flow/kit");
+    fs::create_dir_all(&kit).expect("kit dir");
+    let capabilities = json!({ "version": "2.5.0", "capabilities": ["afdesk/1", "afdesk/5"] });
+    fs::write(
+        kit.join("kit.json"),
+        json!({ "kit": capabilities }).to_string(),
+    )
+    .expect("kit");
+    fs::create_dir_all(desk.dir.join(".agent-flow/compositions")).expect("flows");
+    write_ad_flow(desk, "id: ad-copy\n");
+    git(&desk.dir, &["add", "-A"]);
+    git(&desk.dir, &["commit", "-q", "-m", "workflow"]);
+    desk.head = git(&desk.dir, &["rev-parse", "HEAD"]);
+}
+
+fn with_fields(mut base: Value, extra: Value) -> Value {
+    for (key, value) in extra.as_object().expect("extra") {
+        base[key] = value.clone();
+    }
+    base
+}
+
+fn flow_change(name: &str, provider: &str, extra: Value) -> Value {
+    let fields = json!({
+        "completion": "checks",
+        "ownedPaths": ["src/a.rs"],
+        "acceptanceCommand": "cargo test",
+        "composition": AD_FLOW,
+    });
+    slice(name, provider, with_fields(fields, extra))
+}
+
+fn approval_task(name: &str, extra: Value) -> Value {
+    let fields = json!({ "completion": "human_approval" });
+    slice(name, "claude", with_fields(fields, extra))
+}
+
+impl Fx {
+    async fn run_shown_plan(&self, desk: &Desk, slices: Value) -> Value {
+        let plan = self.plan(desk, slices).await;
+        let path = format!(
+            "/api/projects/{}/swarm/batches/{}/approve",
+            desk.project_id,
+            plan["data"]["plan_id"].as_str().expect("plan id")
+        );
+        let body = json!({ "planSha": plan["data"]["plan_sha"], "compositionsShown": true });
+        self.ok(Method::POST, &path, Some(body)).await;
+        plan
+    }
+}
+
+#[tokio::test]
+async fn a_task_without_checks_takes_no_workflow_in_a_plan_or_an_edit() {
+    let fx = Fx::start("noflow").await;
+    fx.turn_on().await;
+    let mut desk = fx.project("alpha").await;
+    add_ad_flow(&mut desk);
+    let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    for selector in [AD_FLOW, ".agent-flow/compositions/missing.yaml"] {
+        let slices = json!([
+            flow_change("copy", "codex", json!({})),
+            approval_task("post", json!({ "composition": selector })),
+        ]);
+        let refused = fx.plan(&desk, slices).await;
+        assert_eq!(refused["error"]["code"], "invalid_params", "{refused}");
+        let why = refused["error"]["message"].as_str().expect("message");
+        assert!(
+            why.contains("`post`") && why.contains("work session"),
+            "{why}"
+        );
+    }
+    let stored = fx.ok(Method::GET, &batches, None).await;
+    assert_eq!(
+        stored["batches"].as_array().map(Vec::len),
+        Some(0),
+        "{stored}"
+    );
+
+    let slices = json!([
+        flow_change("copy", "codex", json!({})),
+        approval_task("post", json!({})),
+    ]);
+    let plan = fx.plan(&desk, slices).await;
+    let path = format!(
+        "{batches}/{}",
+        plan["data"]["plan_id"].as_str().expect("plan id")
+    );
+    let edit = |composition: Value| {
+        json!({
+            "planSha": plan["data"]["plan_sha"],
+            "slices": [
+                {
+                    "ref": "copy", "task": "copy 작업을 해요", "ownedPaths": ["src/a.rs"],
+                    "acceptanceCommand": "cargo test", "provider": "codex", "model": "gpt-5.5",
+                },
+                {
+                    "ref": "post", "task": "post 작업을 해요", "ownedPaths": [],
+                    "acceptanceCommand": "", "provider": "claude", "model": "claude-sonnet-4-5",
+                    "composition": composition,
+                },
+            ],
+        })
+    };
+    let before = fx.ok(Method::GET, &batches, None).await["batches"][0]["slices"].clone();
+    let refused = fx
+        .refused(
+            Method::PATCH,
+            &path,
+            Some(edit(json!("bugfix"))),
+            (StatusCode::BAD_REQUEST, "invalid_params"),
+        )
+        .await;
+    let why = refused["error"]["message"].as_str().expect("message");
+    assert!(why.contains("`post`"), "{why}");
+    let after = fx.ok(Method::GET, &batches, None).await["batches"][0]["slices"].clone();
+    assert_eq!(after, before);
+    fx.ok(Method::PATCH, &path, Some(edit(Value::Null))).await;
+}
+
+#[tokio::test]
+async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_it() {
+    let fx = Fx::start("flow").await;
+    fx.turn_on().await;
+    let mut desk = fx.project("alpha").await;
+    add_ad_flow(&mut desk);
+    for when in ["# gate", "# other"] {
+        fx.rule(
+            when,
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "보세요", "content": "결과" })
+            )]),
+        );
+    }
+    let slices = json!([
+        approval_task("gate", json!({})),
+        flow_change("copy", "codex", json!({ "dependsOn": ["gate"] })),
+        approval_task("after", json!({ "dependsOn": ["copy"] })),
+        approval_task("chain", json!({ "dependsOn": ["after"] })),
+        approval_task("other", json!({})),
+    ]);
+    let plan = fx.run_shown_plan(&desk, slices).await;
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("gate", "needs_review", Some("result")),
+                ("other", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+
+    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    let allow = json!({ "kind": "approval", "decision": "allow_once" });
+    let (status, answered) = fx.answer(&task(&view, "gate"), allow).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("gate", "done", None),
+                ("copy", "failed", Some("start_failed")),
+                ("after", "failed", Some("withdrawn")),
+                ("chain", "failed", Some("withdrawn")),
+                ("other", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let why = task(&view, "copy")["activity"].to_string();
+    assert!(
+        why.contains("파일을 되돌리고") && why.contains("PM에게 다시"),
+        "{why}"
+    );
+    assert!(fx.af_calls("start").is_empty());
+
+    let retry = format!(
+        "/api/projects/{}/swarm/batches/{}/retry",
+        desk.project_id,
+        plan["data"]["plan_id"].as_str().expect("plan id")
+    );
+    let body = json!({ "planSha": plan["data"]["plan_sha"] });
+    let refused = fx
+        .refused(
+            Method::POST,
+            &retry,
+            Some(body.clone()),
+            (StatusCode::CONFLICT, "composition_changed"),
+        )
+        .await;
+    let why = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        why.contains("restore the file") && why.contains("`start_session`"),
+        "{why}"
+    );
+
+    write_ad_flow(&desk, "id: ad-copy\n");
+    fx.ok(Method::POST, &retry, Some(body)).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("copy", "running", None),
+            ("after", "waiting", Some("dependency")),
+            ("chain", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the retried task calls af start");
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(
+        starts[0].contains(&format!("--composition {AD_FLOW}")),
+        "{starts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
+    let fx = Fx::start("queued-flow").await;
+    fx.turn_on().await;
+    let mut desk = fx.project("alpha").await;
+    add_ad_flow(&mut desk);
+    fs::write(fx.root.join("full"), "").expect("fill the machine");
+    let slices = json!([
+        flow_change("copy", "claude", json!({})),
+        approval_task("after", json!({ "dependsOn": ["copy"] })),
+    ]);
+    fx.run_shown_plan(&desk, slices).await;
+    fx.until_status(&desk, &[("copy", "needs_review", Some("start_unknown"))])
+        .await;
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let words: Vec<&str> = starts[0].split(' ').collect();
+    let value_of = |flag: &str| {
+        let at = words.iter().position(|word| *word == flag).expect(flag);
+        words[at + 1].to_string()
+    };
+
+    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    fs::remove_file(fx.root.join("full")).expect("free a slot");
+    fx.write_board(json!([{
+        "id": desk.project_id,
+        "path": desk.dir.display().to_string(),
+        "cards": [],
+        "runs": [],
+        "requests": [{
+            "request_id": value_of("--request-id"),
+            "origin": value_of("--origin"),
+            "host": value_of("--host"),
+            "start_args": ["--provider", "claude", "--composition", AD_FLOW, "copy 작업을 해요"],
+            "exec_args": [],
+            "state": "queued",
+            "refused": null,
+        }],
+    }]));
+    fx.until_status(
+        &desk,
+        &[
+            ("copy", "failed", Some("start_failed")),
+            ("after", "failed", Some("withdrawn")),
+        ],
+    )
+    .await;
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
 }

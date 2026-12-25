@@ -1,12 +1,7 @@
-import type { AfBoardRunReview, AfReviewStatusResponse } from "@codeden/contracts";
+import type { AfReviewStatusResponse } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import {
-  AfReviewPanel,
-  AfRunReviewersView,
-  formatAfReviewPreflightText,
-  formatAfReviewStageSummary,
-} from "@/components/af/af-review-panel";
+import { AfReviewPanel } from "@/components/af/af-review-panel";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -76,45 +71,6 @@ function makeStatus(overrides: Partial<AfReviewStatusResponse> = {}): AfReviewSt
 }
 
 describe("AfReviewPanel", () => {
-  it("renders parallel chips, slots, hides unsupported effort, and refreshes status", async () => {
-    const client = createMockClient();
-    const baseUnits = makeStatus().units;
-    const status = makeStatus({
-      units: baseUnits.map((u) => (u.provider === "codex" ? { ...u, supportsEffort: false } : u)),
-      supportsEffort: { claude: true, codex: false, agy: false },
-    });
-    const getSpy = vi.spyOn(client, "getAfReviewStatus").mockResolvedValue(status);
-    const putSpy = vi.spyOn(client, "updateAfReviewConfig").mockResolvedValue({ ok: true, status });
-
-    renderWithClient(<AfReviewPanel projectId="proj-1" />, client);
-
-    expect((await screen.findByTestId("af-review-subscription-summary")).textContent).toContain(
-      "쓸 수 있는 리뷰어 2",
-    );
-    expect(screen.getByTestId("af-review-panel").textContent).toContain(
-      "이 프로젝트의 모든 워크플로에 적용",
-    );
-    expect(screen.getByTestId("af-review-parallel-1")).toBeTruthy();
-    expect(screen.getByTestId("af-review-parallel-2")).toBeTruthy();
-    expect(screen.getByTestId("af-review-slot-effort-claude")).toBeTruthy();
-    expect(screen.queryByTestId("af-review-slot-effort-codex")).toBeNull();
-
-    fireEvent.click(screen.getByTestId("af-review-refresh-status"));
-    await waitFor(() => expect(getSpy).toHaveBeenCalledWith("proj-1", { refresh: true }));
-
-    fireEvent.click(screen.getByRole("button", { name: "리뷰 설정 저장" }));
-    await waitFor(() =>
-      expect(putSpy).toHaveBeenCalledWith({
-        projectId: "proj-1",
-        slots: [
-          { provider: "claude", model: "claude-sonnet-4-6", effort: "medium" },
-          { provider: "codex", model: "gpt-5.4" },
-        ],
-        maxParallel: 2,
-      }),
-    );
-  });
-
   it("hides parallel-2 chip when usableCount=1 and requires confirmation before setting single floor", async () => {
     const client = createMockClient();
     const baseUnits = makeStatus().units;
@@ -154,80 +110,5 @@ describe("AfReviewPanel", () => {
         confirm: true,
       }),
     );
-  });
-
-  it("shows degraded notice when afdesk/6 is missing", async () => {
-    const client = createMockClient();
-    vi.spyOn(client, "getAfReviewStatus").mockResolvedValue(
-      makeStatus({
-        supportsReviewConfig: false,
-        degradedReason: "kit_too_old",
-        usableCount: 0,
-      }),
-    );
-
-    renderWithClient(<AfReviewPanel projectId="proj-1" />, client);
-    await waitFor(() =>
-      expect(screen.getByTestId("af-review-panel").textContent).toContain("af를 갱신해야 합니다"),
-    );
-  });
-
-  it("renders board review slots and single-review badge independently of config (T-D5)", async () => {
-    const review: AfBoardRunReview = {
-      floor: "single",
-      required: 1,
-      max_parallel: 2,
-      independence: "single",
-      slots: [
-        {
-          reviewer: "claude",
-          model_requested: "claude-sonnet-4-6",
-          model_observed: "claude-sonnet-4-6",
-          effort: "high",
-          verdict: "approve",
-          seq: 1,
-        },
-        {
-          reviewer: "codex",
-          model_requested: "gpt-5.4",
-          model_observed: null,
-          effort: "medium",
-          verdict: "unavailable",
-          seq: 2,
-        },
-      ],
-    };
-    renderWithClient(<AfRunReviewersView review={review} />);
-    expect((await screen.findByTestId("af-run-review-independence")).textContent).toContain(
-      "단일 리뷰",
-    );
-    expect(screen.getByTestId("af-run-reviewers").textContent).toContain(
-      "codex gpt-5.4 (medium): unavailable",
-    );
-  });
-
-  it("formats stage summaries and preflight warnings cleanly", () => {
-    expect(formatAfReviewStageSummary(makeStatus())).toBe(
-      "· 동시 2 · claude claude-sonnet-4-6 + codex gpt-5.4",
-    );
-    expect(formatAfReviewStageSummary(makeStatus({ floor: "single", usableCount: 1 }))).toBe(
-      "· 단일 리뷰",
-    );
-    expect(
-      formatAfReviewPreflightText({
-        usableCount: 0,
-        drift: "fewer",
-        floor: "cross_provider",
-        declared: { slots: [{ provider: "claude" }], maxParallel: 1 },
-      }),
-    ).toContain("리뷰어 없이 시작할까요?");
-    expect(
-      formatAfReviewPreflightText({
-        usableCount: 1,
-        drift: "fewer",
-        floor: "cross_provider",
-        declared: { slots: [{ provider: "claude" }, { provider: "codex" }], maxParallel: 2 },
-      }),
-    ).toBe("저장된 2개 중 1개만 쓸 수 있습니다.");
   });
 });

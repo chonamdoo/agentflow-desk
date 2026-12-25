@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use crate::features::af_cli::cli::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, holds_work_tasks};
-use crate::orchestration::pm_work_view::WorkSnapshot;
+use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -290,6 +291,24 @@ pub(crate) async fn stop_before_archive(
         }
     })
     .await
+}
+
+pub(crate) async fn run_facts_for_delete(
+    session_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Result<HashMap<String, RunFacts>, DbError> {
+    let id = session_id.to_string();
+    let parent = run_db(ctx.db, move |db: &DeskDb| {
+        Ok(db
+            .pm_work_task_for_session(&id)?
+            .map_or(id, |task| task.parent_session_id))
+    })
+    .await?;
+    match load_snapshot(ctx, &parent, Duration::ZERO).await {
+        Ok(Some(snapshot)) => Ok(snapshot.runs),
+        Ok(None) | Err(DbError::NotFound { .. }) => Ok(HashMap::new()),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) async fn stop_before_fresh_start(
@@ -653,6 +672,26 @@ mod tests {
             }
         }
 
+        fn connect_slack_to(&self, api_base_url: &str) {
+            let vault = ServerVault::with_backends(
+                None,
+                Arc::new(InMemoryKeyStore::new()),
+                Arc::new(MapEnvLookup::empty()),
+            );
+            let key = connector_vault_key("team-channel").expect("key");
+            let secrets = json!({ "botToken": "synthetic-channel-value" }).to_string();
+            vault
+                .set_secret(&key, &secrets, PersistenceMode::MemoryOnly)
+                .expect("secret");
+            self.b3.set_vault(Some(Arc::new(vault)));
+            self.db
+                .upsert_connector(&json!({
+                    "id": "team-channel", "kind": "slack", "label": "홍보 채널",
+                    "accountLabel": "홍보 채널", "apiBaseUrl": api_base_url,
+                }))
+                .expect("connector");
+        }
+
         async fn detail(&self, name: &str) -> Value {
             self.read(&format!(
                 "/api/sessions/{}/work-tasks/slice-{name}",
@@ -791,24 +830,7 @@ mod tests {
     async fn a_stop_between_the_approval_and_the_send_keeps_the_send_back() {
         let bench = Bench::new(vec![planned("one"), planned("two")]);
         bench.connect_channels();
-        let vault = ServerVault::with_backends(
-            None,
-            Arc::new(InMemoryKeyStore::new()),
-            Arc::new(MapEnvLookup::empty()),
-        );
-        let key = connector_vault_key("team-channel").expect("key");
-        let secrets = json!({ "botToken": "synthetic-channel-value" }).to_string();
-        vault
-            .set_secret(&key, &secrets, PersistenceMode::MemoryOnly)
-            .expect("secret");
-        bench.b3.set_vault(Some(Arc::new(vault)));
-        bench
-            .db
-            .upsert_connector(&json!({
-                "id": "team-channel", "kind": "slack", "label": "홍보 채널",
-                "accountLabel": "홍보 채널", "apiBaseUrl": "http://connector.invalid/api",
-            }))
-            .expect("connector");
+        bench.connect_slack_to("http://connector.invalid/api");
         let session_id = bench.start("one");
         bench
             .use_tool(
@@ -862,6 +884,65 @@ mod tests {
             .expect("approvals");
         assert_eq!(approvals.len(), 1, "{approvals:?}");
         assert_eq!(approvals[0]["status"], "void", "{approvals:?}");
+    }
+
+    #[tokio::test]
+    async fn a_send_that_cannot_start_curl_is_not_sent_and_voids_its_approval() {
+        const CHILD: &str = "AF_WORK_SEND_WITHOUT_CURL";
+        if std::env::var_os(CHILD).is_none() {
+            let empty = std::env::temp_dir().join(format!("af-no-curl-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&empty).expect("empty path");
+            let (_, tests) = module_path!().split_once("::").expect("module path");
+            let ran = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .arg(format!(
+                    "{tests}::a_send_that_cannot_start_curl_is_not_sent_and_voids_its_approval"
+                ))
+                .arg("--exact")
+                .env(CHILD, "1")
+                .env("PATH", &empty)
+                .output()
+                .expect("child test");
+            let _ = std::fs::remove_dir_all(&empty);
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(
+                ran.status.success() && said.contains("1 passed"),
+                "{said}\n{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            return;
+        }
+        let expected = WorkSendOutcome::NotSent {
+            reason: "egress_exec_failed: Failed to start outbound HTTP request".to_string(),
+        };
+        let bench = Bench::new(vec![planned("one"), planned("two")]);
+        bench.connect_channels();
+        bench.connect_slack_to("http://connector.test.example/api");
+        bench.b3.set_connector_egress_override(
+            "connector.test.example:80",
+            std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+        );
+        let request = approved_send(json!({
+            "connectorId": "team-channel",
+            "kind": "slack",
+            "accountLabel": "홍보 채널",
+            "botId": "publisher",
+            "recipients": ["C1"],
+            "body": "본문",
+        }));
+        let outcome = send_approved_work_message(&bench.db, &bench.b3, &bench.dir, &request).await;
+        assert_eq!(outcome, expected);
+        let approvals = bench
+            .db
+            .list_bot_approvals(Some("publisher"))
+            .expect("approvals");
+        assert_eq!(approvals.len(), 1, "{approvals:?}");
+        let approval_id = approvals[0]["approvalId"].as_str().expect("approval id");
+        let approval = bench
+            .db
+            .load_outbound_send_approval(approval_id)
+            .expect("load approval")
+            .expect("send approval");
+        assert_eq!(approval.send_status, "void");
     }
 
     const FIXED_TIME: &str = "2026-12-23T05:00:00.000000+00:00";

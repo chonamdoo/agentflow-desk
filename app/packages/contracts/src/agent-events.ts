@@ -97,9 +97,14 @@ const WORK_TURN_KIND_ALIASES = new Set([
 ]);
 
 export const WireTurnKind = z.preprocess(
-  (value) => (typeof value === "string" && WORK_TURN_KIND_ALIASES.has(value) ? "work" : value),
-  TurnKind,
+  (value) => {
+    if (typeof value !== "string") return value;
+    if (WORK_TURN_KIND_ALIASES.has(value)) return "work";
+    return TurnKind.safeParse(value).success ? value : "unknown";
+  },
+  z.enum([...TurnKind.options, "unknown"]),
 );
+export type WireTurnKind = z.infer<typeof WireTurnKind>;
 
 export const TurnStartedEvent = z.object({
   type: z.literal("turn.started"),
