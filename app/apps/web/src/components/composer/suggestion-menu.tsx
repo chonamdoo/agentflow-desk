@@ -107,7 +107,7 @@ export function SuggestionMenu({
   const commandsHeading = commandGroupLabel ?? t("composer.commandsGroup");
   const skillsHeading = skillGroupLabel ?? t("composer.skillsGroup");
   const orderedItems = useMemo(() => orderSuggestions(items), [items]);
-  const { viewportRef, selectedRef } = useVisibleSelection<HTMLDivElement>();
+  const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLDivElement>(active);
 
   return (
     <div className="candidate-menu absolute inset-x-0 bottom-full z-30 mb-[var(--s2u)] overflow-hidden rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--s1)] px-[var(--s1u)] pt-[var(--s1u)] animate-rise">
@@ -124,39 +124,101 @@ export function SuggestionMenu({
         aria-labelledby={`${id}-title`}
         className="max-h-[min(18rem,32dvh)] overflow-y-auto overscroll-contain pb-[var(--s1u)] scroll-thin"
       >
-        {orderedItems.length === 0 && (
-          <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
-            {loading ? (
-              <p>{t("stopAll.loading")}</p>
-            ) : (
-              <>
-                <p>{t("composer.noMatches")}</p>
-                {isSlash && (
-                  <p className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
-                    {t("composer.manageSkillsHint")}
-                  </p>
-                )}
-              </>
-            )}
-          </div>
-        )}
-        {(() => {
-          const indexed = orderedItems.map((item, index) => ({ item, index }));
-          const hasSlashEntries = indexed.some(({ item }) => isSlashSuggestion(item));
+        <div ref={innerRef} role="presentation">
+          {orderedItems.length === 0 && (
+            <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
+              {loading ? (
+                <p>{t("stopAll.loading")}</p>
+              ) : (
+                <>
+                  <p>{t("composer.noMatches")}</p>
+                  {isSlash && (
+                    <p className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
+                      {t("composer.manageSkillsHint")}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+          {(() => {
+            const indexed = orderedItems.map((item, index) => ({ item, index }));
+            const hasSlashEntries = indexed.some(({ item }) => isSlashSuggestion(item));
 
-          const renderRow = (s: Suggestion, i: number) => {
-            const Icon = icons[s.icon];
-            const optionId = suggestionOptionId(id, s);
-            const isSlashEntry =
-              s.group === "command" ||
-              s.group === "skill" ||
-              s.icon === "command" ||
-              s.icon === "skill";
-            const accessibleLabel = `${isSlashEntry ? s.insert : s.label}, ${kinds[s.icon]}`;
-            const detailText = s.disabledReason ?? s.description;
+            const renderRow = (s: Suggestion, i: number) => {
+              const Icon = icons[s.icon];
+              const optionId = suggestionOptionId(id, s);
+              const isSlashEntry =
+                s.group === "command" ||
+                s.group === "skill" ||
+                s.icon === "command" ||
+                s.icon === "skill";
+              const accessibleLabel = `${isSlashEntry ? s.insert : s.label}, ${kinds[s.icon]}`;
+              const detailText = s.disabledReason ?? s.description;
 
-            if (isSlashEntry) {
-              const disabled = Boolean(s.disabledReason);
+              if (isSlashEntry) {
+                const disabled = Boolean(s.disabledReason);
+                return (
+                  <div
+                    key={`${s.icon}:${s.id}`}
+                    id={optionId}
+                    ref={i === active ? selectedRef : undefined}
+                    role="option"
+                    tabIndex={-1}
+                    aria-selected={i === active}
+                    aria-disabled={disabled || undefined}
+                    aria-label={accessibleLabel}
+                    aria-describedby={detailText ? `${optionId}-description` : undefined}
+                    data-index={i}
+                    onMouseEnter={() => onHover(i)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      if (!disabled) onPick(s);
+                    }}
+                    className={cn(
+                      candidateClass,
+                      "flex-col justify-center gap-[var(--s0_5u)]",
+                      disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                    )}
+                  >
+                    <div className="flex min-w-0 items-center gap-[var(--s2_5u)]">
+                      {disabled ? (
+                        <Lock className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
+                      ) : (
+                        <Icon
+                          className={cn(
+                            "size-3.5 shrink-0",
+                            s.icon === "skill"
+                              ? "text-[var(--fg2,var(--foreground))]"
+                              : "text-[var(--fg3,var(--muted-foreground))]",
+                          )}
+                        />
+                      )}
+                      <span className="truncate font-mono text-[var(--fg)]">{s.label}</span>
+                      {s.argumentHint && (
+                        <span className="shrink-0 truncate font-mono text-2xs text-[var(--fg4,var(--muted-foreground))]">
+                          {s.argumentHint}
+                        </span>
+                      )}
+                    </div>
+                    {detailText && (
+                      <span
+                        id={`${optionId}-description`}
+                        title={detailText}
+                        className={cn(
+                          "line-clamp-2 pl-[var(--s6u)] text-xs font-normal leading-[1.45]",
+                          disabled
+                            ? "text-[var(--needs,var(--status-waiting))]"
+                            : "text-[var(--fg3,var(--muted-foreground))]",
+                        )}
+                      >
+                        {detailText}
+                      </span>
+                    )}
+                  </div>
+                );
+              }
+
               return (
                 <div
                   key={`${s.icon}:${s.id}`}
@@ -165,134 +227,73 @@ export function SuggestionMenu({
                   role="option"
                   tabIndex={-1}
                   aria-selected={i === active}
-                  aria-disabled={disabled || undefined}
                   aria-label={accessibleLabel}
-                  aria-describedby={detailText ? `${optionId}-description` : undefined}
+                  aria-describedby={s.description ? `${optionId}-description` : undefined}
                   data-index={i}
                   onMouseEnter={() => onHover(i)}
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    if (!disabled) onPick(s);
+                    onPick(s);
                   }}
-                  className={cn(
-                    candidateClass,
-                    "flex-col justify-center gap-[var(--s0_5u)]",
-                    disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer",
-                  )}
+                  className={cn(candidateClass, "cursor-pointer items-center gap-[var(--s2_5u)]")}
                 >
-                  <div className="flex min-w-0 items-center gap-[var(--s2_5u)]">
-                    {disabled ? (
-                      <Lock className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
-                    ) : (
-                      <Icon
-                        className={cn(
-                          "size-3.5 shrink-0",
-                          s.icon === "skill"
-                            ? "text-[var(--fg2,var(--foreground))]"
-                            : "text-[var(--fg3,var(--muted-foreground))]",
-                        )}
-                      />
+                  <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span
+                    className={cn(
+                      "max-w-[70%] shrink-0 truncate",
+                      (s.icon === "file" || s.icon === "dir") && "font-mono",
                     )}
-                    <span className="truncate font-mono text-[var(--fg)]">{s.label}</span>
-                    {s.argumentHint && (
-                      <span className="shrink-0 truncate font-mono text-2xs text-[var(--fg4,var(--muted-foreground))]">
-                        {s.argumentHint}
-                      </span>
-                    )}
-                  </div>
-                  {detailText && (
+                  >
+                    {s.label}
+                  </span>
+                  {s.description && (
                     <span
                       id={`${optionId}-description`}
-                      title={detailText}
-                      className={cn(
-                        "line-clamp-2 pl-[var(--s6u)] text-xs font-normal leading-[1.45]",
-                        disabled
-                          ? "text-[var(--needs,var(--status-waiting))]"
-                          : "text-[var(--fg3,var(--muted-foreground))]",
-                      )}
+                      title={s.description}
+                      className="ml-auto min-w-0 truncate text-[length:var(--t-ui)] font-normal text-[var(--fg3)]"
                     >
-                      {detailText}
+                      {s.description}
                     </span>
                   )}
                 </div>
               );
+            };
+
+            const sections: { heading: string; rows: typeof indexed; key: string }[] = [];
+            for (const row of indexed) {
+              const heading = hasSlashEntries
+                ? resolveSlashGroup(row.item) === "command"
+                  ? commandsHeading
+                  : skillsHeading
+                : row.item.icon === "bot"
+                  ? t("nav.bots")
+                  : t("composer.filesTitle");
+              const previous = sections.at(-1);
+              if (previous?.heading === heading) previous.rows.push(row);
+              else sections.push({ heading, rows: [row], key: suggestionOptionId(id, row.item) });
             }
-
-            return (
-              <div
-                key={`${s.icon}:${s.id}`}
-                id={optionId}
-                ref={i === active ? selectedRef : undefined}
-                role="option"
-                tabIndex={-1}
-                aria-selected={i === active}
-                aria-label={accessibleLabel}
-                aria-describedby={s.description ? `${optionId}-description` : undefined}
-                data-index={i}
-                onMouseEnter={() => onHover(i)}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  onPick(s);
-                }}
-                className={cn(candidateClass, "cursor-pointer items-center gap-[var(--s2_5u)]")}
+            return sections.map(({ heading, rows, key }, sectionIndex) => (
+              <fieldset
+                key={key}
+                aria-label={heading}
+                className="m-0 flex min-w-0 flex-col border-0 p-0"
               >
-                <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                {/* The name keeps its width (up to most of the row); a long description is cut. */}
-                <span
-                  className={cn(
-                    "max-w-[70%] shrink-0 truncate",
-                    (s.icon === "file" || s.icon === "dir") && "font-mono",
-                  )}
-                >
-                  {s.label}
-                </span>
-                {s.description && (
-                  <span
-                    id={`${optionId}-description`}
-                    title={s.description}
-                    className="ml-auto min-w-0 truncate text-[length:var(--t-ui)] font-normal text-[var(--fg3)]"
+                {(hasSlashEntries || heading !== title) && (
+                  <div
+                    aria-hidden="true"
+                    className={cn(
+                      "px-2.5 pb-1 text-[length:var(--t-2xs)] font-semibold tracking-wide text-muted-foreground",
+                      sectionIndex > 0 ? "pt-2.5" : "pt-1.5",
+                    )}
                   >
-                    {s.description}
-                  </span>
+                    {heading}
+                  </div>
                 )}
-              </div>
-            );
-          };
-
-          const sections: { heading: string; rows: typeof indexed; key: string }[] = [];
-          for (const row of indexed) {
-            const heading = hasSlashEntries
-              ? resolveSlashGroup(row.item) === "command"
-                ? commandsHeading
-                : skillsHeading
-              : row.item.icon === "bot"
-                ? t("nav.bots")
-                : t("composer.filesTitle");
-            const previous = sections.at(-1);
-            if (previous?.heading === heading) previous.rows.push(row);
-            else sections.push({ heading, rows: [row], key: suggestionOptionId(id, row.item) });
-          }
-          return sections.map(({ heading, rows, key }, sectionIndex) => (
-            <fieldset
-              key={key}
-              aria-label={heading}
-              className="m-0 flex min-w-0 flex-col border-0 p-0"
-            >
-              {(hasSlashEntries || heading !== title) && (
-                <div
-                  aria-hidden="true"
-                  className={cn(
-                    "px-2.5 pb-1 text-[length:var(--t-2xs)] font-semibold tracking-wide text-muted-foreground",
-                    sectionIndex > 0 ? "pt-2.5" : "pt-1.5",
-                  )}
-                >
-                  {heading}
-                </div>
-              )}
-              {rows.map(({ item, index }) => renderRow(item, index))}
-            </fieldset>
-          ));
-        })()}
+                {rows.map(({ item, index }) => renderRow(item, index))}
+              </fieldset>
+            ));
+          })()}
+        </div>
       </div>
     </div>
   );

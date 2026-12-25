@@ -11,6 +11,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
+import { create } from "zustand";
 import { isTodoListActive, TodoRow } from "@/components/thread/cards/simple-cards";
 import { Button, Card, Chip, type DsStatusTone, Input } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
@@ -19,6 +20,7 @@ import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
+import { subscribeBotConversationAuthAndScope } from "@/stores/bot-conversation-scope";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import {
@@ -109,6 +111,40 @@ function latestRootTodoList(
   return null;
 }
 
+interface WorkItemDraft {
+  title: string;
+  constraint: string;
+}
+
+const emptyWorkItemDraft: WorkItemDraft = { title: "", constraint: "" };
+
+const useWorkItemDraftStore = create<{
+  drafts: Record<string, WorkItemDraft>;
+  setDraft: (sessionId: string, patch: Partial<WorkItemDraft>) => void;
+  clearDraft: (sessionId: string) => void;
+  clearAll: () => void;
+}>()((set) => ({
+  drafts: {},
+  setDraft: (sessionId, patch) =>
+    set((state) => ({
+      drafts: {
+        ...state.drafts,
+        [sessionId]: { ...(state.drafts[sessionId] ?? emptyWorkItemDraft), ...patch },
+      },
+    })),
+  clearDraft: (sessionId) =>
+    set((state) => {
+      if (!(sessionId in state.drafts)) return state;
+      const { [sessionId]: _removed, ...next } = state.drafts;
+      return { drafts: next };
+    }),
+  clearAll: () => set((state) => (Object.keys(state.drafts).length === 0 ? state : { drafts: {} })),
+}));
+
+subscribeBotConversationAuthAndScope({
+  purgeAll: () => useWorkItemDraftStore.getState().clearAll(),
+});
+
 export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
   const { lang, t } = useI18n();
   const isKo = lang === "ko";
@@ -120,9 +156,10 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
   const transcript = useTranscriptsStore((s) => (sessionId ? s.byId[sessionId] : undefined));
   const aiTodo = useMemo(() => latestRootTodoList(transcript), [transcript]);
 
+  const draft = useWorkItemDraftStore((s) => s.drafts[sessionId] ?? emptyWorkItemDraft);
+  const title = draft.title;
+  const constraint = draft.constraint;
   const [view, setView] = useState<"list" | "history">("list");
-  const [title, setTitle] = useState("");
-  const [constraint, setConstraint] = useState("");
   const [evidenceDrafts, setEvidenceDrafts] = useState<Record<string, string>>({});
   const [readOnlyDenied, setReadOnlyDenied] = useState(false);
   const [errorBanner, setErrorBanner] = useState<{ code: string; message: string } | null>(null);
@@ -203,8 +240,14 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
       });
       if (activeSessionRef.current !== vars.targetSessionId) return;
       setErrorBanner(null);
-      setTitle("");
-      setConstraint("");
+      const current = useWorkItemDraftStore.getState().drafts[vars.targetSessionId];
+      if (
+        current &&
+        current.title.trim() === vars.title &&
+        current.constraint.trim() === (vars.verbatimConstraint ?? "")
+      ) {
+        useWorkItemDraftStore.getState().clearDraft(vars.targetSessionId);
+      }
     },
     onError: (err, vars) => handleMutationError(err, vars.targetSessionId),
     onSettled: () => {
@@ -487,7 +530,11 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
                     data-testid="work-item-title-input"
                     value={title}
                     disabled={isReadOnly || createMutation.isPending}
-                    onChange={(e) => setTitle(e.target.value)}
+                    onChange={(e) =>
+                      useWorkItemDraftStore
+                        .getState()
+                        .setDraft(sessionId, { title: e.target.value })
+                    }
                     placeholder={isKo ? "할 일 제목 입력" : "Enter to-do title"}
                     aria-label={isKo ? "할 일 제목" : "To-do title"}
                   />
@@ -495,7 +542,11 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
                     data-testid="work-item-constraint-input"
                     value={constraint}
                     disabled={isReadOnly || createMutation.isPending}
-                    onChange={(e) => setConstraint(e.target.value)}
+                    onChange={(e) =>
+                      useWorkItemDraftStore
+                        .getState()
+                        .setDraft(sessionId, { constraint: e.target.value })
+                    }
                     placeholder={isKo ? "제약 조건 (선택)" : "Verbatim constraint (optional)"}
                     aria-label={isKo ? "할 일 제약 조건" : "To-do constraint"}
                   />

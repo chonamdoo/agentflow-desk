@@ -839,4 +839,143 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     expect(within(screen.getByRole("listbox")).queryAllByRole("option")).toHaveLength(0);
     expect(screen.getByRole("status").textContent).toBe("No matches");
   });
+
+  it("keeps the selected file visible when 6+ bots arrive late and does not pin highlight to placeholder data after deleting", async () => {
+    vi.useFakeTimers();
+    const botsDeferred = deferred<Response>();
+    const filesDeferred = deferred<MentionCandidate[]>();
+    const narrowerFiles = deferred<MentionCandidate[]>();
+    let mentionCall = 0;
+
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.getAttribute("role") === "listbox" ? 288 : 48;
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute("role") === "listbox") {
+        return {
+          top: 100,
+          bottom: 388,
+          left: 0,
+          right: 300,
+          width: 300,
+          height: 288,
+          x: 0,
+          y: 100,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.getAttribute("role") === "option") {
+        const index = Number(this.getAttribute("data-index") ?? 0);
+        const list = this.closest('[role="listbox"]');
+        const scrollTop = list instanceof HTMLElement ? list.scrollTop : 0;
+        const top = 100 + index * 48 - scrollTop;
+        return {
+          top,
+          bottom: top + 48,
+          left: 0,
+          right: 300,
+          width: 300,
+          height: 48,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = requestUrl(input);
+      if (!url.endsWith("/api/bots")) throw new Error(`Unexpected fetch: ${url}`);
+      return botsDeferred.promise;
+    });
+
+    const searchMentions = vi.fn<CodeDenClient["searchMentions"]>(() => {
+      mentionCall += 1;
+      if (mentionCall === 1) return filesDeferred.promise;
+      if (mentionCall === 2) return Promise.resolve([{ path: "README.md", kind: "file" }]);
+      return narrowerFiles.promise;
+    });
+    const client = createStaticClient({ searchMentions });
+
+    renderWithClient(
+      <Composer
+        draftKey="s-scroll-and-placeholder"
+        source={{ kind: "session", sessionId: "s-scroll-and-placeholder", homeMentions: true }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    typeIntoComposer(box, "@");
+    await flushTimers();
+
+    await act(async () => {
+      filesDeferred.resolve([
+        { path: "README.md", kind: "file" },
+        ...Array.from({ length: 7 }, (_, i) => ({ path: `file-${i}.ts`, kind: "file" as const })),
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const listbox = screen.getByRole("listbox");
+    const readmeOption = within(listbox).getByRole("option", { name: "README.md, file" });
+    expect(readmeOption.getAttribute("aria-selected")).toBe("true");
+    expect(listbox.scrollTop).toBe(0);
+
+    await act(async () => {
+      botsDeferred.resolve(
+        botsResponse(
+          Array.from({ length: 7 }, (_, i) => ({
+            botId: `b-${i}`,
+            slug: `bot-${i}`,
+            displayName: `Bot ${i}`,
+          })),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(readmeOption.getAttribute("aria-selected")).toBe("true");
+    expect(readmeOption.getAttribute("data-index")).toBe("7");
+    expect(listbox.scrollTop).toBeGreaterThanOrEqual(96);
+
+    typeIntoComposer(box, "@readme");
+    await flushTimers(120);
+    expect(within(listbox).getByRole("option", { name: "README.md, file" })).toBeTruthy();
+
+    typeIntoComposer(box, "@readm");
+    await flushTimers(120);
+    expect(mentionCall).toBe(3);
+
+    await act(async () => {
+      narrowerFiles.resolve([
+        { path: "ALPHA-readm.md", kind: "file" },
+        { path: "README.md", kind: "file" },
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const alphaOption = within(listbox).getByRole("option", { name: "ALPHA-readm.md, file" });
+    expect(alphaOption.getAttribute("aria-selected")).toBe("true");
+    expect(box.getAttribute("aria-activedescendant")).toBe(alphaOption.id);
+  });
 });

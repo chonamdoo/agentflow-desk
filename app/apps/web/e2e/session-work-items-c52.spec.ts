@@ -510,6 +510,11 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     );
 
     await pageA.getByTestId("work-item-title-input").fill("세션 A 임시 초안");
+    await pageA.setViewportSize({ width: 650, height: 800 });
+    await expect(pageA.getByTestId("right-sheet")).toBeVisible();
+    await expect(pageA.getByTestId("work-item-title-input")).toHaveValue("세션 A 임시 초안");
+    await pageA.setViewportSize({ width: 1280, height: 800 });
+    await expect(pageA.getByTestId("work-item-title-input")).toHaveValue("세션 A 임시 초안");
     await pageA.goto(`${devStandard.base}/sessions/${encodeURIComponent(sidB)}`, {
       waitUntil: "networkidle",
     });

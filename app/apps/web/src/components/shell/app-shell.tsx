@@ -21,7 +21,12 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { focusParentAfterSheet, keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
+import {
+  focusParentAfterSheet,
+  keepOpenOnToast,
+  rememberSheetOpener,
+  useToggleRightPanel,
+} from "@/lib/side-chat";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
   RIGHT,
@@ -181,6 +186,8 @@ function Workspace() {
   const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
   const panel =
     sideChatParentId && (hasWorkbench || hasSideChat || hasChild) ? sideChatParentId : null;
+  const sideChatFallback =
+    panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
@@ -276,7 +283,8 @@ function Workspace() {
             <SheetContent
               side="right"
               showCloseButton={false}
-              onCloseAutoFocus={focusParentAfterSheet}
+              onOpenAutoFocus={rememberSheetOpener}
+              onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
               className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
               data-testid="right-sheet"
               onInteractOutside={keepOpenOnToast}

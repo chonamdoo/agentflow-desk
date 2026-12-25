@@ -1,14 +1,21 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
-export function useVisibleSelection<T extends HTMLElement>() {
+export function useVisibleSelection<T extends HTMLElement>(revealKey?: string | number) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
+  const lastSelectionRef = useRef<{ node: T | null; key: string | number | undefined }>({
+    node: null,
+    key: undefined,
+  });
   const [selected, selectedRef] = useState<T | null>(null);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     const inner = innerRef.current;
     if (!selected || !viewport?.contains(selected)) return;
+    const changed =
+      lastSelectionRef.current.node !== selected || lastSelectionRef.current.key !== revealKey;
+    lastSelectionRef.current = { node: selected, key: revealKey };
 
     const controller = new AbortController();
     let current: HTMLElement | undefined;
@@ -74,12 +81,15 @@ export function useVisibleSelection<T extends HTMLElement>() {
       { signal: controller.signal, passive: true, capture: true },
     );
 
-    reveal();
+    if (changed) reveal();
     observer?.observe(viewport);
     observer?.observe(selected);
     if (inner) observer?.observe(inner);
-    return stop;
-  }, [selected]);
+    return () => {
+      lastSelectionRef.current = { node: null, key: undefined };
+      stop();
+    };
+  }, [selected, revealKey]);
 
   return { viewportRef, innerRef, selectedRef };
 }

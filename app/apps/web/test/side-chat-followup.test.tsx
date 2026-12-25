@@ -940,4 +940,39 @@ describe("screens that already had a side chat", () => {
     await showSideChat(parent.id);
     expect(panel()).toBeTruthy();
   });
+
+  it("returns focus to the main composer when Escape closes a phone side chat opened from the answer menu, and keeps returning to a visible opener", async () => {
+    const heightSpy = vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(800);
+    const widthSpy = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800);
+    const opener = document.createElement("button");
+    opener.textContent = "reopen";
+    document.body.appendChild(opener);
+    try {
+      const { client } = await world(askedChat);
+      renderApp(client, `/projects/${PROJECT}`, 390);
+      const composer = await screen.findByRole("combobox", { name: "메시지" });
+      await openAnswerMenu();
+      const menuItem = await screen.findByRole("menuitem", {
+        name: new RegExp(QUESTION.slice(0, -1)),
+      });
+      menuItem.focus();
+      fireEvent.click(menuItem);
+      const side = await screen.findByTestId("side-chat-panel");
+      expect(side.closest('[role="dialog"]')).not.toBeNull();
+      fireEvent.keyDown(side, { key: "Escape" });
+      await waitFor(() => expect(panel()).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(composer));
+
+      opener.focus();
+      act(() => useLayoutStore.getState().openSideChat(PM, SIDE));
+      const reopened = await screen.findByTestId("side-chat-panel");
+      fireEvent.keyDown(reopened, { key: "Escape" });
+      await waitFor(() => expect(panel()).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(opener));
+    } finally {
+      opener.remove();
+      heightSpy.mockRestore();
+      widthSpy.mockRestore();
+    }
+  });
 });
