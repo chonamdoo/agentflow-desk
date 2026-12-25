@@ -92,6 +92,32 @@ const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
   "workflow.handoff.completed",
 ]);
 
+function hasSessionLimitResume(data: unknown): boolean {
+  if (!data || typeof data !== "object" || !("session" in data)) return false;
+  const session = data.session;
+  return Boolean(
+    session &&
+      typeof session === "object" &&
+      "limitResume" in session &&
+      session.limitResume != null,
+  );
+}
+
+function invalidateLimitResumeSessions(queryClient: QueryClient): void {
+  const transcripts = useTranscriptsStore.getState().byId;
+  void queryClient.invalidateQueries({
+    predicate: (query) => {
+      if (query.queryKey[0] !== "session") return false;
+      const sessionId = query.queryKey[1];
+      if (typeof sessionId !== "string") return false;
+      return (
+        (Object.hasOwn(transcripts, sessionId) && transcripts[sessionId]?.limitResume != null) ||
+        hasSessionLimitResume(query.state.data)
+      );
+    },
+  });
+}
+
 function providerViews(): readonly QueryKey[] {
   return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
 }
@@ -128,9 +154,9 @@ export function onBotChatProgressEvent(listener: BotChatProgressListener): () =>
   return () => botChatProgressListeners.delete(listener);
 }
 
-export function dispatchBotEvent(event: BotRealtimeEvent): void {
+export function dispatchBotEvent(event: BotRealtimeEvent): BotRealtimeEvent | undefined {
   const parsed = BotRealtimeEventSchema.safeParse(event);
-  if (!parsed.success) return;
+  if (!parsed.success) return undefined;
   if (parsed.data.type === "bot.chat.done") {
     recordBotChatTerminal(
       parsed.data.payload.botId,
@@ -146,6 +172,7 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
       );
   }
   for (const listener of botListeners) listener(parsed.data);
+  return parsed.data;
 }
 
 export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
@@ -566,10 +593,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
               .getQueryData<Snapshot>(snapshotKey)
               ?.sessions.find((s) => s.id === env.payload.session.id)
           : undefined;
-      const prevAutoRetry =
-        env.type === "settings.updated"
-          ? queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.sessions.autoRetry
-          : undefined;
       queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
         s ? applyDomainEvent(s, env) : s,
       );
@@ -592,12 +615,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
-        if (
-          prevAutoRetry !== undefined &&
-          prevAutoRetry !== env.payload.settings.sessions.autoRetry
-        ) {
-          void queryClient.invalidateQueries({ queryKey: ["session"] });
-        }
+        invalidateLimitResumeSessions(queryClient);
+      }
+      if (env.type === "bot.estop_changed") {
+        invalidateLimitResumeSessions(queryClient);
       }
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -812,9 +833,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "inbox":
           applyLiveInbox(queryClient, msg);
           break;
-        case "bot_event":
-          dispatchBotEvent(msg.event);
+        case "bot_event": {
+          const event = dispatchBotEvent(msg.event);
+          if (event?.type === "bot.estop_changed") {
+            invalidateLimitResumeSessions(queryClient);
+          }
           break;
+        }
         case "events":
           for (const e of msg.events) {
             if (
