@@ -1978,6 +1978,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(quoteRefs)
         let cleanExcludes = try ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
         let usesRecall = !canonicalQuotes.isEmpty || !cleanExcludes.isEmpty
+        let resolvedClientMessageId = SessionClientMessageIdPolicy.resolve(clientMessageId)
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)/messages",
@@ -1988,7 +1989,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 materialRef: materialRef,
                 quoteRefs: canonicalQuotes.isEmpty ? nil : canonicalQuotes,
                 excludeMemoryIds: cleanExcludes.isEmpty ? nil : cleanExcludes,
-                clientMessageId: clientMessageId
+                clientMessageId: resolvedClientMessageId
             ),
             bearerToken: token,
             classifyRecallSend: usesRecall
