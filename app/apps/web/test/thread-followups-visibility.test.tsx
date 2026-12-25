@@ -217,14 +217,14 @@ describe("ThreadView follow-up visibility", () => {
   it("hides follow-ups and replaces the composer with a guarded restore notice for archived agent sessions", async () => {
     useComposerStore.getState().setText("s-archived-agent", "keep this draft");
     const gate = Promise.withResolvers<void>();
-    const { unarchiveSession } = await setupThread({
+    const { session, unarchiveSession } = await setupThread({
       id: "s-archived-agent",
       sessionArchived: true,
       provider: "never-seen",
     });
     unarchiveSession.mockImplementationOnce(async () => {
       await gate.promise;
-      return makeSession({ id: "s-archived-agent", archivedAt: null });
+      return { ...session, archivedAt: null };
     });
 
     const notice = await screen.findByRole("status");
