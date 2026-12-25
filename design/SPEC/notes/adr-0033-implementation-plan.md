@@ -141,7 +141,8 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 ```sh
 cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolve_bot_turn_permission resolved_permission_for_bot_turn
 cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test bot_write_scope_e2e
-cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test agy_ro_failclosed_e2e --test provider_conformance --test bot_resume_reseed_e2e
+cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test provider_conformance --test bot_resume_reseed_e2e
+cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test s8_bundle_1 -- agy_ro_failclosed_e2e::
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --test bots_write_scope_real_server_e2e
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict
 ```
@@ -272,10 +273,10 @@ sh tools/gallery-gate.sh
 | 권한 표: 저장소 cwd × (Direct, 쓰기 가능 Session, 단일 타깃 Room) × (Claude, Codex, AGY). Claude·Codex는 읽기 전용, AGY는 `capability_unavailable`. 격리 cwd에서는 아홉 칸 모두 기존대로 쓰기 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolved_permission_for_bot_turn`(기존 시험 `DS/providers/mod.rs:1728`을 넓힘) | 강등 분기를 지우면 저장소 cwd의 아홉 칸이 전부 `BotWorkspaceWrite`로 나와 실패한다 |
 | cwd 판정: 위 표의 여섯 경우와 심볼릭 링크 cwd | `... --lib -- classify_bot_cwd` | 이름 검사를 지우면 셋째 줄이 `Isolated`가 된다. `.agent-flow` 검사를 지우면 다섯째 줄이 `Isolated`가 된다 |
 | AGY 경로 거부: 경로 5종(`.git/hooks/x`, `.agent-flow/profiles/x`, `sub/.git/config`, `.git`을 가리키는 심볼릭 링크, worktree의 `.git` 파일) × 맥락 2. 보통 파일은 허용 | `... --lib -- bot_workspace_write`(기존 시험 `DS/agy_acp.rs:7340`을 넓힘) | 제외를 끄면 열 사례가 허용이 된다 |
-| 실서버: 저장소 연결 봇의 AGY 턴이 프로세스 0개, 대체 실행 0개로 거절되고 문구가 저장소용이다. Claude·Codex 가짜 CLI가 받은 인자가 읽기 전용이다 | `... --test agy_ro_failclosed_e2e --test provider_conformance --test bot_write_scope_e2e` | 강등을 끄면 가짜 CLI가 `sandbox_mode="workspace-write"`와 쓰기 규칙을 받는다. 이 시험이 보는 장치는 Desk 안의 강등이다. CLI의 집행을 본다고 적지 않는다(`A33:480`) |
-| 검사 자리: 저장소 cwd의 AGY 턴이 4번의 여섯 자리 각각에서 걸린다. 요청 시점에는 HTTP 거절이 돌아오고, failover 후보에서는 AGY가 빠지고, 그룹 룸 패스에서는 턴 오류가 난다 | `... --test agy_ro_failclosed_e2e --test bot_write_scope_e2e` | 자리 하나가 cwd 종류 없이 권한을 다시 계산하게 되돌리면 그 자리의 사례에서 AGY 턴이 통과한다 |
+| 실서버: 저장소 연결 봇의 AGY 턴이 프로세스 0개, 대체 실행 0개로 거절되고 문구가 저장소용이다. Claude·Codex 가짜 CLI가 받은 인자가 읽기 전용이다 | `... --test provider_conformance --test bot_write_scope_e2e` 및 `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 강등을 끄면 가짜 CLI가 `sandbox_mode="workspace-write"`와 쓰기 규칙을 받는다. 이 시험이 보는 장치는 Desk 안의 강등이다. CLI의 집행을 본다고 적지 않는다(`A33:480`) |
+| 검사 자리: 저장소 cwd의 AGY 턴이 4번의 여섯 자리 각각에서 걸린다. 요청 시점에는 HTTP 거절이 돌아오고, failover 후보에서는 AGY가 빠지고, 그룹 룸 패스에서는 턴 오류가 난다 | `... --test bot_write_scope_e2e` 및 `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 자리 하나가 cwd 종류 없이 권한을 다시 계산하게 되돌리면 그 자리의 사례에서 AGY 턴이 통과한다 |
 | 표지 판정(9번, 단위 수준): 표지 행의 상태가 `available`인 구성에서는 검사 함수가 같은 AGY 권한을 거절하지 않고, `disabled`에서는 거절한다. 이 시험은 첫 겹만 본다. 실제 턴이 풀리는지는 아래 줄이 본다 | `... --lib -- ensure_provider_supports_permission` | 검사를 이름 분기로 되돌리면 `available` 구성에서도 거절돼 실패한다 |
-| 다시 열 때의 실서버 시험(이 조각이 아니라 AGY 집행을 구현하는 변경이 더한다): 표지가 `available`인 서버에서 저장소 cwd의 AGY 봇 턴이 `capability_unavailable` 없이 AGY 전송 시작까지 가고, 전송이 받은 권한이 읽기 전용이다 | `... --test agy_ro_failclosed_e2e` | 둘째 겹(`DS/agy_acp.rs:3447-3455`)을 남겨 두면 턴이 거절돼 실패한다. 9번을 이름 분기로 되돌려도 실패한다. 표지가 `disabled`인 같은 서버에서는 지금처럼 거절돼야 한다 |
+| 다시 열 때의 실서버 시험(이 조각이 아니라 AGY 집행을 구현하는 변경이 더한다): 표지가 `available`인 서버에서 저장소 cwd의 AGY 봇 턴이 `capability_unavailable` 없이 AGY 전송 시작까지 가고, 전송이 받은 권한이 읽기 전용이다 | `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 둘째 겹(`DS/agy_acp.rs:3447-3455`)을 남겨 두면 턴이 거절돼 실패한다. 9번을 이름 분기로 되돌려도 실패한다. 표지가 `disabled`인 같은 서버에서는 지금처럼 거절돼야 한다 |
 | 재개 결속: 같은 봇이 격리 cwd와 저장소 cwd에서 해시가 다르다 | `... --test bot_resume_reseed_e2e` | 해시 계산이 cwd 종류를 넘기지 않으면 두 해시가 같다 |
 | GPUI, Web | WP-3·WP-4의 명령에 저장소 강등 사례 | 서버가 `repo_tree`를 내지 않으면 두 여정 시험이 실패한다 |
 | 모델 | `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict` | `sync_commit`을 올리지 않으면 실패한다 |
