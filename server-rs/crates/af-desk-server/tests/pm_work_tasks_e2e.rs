@@ -3171,7 +3171,7 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
             authorized_estop_epoch: 0,
             request_id: plan_slice_request_id(plan_id, "work", index),
             pinned_provider: provider.to_string(),
-            pinned_model: "model-x".to_string(),
+            pinned_model: "default".to_string(),
             pinned_effort: None,
         },
         completion: WorkCompletion::HumanApproval,
