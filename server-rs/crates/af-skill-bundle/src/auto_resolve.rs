@@ -313,8 +313,8 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_boost: true,
         niche: true,
         skip_slug_segment_matching: true,
-        query_primary: false,
-        keywords: &["solid", "architecture", "srp", "dip", "ocp"],
+        query_primary: true,
+        keywords: &["solid-principles", "srp", "dip", "ocp", "lsp", "isp"],
     },
     SkillAffinity {
         id: "clean-architecture-core",
@@ -357,7 +357,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: true,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["tdd", "test", "testing", "unit", "regression"],
+        keywords: &["tdd", "red-green-refactor", "test-first", "test-driven"],
     },
     SkillAffinity {
         id: "security-audit",
@@ -1918,6 +1918,79 @@ pub fn requests_behavior_qa(query: &str) -> bool {
         || compact.split(['.', '!', '?']).any(korean_qa_request)
 }
 
+fn requests_solid_principles(query: &str, lowered_tokens: &BTreeSet<String>) -> bool {
+    let lowered = query.to_ascii_lowercase();
+    if [
+        "solid architecture",
+        "solid principle",
+        "solid review",
+        "solid design",
+        "solid 원칙",
+        "solid 설계",
+        "solid 아키텍처",
+        "solid 리뷰",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase))
+    {
+        return true;
+    }
+    let has_exact_solid_acronym = query
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|word| word == "SOLID");
+    let has_solid_context = lowered_tokens.contains("review")
+        || lowered_tokens.contains("architecture")
+        || lowered_tokens.contains("principles")
+        || lowered_tokens.contains("srp")
+        || lowered_tokens.contains("ocp")
+        || lowered_tokens.contains("lsp")
+        || lowered_tokens.contains("isp")
+        || lowered_tokens.contains("dip")
+        || lowered.contains("원칙")
+        || lowered.contains("아키텍처")
+        || lowered.contains("설계")
+        || lowered.contains("리뷰")
+        || lowered.contains("검토");
+    has_exact_solid_acronym && has_solid_context
+}
+
+/// Extracts exact opt-in skill IDs and narrow explicit opt-in tokens mentioned in a turn prompt.
+pub fn explicit_opt_in_skill_hints(query: &str) -> Vec<String> {
+    let mut ascii_words = BTreeSet::new();
+    for word in query.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let lower = word.to_ascii_lowercase();
+        if !lower.is_empty() {
+            ascii_words.insert(lower);
+        }
+    }
+    let lowered_full = query.to_ascii_lowercase();
+    let mut hints = BTreeSet::new();
+    for aff in AFFINITIES {
+        if aff.niche && (aff.id == "tdd" || aff.id.contains('-')) && ascii_words.contains(aff.id) {
+            hints.insert(aff.id.to_string());
+        }
+    }
+    for (needle, mapped) in [
+        ("red-green-refactor", "red-green-refactor"),
+        ("test-first", "test-first"),
+        ("test-driven", "test-driven"),
+        ("테스트 주도", "test-driven"),
+    ] {
+        if lowered_full.contains(needle) {
+            hints.insert(mapped.to_string());
+        }
+    }
+    for acronym in ["srp", "ocp", "lsp", "isp", "dip"] {
+        if ascii_words.contains(acronym) {
+            hints.insert(acronym.to_string());
+        }
+    }
+    if requests_solid_principles(query, &ascii_words) {
+        hints.insert("solid-principles".to_string());
+    }
+    hints.into_iter().collect()
+}
+
 fn tokenize_query(query: &str) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     if requests_behavior_qa(query) {
@@ -1945,6 +2018,10 @@ fn tokenize_query(query: &str) -> Vec<String> {
     for (needle, mapped) in [
         ("리뷰", "review"),
         ("보안", "security"),
+        ("red-green-refactor", "red-green-refactor"),
+        ("test-first", "test-first"),
+        ("test-driven", "test-driven"),
+        ("테스트 주도", "test-driven"),
         ("버그", "debug"),
         ("오류", "error"),
         ("에러", "error"),
@@ -2052,6 +2129,9 @@ fn tokenize_query(query: &str) -> Vec<String> {
         if lowered_full.contains(needle) {
             tokens.insert(mapped.to_string());
         }
+    }
+    if requests_solid_principles(query, &tokens) {
+        tokens.insert("solid-principles".to_string());
     }
     tokens.into_iter().collect()
 }

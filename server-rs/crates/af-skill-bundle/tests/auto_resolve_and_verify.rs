@@ -1873,7 +1873,16 @@ fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
         "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
     );
 
-    for query in ["테스트 줄여줘", "테스트 정리해줘", "Rust 함수 구현해줘"] {
+    for query in [
+        "테스트 줄여줘",
+        "테스트 정리해줘",
+        "Rust 함수 구현해줘",
+        "reduce test suite",
+        "remove redundant unit tests",
+        "unit 테스트 줄여줘",
+        "fix regression in parser",
+        "solid border color fix",
+    ] {
         let resolved = resolve_auto_skills(
             &ws.root,
             AutoSkillTaskKind::Coding,
@@ -1886,9 +1895,18 @@ fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
             !ids.contains(&"tdd"),
             "query={query:?} must not auto-select tdd: {ids:?}"
         );
+        assert!(
+            !ids.contains(&"solid-architecture-review"),
+            "query={query:?} must not auto-select solid-architecture-review: {ids:?}"
+        );
     }
 
-    for query in [None, Some("코드 리뷰해줘"), Some("review this PR")] {
+    for query in [
+        None,
+        Some("코드 리뷰해줘"),
+        Some("review this PR"),
+        Some("solid border color fix"),
+    ] {
         let resolved = resolve_auto_skills(
             &ws.root,
             AutoSkillTaskKind::CodeReview,
@@ -1903,30 +1921,76 @@ fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
         );
     }
 
-    let explicit_tdd = resolve_auto_skills(
-        &ws.root,
-        AutoSkillTaskKind::Coding,
-        Some("tdd"),
-        DEFAULT_MAX_AUTO_SKILLS,
-    )
-    .expect("resolve explicit tdd");
-    let tdd_ids: Vec<&str> = explicit_tdd.skills.iter().map(|s| s.id.as_str()).collect();
-    assert!(tdd_ids.contains(&"tdd"), "{tdd_ids:?}");
+    for query in [
+        "tdd",
+        "red-green-refactor로 파서 구현해줘",
+        "test-first로 구현",
+        "test-driven으로 구현",
+        "테스트 주도 개발로 해줘",
+    ] {
+        let resolved = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::Coding,
+            Some(query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve explicit tdd");
+        let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            ids.contains(&"tdd"),
+            "query={query:?} must select tdd: {ids:?}"
+        );
+    }
 
-    let explicit_solid = resolve_auto_skills(
-        &ws.root,
-        AutoSkillTaskKind::CodeReview,
-        Some("SOLID architecture review"),
-        DEFAULT_MAX_AUTO_SKILLS,
-    )
-    .expect("resolve explicit solid architecture review");
-    let solid_ids: Vec<&str> = explicit_solid
-        .skills
-        .iter()
-        .map(|s| s.id.as_str())
-        .collect();
+    let android_ws = TempWorkspace::new("unhook-solid-android");
+    android_ws.write(
+        "build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    android_ws.write("app/src/main/AndroidManifest.xml", "<manifest />");
+    android_ws.write("app/src/main/kotlin/MainActivity.kt", "class MainActivity");
+
+    let web_ws = TempWorkspace::new("unhook-solid-web");
+    web_ws.write(
+        "package.json",
+        r#"{"dependencies":{"react":"19.0.0","next":"15.0.0"},"devDependencies":{"typescript":"5.8.0"}}"#,
+    );
+    web_ws.write("tsconfig.json", "{}");
+
+    for (label, root) in [
+        ("rust", &ws.root),
+        ("android", &android_ws.root),
+        ("web", &web_ws.root),
+    ] {
+        for query in ["SOLID architecture review", "SOLID 리뷰해줘"] {
+            let resolved = resolve_auto_skills(
+                root,
+                AutoSkillTaskKind::CodeReview,
+                Some(query),
+                DEFAULT_MAX_AUTO_SKILLS,
+            )
+            .expect("resolve explicit solid review");
+            let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+            assert!(
+                ids.contains(&"solid-architecture-review"),
+                "ws={label} query={query:?} must select solid-architecture-review: {ids:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints(
+            "Implement a Rust parser with tdd unit tests"
+        ),
+        vec!["tdd"]
+    );
+    assert!(af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints("테스트 줄여줘").is_empty());
     assert!(
-        solid_ids.contains(&"solid-architecture-review"),
-        "{solid_ids:?}"
+        af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints("solid border color fix")
+            .is_empty()
+    );
+    assert_eq!(
+        af_skill_bundle::auto_resolve::explicit_opt_in_skill_hints("SOLID 리뷰해줘"),
+        vec!["solid-principles"]
     );
 }
