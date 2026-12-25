@@ -72,9 +72,60 @@ function capWorkersWhenBusy(): Promise<void> {
   return run.codedenBusyCheck;
 }
 
+const VALUE_FLAGS = new Set([
+  "-c",
+  "--config",
+  "-t",
+  "--testNamePattern",
+  "--project",
+  "--reporter",
+  "--root",
+  "--dir",
+  "--environment",
+  "--pool",
+  "--mode",
+  "--maxWorkers",
+  "--shard",
+  "--outputFile",
+  "--sequence",
+  "--retry",
+  "--bail",
+  "--testTimeout",
+  "--hookTimeout",
+  "--teardownTimeout",
+]);
+
+const SUBCOMMANDS = new Set(["run", "watch", "bench", "related", "list", "typecheck"]);
+
+function isSingleTestFileRun(args: string[]): boolean {
+  const files: string[] = [];
+  let skipNext = false;
+  let sawSubcommand = false;
+  for (const arg of args) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (arg === "--") break;
+    if (VALUE_FLAGS.has(arg)) {
+      skipNext = true;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    if (files.length === 0 && !sawSubcommand && SUBCOMMANDS.has(arg)) {
+      if (arg === "related") return false;
+      sawSubcommand = true;
+      continue;
+    }
+    files.push(arg);
+  }
+  return files.length === 1 && /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(files[0]);
+}
+
 async function checkBusy(): Promise<void> {
   if (process.env.VITEST_MAX_WORKERS) return;
   if (process.argv.some((arg) => arg.startsWith("--maxWorkers"))) return;
+  if (isSingleTestFileRun(process.argv.slice(2))) return;
   const idle = await idleShare(300);
   if (idle >= 0.5) return;
   const workers = Math.max(2, Math.floor(availableParallelism() / 4));
