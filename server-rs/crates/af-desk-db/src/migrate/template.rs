@@ -233,7 +233,9 @@ mod test_open {
         Ok(None)
     }
 
-    pub(super) fn open_in_memory_seeded(dir: Option<&Path>) -> Result<(Connection, bool), DbError> {
+    pub(in crate::migrate) fn open_in_memory_seeded(
+        dir: Option<&Path>,
+    ) -> Result<(Connection, bool), DbError> {
         if let Ok(img) = image(dir)
             && let Ok(bytes) = read_bytes(&img)
             && let Ok(mut conn) = Connection::open_in_memory()
@@ -242,13 +244,15 @@ mod test_open {
                 .is_ok()
         {
             configure_connection(&conn)?;
-            return Ok((conn, finish_seeded_connection(&conn)?));
+            let ready = finish_seeded_connection(&conn)?;
+            return Ok((conn, ready));
         }
         let conn = Connection::open_in_memory()?;
-        Ok((conn, super::super::init_connection(&conn, dir, None)?))
+        let ready = super::super::init_connection(&conn, dir, None)?;
+        Ok((conn, ready))
     }
 
-    pub(super) fn finish_seeded_connection(conn: &Connection) -> Result<bool, DbError> {
+    pub(in crate::migrate) fn finish_seeded_connection(conn: &Connection) -> Result<bool, DbError> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         if super::super::has_table(conn, "desk_flags")? {
             crate::write::ensure_policy_actor_tracking_since_on_conn(conn)?;
