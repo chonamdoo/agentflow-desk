@@ -1,5 +1,6 @@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { useI18n } from "@/lib/i18n";
 import { useProjectActions } from "@/lib/project-actions";
 import { useSnapshot } from "@/lib/queries";
 import { SettingRow, SettingsSection } from "./settings-ui";
@@ -9,7 +10,7 @@ import { SettingRow, SettingsSection } from "./settings-ui";
  * `Project.agentCiEnv`). On by default; off when the project's own tools misbehave under CI.
  */
 export function AgentEnvironmentSettings() {
-  // Undefined until the snapshot loads, so "Add a project" never shows before it has (#400).
+  const { t } = useI18n();
   const projects = useSnapshot().data?.projects;
   const { setAgentCiEnv } = useProjectActions();
   return (
@@ -18,7 +19,7 @@ export function AgentEnvironmentSettings() {
       description="Agent sessions run with CI=true, so installs and other commands never stop at a prompt nobody can answer. Your project's tools then act as they do in CI: Playwright won't reuse a running dev server, fails on test.only and retries failing tests; Yarn won't update the lockfile; Create React App fails the build on warnings. Turn it off for a project whose tools get in the way. Applies to agent sessions opened after the change; your terminals never get it."
     >
       {projects === undefined ? (
-        <div className="px-4 py-3.5" role="status" aria-label="Loading projects">
+        <div className="px-4 py-3.5" role="status" aria-label={t("common.loadingProjects")}>
           <Skeleton className="h-4 w-1/3" />
         </div>
       ) : projects.length === 0 ? (

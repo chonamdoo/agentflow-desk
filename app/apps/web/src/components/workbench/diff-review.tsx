@@ -11,6 +11,7 @@ import {
   type ReviewAnchors,
   rangeLabel,
 } from "@/lib/diff-review";
+import { useI18n } from "@/lib/i18n";
 import { sendToSession } from "@/lib/send-to-session";
 import { formatCombo, matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -160,6 +161,7 @@ function CommentCard({
   comment: ReviewComment;
   outdated?: boolean;
 }) {
+  const { t } = useI18n();
   const { setDraft, save, cancel, edit, remove } = useDiffReviewStore.getState();
   // A comment on its way to the agent reads as sent: no editing until the review settles.
   const locked = useDiffReviewStore((s) => isSending(s, sessionId, comment.id));
@@ -183,8 +185,8 @@ function CommentCard({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label="Edit comment"
-              title="Edit"
+              aria-label={t("diff.editCommentAria")}
+              title={t("common.edit")}
               onClick={() => edit(sessionId, comment.id)}
             >
               <Pencil />
@@ -192,8 +194,8 @@ function CommentCard({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label="Delete comment"
-              title="Delete"
+              aria-label={t("diff.deleteCommentAria")}
+              title={t("common.delete")}
               onClick={() => remove(sessionId, [comment.id])}
             >
               <Trash2 />
@@ -239,7 +241,7 @@ function CommentCard({
               Comment
             </Button>
             <Button size="xs" variant="ghost" onClick={() => cancel(sessionId, comment.id)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
           </div>
         </div>
@@ -270,6 +272,7 @@ export function ReviewBar({
   diffShown?: boolean;
   onShow?: (comment: ReviewComment) => void;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const all = useDiffReviewStore((s) => sessionComments(s, session.id));
   // In the store, not this component: leaving the panel mid-send keeps Send disabled.
@@ -280,8 +283,11 @@ export function ReviewBar({
   const hidden = all.filter((c) => isUnsavedEdit(c) && !(diffShown && c.scopeKey === scopeKey));
   const otherView = hidden.find((c) => c.scopeKey !== scopeKey);
   const cancelHidden = () => {
-    const what = hidden.length === 1 ? "the unsaved comment" : `${hidden.length} unsaved comments`;
-    if (!window.confirm(`Cancel ${what}? What you typed is lost.`)) return;
+    const confirmText =
+      hidden.length === 1
+        ? t("diff.cancelUnsavedOne")
+        : t("diff.cancelUnsavedMany", { count: hidden.length });
+    if (!window.confirm(confirmText)) return;
     for (const c of hidden) useDiffReviewStore.getState().cancel(session.id, c.id);
   };
   const send = () => {
@@ -364,7 +370,7 @@ export function ReviewBar({
             </Button>
           )}
           <Button size="xs" variant="ghost" onClick={cancelHidden}>
-            {hidden.length === 1 ? "Cancel edit" : "Cancel edits"}
+            {t(hidden.length === 1 ? "diff.cancelEdit" : "diff.cancelEdits")}
           </Button>
         </div>
       )}

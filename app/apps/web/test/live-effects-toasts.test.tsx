@@ -241,8 +241,8 @@ describe("toasts while a dark factory runs (#97)", () => {
     const { emit } = setup();
     for (let i = 1; i <= 5; i++) emit(created(i + 1, runFailed(agent(`s-b${i}`, "failed"))));
     expect(await toastCount()).toBe(1);
-    expect(screen.getByText("5 failures need a look")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open inbox" }));
+    expect(screen.getByText(/^(5 failures need a look|확인할 실패 5건)$/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^(Open inbox|확인함 열기)$/ }));
     expect(navigate).toHaveBeenCalledWith({ to: "/inbox", search: {} });
   });
 
@@ -251,7 +251,7 @@ describe("toasts while a dark factory runs (#97)", () => {
     emit(created(2, runFailed(agent("s-b1", "failed"))));
     expect(await screen.findByText("Run failed: Fix bug in s-b1")).toBeTruthy();
     expect(screen.getByText("The agent stopped after a failed command.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    fireEvent.click(screen.getByRole("button", { name: /^(Open|열기)$/ }));
     expect(navigate).toHaveBeenCalledWith({
       to: "/sessions/$sessionId",
       params: { sessionId: "s-b1" },
@@ -277,7 +277,7 @@ describe("toasts while a dark factory runs (#97)", () => {
         }),
       ),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^(Open|열기)$/ }));
     expect(navigate).toHaveBeenCalledWith({
       to: "/inbox",
       search: { item: "inbox:factory-ready:f1" },
@@ -289,7 +289,9 @@ describe("toasts while a dark factory runs (#97)", () => {
     const { emit } = setup({ browser: true });
     for (let i = 1; i <= 5; i++) emit(created(i + 1, runFailed(agent(`s-b${i}`, "failed"))));
     expect(desktop.shown).toHaveLength(5);
-    expect(desktop.onScreen().map((n) => n.opts.title)).toEqual(["5 failures need a look"]);
+    expect(desktop.onScreen().map((n) => n.opts.title)).toEqual([
+      expect.stringMatching(/^(5 failures need a look|확인할 실패 5건)$/),
+    ]);
     // A replaced notification does nothing; the one on screen opens the inbox, once.
     desktop.shown[0]?.click();
     expect(navigate).not.toHaveBeenCalled();

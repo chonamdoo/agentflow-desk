@@ -70,13 +70,13 @@ export function IssueDetailsView({
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--failed)]" />
           <div className="min-w-0 flex-1 space-y-1">
             <p className="text-xs font-medium text-[var(--fg)]">
-              Couldn't load issue #{issueNumber}
+              {t("github.loadIssueFailed", { number: issueNumber })}
             </p>
             <p className="break-words text-2xs text-[var(--fg3)]">
-              {error?.message ?? "Issue details are currently unavailable."}
+              {error?.message ?? t("github.issueUnavailable")}
             </p>
             <p className="text-3xs text-[var(--fg4)]">
-              Retry only re-reads issue #{issueNumber}. No session or action is triggered.
+              {t("github.issueRetryHint", { number: issueNumber })}
             </p>
           </div>
         </div>
@@ -91,7 +91,7 @@ export function IssueDetailsView({
           }}
         >
           <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} />
-          {isFetching ? "Retrying…" : "Retry"}
+          {t(isFetching ? "github.retrying" : "update.retry")}
         </Button>
       </div>
     );
@@ -120,7 +120,7 @@ export function IssueDetailsView({
             <StateIcon className="size-3 shrink-0" />
             <span>{t(detail.state === "open" ? "status.issue.open" : "status.issue.closed")}</span>
           </span>
-          <span className="font-mono text-3xs">{detail.author ?? "unassigned"}</span>
+          <span className="font-mono text-3xs">{detail.author ?? t("github.unassigned")}</span>
           <span className="font-mono text-3xs tabular-nums">
             {t("time.updated", { ago: ago(detail.updatedAt, lang) })}
           </span>
@@ -138,7 +138,7 @@ export function IssueDetailsView({
               className="max-sm:min-h-11"
               onClick={() => onStartSession(detail)}
             >
-              <ChevronRight className="size-3" /> Start
+              <ChevronRight className="size-3" /> {t("github.start")}
             </Button>
           )}
           {detail.sessionIds.map((sessionId) => (
@@ -148,7 +148,7 @@ export function IssueDetailsView({
               params={{ sessionId }}
               className="inline-flex items-center gap-1 text-2xs text-[var(--ember)] hover:underline"
             >
-              Session {sessionId.slice(0, 8)}
+              {t("github.sessionShort", { id: sessionId.slice(0, 8) })}
               <ArrowUpRight className="size-3" />
             </Link>
           ))}
@@ -157,21 +157,21 @@ export function IssueDetailsView({
 
       <section className="space-y-2">
         <h3 className="text-2xs font-medium tracking-wider text-[var(--fg4)] uppercase">
-          Description
+          {t("github.description")}
         </h3>
         {detail.body?.trim() ? (
           <Markdown className="text-[length:var(--t-ui)]">{detail.body}</Markdown>
         ) : (
-          <p className="text-xs text-[var(--fg3)]">No description provided.</p>
+          <p className="text-xs text-[var(--fg3)]">{t("github.noDescription")}</p>
         )}
       </section>
 
       <section className="space-y-2">
         <h3 className="text-2xs font-medium tracking-wider text-[var(--fg4)] uppercase">
-          Comments · {detail.recentComments.length}
+          {t("github.commentsCount", { count: detail.recentComments.length })}
         </h3>
         {detail.recentComments.length === 0 ? (
-          <p className="text-xs text-[var(--fg3)]">No comments loaded.</p>
+          <p className="text-xs text-[var(--fg3)]">{t("github.noComments")}</p>
         ) : (
           <div className="space-y-2">
             {detail.recentComments.map((comment) => (
@@ -182,7 +182,7 @@ export function IssueDetailsView({
                 <div className="flex items-center gap-2 text-2xs">
                   <MessageSquare className="size-3 text-[var(--fg4)]" />
                   <span className="font-medium text-[var(--fg)]">
-                    {comment.author ?? "someone"}
+                    {comment.author ?? t("github.someone")}
                   </span>
                   <span className="ml-auto font-mono text-3xs text-[var(--fg4)]">
                     {ago(comment.createdAt, lang)}
