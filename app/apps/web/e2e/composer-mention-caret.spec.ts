@@ -206,4 +206,158 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     expect(persistedUserTexts).toEqual([EXPECTED_MESSAGE]);
     expect(pageErrors).toEqual([]);
   });
+
+  test("shows bots before 300ms /files response and caps rapid 5-char /files requests", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const authHeaders = { authorization: `Bearer ${server.token}` };
+    const setupRes = await page.request.fetch(`${server.url}/api/setup/complete`, {
+      method: "POST",
+      headers: authHeaders,
+      data: {},
+    });
+    expect(setupRes.status()).toBeLessThan(300);
+
+    const projectRes = await page.request.fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: authHeaders,
+      data: { name: "Mention Perf E2E", path: server.repo, defaultBranch: "main" },
+    });
+    expect(projectRes.status(), await projectRes.text()).toBe(201);
+    const { project } = (await projectRes.json()) as { project: { id: string } };
+
+    for (const bot of [
+      {
+        botId: "mention-alpha-bot",
+        slug: "mention-alpha-bot",
+        displayName: "Alpha Mention Bot",
+        role: "coordinator",
+        agentHarness: "claude",
+        model: "claude-sonnet-4-6",
+      },
+      {
+        botId: "mention-beta-bot",
+        slug: "mention-beta-bot",
+        displayName: "Beta Mention Bot",
+        role: "coding",
+        agentHarness: "claude",
+        model: "claude-sonnet-4-6",
+      },
+    ]) {
+      const botRes = await page.request.fetch(`${server.url}/api/bots`, {
+        method: "POST",
+        headers: authHeaders,
+        data: bot,
+      });
+      expect(botRes.status(), await botRes.text()).toBe(201);
+    }
+
+    const sessionRes = await page.request.fetch(`${server.url}/api/sessions`, {
+      method: "POST",
+      headers: authHeaders,
+      data: {
+        projectId: project.id,
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        purpose: "mention-perf-3308",
+        role: "orchestrator",
+        workKey: "issue:3308",
+        autonomy: "supervised",
+        cwd: server.repo,
+      },
+    });
+    expect(sessionRes.status(), await sessionRes.text()).toBe(201);
+    const { session } = (await sessionRes.json()) as { session: { id: string } };
+
+    const origin = new URL(server.url).origin;
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${origin}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "networkidle",
+    });
+
+    const sessionFilesPath = `/api/sessions/${encodeURIComponent(session.id)}/files`;
+    const sessionCommandsPath = `/api/sessions/${encodeURIComponent(session.id)}/commands`;
+    let sessionCommandsRequests = 0;
+    let sessionFilesResponses = 0;
+    page.on("request", (req) => {
+      if (new URL(req.url()).pathname === sessionCommandsPath) {
+        sessionCommandsRequests += 1;
+      }
+    });
+    page.on("response", (res) => {
+      if (new URL(res.url()).pathname === sessionFilesPath) {
+        sessionFilesResponses += 1;
+      }
+    });
+    await page.route(`**${sessionFilesPath}`, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await route.continue().catch(() => undefined);
+    });
+
+    await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
+    const sessionTextarea = page.locator("fieldset textarea").first();
+    await expect(sessionTextarea).toBeVisible({ timeout: 15_000 });
+    expect(sessionCommandsRequests).toBe(0);
+
+    const [botsPrefetchRes, commandsPrefetchRes] = await Promise.all([
+      page.waitForResponse(
+        (res) => res.request().method() === "GET" && new URL(res.url()).pathname === "/api/bots",
+        { timeout: 10_000 },
+      ),
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "GET" && new URL(res.url()).pathname === sessionCommandsPath,
+        { timeout: 10_000 },
+      ),
+      sessionTextarea.click(),
+    ]);
+    expect(botsPrefetchRes.status()).toBe(200);
+    expect(commandsPrefetchRes.status()).toBe(200);
+
+    await page.keyboard.type("@", { delay: 0 });
+    const alphaBotOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "Alpha Mention Bot",
+    });
+    const betaBotOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "Beta Mention Bot",
+    });
+    await expect(alphaBotOption.first()).toBeVisible({ timeout: 5_000 });
+    await expect(betaBotOption.first()).toBeVisible({ timeout: 5_000 });
+    expect(sessionFilesResponses).toBe(0);
+
+    await page.keyboard.press("ArrowDown");
+    const selectedOption = page.locator('[role="listbox"] [role="option"][aria-selected="true"]');
+    await expect(selectedOption).toContainText("Beta Mention Bot");
+
+    const sessionReadmeOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "README.md",
+    });
+    await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
+    await expect(selectedOption).toContainText("Beta Mention Bot");
+
+    const projectFilesPath = `/api/projects/${encodeURIComponent(project.id)}/files`;
+    let projectFilesRequests = 0;
+    await page.route(`**${projectFilesPath}`, async (route) => {
+      projectFilesRequests += 1;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await route.continue().catch(() => undefined);
+    });
+
+    await page.goto(`${origin}/projects/${encodeURIComponent(project.id)}/new`);
+    const newTextarea = page.locator("fieldset textarea").first();
+    await expect(newTextarea).toBeVisible({ timeout: 15_000 });
+    await newTextarea.click();
+    await page.keyboard.type("@readm", { delay: 10 });
+
+    const newReadmeOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "README.md",
+    });
+    await expect(newReadmeOption.first()).toBeVisible({ timeout: 10_000 });
+    expect(projectFilesRequests).toBeGreaterThanOrEqual(1);
+    expect(projectFilesRequests).toBeLessThanOrEqual(2);
+    expect(pageErrors).toEqual([]);
+  });
 });

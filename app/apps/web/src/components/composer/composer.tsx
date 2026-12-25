@@ -170,6 +170,7 @@ export function Composer({
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
+      onPrefetchSuggestions={suggestions.prefetch}
       textareaRef={ref}
       focusOnMount={focusOnMount}
       newConversation={newConversation}

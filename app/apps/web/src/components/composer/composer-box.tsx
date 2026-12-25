@@ -86,6 +86,7 @@ export function ComposerBox({
   onKeyDown,
   onCaret,
   onOpenSuggestions,
+  onPrefetchSuggestions,
   textareaRef,
   focusOnMount,
   newConversation = false,
@@ -110,6 +111,7 @@ export function ComposerBox({
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   onCaret?: (caret: number) => void;
   onOpenSuggestions?: () => void;
+  onPrefetchSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   focusOnMount?: boolean;
   newConversation?: boolean;
@@ -186,6 +188,7 @@ export function ComposerBox({
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
   const initialFocusDoneRef = useRef(false);
+  const autoFocusingRef = useRef(false);
   const composingRef = useRef(false);
   const bindTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
@@ -217,7 +220,12 @@ export function ComposerBox({
         return;
       }
       initialFocusDoneRef.current = true;
-      node.focus({ preventScroll: true });
+      autoFocusingRef.current = true;
+      try {
+        node.focus({ preventScroll: true });
+      } finally {
+        autoFocusingRef.current = false;
+      }
     },
     [draftKey, focusOnMount, locked, newConversation, ref],
   );
@@ -372,11 +380,20 @@ export function ComposerBox({
             ref={bindTextareaRef}
             value={draft.text}
             rows={1}
+            onPointerDown={() => {
+              if (!locked) onPrefetchSuggestions?.();
+            }}
+            onClick={() => {
+              if (!locked) onPrefetchSuggestions?.();
+            }}
             onFocus={() => {
               if (newConversation && isCoarsePointer()) {
                 forgetComposerFocus(draftKey);
               } else {
                 rememberComposerFocus(draftKey);
+              }
+              if (!autoFocusingRef.current && !locked) {
+                onPrefetchSuggestions?.();
               }
             }}
             onBlur={() => forgetComposerFocus(draftKey)}
