@@ -452,7 +452,7 @@ fn finalize_bucket(
     }
 }
 
-fn format_transition_summary(
+pub(crate) fn format_transition_summary(
     total_events: usize,
     events: &[TransitionEvent],
     max_bytes: usize,
