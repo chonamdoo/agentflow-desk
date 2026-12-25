@@ -138,7 +138,7 @@ describe("session tool approval attention", () => {
     });
 
     const nativeContent = nativeNotificationContent(notifiedItem);
-    expect(nativeContent.title).toBe("Approval needed");
+    expect(nativeContent.title).toMatch(/^(Approval needed|승인 필요)$/);
     expect(nativeContent.body).toBe("Bash (high)");
     expect(nativeContent.body).not.toContain("TOP_SECRET_USER_PROMPT");
     expect(nativeContent.body).not.toContain("private-prompt.txt");

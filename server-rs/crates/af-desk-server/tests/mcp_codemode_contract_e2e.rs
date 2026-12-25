@@ -915,7 +915,7 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
     use af_desk_server::agent_instructions::{
         AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER,
     };
-    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.0.0")
+    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.1.0")
         .unwrap()
         .unwrap();
     let digest = sha256_lower_hex(release.raw_skill_md);

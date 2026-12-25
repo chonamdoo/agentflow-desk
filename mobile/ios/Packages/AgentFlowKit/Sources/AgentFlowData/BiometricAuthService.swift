@@ -18,7 +18,7 @@ public final class LocalBiometricAuthenticator: BiometricAuthenticator, Sendable
                 if success {
                     continuation.resume(returning: .success(()))
                 } else {
-                    let message = evalError?.localizedDescription ?? "Biometric verification was cancelled."
+                    let message = evalError?.localizedDescription ?? "Face ID 확인이 취소됐습니다."
                     continuation.resume(returning: .failure(.biometricFailed(message)))
                 }
             }

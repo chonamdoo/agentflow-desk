@@ -1,6 +1,7 @@
 import type { FactoryScorecardRow, ScorecardAgent } from "@codeden/contracts";
 import { shortDuration } from "@/components/factory-view/view-stats";
 import { money, percent } from "@/components/usage/format";
+import { t } from "@/lib/i18n";
 
 /**
  * The factory scorecard's figures as the panel shows them (§10.1): who built or reviewed, and the
@@ -16,8 +17,8 @@ export type ProviderNames = (provider: string) => string;
 
 /** "Claude · claude-opus-4-5", "Codex · default model", or "No review". */
 export function agentLabel(agent: ScorecardAgent | null, names: ProviderNames): string {
-  if (!agent) return "No review";
-  return `${names(agent.provider)} · ${agent.model ?? "default model"}`;
+  if (!agent) return t("usage.cost.noReview");
+  return `${names(agent.provider)} · ${agent.model ?? t("usage.cost.defaultModel")}`;
 }
 
 /** The row's name in a view: its builder, its reviewer, or "builder → reviewer". */
@@ -50,20 +51,24 @@ export function medianMerge(row: FactoryScorecardRow): string {
 /** Merges a person spot-checked and the problems they found ("3 · 1 problem"); "—" with none. */
 export function spotChecks(row: FactoryScorecardRow): string {
   if (row.spotChecked === 0) return "—";
-  const problems = row.spotProblems === 1 ? "1 problem" : `${row.spotProblems} problems`;
-  return `${row.spotChecked} · ${problems}`;
+  return t(row.spotProblems === 1 ? "usage.cost.spotChecksOne" : "usage.cost.spotChecksMany", {
+    checked: row.spotChecked,
+    problems: row.spotProblems,
+  });
 }
 
 /** "3 merges spot-checked by a person, 1 with a problem". */
 export function spotChecksTitle(row: FactoryScorecardRow): string {
-  const checked = `${row.spotChecked} merge${row.spotChecked === 1 ? "" : "s"} spot-checked by a person`;
-  return `${checked}, ${row.spotProblems} with a problem`;
+  return t(
+    row.spotChecked === 1 ? "usage.cost.spotChecksTitleOne" : "usage.cost.spotChecksTitleMany",
+    { checked: row.spotChecked, problems: row.spotProblems },
+  );
 }
 
 /** "≈ $4.10" estimated, "$4.10" reported, "Not priced" when nothing could be, "—" without a merge. */
 export function costPerMerge(row: FactoryScorecardRow): string {
   if (row.costPerMergeUsd === null) return "—";
-  if (row.costUsd === 0 && row.unpricedTurns > 0) return "Not priced";
+  if (row.costUsd === 0 && row.unpricedTurns > 0) return t("ambient.todayCostUnknown");
   return money(row.costPerMergeUsd, row.estimatedUsd > 0);
 }
 
@@ -72,11 +77,20 @@ export function costPerMerge(row: FactoryScorecardRow): string {
  * list prices): ≈ $61.60 over 15 items · 2 turns not priced".
  */
 export function costPerMergeTitle(row: FactoryScorecardRow): string {
-  const kind = row.apiEquivalent ? "API-equivalent cost per merge" : "Cost per merge";
-  const estimated = row.estimatedUsd > 0 ? " (estimated from list prices)" : "";
+  const kind = t(
+    row.apiEquivalent ? "usage.cost.apiEquivalentPerMerge" : "usage.cost.costPerMerge",
+  );
+  const estimated = row.estimatedUsd > 0 ? t("usage.cost.estimatedSuffix") : "";
+  const items = t(row.finished === 1 ? "usage.cost.itemOne" : "usage.cost.itemMany");
   return [
-    `${kind}, failures included${estimated}: ${money(row.costUsd, row.estimatedUsd > 0)} over ${row.finished} item${row.finished === 1 ? "" : "s"}`,
-    row.unpricedTurns > 0 ? `${row.unpricedTurns} turns not priced` : null,
+    t("usage.cost.costPerMergeTitle", {
+      kind,
+      estimated,
+      cost: money(row.costUsd, row.estimatedUsd > 0),
+      count: row.finished,
+      items,
+    }),
+    row.unpricedTurns > 0 ? t("usage.cost.unpricedTurns", { count: row.unpricedTurns }) : null,
   ]
     .filter(Boolean)
     .join(" · ");

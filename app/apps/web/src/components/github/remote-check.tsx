@@ -4,6 +4,7 @@ import { AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
@@ -26,6 +27,7 @@ export function CheckRemoteButton({
   layout?: "stacked" | "inline";
   className?: string;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const check = useMutation({
     mutationFn: () => client.refreshProject(projectId),
@@ -34,7 +36,9 @@ export function CheckRemoteButton({
     },
   });
   const result = check.data;
-  const text = check.isError ? `Couldn't check: ${check.error.message}` : result?.message;
+  const text = check.isError
+    ? t("github.checkFailed", { message: check.error.message })
+    : result?.message;
   return (
     <span
       className={cn(
@@ -51,7 +55,7 @@ export function CheckRemoteButton({
         data-testid="check-remote"
       >
         <RefreshCw className={cn(check.isPending && "animate-spin")} />
-        {check.isPending ? "Checking…" : "Check again"}
+        {t(check.isPending ? "github.checking" : "github.checkAgain")}
       </Button>
       <span
         role="status"
@@ -76,15 +80,16 @@ export function CheckRemoteButton({
  * its own. The user restores the remote and checks again, or makes the project local-only.
  */
 export function RemoteWarningBanner({ project }: { project: Project }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const disconnect = useMutation({
     mutationFn: () => client.disconnectGithub(project.id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success(`${project.name} is now a local-only project`);
+      toast.success(t("github.disconnectedSuccess", { name: project.name }));
     },
-    onError: (e) => toast.error("Couldn't disconnect GitHub", { description: e.message }),
+    onError: (e) => toast.error(t("github.disconnectFailed"), { description: e.message }),
   });
   if (project.kind !== "github" || !project.remoteWarning) return null;
   const { owner, repo } = project.github;
@@ -97,7 +102,7 @@ export function RemoteWarningBanner({ project }: { project: Project }) {
     >
       <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--needs)]" />
       <div className="min-w-0 flex-1 space-y-1">
-        <p className="text-[13px] font-medium">The GitHub remote is missing</p>
+        <p className="text-[length:var(--t-ui)] font-medium">{t("github.remoteMissingTitle")}</p>
         <p className="text-xs leading-relaxed text-muted-foreground">
           {remoteUrl ? (
             <>
@@ -120,7 +125,7 @@ export function RemoteWarningBanner({ project }: { project: Project }) {
             onClick={() => disconnect.mutate()}
             disabled={disconnect.isPending}
           >
-            Make local-only
+            {t("github.makeLocalOnly")}
           </Button>
         </div>
       </div>
