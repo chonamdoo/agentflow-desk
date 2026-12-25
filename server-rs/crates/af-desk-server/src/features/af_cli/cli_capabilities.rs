@@ -386,7 +386,7 @@ impl AfCliCapabilityProbe {
         });
     }
 
-    pub(crate) async fn refresh(&self) {
+    pub async fn refresh(&self) {
         if let Some(data_dir) = self.data_dir.clone() {
             self.refresh_from(&data_dir).await;
         }

@@ -771,11 +771,11 @@ impl ServerState {
         session.report_mcp_host = report_mcp_host
             .clone()
             .map(|host| host as Arc<dyn crate::session_state::ReportServerStarter>);
+        session.server_token = Some(auth.token.clone());
         session.active_account_turns = Arc::clone(&active_account_turns);
         session.logging_out_accounts = Arc::clone(&logging_out_accounts);
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
-            server_token: Some(auth.token.clone()),
             auth_checks: Arc::clone(&auth_checks),
             usage_cache: Arc::clone(&usage_cache),
             ..Batch3State::assemble(Arc::new(session))
@@ -1179,12 +1179,14 @@ impl ServerState {
         if batch3_state.session.work_tasks_host.get().is_none() {
             return Err(std::io::Error::other(
                 "work_tasks_host was not registered on SessionRuntimeState",
-            ));
+            )
+            .into());
         }
         if batch3_state.session.pm_turn_starter.get().is_none() {
             return Err(std::io::Error::other(
                 "pm_turn_starter was not registered on SessionRuntimeState",
-            ));
+            )
+            .into());
         }
         Ok(Self {
             config,

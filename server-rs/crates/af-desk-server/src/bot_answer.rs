@@ -76,7 +76,7 @@ fn describe_selection(db: &DeskDb, selection: &BotAnswerSelection) -> Result<Val
     }))
 }
 
-pub fn describe_answer(
+pub(crate) fn describe_answer(
     db: &DeskDb,
     rules: &ProviderRules<'_>,
     bot: &Value,

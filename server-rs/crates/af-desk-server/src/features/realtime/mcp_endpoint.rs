@@ -1571,7 +1571,7 @@ async fn handle_tool_call(
         .await
         .map(McpToolOutput::structured),
         "desk.bots.list" => {
-            let direct_api = Arc::clone(&ctx.batch3.direct_api);
+            let direct_api = Arc::clone(&ctx.batch3.bot.direct_api);
             run_db(ctx.db, move |db| {
                 let bots = crate::bot_write_scope::with_effective_write_scopes(
                     db,
