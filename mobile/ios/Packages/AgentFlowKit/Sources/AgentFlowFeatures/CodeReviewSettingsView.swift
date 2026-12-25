@@ -105,7 +105,8 @@ public final class CodeReviewSettingsViewModel {
             baseline: baselineDraft,
             canEditWorkspace: canEditWorkspace,
             isSaving: isSaving,
-            isLoadingStatus: isLoadingStatus
+            isLoadingStatus: isLoadingStatus,
+            providers: providers
         )
     }
 

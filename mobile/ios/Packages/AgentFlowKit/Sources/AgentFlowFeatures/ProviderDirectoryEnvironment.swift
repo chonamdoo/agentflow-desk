@@ -50,12 +50,12 @@ final class ProviderDirectoryModel {
         while !Task.isCancelled {
             do {
                 let next = try await fetch()
-                guard request.accepts(connection) else { return }
+                guard ProviderDirectoryScope(connection.state) == scope, request.accepts(connection) else { return }
                 loaded = next
                 loadedScope = scope
                 return
             } catch {
-                guard request.accepts(connection, error: error) else { return }
+                guard ProviderDirectoryScope(connection.state) == scope, request.accepts(connection, error: error) else { return }
                 if case DomainError.unauthorized = error { return }
             }
             do { try await pause() } catch { return }

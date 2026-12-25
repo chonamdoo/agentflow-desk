@@ -143,5 +143,21 @@ final class ProviderFollowUpTests: XCTestCase {
         XCTAssertTrue(ReviewPolicyLogic.models(for: "aurora-cli", in: status).isEmpty)
         let unlisted = ReviewPolicyLogic.addReviewerSlot(to: stored, status: status, accounts: [])
         XCTAssertEqual(unlisted.slots.map(\.primary.provider), ["aurora-cli", "aurora"])
+
+        let blocked = ReviewStatus(
+            projectId: "p1",
+            supportsPolicyConfig: true,
+            stackConflict: true,
+            units: [ReviewUnit(provider: "aurora", usable: false, accountIds: [])]
+        )
+        XCTAssertEqual(
+            ReviewPolicyLogic.accountBlockers(draft: stored, status: blocked, providers: testProviders),
+            ["slot-1 (aurora-cli)"]
+        )
+        XCTAssertFalse(
+            ReviewPolicyLogic.canSaveDraft(
+                status: blocked, draft: stored, baseline: stored, canEditWorkspace: true, isSaving: false, providers: testProviders
+            )
+        )
     }
 }
