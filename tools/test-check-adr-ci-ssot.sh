@@ -1286,6 +1286,7 @@ node -e '
     "af-desk-server-default",
     "filterset.txt is missing or empty",
     "!cancelled()",
+    "needs.plan.result == \x27success\x27",
   ];
   for (const snippet of requiredAdrSnippets) {
     if (!adrYml.includes(snippet)) {
@@ -1401,10 +1402,21 @@ assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_web_e2e" "false"
 assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_rust_test_build" "false"
 PLAN_CASES=$((PLAN_CASES + 1))
 
+reset_plan_box
+mkdir -p "$PLAN_BOX/app/apps/web/src/components"
+echo "export const x = 1;" > "$PLAN_BOX/app/apps/web/src/components/example.ts"
+git -C "$PLAN_BOX" add app/apps/web/src/components/example.ts
+WEB_TS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "web_ts" "$WEB_TS_PLAN" "full_run" "false"
+assert_plan_field "web_ts" "$WEB_TS_PLAN" "categories" "web"
+PLAN_CASES=$((PLAN_CASES + 1))
+
 for fallback_path in \
   "tools/helper.sh" \
   ".github/workflows/adr-dev-guide-ci.yml" \
   "docs/design/sample.md" \
+  "docs/design/a/b.mjs" \
+  "docs/sub/script.ts" \
   "docs/handoff/new.mjs" \
   "docs/handoff/new.js" \
   "docs/handoff/new.ts" \
@@ -1418,6 +1430,7 @@ for fallback_path in \
   if [ -f "$PLAN_BOX/$fallback_path" ]; then
     echo "change" >> "$PLAN_BOX/$fallback_path"
   else
+    mkdir -p "$(dirname "$PLAN_BOX/$fallback_path")"
     echo "new" > "$PLAN_BOX/$fallback_path"
     git -C "$PLAN_BOX" add "$fallback_path"
   fi

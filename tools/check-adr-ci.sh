@@ -602,10 +602,11 @@ parse_only_stage10_substeps() {
 
 classify_changed_path() {
   case "$1" in
-    *.rs|*/generated|*/generated/*|*/generated-*|*/Generated*|docs/design/*|*.mjs|*.js|*.ts|*.sh|*.py|*.json|*.toml|*.yml|*.yaml) return 1 ;;
-    docs/*|evidence/*) printf 'docs' ;;
+    *.rs|*/generated|*/generated/*|*/generated-*|*/Generated*) return 1 ;;
     app/apps/web/src/*|app/apps/web/e2e/*) printf 'web' ;;
     mobile/android/*|mobile/ios/*) printf 'mobile' ;;
+    docs/design/*|*.mjs|*.js|*.ts|*.sh|*.py|*.json|*.toml|*.yml|*.yaml) return 1 ;;
+    docs/*|evidence/*) printf 'docs' ;;
     */*) return 1 ;;
     *.md) printf 'docs' ;;
     *) return 1 ;;
@@ -1037,7 +1038,7 @@ run_stage_8() {
   listed="$(desk_server_test --lib -- --list)"
   test_names="$(printf '%s\n' "$listed" | sed -n 's/: test$//p')"
   for filter in "${SERVER_LIB_TEST_FILTERS[@]}"; do
-    if ! printf '%s\n' "$test_names" | grep -Fq -e "$filter"; then
+    if [[ "$test_names" != *"$filter"* ]]; then
       echo "check-adr-ci.sh: Stage 8 failed (lib test filter matches no test: $filter)" >&2
       exit 1
     fi

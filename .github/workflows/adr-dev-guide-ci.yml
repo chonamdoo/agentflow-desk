@@ -495,7 +495,7 @@ jobs:
   web-and-e2e:
     name: Web Unit, Build & Playwright E2E
     needs: [plan, rust-test-build]
-    if: '!cancelled() && needs.plan.outputs.run_web_e2e == ''true'' && (needs.rust-test-build.result == ''success'' || needs.rust-test-build.result == ''skipped'')'
+    if: "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_web_e2e == 'true' && (needs.rust-test-build.result == 'success' || needs.rust-test-build.result == 'skipped') }}"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
