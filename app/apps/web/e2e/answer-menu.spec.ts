@@ -188,8 +188,10 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.goto(`${server.url}/projects/${project.id}?tab=work`);
     const titles: string[] = (await sideChats()).map((s: { title: string }) => s.title);
     expect(titles).toHaveLength(count);
+    await expect(page.getByRole("tab", { name: "활성 · 1", exact: true })).toBeVisible();
+    await expect(page.getByRole("main").locator(`[data-session-id="${session.id}"]`)).toBeVisible();
     for (const title of titles) {
-      await expect(page.getByRole("main").getByText(title).first()).toBeVisible();
+      await expect(page.getByRole("main").getByText(title)).toHaveCount(0);
     }
     await page.getByRole("button", { name: "최근 대화", exact: true }).first().click();
     await expect(
@@ -314,12 +316,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     };
     await askAsideFrom(`/projects/${project.id}`);
     await page.goto(`${server.url}/projects/${project.id}?tab=work`);
-    await expect(
-      page
-        .getByRole("main")
-        .getByText(titles[0] as string)
-        .first(),
-    ).toBeVisible();
+    await expect(page.getByRole("tab", { name: "활성 · 1", exact: true })).toBeVisible();
+    await expect(page.getByRole("main").locator(`[data-session-id="${session.id}"]`)).toBeVisible();
+    await expect(page.getByRole("main").getByText(titles[0] as string)).toHaveCount(0);
     await expect(side).toHaveCount(0);
     await api("PATCH", "/settings", { factory: { enabled: true } });
     await api("PUT", `/projects/${project.id}/vision`, {

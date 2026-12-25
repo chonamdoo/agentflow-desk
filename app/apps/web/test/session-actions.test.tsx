@@ -630,6 +630,29 @@ describe("archived sessions", () => {
     expect(times).toEqual([...times].sort((a, b) => b - a));
   });
 
+  it("excludes side chats from activeSessions and active count regardless of provider", () => {
+    const base = list.find(
+      (s) => s.projectId === "p-storefront" && s.role === "agent" && !s.archivedAt,
+    );
+    if (!base) throw new Error("expected active storefront agent session");
+    const sideChat: Session = {
+      ...base,
+      id: "s-side-unseen",
+      provider: "unseen-provider",
+      forkedFrom: { sessionId: base.id, checkpoint: null, kind: "side_chat" },
+    };
+    const withSideChat = [...list, sideChat];
+    const without = activeSessions(list, "p-storefront");
+    const active = activeSessions(withSideChat, "p-storefront");
+    expect(active.some((s) => s.id === base.id)).toBe(true);
+    expect(active.some((s) => s.id === sideChat.id)).toBe(false);
+    expect(active).toHaveLength(without.length);
+    const counts = { "p-storefront": 40 };
+    expect(
+      sessionCounts({ sessions: withSideChat, archivedSessionCounts: counts }, "p-storefront"),
+    ).toEqual({ active: without.length, archived: 40 });
+  });
+
   it("pages the archived list from the server (#323)", async () => {
     const client = createMockClient();
     const [first, second] = archived;

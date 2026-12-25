@@ -1,10 +1,12 @@
 import { INBOX_BULK_MAX, type InboxItem } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DismissView, UNDO_MS } from "@/components/inbox/bulk-dismiss";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
 import { InboxPage } from "@/routes/inbox";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import { approvalItem } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
@@ -23,7 +25,15 @@ vi.mock("sonner", () => ({ toast }));
 
 afterEach(() => {
   vi.clearAllMocks();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  useConnectionStore.setState({
+    viewOnly: false,
+    viewOnlyPeriod: 0,
+    disconnected: false,
+    disconnectedAt: null,
+  });
+  useLocaleStore.getState().setLanguage("en");
 });
 
 const NOTICES = [
@@ -327,6 +337,95 @@ describe("dismiss the inbox view (#407)", () => {
     const [message, errorOpts] = toast.error.mock.calls[0] as [string, { description: string }];
     expect(message).toBe("Couldn't undo the dismiss");
     expect(errorOpts.description).toBe("The server is not reachable");
+  });
+
+  it.each([
+    [
+      "viewOnly",
+      () => useConnectionStore.setState({ viewOnly: true }),
+      "This connection is view only, so this action is disabled.",
+    ],
+    [
+      "disconnected",
+      () => useConnectionStore.setState({ disconnected: true }),
+      "You are offline. Reconnect and try again.",
+    ],
+    [
+      "offline browser",
+      () => vi.spyOn(navigator, "onLine", "get").mockReturnValue(false),
+      "You are offline. Reconnect and try again.",
+    ],
+  ])("blocks Dismiss N and shows a visible reason while %s", async (_label, setup, expected) => {
+    setup();
+    const client = createMockClient();
+    const dismiss = vi.spyOn(client, "dismissInbox");
+    renderWithClient(<DismissView items={manyNotices(2)} />, client);
+
+    const button = (await screen.findByRole("button", { name: "Dismiss 2" })) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toBe(expected);
+    fireEvent.click(button);
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+
+  it("blocks confirmation after disconnect and blocks Undo after turning viewOnly", async () => {
+    const client = createMockClient();
+    const dismiss = vi.spyOn(client, "dismissInbox").mockImplementation(async (ids) => ({
+      dismissed: ids.length,
+      ids,
+      kept: 0,
+    }));
+    const restore = vi.spyOn(client, "restoreInbox");
+    renderWithClient(<DismissView items={manyNotices(2)} />, client);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss 2" }));
+    const dialog = await screen.findByRole("alertdialog");
+    act(() => useConnectionStore.setState({ disconnected: true }));
+    const confirm = within(dialog).getByRole("button", { name: "Dismiss 2" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect(within(dialog).getByRole("alert").textContent).toBe(
+      "You are offline. Reconnect and try again.",
+    );
+    fireEvent.click(confirm);
+    expect(dismiss).not.toHaveBeenCalled();
+
+    act(() => useConnectionStore.setState({ disconnected: false }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Dismiss 2" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    const [, opts] = toast.success.mock.calls[0] as [string, { action: { onClick: () => void } }];
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    opts.action.onClick();
+    expect(restore).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      "This connection is view only, so this action is disabled.",
+    );
+  });
+
+  it("sends one dismiss request on same-tick double click and renders Korean copy", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const client = createMockClient();
+    const dismiss = vi.spyOn(client, "dismissInbox").mockImplementation(async (ids) => ({
+      dismissed: ids.length,
+      ids,
+      kept: 0,
+    }));
+    renderWithClient(<DismissView items={manyNotices(2)} />, client);
+
+    fireEvent.click(await screen.findByRole("button", { name: "2개 닫기" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("알림 2개를 닫을까요?")).toBeTruthy();
+    const confirm = within(dialog).getByRole("button", { name: "2개 닫기" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(dismiss).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "알림 2개를 닫았어요",
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "되돌리기" }),
+        }),
+      ),
+    );
   });
 });
 

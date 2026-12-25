@@ -3,6 +3,7 @@ import type {
   InboxItem,
   InboxItemKind,
   SessionToolApprovalRecord,
+  UiLanguage,
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
@@ -42,7 +43,7 @@ import type { KeyValueItem } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isMockMode } from "@/lib/api";
 import { ago } from "@/lib/format";
-import { type MessageKey, useI18n } from "@/lib/i18n";
+import { type MessageKey, translate, useI18n } from "@/lib/i18n";
 import {
   groupInbox,
   type InboxFilter,
@@ -88,23 +89,35 @@ const CANONICAL_INBOX_KINDS: readonly InboxItemKind[] = [
   "message",
 ];
 
-const failedRuns = (n: number) => `${n} failed run${n === 1 ? "" : "s"}`;
+const failedRuns = (n: number, lang: UiLanguage) =>
+  translate(lang, n === 1 ? "inbox.bulk.failedRunOne" : "inbox.bulk.failedRunMany", { count: n });
 
 function DismissFailedRuns({ items }: { items: InboxItem[] }) {
   const { t } = useI18n();
   const dismiss = useBulkDismiss(failedRuns);
+  const blockedReason = dismiss.blockedReason;
   const notices = splitForDismiss(items).dismiss;
   if (notices.length < 2) return null;
   return (
-    <Button
-      size="sm"
-      variant="ghost"
-      className="ml-auto h-6 px-2 text-2xs text-muted-foreground"
-      onClick={() => dismiss.mutate(notices)}
-      disabled={dismiss.isPending}
-    >
-      {t("inbox.dismissAll")}
-    </Button>
+    <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-[var(--s2u)]">
+      {blockedReason && (
+        <span
+          role="alert"
+          className="max-w-full break-words text-right text-2xs text-[var(--failed,var(--status-failed))]"
+        >
+          {blockedReason}
+        </span>
+      )}
+      <Button
+        size="sm"
+        variant="ghost"
+        className="h-6 px-2 text-2xs text-muted-foreground"
+        onClick={() => dismiss.mutate(notices)}
+        disabled={dismiss.isPending || Boolean(blockedReason)}
+      >
+        {t("inbox.dismissAll")}
+      </Button>
+    </div>
   );
 }
 
@@ -716,7 +729,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   )}
                   {groups.map((g) => (
                     <section key={g.id}>
-                      <div className="mb-3 flex items-center gap-2">
+                      <div className="mb-3 flex flex-wrap items-center gap-2">
                         <SectionLabel>
                           {t(`inbox.group.${g.id}`)} · {g.items.length}
                         </SectionLabel>

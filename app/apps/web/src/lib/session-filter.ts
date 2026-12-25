@@ -1,4 +1,4 @@
-import type { Session, Snapshot } from "@codeden/contracts";
+import { isSideChatSession, type Session, type Snapshot } from "@codeden/contracts";
 
 /** Which of a project's sessions the project home lists. */
 export type SessionView = "active" | "archived";
@@ -9,7 +9,10 @@ export type SessionView = "active" | "archived";
  */
 export function activeSessions(sessions: readonly Session[], projectId: string): Session[] {
   return sessions
-    .filter((s) => s.projectId === projectId && s.role === "agent" && !s.archivedAt)
+    .filter(
+      (s) =>
+        s.projectId === projectId && s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
+    )
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
