@@ -177,15 +177,16 @@ pub struct SandboxHarness {
     pub repo_dir: PathBuf,
     config: Config,
     exec_env: TestProviderExecEnv,
+    attach: AfAttachConfig,
     server: Option<RunningServer>,
     _root_guard: TempRootGuard,
 }
 
-async fn launch(config: &Config, exec_env: &TestProviderExecEnv) -> RunningServer {
-    let attach = AfAttachConfig {
-        poll_interval: Duration::from_secs(300),
-        ..AfAttachConfig::default()
-    };
+async fn launch(
+    config: &Config,
+    exec_env: &TestProviderExecEnv,
+    attach: AfAttachConfig,
+) -> RunningServer {
     let server = spawn_isolated_server_with_attach_config(
         config.clone(),
         exec_env.home_dir.clone(),
@@ -209,24 +210,35 @@ async fn launch(config: &Config, exec_env: &TestProviderExecEnv) -> RunningServe
 
 impl SandboxHarness {
     pub async fn start(label: &str) -> Self {
-        Self::start_with_mode_and_env(label, HostMode::Normal, &[]).await
+        Self::start_with_attach(label, AfAttachConfig::default()).await
+    }
+
+    pub async fn start_with_attach(label: &str, attach: AfAttachConfig) -> Self {
+        Self::start_with_mode_and_env(label, HostMode::Normal, &[], attach).await
     }
 
     pub async fn start_with_mode(label: &str, host_mode: HostMode) -> Self {
-        Self::start_with_mode_and_env(label, host_mode, &[]).await
+        Self::start_with_mode_and_env(label, host_mode, &[], AfAttachConfig::default()).await
     }
 
     pub async fn start_with_extra_parent_env(
         label: &str,
         extra_parent_env: &[(&str, &str)],
     ) -> Self {
-        Self::start_with_mode_and_env(label, HostMode::Normal, extra_parent_env).await
+        Self::start_with_mode_and_env(
+            label,
+            HostMode::Normal,
+            extra_parent_env,
+            AfAttachConfig::default(),
+        )
+        .await
     }
 
     async fn start_with_mode_and_env(
         label: &str,
         host_mode: HostMode,
         extra_parent_env: &[(&str, &str)],
+        attach: AfAttachConfig,
     ) -> Self {
         let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -281,7 +293,7 @@ impl SandboxHarness {
             child_env,
             stripped_env_prefixes,
         };
-        let server = launch(&config, &exec_env).await;
+        let server = launch(&config, &exec_env, attach.clone()).await;
         Self {
             root: root.clone(),
             bin_dir,
@@ -290,6 +302,7 @@ impl SandboxHarness {
             repo_dir,
             config,
             exec_env,
+            attach,
             server: Some(server),
             _root_guard: TempRootGuard(root),
         }
@@ -303,7 +316,7 @@ impl SandboxHarness {
         if let Some(server) = self.server.take() {
             server.abort_for_test().await;
         }
-        self.server = Some(launch(&self.config, &self.exec_env).await);
+        self.server = Some(launch(&self.config, &self.exec_env, self.attach.clone()).await);
     }
 
     pub async fn shutdown(mut self) {

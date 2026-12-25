@@ -12,7 +12,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
+use af_desk_server::features::af_cli::attach::AfAttachConfig;
 use af_desk_server::features::af_cli::attach_inbox::{af_action_choice_key, af_action_key};
 use af_desk_server::features::af_cli::cli::{
     build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
@@ -37,6 +39,14 @@ const PINNED_CAPABILITIES: [&str; 5] = ["afdesk/1", "afdesk/2", "afdesk/3", "afd
 const PINNED_VERSION: &str = "2.0.0-alpha.2";
 const PINNED_MACOS_ARM64_SHA256: &str =
     "acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f";
+
+async fn start_without_background_af(label: &str) -> SandboxHarness {
+    let attach = AfAttachConfig {
+        poll_interval: Duration::from_secs(300),
+        ..AfAttachConfig::default()
+    };
+    SandboxHarness::start_with_attach(label, attach).await
+}
 
 fn verified_af(dir: &Path) -> (PathBuf, String, String) {
     let state = env::var_os("AGENT_FLOW_STATE_ROOT")
@@ -456,7 +466,7 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
 }
 
 async fn registered_project(label: &str) -> (SandboxHarness, String) {
-    let h = SandboxHarness::start(label).await;
+    let h = start_without_background_af(label).await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let registration: Value =
@@ -661,7 +671,7 @@ fn count_af_calls(data_dir: &Path) -> usize {
 
 #[tokio::test]
 async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_computed_inbox() {
-    let h = SandboxHarness::start("pinned-act-inbox").await;
+    let h = start_without_background_af("pinned-act-inbox").await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let repo_path = h.repo_dir.canonicalize().unwrap();
