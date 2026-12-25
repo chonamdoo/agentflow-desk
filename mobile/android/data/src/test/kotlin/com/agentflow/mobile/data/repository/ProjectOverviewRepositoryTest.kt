@@ -6,9 +6,11 @@ import com.agentflow.mobile.core.network.api.ProjectOverviewApi
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.ProjectBot
 import com.agentflow.mobile.domain.repository.ProjectGithubCount
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -22,13 +24,16 @@ private const val FETCHED_AT = "2026-12-23T00:00:00Z"
 
 class ProjectOverviewRepositoryTest {
     private val server = MockWebServer()
+    private lateinit var hosts: FakeHostRepository
+    private lateinit var sessionExpiry: SessionExpiry
     private lateinit var host: HostProfile
     private lateinit var repository: ProjectOverviewRepositoryImpl
 
     @Before
     fun setUp() {
         server.start()
-        val hosts = FakeHostRepository()
+        hosts = FakeHostRepository()
+        sessionExpiry = SessionExpiry()
         host = requireNotNull(hosts.activeProfile.value).copy(
             baseUrl = server.url("/").toString().trimEnd('/'),
             scope = MobileScope.MOBILE_READONLY.wire,
@@ -38,7 +43,7 @@ class ProjectOverviewRepositoryTest {
         val json = NetworkModule.provideJson()
         val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         val api = NetworkModule.provideRetrofit(client, json).create(ProjectOverviewApi::class.java)
-        repository = ProjectOverviewRepositoryImpl(hosts, registry, api, SessionExpiry(), json)
+        repository = ProjectOverviewRepositoryImpl(hosts, registry, api, sessionExpiry, json)
     }
 
     @After
@@ -110,6 +115,43 @@ class ProjectOverviewRepositoryTest {
 
         assertTrue(issues().isFailure)
         assertTrue(issues().isFailure)
+    }
+
+    @Test
+    fun aDisconnectedProjectWithCachedCountDoesNotLookLive() = runTest {
+        answer(list("issues", emptyList()))
+
+        assertEquals(
+            ProjectGithubCount.NotConnected(
+                reason = null,
+                previous = ProjectGithubCount.Counted(0, atLeast = false, syncFailed = false, syncedAt = FETCHED_AT),
+            ),
+            issues(known = false).getOrThrow(),
+        )
+    }
+
+    @Test
+    fun qaNodeIsRejectedAndUnauthorizedExpiresSession() = runTest {
+        val qaHost = host.copy(scope = MobileScope.QA_NODE.wire)
+        hosts.activeProfile.value = qaHost
+        listOf(
+            repository.openIssues(qaHost, "p1", true),
+            repository.openPulls(qaHost, "p1", true),
+            repository.bots(qaHost, "p1"),
+        ).forEach { result ->
+            val err = result.exceptionOrNull() as ParityFailureException
+            assertEquals("forbidden", err.code)
+            assertEquals(403, err.httpStatus)
+        }
+        assertEquals(0, server.requestCount)
+
+        hosts.activeProfile.value = host
+        answer("""{"error":{"code":"unauthorized","message":"expired"}}""", code = 401)
+        assertTrue(issues().exceptionOrNull() is UnauthorizedSessionException)
+        assertTrue(sessionExpiry.isExpired(host))
+        assertEquals(1, server.requestCount)
+        assertTrue(issues().exceptionOrNull() is UnauthorizedSessionException)
+        assertEquals(1, server.requestCount)
     }
 
     @Test

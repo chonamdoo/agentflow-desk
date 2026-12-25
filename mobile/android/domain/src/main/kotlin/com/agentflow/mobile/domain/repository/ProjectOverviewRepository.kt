@@ -3,7 +3,7 @@ package com.agentflow.mobile.domain.repository
 import com.agentflow.mobile.core.model.HostProfile
 
 sealed interface ProjectGithubCount {
-    data class NotConnected(val reason: String?) : ProjectGithubCount
+    data class NotConnected(val reason: String?, val previous: Counted? = null) : ProjectGithubCount
     data object NeverSynced : ProjectGithubCount
     data class SyncFailed(val reason: String) : ProjectGithubCount
     data class Counted(

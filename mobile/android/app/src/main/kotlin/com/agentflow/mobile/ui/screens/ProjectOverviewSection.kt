@@ -110,7 +110,7 @@ private fun countText(result: Result<ProjectGithubCount>?): Pair<String, String?
     return result.fold(
         onSuccess = { count ->
             when (count) {
-                is ProjectGithubCount.NotConnected -> "GitHub 연결 없음" to count.reason
+                is ProjectGithubCount.NotConnected -> "GitHub 연결 없음" to notConnectedNote(count)
                 ProjectGithubCount.NeverSynced -> "가져온 적 없음" to "연결된 컴퓨터가 아직 GitHub에서 가져오지 않았습니다."
                 is ProjectGithubCount.SyncFailed -> "가져오지 못함" to count.reason
                 is ProjectGithubCount.Counted -> countedText(count)
@@ -118,6 +118,12 @@ private fun countText(result: Result<ProjectGithubCount>?): Pair<String, String?
         },
         onFailure = { "읽지 못함" to it.message },
     )
+}
+
+private fun notConnectedNote(count: ProjectGithubCount.NotConnected): String? {
+    val previous = count.previous ?: return count.reason
+    val (value, note) = countedText(previous)
+    return listOfNotNull(count.reason, "연결 해제 전 예전 값: $value", note).joinToString(" · ")
 }
 
 private fun countedText(count: ProjectGithubCount.Counted): Pair<String, String?> {

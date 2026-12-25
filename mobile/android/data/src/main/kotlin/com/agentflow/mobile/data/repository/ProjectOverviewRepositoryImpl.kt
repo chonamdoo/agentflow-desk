@@ -82,12 +82,17 @@ class ProjectOverviewRepositoryImpl @Inject constructor(
                 else -> ProjectGithubCount.NeverSynced
             }
         }
-        return ProjectGithubCount.Counted(
+        val counted = ProjectGithubCount.Counted(
             open = rows.count { it.state in openStates },
             atLeast = !synced || rows.size >= GITHUB_SYNC_WINDOW,
             syncFailed = failure != null,
             syncedAt = sync?.lastSyncAt,
         )
+        return if (!repositoryKnown) {
+            ProjectGithubCount.NotConnected(null, previous = counted)
+        } else {
+            counted
+        }
     }
 }
 

@@ -14,6 +14,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -531,6 +532,60 @@ class AndroidParityRepositoriesTest {
             val settled = h.sessionRepo.respondToQuestion(h.host, "s1", "r1", answers).exceptionOrNull() as ParityFailureException
             assertEquals(409, settled.httpStatus)
             assertEquals("끝난 턴입니다", settled.message)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun projectNamesFallsBackAndEnforcesAuthAndErrors() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val qa = Harness(server, scope = MobileScope.QA_NODE.wire)
+            val qaErr = qa.afRepo.projectNames(qa.host).exceptionOrNull() as ParityFailureException
+            assertEquals("forbidden", qaErr.code)
+            assertEquals(403, qaErr.httpStatus)
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """[
+                        {"id":"p-named","name":"책방","path":"/work/book"},
+                        {"id":"p-null","name":null,"path":"/work/repo/"},
+                        {"id":"p-blank","name":"   ","path":"/work/other/"},
+                        {"id":"p-empty","name":null,"path":""},
+                        {"id":"p-root","name":null,"path":"/"}
+                    ]""",
+                ),
+            )
+            assertEquals(
+                mapOf(
+                    "p-named" to "책방",
+                    "p-null" to "repo",
+                    "p-blank" to "other",
+                    "p-empty" to "p-empty",
+                    "p-root" to "p-root",
+                ),
+                h.afRepo.projectNames(h.host).getOrThrow(),
+            )
+            assertEquals("/api/projects?archived=true", server.takeRequest().path)
+
+            server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"forbidden","message":"denied"}}"""))
+            val denied = h.afRepo.projectNames(h.host).exceptionOrNull() as ParityFailureException
+            assertEquals(403, denied.httpStatus)
+
+            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"code":"internal","message":"boom"}}"""))
+            val failed = h.afRepo.projectNames(h.host).exceptionOrNull() as ParityFailureException
+            assertEquals(500, failed.httpStatus)
+
+            server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized","message":"expired"}}"""))
+            assertTrue(h.afRepo.projectNames(h.host).exceptionOrNull() is UnauthorizedSessionException)
+            assertTrue(h.expiry.isExpired(h.host))
+            val requestsBeforeRetry = server.requestCount
+            assertTrue(h.afRepo.projectNames(h.host).exceptionOrNull() is UnauthorizedSessionException)
+            assertEquals(requestsBeforeRetry, server.requestCount)
         } finally {
             server.shutdown()
         }

@@ -131,6 +131,25 @@ class ProjectOverviewScreenTest {
     }
 
     @Test
+    fun aDisconnectedProjectWithCachedCountDoesNotLookLive() {
+        val threeDaysAgo = Instant.now().minus(3, ChronoUnit.DAYS).toString()
+        val stale = ProjectGithubCount.Counted(0, atLeast = false, syncFailed = false, syncedAt = threeDaysAgo)
+        figures.issues("one").complete(Result.success(ProjectGithubCount.NotConnected(null, previous = stale)))
+        show()
+
+        compose.onNode(
+            hasText("GitHub 연결 없음") and hasAnyAncestor(hasTestTag("overview-issues")),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        within("overview-issues", "연결 해제 전 예전 값: 0개").assertIsDisplayed()
+        within("overview-issues", "3일 전 확인").assertIsDisplayed()
+        compose.onNode(
+            hasText("0개") and hasAnyAncestor(hasTestTag("overview-issues")),
+            useUnmergedTree = true,
+        ).assertDoesNotExist()
+    }
+
+    @Test
     fun aFetchedCountSaysHowLongAgoItWasFetched() {
         val threeDaysAgo = Instant.now().minus(3, ChronoUnit.DAYS).toString()
         figures.issues("one").complete(Result.success(ProjectGithubCount.Counted(0, false, false, syncedAt = threeDaysAgo)))
