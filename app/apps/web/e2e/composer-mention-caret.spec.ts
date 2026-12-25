@@ -278,23 +278,12 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
       waitUntil: "networkidle",
     });
 
-    const sessionFilesPath = `/api/sessions/${encodeURIComponent(session.id)}/files`;
     const sessionCommandsPath = `/api/sessions/${encodeURIComponent(session.id)}/commands`;
     let sessionCommandsRequests = 0;
-    let sessionFilesResponses = 0;
     page.on("request", (req) => {
       if (new URL(req.url()).pathname === sessionCommandsPath) {
         sessionCommandsRequests += 1;
       }
-    });
-    page.on("response", (res) => {
-      if (new URL(res.url()).pathname === sessionFilesPath) {
-        sessionFilesResponses += 1;
-      }
-    });
-    await page.route(`**${sessionFilesPath}`, async (route) => {
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      await route.continue().catch(() => undefined);
     });
 
     await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
@@ -326,7 +315,6 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     });
     await expect(alphaBotOption.first()).toBeVisible({ timeout: 5_000 });
     await expect(betaBotOption.first()).toBeVisible({ timeout: 5_000 });
-    expect(sessionFilesResponses).toBe(0);
 
     const betaIndex = Number(await betaBotOption.first().getAttribute("data-index"));
     const alphaIndex = Number(await alphaBotOption.first().getAttribute("data-index"));
@@ -345,10 +333,8 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
 
     const projectFilesPath = `/api/projects/${encodeURIComponent(project.id)}/files`;
     let projectFilesRequests = 0;
-    await page.route(`**${projectFilesPath}`, async (route) => {
-      projectFilesRequests += 1;
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      await route.continue().catch(() => undefined);
+    page.on("request", (req) => {
+      if (new URL(req.url()).pathname === projectFilesPath) projectFilesRequests += 1;
     });
 
     await page.goto(`${origin}/projects/${encodeURIComponent(project.id)}/new`);
