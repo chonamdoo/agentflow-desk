@@ -332,7 +332,7 @@ async fn verify_beside_messages(
         .update(cx, |_, window, cx| {
             sidebar.update(cx, |pane, cx| {
                 pane.focus_filter(window, cx);
-                pane.replace_text_in_range(None, "마지막", window, cx);
+                pane.replace_text_in_range(None, " ", window, cx);
             });
         })
         .expect("type in the sidebar search");
@@ -347,7 +347,7 @@ async fn verify_beside_messages(
         .read_with(cx, |pane, _| pane.filter_composer.text().to_string())
         .expect("read sidebar search");
     assert_eq!(
-        searched, "마지막",
+        searched, " ",
         "a key on the add button must not edit the search"
     );
     window
