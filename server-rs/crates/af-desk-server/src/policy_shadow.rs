@@ -511,10 +511,18 @@ pub fn take_queued_turn_provenance_db(
     raw.as_deref().and_then(TurnProvenance::decode)
 }
 
+pub fn verified_sender_device(
+    device: Option<&crate::auth::VerifiedMobileDevice>,
+) -> Option<af_desk_db::held_queue::VerifiedSenderDevice> {
+    device.map(|device| af_desk_db::held_queue::VerifiedSenderDevice {
+        device_id: device.session_id.clone(),
+        device_name: Some(device.label.clone()),
+    })
+}
+
 pub fn clear_queued_turn_provenance_db(db: &DeskDb, session_id: &str) {
-    let prefix = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:");
-    if let Err(err) = db.delete_policy_flags_by_prefix(&prefix) {
-        eprintln!("policy_shadow: failed to clear queued turn provenance '{prefix}': {err}");
+    if let Err(err) = db.clear_non_held_queued_turn_provenance(session_id) {
+        eprintln!("policy_shadow: failed to clear queued turn provenance '{session_id}': {err}");
     }
 }
 
@@ -2993,6 +3001,7 @@ pub async fn activate_estop_and_sweep(
     let sweep_result = crate::routes_batch1::run_db(db, move |d| {
         let mut first_err = None;
         let mut touched_ids = Vec::new();
+        let mut cleared_wakes: Vec<(String, Vec<String>)> = Vec::new();
         let mut open_ids = d.list_non_af_sessions_with_open_turns()?;
         for cid in &cancelled_session_ids {
             if !open_ids.contains(cid) {
@@ -3005,6 +3014,13 @@ pub async fn activate_estop_and_sweep(
             {
                 continue;
             }
+            let non_held_turn_ids = match d.list_non_held_queued_turn_ids(&id) {
+                Ok(ids) => Some(ids),
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                    None
+                }
+            };
             touched_ids.push(id.clone());
             match d.append_session_turn_message(
                 &id,
@@ -3015,7 +3031,11 @@ pub async fn activate_estop_and_sweep(
                 }),
                 TurnOrigin::Host,
             ) {
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Some(ids) = non_held_turn_ids {
+                        cleared_wakes.push((id, ids));
+                    }
+                }
                 Err(DbError::Conflict {
                     code: "role_session_archived" | "session_archived",
                     ..
@@ -3032,13 +3052,15 @@ pub async fn activate_estop_and_sweep(
         if let Err(err) = d.cancel_active_automation_runs_for_estop() {
             first_err.get_or_insert(err);
         }
-        first_err.map_or(Ok(touched_ids), Err)
+        first_err.map_or(Ok(cleared_wakes), Err)
     })
     .await;
 
-    if let Ok(ref touched_ids) = sweep_result {
-        for id in touched_ids {
-            state.clear_queued_turn_wakes(id);
+    if let Ok(ref cleared_wakes) = sweep_result {
+        for (id, turn_ids) in cleared_wakes {
+            for turn_id in turn_ids {
+                state.take_queued_turn_wake(id, turn_id);
+            }
         }
     }
     crate::event_hub::sync_db_events_and_notify(db, realtime).await;

@@ -50,6 +50,8 @@ use common::sandbox_env::{
     validate_loopback_url,
 };
 
+#[path = "combo_e2e_matrix/held_phone_messages.rs"]
+mod held_phone_messages;
 #[path = "combo_e2e_matrix/retry_keeps_sender.rs"]
 mod retry_keeps_sender;
 #[path = "combo_e2e_matrix/send_waiting_message_now.rs"]

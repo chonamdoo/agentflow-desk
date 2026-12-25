@@ -142,6 +142,30 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMobileDevice {
+    pub session_id: String,
+    pub label: String,
+}
+
+pub fn verified_mobile_device_for_caller(
+    actor: &str,
+    bearer_token: Option<&str>,
+    verify: impl FnOnce(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+) -> Option<VerifiedMobileDevice> {
+    if !actor.starts_with("mobile:") {
+        return None;
+    }
+    let session = verify(bearer_token?)?;
+    if !crate::routes_batch2::is_valid_mobile_scope(&session.scope) {
+        return None;
+    }
+    Some(VerifiedMobileDevice {
+        session_id: session.session_id,
+        label: session.label,
+    })
+}
+
 pub(crate) struct SessionSubscription {
     active: watch::Receiver<bool>,
     expires_at: Instant,
