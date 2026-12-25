@@ -1579,6 +1579,115 @@ async fn refuse_phone_outside_folder(
     }
 }
 
+async fn resolve_compare_target(
+    ctx: &Batch3Context<'_>,
+    session: &af_desk_db::models::SessionRecord,
+    workdir: &Path,
+    body: &Value,
+) -> Result<(String, Value), Response<Full<Bytes>>> {
+    let Some(other_id) = body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return Err(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "비교할 대화를 지정해 주세요.",
+        ));
+    };
+    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let is_restricted = scope.is_restricted();
+    let other_id_db = other_id.clone();
+    let lookup = run_db(ctx.db, move |db| {
+        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+        let binding =
+            crate::mobile_project_scope::session_binding(db, &aliases, &scope, &other_id_db)?;
+        if binding == crate::mobile_project_scope::Binding::Missing
+            || (is_restricted && binding != crate::mobile_project_scope::Binding::Visible)
+        {
+            return Ok(None);
+        }
+        let other = db.get_session(&other_id_db)?;
+        let checkpoints = db.list_session_checkpoints(&other_id_db)?;
+        Ok(Some((other, checkpoints)))
+    })
+    .await;
+    let (other, checkpoints) = match lookup {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return Err(ctx.err(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                &format!("No such session {other_id}"),
+            ));
+        }
+        Err(err) => return Err(db_error_response(err, &ctx.as_batch1())),
+    };
+    if session.project_id.is_none() || other.project_id != session.project_id {
+        return Err(ctx.err(
+            StatusCode::CONFLICT,
+            "different_project",
+            "같은 프로젝트의 대화와만 비교할 수 있습니다.",
+        ));
+    }
+    if other.runner_id != session.runner_id {
+        return Err(ctx.err(
+            StatusCode::CONFLICT,
+            "different_runner",
+            "같은 실행기의 대화와만 비교할 수 있습니다.",
+        ));
+    }
+    let Some(latest_cp) = checkpoints.last() else {
+        return Err(ctx.err(
+            StatusCode::CONFLICT,
+            "no_checkpoints",
+            "비교할 대화에 저장된 체크포인트가 없습니다.",
+        ));
+    };
+    let resolved_sha = if is_safe_git_ref(&latest_cp.ref_name) {
+        crate::routes_batch3::derived_sessions::git_resolve_commit(workdir, &latest_cp.ref_name)
+            .await
+    } else {
+        None
+    };
+    let commit_sha = match resolved_sha {
+        Some(sha) => sha,
+        None if is_safe_git_ref(&latest_cp.commit) => {
+            match crate::routes_batch3::derived_sessions::git_resolve_commit(
+                workdir,
+                &latest_cp.commit,
+            )
+            .await
+            {
+                Some(sha) => sha,
+                None => {
+                    return Err(ctx.err(
+                        StatusCode::NOT_FOUND,
+                        "checkpoint_not_found",
+                        "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
+                    ));
+                }
+            }
+        }
+        None => {
+            return Err(ctx.err(
+                StatusCode::NOT_FOUND,
+                "checkpoint_not_found",
+                "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
+            ));
+        }
+    };
+    let against = json!({
+        "sessionId": other.id,
+        "index": latest_cp.index,
+        "at": latest_cp.created_at,
+    });
+    Ok((commit_sha, against))
+}
+
 async fn handle_workbench(
     method: &Method,
     path: &str,
@@ -1696,27 +1805,36 @@ async fn handle_workbench(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let from_ref = body
-                .get("fromRef")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            if let Some(ref r) = from_ref
-                && !is_safe_git_ref(r)
-            {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_git_ref",
-                    "Invalid git reference",
-                ));
-            }
-            let has_head = matches!(
-                run_git_readonly(&workdir, &["rev-parse", "--verify", "HEAD"]).await,
-                Ok(o) if o.status.success()
-            );
-            let include_untracked = from_ref.is_none();
-            let target_ref = from_ref.or_else(|| has_head.then(|| "HEAD".to_string()));
+            let (target_ref, include_untracked, compare_against) =
+                if body.get("kind").and_then(Value::as_str) == Some("compare") {
+                    match resolve_compare_target(ctx, &session, &workdir, &body).await {
+                        Ok((commit_sha, against)) => (Some(commit_sha), false, Some(against)),
+                        Err(resp) => return Some(resp),
+                    }
+                } else {
+                    let from_ref = body
+                        .get("fromRef")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if let Some(ref r) = from_ref
+                        && !is_safe_git_ref(r)
+                    {
+                        return Some(ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_git_ref",
+                            "Invalid git reference",
+                        ));
+                    }
+                    let has_head = matches!(
+                        run_git_readonly(&workdir, &["rev-parse", "--verify", "HEAD"]).await,
+                        Ok(o) if o.status.success()
+                    );
+                    let include_untracked = from_ref.is_none();
+                    let target_ref = from_ref.or_else(|| has_head.then(|| "HEAD".to_string()));
+                    (target_ref, include_untracked, None)
+                };
             let diff_out = match target_ref.as_deref() {
                 Some(r) => run_git_readonly(&workdir, &["diff", "--patch", "--no-color", r]).await,
                 None => run_git_readonly(&workdir, &["diff", "--patch", "--no-color"]).await,
@@ -1780,7 +1898,9 @@ async fn handle_workbench(
             } else {
                 None
             };
-            let scope_resp = if body.get("kind").and_then(Value::as_str).is_some() {
+            let scope_resp = if let Some(ref against) = compare_against {
+                json!({ "kind": "compare", "sessionId": against["sessionId"] })
+            } else if body.get("kind").and_then(Value::as_str).is_some() {
                 body
             } else {
                 json!({ "kind": "uncommitted" })
@@ -1791,6 +1911,9 @@ async fn handle_workbench(
                 "files": files,
                 "turns": turns,
             });
+            if let Some(against) = compare_against {
+                payload["against"] = against;
+            }
             if let Some(report) = comment_policy
                 && let Ok(val) = serde_json::to_value(&report)
             {
@@ -3112,6 +3235,201 @@ mod workbench_subpath_tests {
             let body: Value = serde_json::from_slice(&bytes).expect("json body");
             assert_eq!(body["error"]["code"], "worktree_retiring", "{body}");
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn compare_diff_uses_other_session_checkpoint_and_enforces_project_scope() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-wb-compare-{}", new_uuid()));
+        let repo = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo).expect("mkdir repo-a");
+        fs::create_dir_all(&repo_b).expect("mkdir repo-b");
+        let run_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        run_git(&["init"]);
+        fs::write(repo.join("file.txt"), "from-s1\n").expect("write s1");
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-m", "s1"]);
+        let sha_s1 = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        run_git(&["update-ref", "refs/codeden/checkpoints/s1/0", &sha_s1]);
+        fs::write(repo.join("file.txt"), "base\n").expect("write base");
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-m", "base"]);
+        fs::write(repo.join("file.txt"), "from-s2\n").expect("write s2");
+
+        let (proj_a, _) = db
+            .create_project(&serde_json::json!({
+                "name": "proj-a",
+                "path": repo.display().to_string()
+            }))
+            .expect("create proj-a");
+        let (proj_b, _) = db
+            .create_project(&serde_json::json!({
+                "name": "proj-b",
+                "path": repo_b.display().to_string()
+            }))
+            .expect("create proj-b");
+        let (s1, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj_a.id,
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s1");
+        let (s2, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj_a.id,
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s2");
+        let (s_other, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj_b.id,
+                    "cwd": repo_b.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s_other");
+        let cp_at = "2026-12-25T00:00:00Z";
+        db.insert_session_checkpoint(
+            &s1.id,
+            0,
+            "refs/codeden/checkpoints/s1/0",
+            &sha_s1,
+            None,
+            cp_at,
+        )
+        .expect("insert cp");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let route = format!("/api/sessions/{}/diff", s2.id);
+
+        let payload_ok = serde_json::to_vec(&serde_json::json!({
+            "kind": "compare",
+            "sessionId": s1.id
+        }))
+        .expect("json");
+        let ctx_ok = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: &payload_ok,
+        };
+        let resp = try_handle_batch3(&Method::POST, &route, &ctx_ok)
+            .await
+            .expect("compare response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json body");
+        assert_eq!(
+            body["scope"],
+            serde_json::json!({ "kind": "compare", "sessionId": s1.id })
+        );
+        assert_eq!(
+            body["against"],
+            serde_json::json!({ "sessionId": s1.id, "index": 0, "at": cp_at })
+        );
+        let diff_text = body["diff"].as_str().expect("diff string");
+        assert!(diff_text.contains("-from-s1"), "{diff_text}");
+        assert!(diff_text.contains("+from-s2"), "{diff_text}");
+        assert!(!diff_text.contains("-base"), "{diff_text}");
+
+        let payload_other = serde_json::to_vec(&serde_json::json!({
+            "kind": "compare",
+            "sessionId": s_other.id
+        }))
+        .expect("json");
+        let ctx_other = Batch3Context {
+            body: &payload_other,
+            ..ctx_ok
+        };
+        let resp = try_handle_batch3(&Method::POST, &route, &ctx_other)
+            .await
+            .expect("cross project response");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json body");
+        assert_eq!(body["error"]["code"], "different_project", "{body}");
+
+        let restricted_scope =
+            crate::approved_recall::RecallProjectScope::from_allowed(Some(vec![proj_a.id.clone()]));
+        let resp = crate::mobile_project_guard::with_request_scope(
+            restricted_scope,
+            try_handle_batch3(&Method::POST, &route, &ctx_other),
+        )
+        .await
+        .expect("scoped response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json body");
+        assert_eq!(body["error"]["code"], "session_not_found", "{body}");
 
         let _ = fs::remove_dir_all(&base);
     }
