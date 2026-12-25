@@ -140,6 +140,20 @@ pub fn session_attachments_dir_if_exists(data_dir: &Path, session_id: &str) -> O
     attachments_dir_if_exists_segments(data_dir, &["sessions", session_id])
 }
 
+pub fn ensure_session_attachments_dir(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    fs::create_dir_all(data_dir).ok()?;
+    let canon_data = fs::canonicalize(data_dir).ok()?;
+    let candidate = canon_data
+        .join("chat-attachments")
+        .join("sessions")
+        .join(sanitize_path_segment(session_id, "default"));
+    check_attachment_directory(&canon_data, &candidate, true).ok()?;
+    let canon_target = fs::canonicalize(&candidate).ok()?;
+    canon_target
+        .starts_with(canon_data.join("chat-attachments"))
+        .then_some(canon_target)
+}
+
 pub fn is_vision_safe_image_mime(mime: &str) -> bool {
     let normalized = mime
         .split(';')
@@ -3088,6 +3102,29 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(fs::read(&saved[0].path).unwrap(), b"abcdefgh");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ensure_session_attachments_dir_creates_scoped_dir_and_rejects_symlink() {
+        let root = std::env::temp_dir().join(format!("af-chat-ensure-{}", new_uuid()));
+        fs::create_dir_all(&root).unwrap();
+        let created = ensure_session_attachments_dir(&root, "s-first-turn").expect("created dir");
+        assert!(created.is_dir());
+        assert!(created.ends_with(Path::new("chat-attachments/sessions/s-first-turn")));
+
+        #[cfg(unix)]
+        {
+            let evil_root = std::env::temp_dir().join(format!("af-chat-ensure-sym-{}", new_uuid()));
+            let outside = std::env::temp_dir().join(format!("af-chat-ensure-out-{}", new_uuid()));
+            fs::create_dir_all(&evil_root).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, evil_root.join("chat-attachments"))
+                .expect("symlink");
+            assert!(ensure_session_attachments_dir(&evil_root, "s1").is_none());
+            fs::remove_dir_all(&evil_root).unwrap();
+            fs::remove_dir_all(&outside).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

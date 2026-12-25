@@ -12,7 +12,7 @@ use af_desk_db::{
     validate_usage_budget, validate_usage_percent, validate_usage_price,
 };
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -23,7 +23,8 @@ use url::{Host, Url};
 
 use crate::approved_recall::{RecallProjectScope, recall_scope_unverified};
 use crate::artifact_security::{
-    content_disposition_header, validate_artifact_upload, with_sandboxed_artifact_headers,
+    RasterImageKind, content_disposition_header, safe_inline_content_type,
+    validate_artifact_upload, with_sandboxed_artifact_headers,
 };
 use crate::auth::{IngressMode, tokens_equal};
 use crate::disk_guard::DiskGuard;
@@ -48,6 +49,25 @@ const QA_ARTIFACT_MAX_TOTAL_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_TOTAL_BYTES";
 pub const MAX_REMOTE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_URL_LEN: usize = 2_048;
 const MAX_REMOTE_IMAGE_REDIRECTS: usize = 3;
+
+fn qa_artifact_response_content_type(artifact_id: &str, bytes: &[u8]) -> (&'static str, bool) {
+    if let Some(kind) = RasterImageKind::from_filename(artifact_id) {
+        return safe_inline_content_type(kind.mime_type(), bytes);
+    }
+    let lower = artifact_id.trim().to_ascii_lowercase();
+    if lower.ends_with(".json") && serde_json::from_slice::<Value>(bytes).is_ok() {
+        return ("application/json; charset=utf-8", false);
+    }
+    if (lower.ends_with(".txt")
+        || lower.ends_with(".log")
+        || lower.ends_with(".md")
+        || lower.ends_with(".csv"))
+        && std::str::from_utf8(bytes).is_ok()
+    {
+        return ("text/plain; charset=utf-8", false);
+    }
+    ("application/octet-stream", false)
+}
 const MAX_REMOTE_IMAGE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REMOTE_IMAGE_INFORMATIONAL_BLOCKS: usize = 8;
 const REMOTE_IMAGE_TIMEOUT_SECS: u64 = 15;
@@ -3526,12 +3546,15 @@ async fn handle_qa(
                     ctx.skip_csp,
                 ));
             };
-            let disp = content_disposition_header(false, segs[5]);
+            let (ct, inline) = qa_artifact_response_content_type(segs[5], &bytes);
+            let sha = sha256_lower_hex(&bytes);
+            let disp = content_disposition_header(inline, segs[5]);
             let resp = Response::builder()
                 .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(CONTENT_TYPE, ct)
                 .header(CONTENT_LENGTH, bytes.len().to_string())
                 .header(CONTENT_DISPOSITION, disp)
+                .header(HeaderName::from_static("x-content-sha256"), sha)
                 .body(Full::new(Bytes::from(bytes)))
                 .unwrap_or_else(|_| {
                     json_error_opts(
