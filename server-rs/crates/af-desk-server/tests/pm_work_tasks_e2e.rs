@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::orchestration::wake_coalesce::{WakeCoalesceConfig, WakeCoalescer};
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::setup_status::SetupProbeEnv;
@@ -149,7 +150,12 @@ case "${1:-}" in
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
     ;;
   status)
-    if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then cat "__ROOT__/board.json"; else
+    if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then
+      cat "__ROOT__/board.json"
+    elif [ "${2:-}" = "--project" ] && [ "${4:-}" = "--board" ] && [ -f "__ROOT__/project-board.json" ]; then
+      cat "__ROOT__/project-board.json"
+      printf '%s\n' "$3" >> "__ROOT__/board-polled.log"
+    else
       printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}'
     fi
     ;;
@@ -3030,4 +3036,138 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     .await;
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
+}
+
+#[tokio::test]
+async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
+    let fx = Fx::start("notice-parent").await;
+    let state = fx.server.as_ref().expect("server").state();
+    state.orchestration().coalescer.with_coalescer(|coalescer| {
+        *coalescer = WakeCoalescer::new(WakeCoalesceConfig {
+            window: Duration::from_secs(1),
+            ..WakeCoalesceConfig::default()
+        });
+    });
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    let id = app["id"].as_str().expect("app task id");
+    fx.board(&desk, id, "run-1", json!({ "card_state": "WORKING" }));
+    fx.until(&desk, "the run on the board", |view| {
+        task(view, "app")["runId"] == "run-1"
+    })
+    .await;
+
+    let (status, created) = fx
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": desk.project_id,
+                "role": "pm",
+                "provider": "claude",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pm_new = created["session"]["id"]
+        .as_str()
+        .expect("new pm id")
+        .to_string();
+    assert_ne!(pm_new, desk.pm);
+    let old_open = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    assert!(old_open["session"]["archivedAt"].is_null(), "{old_open}");
+    let active = fx
+        .ok(
+            Method::GET,
+            &format!("/api/orchestration/projects/{}/pm", desk.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(active["session"]["id"], pm_new, "{active}");
+
+    let project_board = fx.root.join("project-board.json");
+    let project_board_part = fx.root.join("project-board.part");
+    let write_project_board = |card_state: &str| {
+        let board = json!({
+            "schema": "af-board/1",
+            "runs": [{
+                "run": "run-1",
+                "origin": format!("card:{id}"),
+                "desired": "live",
+                "waiting": { "kind": "none" },
+                "card_state": card_state,
+            }],
+            "requests": [],
+            "prs": [],
+        });
+        fs::write(&project_board_part, board.to_string()).expect("project board");
+        fs::rename(&project_board_part, &project_board).expect("publish project board");
+    };
+    write_project_board("WORKING");
+    let polled_path = fx.root.join("board-polled.log");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fs::read_to_string(&polled_path)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line == desk.project_id)
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("fleet poller reads the project board");
+    write_project_board("BLOCKED");
+
+    let transition_notices = |detail: &Value| -> Vec<String> {
+        detail["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|rec| rec["item"]["kind"] == "user_message")
+            .filter_map(|rec| rec["item"]["input"]["text"].as_str())
+            .filter(|text| text.starts_with("[Worker transition] "))
+            .map(str::to_string)
+            .collect()
+    };
+    let (old_detail, new_detail, old_notices, new_notices) = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let old_detail = fx
+                .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+                .await;
+            let new_detail = fx
+                .ok(Method::GET, &format!("/api/sessions/{pm_new}"), None)
+                .await;
+            let old_notices = transition_notices(&old_detail);
+            let new_notices = transition_notices(&new_detail);
+            if !old_notices.is_empty() || !new_notices.is_empty() {
+                break (old_detail, new_detail, old_notices, new_notices);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("transition notice delivered");
+    fx.release("copy");
+
+    assert_eq!(
+        old_notices.len(),
+        1,
+        "old pm: {old_detail:#}\nnew pm: {new_detail:#}"
+    );
+    assert!(old_notices[0].contains("run-1"), "{}", old_notices[0]);
+    assert!(
+        new_notices.is_empty(),
+        "active pm received notice: {new_notices:?}"
+    );
+    assert!(
+        new_detail["turns"].as_array().is_some_and(Vec::is_empty),
+        "{new_detail:#}"
+    );
 }
