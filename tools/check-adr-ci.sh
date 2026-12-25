@@ -700,7 +700,7 @@ EOF
   select_stages 2 7 10
   select_stage10_substeps zero_python fixture_list feature_map
   if has_token "$CHANGED_CATEGORIES" web; then
-    select_stages 1 9 11
+    select_stages 1 8 9 11
     select_stage10_substeps web_unit web_build web_server_e2e contract_parity
   fi
   if has_token "$CHANGED_CATEGORIES" mobile; then
@@ -1065,11 +1065,6 @@ run_stage_10() {
   fi
 
   if [ "$need_web_server_e2e" -eq 1 ]; then
-    local web_dist_dir="$REPO_ROOT/app/apps/web/dist"
-    if [ ! -d "$web_dist_dir" ]; then
-      echo "check-adr-ci.sh: Stage 10 failed (missing web build output directory $web_dist_dir; run pnpm --dir app/apps/web run build first)" >&2
-      return 1
-    fi
     AFDESK_SERVER_BIN="$desk_server_bin" \
       pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
     pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || return 1
