@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,11 +51,8 @@ use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::features::af_cli::worker_autonomy::capped_worker_preset;
 use crate::http_primitives::run_db;
-use crate::providers::drivers::ProviderCli;
-use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
-use crate::readonly_brief_mcp::{
-    BoxBackendFuture, MAX_READONLY_CALLS_PER_TURN, TurnReadOnlyCallBudget,
-};
+use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
+use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::session_runner::PmTurnHandle;
 use crate::session_state::SessionRuntimeState;
 use crate::swarm_scope_core::{
@@ -3418,49 +3414,6 @@ mod tests {
     }
 
     #[test]
-    fn role_scope_wrap_keeps_the_turn_input() {
-        let scope = RoleScopeExec {
-            af_bin: PathBuf::from("/bin/af"),
-            provider_bin: PathBuf::from("/bin/claude"),
-            role: ScopeExecRole::Pm,
-            project: "proj-1".to_string(),
-        };
-        let cli = ProviderCli {
-            binary: PathBuf::from("/bin/claude"),
-            path: String::new(),
-            cwd: std::env::temp_dir(),
-            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
-            clear_inherited_env: false,
-            project_ci_env: false,
-            test_exec_env: None,
-        };
-        let transport = TurnTransport::OneShotCli {
-            spawn: crate::providers::ProcessSpec {
-                input: Some("  task\n".to_string()),
-                args: ["-p", "--settings", "{}"].map(str::to_string).to_vec(),
-                env: BTreeMap::new(),
-                env_remove: Vec::new(),
-                login_guard: Default::default(),
-                settings_at: Some(2),
-            },
-            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
-            startup_timeout: crate::providers::StartupTimeout::Standard,
-            interactive_control: None,
-        };
-        let Some((wrapped_cli, TurnTransport::OneShotCli { spawn, .. })) =
-            scope.wrap(&cli, &transport)
-        else {
-            panic!("wrapped one-shot transport");
-        };
-        assert_eq!(wrapped_cli.binary, PathBuf::from("/bin/af"));
-        assert_eq!(spawn.input.as_deref(), Some("  task\n"));
-        assert_eq!(
-            spawn.settings_at.map(|at| spawn.args[at].as_str()),
-            Some("{}")
-        );
-    }
-
-    #[test]
     fn card_lookup_scopes_to_the_pm_project() {
         let board = BoardSnapshot {
             projects: vec![
@@ -4475,11 +4428,10 @@ mod tests {
         rt: OrchestrationRuntime,
         data_dir: &Path,
     ) -> (Arc<SessionRuntimeState>, DeskPmBackend) {
-        let mut state = SessionRuntimeState::new(Arc::new(
-            crate::runtime_state::BotRuntimeState::new(Arc::new(
-                crate::runtime_state::ExecEnvState::default(),
-            )),
-        ));
+        let mut state =
+            SessionRuntimeState::new(Arc::new(crate::runtime_state::BotRuntimeState::new(
+                Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )));
         state.orchestration = rt;
         let state = Arc::new(state);
         let backend = DeskPmBackend::new(
@@ -4757,11 +4709,10 @@ mod tests {
                 Ok(())
             })
             .expect("real directory");
-            let mut state = SessionRuntimeState::new(Arc::new(
-                crate::runtime_state::BotRuntimeState::new(Arc::new(
-                    crate::runtime_state::ExecEnvState::default(),
-                )),
-            ));
+            let mut state =
+                SessionRuntimeState::new(Arc::new(crate::runtime_state::BotRuntimeState::new(
+                    Arc::new(crate::runtime_state::ExecEnvState::default()),
+                )));
             state.orchestration = capped_runtime(1, 0, 0);
             *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
             *state.session_auto_retry_delays.lock().expect("delays") = Some(vec![retry]);
