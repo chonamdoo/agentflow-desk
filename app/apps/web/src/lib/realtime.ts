@@ -566,6 +566,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
               .getQueryData<Snapshot>(snapshotKey)
               ?.sessions.find((s) => s.id === env.payload.session.id)
           : undefined;
+      const prevAutoRetry =
+        env.type === "settings.updated"
+          ? queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.sessions.autoRetry
+          : undefined;
       queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
         s ? applyDomainEvent(s, env) : s,
       );
@@ -588,6 +592,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
+        if (
+          prevAutoRetry !== undefined &&
+          prevAutoRetry !== env.payload.settings.sessions.autoRetry
+        ) {
+          void queryClient.invalidateQueries({ queryKey: ["session"] });
+        }
       }
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -597,6 +607,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           turnId: limitedTurns.get(env.payload.sessionId),
           sessionAccountId: session && (session.accountId ?? null),
         });
+        void queryClient.invalidateQueries({ queryKey: ["session", env.payload.sessionId] });
       }
       if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });

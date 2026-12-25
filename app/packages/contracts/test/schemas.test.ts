@@ -23,6 +23,7 @@ import {
   inboxAttempts,
   isAgentEnvelope,
   isKnownInboxItemKind,
+  LIMIT_RESUME_REASONS,
   Project,
   ProviderStatus,
   Role,
@@ -76,6 +77,35 @@ describe("agent events", () => {
     expect(ErrorInfo.safeParse({ message: "x", retryAt: "tomorrow" }).success).toBe(false);
     const kinds = ["transient", "usage_limit", "context_full", "auth", "setup", "fatal"] as const;
     for (const kind of kinds) roundTrip(ErrorInfo, { message: "x", kind });
+    expect(ErrorInfo.parse({ message: "x", resetsAt: null })).toEqual({
+      message: "x",
+      resetsAt: null,
+    });
+    expect(ErrorInfo.parse({ message: "x", resetsAt: ts }).resetsAt).toBe(ts);
+    expect(ErrorInfo.safeParse({ message: "x", resetsAt: "tomorrow" }).success).toBe(false);
+    expect(Session.parse({ ...sampleSession, limitResume: null }).limitResume).toBeNull();
+    const scheduled = { state: "scheduled", failedTurnId: "t1", resumeAt: ts, reason: null };
+    expect(Session.parse({ ...sampleSession, limitResume: scheduled }).limitResume).toEqual(
+      scheduled,
+    );
+    for (const reason of [...LIMIT_RESUME_REASONS, "future_reason"]) {
+      const notScheduled = { state: "not_scheduled", failedTurnId: "t1", resumeAt: null, reason };
+      expect(Session.parse({ ...sampleSession, limitResume: notScheduled }).limitResume).toEqual(
+        notScheduled,
+      );
+    }
+    expect(
+      Session.safeParse({
+        ...sampleSession,
+        limitResume: { state: "scheduled", failedTurnId: "t1", resumeAt: null, reason: null },
+      }).success,
+    ).toBe(false);
+    expect(
+      Session.safeParse({
+        ...sampleSession,
+        limitResume: { state: "unknown", failedTurnId: "t1", resumeAt: null, reason: null },
+      }).success,
+    ).toBe(false);
   });
 
   it("narrows tool calls by toolKind", () => {
