@@ -254,7 +254,7 @@ impl ThreadPane {
             .model_picker
             .model_selection
             .as_ref()
-            .map(|selection| self.provider_registry.display_name(&selection.provider))
+            .map(|selection| self.model_picker.provider_registry.display_name(&selection.provider))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "프로바이더".to_string());
         let blocked = if self.is_session_archived() {
