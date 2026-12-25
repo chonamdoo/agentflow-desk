@@ -3071,6 +3071,22 @@ pub(crate) async fn drain_next_queued_turn(
     if stop_blocked {
         return;
     }
+    let Ok(true) = retry_queue_drain_db(
+        session_id,
+        "refresh_unverified_for_session",
+        QUEUE_DRAIN_RETRY_BACKOFFS,
+        || {
+            let db_c = Arc::clone(db);
+            let sid_c = session_id.to_string();
+            async move {
+                crate::session_cli_process::try_refresh_unverified_for_session(&db_c, &sid_c).await
+            }
+        },
+    )
+    .await
+    else {
+        return;
+    };
     let next_queued = match retry_queue_drain_db(
         session_id,
         "next_queued_session_turn",
@@ -7813,6 +7829,11 @@ async fn run_gated_session_turn_attempt(
                 }),
                 subagent_control: subagent_control_rx,
                 chat_id: Some(ctx.session_id.to_string()),
+                cli_process_tracker: Some(crate::session_cli_process::CliProcessTracker::new(
+                    Arc::clone(ctx.db),
+                    ctx.session_id.to_string(),
+                    ctx.turn_id.to_string(),
+                )),
             },
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
@@ -9331,6 +9352,16 @@ pub fn spawn_session_turn_with_provenance(
                 slot_guard.leave_to_next_turn();
                 return;
             }
+            if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
+                &db,
+                &session.id,
+                &turn_id,
+            )
+            .await
+            {
+                let _ = finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
+                return;
+            }
             let cc_decision = crate::completion_checks::before_auto_turn_start(
                 &db, &state, &realtime, &data_dir, &session, &turn_id, provenance,
             )
@@ -9385,6 +9416,31 @@ pub fn spawn_session_turn_with_provenance(
         };
 
         if cancel_rx.try_recv().is_ok() {
+            return;
+        }
+
+        if !is_queued_recovery
+            && !crate::session_cli_process::ensure_session_cli_clear_before_turn(
+                &db,
+                &session.id,
+                &turn_id,
+            )
+            .await
+        {
+            let session_lock = state.session_lock(&session.id);
+            let _session_guard = session_lock.lock().await;
+            if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                fail_turn_and_notify(
+                    &db,
+                    &realtime,
+                    &turn,
+                    af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
+                    af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+                    None,
+                    None,
+                )
+                .await;
+            }
             return;
         }
 
@@ -12611,6 +12667,11 @@ async fn execute_session_failover_attempt(
                     }),
                     subagent_control: fo_subagent_control_rx,
                     chat_id: Some(attempt_session.id.clone()),
+                    cli_process_tracker: Some(crate::session_cli_process::CliProcessTracker::new(
+                        Arc::clone(ctx.db),
+                        attempt_session.id.clone(),
+                        ctx.turn_id.to_string(),
+                    )),
                 },
                 |_| {}
             ));
@@ -14483,6 +14544,7 @@ done
                 live_progress: None,
                 subagent_control: None,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -14619,6 +14681,7 @@ done
                 live_progress: None,
                 subagent_control: None,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
