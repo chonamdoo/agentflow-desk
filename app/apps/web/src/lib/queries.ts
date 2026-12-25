@@ -17,7 +17,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useContext, useEffect, useMemo } from "react";
+import { useCallback, useContext, useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient, useOptionalClient } from "./api";
@@ -54,9 +54,21 @@ const fallbackSnapshotQueryClient = new QueryClient({
   defaultOptions: { queries: { retry: false } },
 });
 
+type SelectedSnapshotValue<T> = { readonly value: T };
+
 export function useSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
-  const { data } = useSnapshot();
-  return data ? select(data) : fallback;
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const selectValue = useCallback(
+    (snapshot: Snapshot): SelectedSnapshotValue<T> => ({ value: select(snapshot) }),
+    [select],
+  );
+  const { data } = useQuery({
+    ...snapshotQueryOptions(client, queryClient),
+    staleTime: Infinity,
+    select: selectValue,
+  });
+  return data === undefined ? fallback : data.value;
 }
 
 const DISABLED_OPTIONAL_SNAPSHOT_KEY = ["__optional_snapshot_disabled__"] as const;
@@ -66,7 +78,11 @@ export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback:
   const client = useOptionalClient();
   const activeClient = queryClient ?? fallbackSnapshotQueryClient;
   const liveOptions = client ? snapshotQueryOptions(client, activeClient) : null;
-  const { data } = useQuery<Snapshot>(
+  const selectValue = useCallback(
+    (snapshot: Snapshot): SelectedSnapshotValue<T> => ({ value: select(snapshot) }),
+    [select],
+  );
+  const { data } = useQuery<Snapshot, Error, SelectedSnapshotValue<T>>(
     {
       queryKey: liveOptions ? liveOptions.queryKey : DISABLED_OPTIONAL_SNAPSHOT_KEY,
       queryFn: liveOptions
@@ -79,10 +95,11 @@ export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback:
         : skipToken,
       enabled: Boolean(queryClient && liveOptions),
       staleTime: Infinity,
+      select: selectValue,
     },
     activeClient,
   );
-  return data ? select(data) : fallback;
+  return data === undefined ? fallback : data.value;
 }
 
 export function useEnabledProviders(keepId?: string): ProviderInfo[] {
