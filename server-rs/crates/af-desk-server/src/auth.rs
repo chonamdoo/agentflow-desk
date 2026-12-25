@@ -1114,6 +1114,7 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if scope == "mobile:readonly" {
         let readonly_action = is_read
             || (*method == Method::POST && path == "/api/policy/evaluate")
+            || (*method == Method::POST && is_session_diff_path(path))
             || matches!(
                 path,
                 "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
@@ -1141,6 +1142,16 @@ fn is_provider_update_path(path: &str) -> bool {
     };
     let mut parts = rest.split('/');
     matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("update"))
+}
+
+fn is_session_diff_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix("/diff") else {
+        return false;
+    };
+    !id.is_empty() && !id.contains('/') && id != "." && id != ".."
 }
 
 fn is_bot_result_checklist_mutation_path(method: &Method, path: &str) -> bool {
@@ -2399,6 +2410,36 @@ mod cds_denied_path_tests {
         }
         assert!(!is_cds_denied_path(&Method::GET, "/api/health", "qa:node"));
         assert!(!is_ssh_attach_denied_path(&Method::GET, "/ws/pty"));
+    }
+
+    #[test]
+    fn mobile_readonly_allows_single_segment_session_diff_only() {
+        for scope in ["mobile:readonly", "mobile:standard"] {
+            assert!(
+                !is_cds_denied_path(&Method::POST, "/api/sessions/sess-1/diff", scope),
+                "{scope} must allow POST /api/sessions/:id/diff"
+            );
+        }
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/sessions/sess-1/diff",
+            "qa:node"
+        ));
+        for path in [
+            "/api/sessions//diff",
+            "/api/sessions/a/b/diff",
+            "/api/sessions/sess-1/diff/",
+            "/api/sessions/./diff",
+            "/api/sessions/../diff",
+            "/api/sessions/sess-1/diff/extra",
+            "/api/sessions/sess-1/restore",
+            "/api/sessions/sess-1/git/commit",
+        ] {
+            assert!(
+                is_cds_denied_path(&Method::POST, path, "mobile:readonly"),
+                "mobile:readonly must deny POST {path}"
+            );
+        }
     }
 
     #[test]
