@@ -455,101 +455,85 @@ async fn archived_project_rejects_factory_writes_with_project_archived() {
     let db = state.db.as_ref().expect("db");
     db.archive_project(&pid).expect("archive project");
 
-    let cases: Vec<(Method, String, &[(&str, &str)], Option<Value>)> = vec![
+    let cases: Vec<(Method, String, Option<Value>)> = vec![
         (
             Method::PUT,
             format!("/api/projects/{pid}/autonomy"),
-            &[],
             Some(json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 5 } })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/resume"),
-            &[],
             None,
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/tick"),
-            &[],
             None,
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/scout"),
-            &[],
             None,
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/admit"),
-            &[],
             Some(json!({ "workKey": "issue:2", "title": "Blocked item" })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/items/{item_id}/retry"),
-            &[],
             Some(json!({})),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/items/{item_id}/dismiss"),
-            &[],
             Some(json!({ "reason": "nope" })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/items/{item_id}/spec"),
-            &[],
             Some(json!({ "decision": "approve" })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/items/{item_id}/spot-check"),
-            &[],
             Some(json!({ "verdict": "looks_good" })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/items/{item_id}/follow-ups/file"),
-            &[],
             Some(json!({ "index": 0 })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/items/{item_id}/follow-ups/dismiss"),
-            &[],
             Some(json!({ "index": 0 })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/items/{item_id}/spot-check/file-issue"),
-            &[],
             Some(json!({})),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/set-type"),
-            &[],
             Some(json!({ "itemId": item_id, "type": "bug" })),
         ),
         (
             Method::POST,
             format!("/api/projects/{pid}/factory/digest"),
-            &[],
             Some(json!({})),
         ),
         (
             Method::DELETE,
             format!("/api/projects/{pid}/factory/lessons/lesson-1"),
-            &[],
             None,
         ),
         (
             Method::PUT,
             vision_path.clone(),
-            &[],
             Some(json!({
                 "vision": "# After Archive\n",
                 "expectedRev": rev0,
@@ -558,9 +542,9 @@ async fn archived_project_rejects_factory_writes_with_project_archived() {
         ),
     ];
 
-    for (method, path, extra_headers, body) in cases {
+    for (method, path, body) in cases {
         let (status, _, resp) =
-            http_req_with_headers(port, token, method.clone(), &path, extra_headers, body).await;
+            http_req_with_headers(port, token, method.clone(), &path, &[], body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{method} {path}: {resp}");
         assert_eq!(
             resp["error"]["code"], "project_archived",
