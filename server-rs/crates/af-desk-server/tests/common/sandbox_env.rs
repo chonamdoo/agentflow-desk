@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::features::af_cli::attach::AfAttachConfig;
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
-use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::server::{RunningServer, spawn_isolated_server_with_attach_config};
 use af_desk_server::setup_status::SetupProbeEnv;
 use af_desk_server::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR;
 use http::{Method, Request, StatusCode};
@@ -181,11 +182,15 @@ pub struct SandboxHarness {
 }
 
 async fn launch(config: &Config, exec_env: &TestProviderExecEnv) -> RunningServer {
-    let server = spawn_server_with_isolated_discovery(
+    let attach = AfAttachConfig {
+        poll_interval: Duration::from_secs(300),
+        ..AfAttachConfig::default()
+    };
+    let server = spawn_isolated_server_with_attach_config(
         config.clone(),
         exec_env.home_dir.clone(),
         exec_env.bin_dir.clone(),
-        true,
+        attach,
     )
     .await
     .expect("spawn sandbox server");
