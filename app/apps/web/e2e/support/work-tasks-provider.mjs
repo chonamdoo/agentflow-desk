@@ -62,7 +62,7 @@ const send = () =>
     body: "내일 10시에 신청을 엽니다.",
   });
 
-const said = argv[argv.indexOf("-p") + 1].split("\n[User Message]\n").at(-1);
+const said = readFileSync(0, "utf8").split("\n[User Message]\n").at(-1);
 const steps = [
   [
     "# 포스터 시안",
