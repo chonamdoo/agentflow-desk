@@ -186,6 +186,7 @@ pub struct Batch4WsParams<'a> {
     pub subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
     pub project_scope: crate::approved_recall::RecallProjectScope,
     pub owner: bool,
+    pub(crate) viewer: crate::mobile_project_scope::WsEventViewer,
     pub parts: &'a http::request::Parts,
     pub decoded_path: &'a str,
     pub set_cookie: Option<&'a str>,
@@ -271,6 +272,7 @@ pub fn try_handle_batch4_ws(
     let data_dir = params.data_dir.map(Path::to_path_buf);
     let server_version = params.server_version.to_string();
     let owner = params.owner;
+    let viewer = params.viewer;
     let project_scope = params.project_scope;
     let fut: NativeWsFuture = Box::pin(async move {
         let Ok(upgraded) = on_upgrade.await else {
@@ -301,6 +303,7 @@ pub fn try_handle_batch4_ws(
                     personal: params.personal,
                     subagent_control: params.subagent_control,
                     project_scope,
+                    viewer,
                 },
             )
             .await;

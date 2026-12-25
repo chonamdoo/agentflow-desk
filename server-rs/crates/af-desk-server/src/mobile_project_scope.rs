@@ -33,7 +33,9 @@ pub struct MobileReadRoutePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RealtimeEventScopePolicy {
     GlobalSafe,
+    OwnerOnly,
     PayloadProjectId(&'static [&'static str]),
+    PayloadProjectIdNoMobileReadonly(&'static [&'static str]),
     FilterProjectIdList(&'static str),
     SessionBound,
     InboxBound,
@@ -47,6 +49,18 @@ pub enum RealtimeEventScopePolicy {
     ConflictBound,
     RunnerBound,
     RecordedProject(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WsEventViewer {
+    pub owner: bool,
+    pub mobile_readonly: bool,
+}
+
+impl WsEventViewer {
+    pub(crate) fn needs_event_filter(self, scope: &RecallProjectScope) -> bool {
+        scope.is_restricted() || !self.owner || self.mobile_readonly
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1586,6 +1600,47 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy("webhook.verified", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy(
+        "network.devices.updated",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "network.tailscale.updated",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy("git.updated", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "github.updated",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "bot.dashboard.updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "channel_pairing.requested",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "channel_pairing.confirmed",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "channel_pairing.revoked",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "bot.channel_binding.updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "recall.memory.approved",
+        RealtimeEventScopePolicy::PayloadProjectIdNoMobileReadonly(&["/projectId"]),
+    ),
+    event_policy(
+        "recall.memory.revoked",
+        RealtimeEventScopePolicy::PayloadProjectIdNoMobileReadonly(&["/projectId"]),
+    ),
 ];
 
 pub const REALTIME_EVENT_PREFIX_POLICIES: &[RealtimeEventPolicyEntry] = &[
@@ -2587,13 +2642,40 @@ pub(crate) fn filter_persisted_ws_event(
     scope: &RecallProjectScope,
     event: &mut EventRecord,
 ) -> bool {
-    if !scope.is_restricted() {
+    filter_persisted_ws_event_for_viewer(
+        db,
+        aliases,
+        scope,
+        WsEventViewer {
+            owner: !scope.is_restricted(),
+            mobile_readonly: false,
+        },
+        event,
+    )
+}
+
+pub(crate) fn filter_persisted_ws_event_for_viewer(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    viewer: WsEventViewer,
+    event: &mut EventRecord,
+) -> bool {
+    if !viewer.needs_event_filter(scope) {
         return true;
     }
     let Some(policy) = realtime_event_policy(&event.event_type) else {
-        return false;
+        return !scope.is_restricted();
     };
     match policy {
+        RealtimeEventScopePolicy::OwnerOnly => viewer.owner,
+        RealtimeEventScopePolicy::PayloadProjectIdNoMobileReadonly(pointers) => {
+            !viewer.mobile_readonly
+                && (!scope.is_restricted()
+                    || payload_first_project_id(&event.payload, pointers)
+                        .is_some_and(|pid| scope.allows(Some(pid), aliases)))
+        }
+        _ if !scope.is_restricted() => true,
         RealtimeEventScopePolicy::GlobalSafe => true,
         RealtimeEventScopePolicy::ChannelTicketBound => {
             check_channel_ticket_bound(db, aliases, scope, &event.payload).unwrap_or(false)
@@ -2686,31 +2768,63 @@ pub(crate) async fn ephemeral_event_in_scope(
     scope: &RecallProjectScope,
     event: &EphemeralEvent,
 ) -> bool {
-    if !scope.is_restricted() {
+    ephemeral_event_in_scope_for_viewer(
+        db,
+        scope,
+        WsEventViewer {
+            owner: !scope.is_restricted(),
+            mobile_readonly: false,
+        },
+        event,
+    )
+    .await
+}
+
+pub(crate) async fn ephemeral_event_in_scope_for_viewer(
+    db: &Arc<DeskDb>,
+    scope: &RecallProjectScope,
+    viewer: WsEventViewer,
+    event: &EphemeralEvent,
+) -> bool {
+    if !viewer.needs_event_filter(scope) {
         return true;
+    }
+    if realtime_event_policy(&event.event_type) == Some(RealtimeEventScopePolicy::OwnerOnly) {
+        return viewer.owner;
     }
     let (scope, event) = (scope.clone(), event.clone());
     run_db(db, move |db| {
         let aliases = Registry::aliases(db)?;
-        Ok(filter_ephemeral_ws_event(db, &aliases, &scope, &event))
+        Ok(filter_ephemeral_ws_event_for_viewer(
+            db, &aliases, &scope, viewer, &event,
+        ))
     })
     .await
     .unwrap_or(false)
 }
 
-fn filter_ephemeral_ws_event(
+fn filter_ephemeral_ws_event_for_viewer(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
+    viewer: WsEventViewer,
     event: &EphemeralEvent,
 ) -> bool {
-    if !scope.is_restricted() {
+    if !viewer.needs_event_filter(scope) {
         return true;
     }
     let Some(policy) = realtime_event_policy(&event.event_type) else {
-        return false;
+        return !scope.is_restricted();
     };
     match policy {
+        RealtimeEventScopePolicy::OwnerOnly => viewer.owner,
+        RealtimeEventScopePolicy::PayloadProjectIdNoMobileReadonly(pointers) => {
+            !viewer.mobile_readonly
+                && (!scope.is_restricted()
+                    || payload_first_project_id(&event.payload, pointers)
+                        .is_some_and(|pid| scope.allows(Some(pid), aliases)))
+        }
+        _ if !scope.is_restricted() => true,
         RealtimeEventScopePolicy::GlobalSafe => true,
         RealtimeEventScopePolicy::ChannelTicketBound => {
             check_channel_ticket_bound(db, aliases, scope, &event.payload).unwrap_or(false)
@@ -3090,6 +3204,292 @@ mod tests {
             &scope,
             &mut proj_bravo_settings_ev
         ));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn realtime_event_policies_enforce_scope_and_audience() {
+        let dir = std::env::temp_dir().join(format!("scope-events-{}", uuid::Uuid::new_v4()));
+        let alpha_repo = dir.join("alpha");
+        let bravo_repo = dir.join("bravo");
+        std::fs::create_dir_all(alpha_repo.join(".git")).expect("alpha git");
+        std::fs::create_dir_all(bravo_repo.join(".git")).expect("bravo git");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("open db");
+
+        let (alpha, _) = db
+            .create_project(&json!({
+                "name": "Alpha",
+                "path": alpha_repo.display().to_string()
+            }))
+            .expect("create alpha");
+        let (bravo, _) = db
+            .create_project(&json!({
+                "name": "Bravo",
+                "path": bravo_repo.display().to_string()
+            }))
+            .expect("create bravo");
+        let (sess_alpha, _) = db
+            .create_session(
+                &json!({
+                    "projectId": alpha.id,
+                    "cwd": alpha_repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("alpha session");
+        let (sess_bravo, _) = db
+            .create_session(
+                &json!({
+                    "projectId": bravo.id,
+                    "cwd": bravo_repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("bravo session");
+        let bot_alpha = db
+            .create_bot_with_actor(
+                &json!({ "name": "Bot Alpha", "projectId": alpha.id }),
+                "desktop_owner:local-human",
+            )
+            .expect("bot alpha");
+        let bot_bravo = db
+            .create_bot_with_actor(
+                &json!({ "name": "Bot Bravo", "projectId": bravo.id }),
+                "desktop_owner:local-human",
+            )
+            .expect("bot bravo");
+        let bot_alpha_id = bot_alpha["botId"].as_str().expect("bot_alpha id");
+        let bot_bravo_id = bot_bravo["botId"].as_str().expect("bot_bravo id");
+
+        let aliases = Registry::aliases(&db).expect("aliases");
+        let unrestricted = RecallProjectScope::Unrestricted;
+        let restricted = RecallProjectScope::Projects(vec![alpha.id.clone()]);
+        let viewers = [
+            (
+                "owner",
+                &unrestricted,
+                WsEventViewer {
+                    owner: true,
+                    mobile_readonly: false,
+                },
+            ),
+            (
+                "unrestricted_std",
+                &unrestricted,
+                WsEventViewer {
+                    owner: false,
+                    mobile_readonly: false,
+                },
+            ),
+            (
+                "unrestricted_ro",
+                &unrestricted,
+                WsEventViewer {
+                    owner: false,
+                    mobile_readonly: true,
+                },
+            ),
+            (
+                "restricted_std",
+                &restricted,
+                WsEventViewer {
+                    owner: false,
+                    mobile_readonly: false,
+                },
+            ),
+            (
+                "restricted_ro",
+                &restricted,
+                WsEventViewer {
+                    owner: false,
+                    mobile_readonly: true,
+                },
+            ),
+        ];
+
+        let cases: Vec<(&str, Option<&str>, Value, [bool; 5])> = vec![
+            (
+                "network.devices.updated",
+                None,
+                json!({ "action": "paired", "deviceId": "dev-1" }),
+                [true, false, false, false, false],
+            ),
+            (
+                "network.tailscale.updated",
+                None,
+                json!({ "enabled": true }),
+                [true, false, false, false, false],
+            ),
+            (
+                "channel_pairing.requested",
+                None,
+                json!({ "id": "pair-1", "provider": "slack", "status": "pending" }),
+                [true, false, false, false, false],
+            ),
+            (
+                "channel_pairing.confirmed",
+                None,
+                json!({ "id": "rec-1", "provider": "slack", "status": "confirmed" }),
+                [true, false, false, false, false],
+            ),
+            (
+                "channel_pairing.revoked",
+                None,
+                json!({ "id": "rec-1", "provider": "slack", "status": "revoked" }),
+                [true, false, false, false, false],
+            ),
+            (
+                "git.updated",
+                Some(sess_alpha.id.as_str()),
+                json!({
+                    "projectId": alpha.id,
+                    "sessionId": sess_alpha.id,
+                    "action": "commit",
+                    "branch": "main",
+                    "commitSha": "abc123"
+                }),
+                [true, true, true, true, true],
+            ),
+            (
+                "git.updated",
+                Some(sess_bravo.id.as_str()),
+                json!({
+                    "projectId": bravo.id,
+                    "sessionId": sess_bravo.id,
+                    "action": "push",
+                    "branch": "main",
+                    "commitSha": "def456"
+                }),
+                [true, true, true, false, false],
+            ),
+            (
+                "github.updated",
+                None,
+                json!({ "projectId": alpha.id, "kind": "sync", "number": Value::Null }),
+                [true, true, true, true, true],
+            ),
+            (
+                "github.updated",
+                None,
+                json!({ "projectId": bravo.id, "kind": "pr_merged", "number": 7 }),
+                [true, true, true, false, false],
+            ),
+            (
+                "bot.dashboard.updated",
+                None,
+                json!({ "botId": bot_alpha_id, "section": "metrics", "updatedAt": 1 }),
+                [true, true, true, true, true],
+            ),
+            (
+                "bot.dashboard.updated",
+                None,
+                json!({ "botId": bot_bravo_id, "section": "decisions", "updatedAt": 2 }),
+                [true, true, true, false, false],
+            ),
+            (
+                "bot.channel_binding.updated",
+                None,
+                json!({ "botId": bot_alpha_id, "connectorId": "c1", "mode": "owner_chat" }),
+                [true, true, true, true, true],
+            ),
+            (
+                "bot.channel_binding.updated",
+                None,
+                json!({ "botId": bot_bravo_id, "connectorId": "c1", "mode": "read_only" }),
+                [true, true, true, false, false],
+            ),
+            (
+                "recall.memory.approved",
+                None,
+                json!({
+                    "memoryId": "mem-a",
+                    "projectId": alpha.id,
+                    "status": "active",
+                    "updatedAt": "2026-12-25T00:00:00Z"
+                }),
+                [true, true, false, true, false],
+            ),
+            (
+                "recall.memory.approved",
+                None,
+                json!({
+                    "memoryId": "mem-b",
+                    "projectId": bravo.id,
+                    "status": "active",
+                    "updatedAt": "2026-12-25T00:00:00Z"
+                }),
+                [true, true, false, false, false],
+            ),
+            (
+                "recall.memory.revoked",
+                None,
+                json!({
+                    "memoryId": "mem-a",
+                    "projectId": alpha.id,
+                    "status": "revoked",
+                    "updatedAt": "2026-12-25T00:00:01Z"
+                }),
+                [true, true, false, true, false],
+            ),
+            (
+                "recall.memory.revoked",
+                None,
+                json!({
+                    "memoryId": "mem-b",
+                    "projectId": bravo.id,
+                    "status": "revoked",
+                    "updatedAt": "2026-12-25T00:00:01Z"
+                }),
+                [true, true, false, false, false],
+            ),
+            (
+                "unregistered.future.event",
+                None,
+                json!({ "projectId": alpha.id }),
+                [true, false, false, false, false],
+            ),
+        ];
+
+        for (event_type, sid, payload, expected) in cases {
+            for (idx, (label, scope, viewer)) in viewers.iter().enumerate() {
+                let mut persisted = EventRecord {
+                    seq: 1,
+                    session_id: sid.map(ToString::to_string),
+                    event_type: event_type.to_string(),
+                    payload: payload.clone(),
+                    ts: "2026-12-25T00:00:00Z".to_string(),
+                };
+                assert_eq!(
+                    filter_persisted_ws_event_for_viewer(
+                        &db,
+                        &aliases,
+                        scope,
+                        *viewer,
+                        &mut persisted,
+                    ),
+                    expected[idx],
+                    "persisted {event_type} for {label} ({payload})"
+                );
+                let ephemeral = EphemeralEvent {
+                    event_type: event_type.to_string(),
+                    bot_id: payload
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    session_id: sid.map(ToString::to_string),
+                    payload: payload.clone(),
+                    ts: "2026-12-25T00:00:00Z".to_string(),
+                };
+                assert_eq!(
+                    filter_ephemeral_ws_event_for_viewer(&db, &aliases, scope, *viewer, &ephemeral,),
+                    expected[idx],
+                    "ephemeral {event_type} for {label} ({payload})"
+                );
+            }
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);

@@ -1926,10 +1926,26 @@ async fn handle_workbench(
                 ctx.skip_csp,
             ))
         }
-        (&Method::POST, "git/commit") => {
-            Some(workbench_git_commit(ctx, &session.id, &workdir).await)
-        }
-        (&Method::POST, "git/push") => Some(workbench_git_push(ctx, &session.id, &workdir).await),
+        (&Method::POST, "git/commit") => Some(
+            workbench_git_commit(
+                ctx,
+                &session.id,
+                session.project_id.as_deref(),
+                session.branch.as_deref(),
+                &workdir,
+            )
+            .await,
+        ),
+        (&Method::POST, "git/push") => Some(
+            workbench_git_push(
+                ctx,
+                &session.id,
+                session.project_id.as_deref(),
+                session.branch.as_deref(),
+                &workdir,
+            )
+            .await,
+        ),
         _ => None,
     }
 }
@@ -2021,6 +2037,8 @@ where
 async fn workbench_git_commit(
     ctx: &Batch3Context<'_>,
     session_id: &str,
+    project_id: Option<&str>,
+    session_branch: Option<&str>,
     workdir: &Path,
 ) -> Response<Full<Bytes>> {
     let body = match ctx.parse_json() {
@@ -2063,6 +2081,7 @@ async fn workbench_git_commit(
 
     let db = std::sync::Arc::clone(ctx.db);
     let sid_lease = session_id.to_string();
+    let fallback_branch = session_branch.map(ToString::to_string);
     let outcome = run_with_workspace_write_lease(
         ctx,
         workdir,
@@ -2184,13 +2203,37 @@ async fn workbench_git_commit(
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_default();
-            Ok(json!({ "ok": true, "sha": sha, "commitSha": sha, "message": message }))
+            let ev_branch = current_branch(&workdir).await.ok().or(fallback_branch);
+            let ev_sha = (!sha.is_empty()).then(|| sha.clone());
+            Ok((
+                json!({ "ok": true, "sha": sha, "commitSha": sha, "message": message }),
+                ev_branch,
+                ev_sha,
+            ))
         },
     )
     .await;
 
     match outcome {
-        Ok(Ok(payload)) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Ok(Ok((payload, ev_branch, ev_sha))) => {
+            let ev_sid = session_id.to_string();
+            let ev_payload = json!({
+                "projectId": project_id,
+                "sessionId": session_id,
+                "action": "commit",
+                "branch": ev_branch,
+                "commitSha": ev_sha,
+            });
+            if run_db(ctx.db, move |d| {
+                d.append_event(Some(&ev_sid), "git.updated", &ev_payload)
+            })
+            .await
+            .is_ok()
+            {
+                crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
         Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
         Err(resp) => resp,
     }
@@ -2250,6 +2293,8 @@ async fn current_branch(workdir: &Path) -> Result<String, GitRefusal> {
 async fn workbench_git_push(
     ctx: &Batch3Context<'_>,
     session_id: &str,
+    project_id: Option<&str>,
+    session_branch: Option<&str>,
     workdir: &Path,
 ) -> Response<Full<Bytes>> {
     let body = match ctx.parse_json_or_empty() {
@@ -2303,6 +2348,7 @@ async fn workbench_git_push(
 
     let db = std::sync::Arc::clone(ctx.db);
     let sid_lease = session_id.to_string();
+    let fallback_branch = session_branch.map(ToString::to_string);
     let from_phone = ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
     let outcome = run_with_workspace_write_lease(
         ctx,
@@ -2328,7 +2374,21 @@ async fn workbench_git_push(
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match run_git(&workdir, &arg_refs).await {
                 Ok(o) if o.status.success() => {
-                    Ok(json!({ "ok": true, "remote": remote, "branch": branch }))
+                    let ev_branch = match branch.clone() {
+                        Some(b) => Some(b),
+                        None => current_branch(&workdir).await.ok().or(fallback_branch),
+                    };
+                    let ev_sha = run_git_readonly(&workdir, &["rev-parse", "HEAD"])
+                        .await
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    Ok((
+                        json!({ "ok": true, "remote": remote, "branch": branch }),
+                        ev_branch,
+                        ev_sha,
+                    ))
                 }
                 Ok(o) => Err((
                     StatusCode::BAD_GATEWAY,
@@ -2342,7 +2402,25 @@ async fn workbench_git_push(
     .await;
 
     match outcome {
-        Ok(Ok(payload)) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Ok(Ok((payload, ev_branch, ev_sha))) => {
+            let ev_sid = session_id.to_string();
+            let ev_payload = json!({
+                "projectId": project_id,
+                "sessionId": session_id,
+                "action": "push",
+                "branch": ev_branch,
+                "commitSha": ev_sha,
+            });
+            if run_db(ctx.db, move |d| {
+                d.append_event(Some(&ev_sid), "git.updated", &ev_payload)
+            })
+            .await
+            .is_ok()
+            {
+                crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
         Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
         Err(resp) => resp,
     }
@@ -3473,6 +3551,179 @@ mod workbench_subpath_tests {
         let (_, _, _, capped, is_truncated) = super::parse_git_status_output_z(&raw, 2);
         assert_eq!(capped.len(), 2);
         assert!(is_truncated);
+    }
+
+    #[tokio::test]
+    async fn git_commit_and_push_emit_git_updated_only_on_success() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-wb-git-ev-{}", new_uuid()));
+        let repo = base.join("repo");
+        let bare = base.join("remote.git");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&bare).expect("mkdir bare");
+
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        git_in(&repo, &["init"]);
+        git_in(&repo, &["config", "user.name", "Test"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("a.txt"), "v1\n").expect("write v1");
+        git_in(&repo, &["add", "a.txt"]);
+        git_in(&repo, &["commit", "-m", "init"]);
+
+        let (proj, _) = db
+            .create_project(&serde_json::json!({
+                "name": "git-ev-proj",
+                "path": repo.display().to_string()
+            }))
+            .expect("create project");
+        let (sess, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj.id,
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let call = |path: &str, body: Vec<u8>| {
+            let db = Arc::clone(&db);
+            let b2 = Arc::clone(&b2);
+            let b3 = Arc::clone(&b3);
+            let b4 = Arc::clone(&b4);
+            let model_discovery = &model_discovery;
+            let host_state = &host_state;
+            let ingress = &ingress;
+            let base = &base;
+            let path = path.to_string();
+            async move {
+                let ctx = Batch3Context {
+                    model_discovery,
+                    db: &db,
+                    b2: &b2,
+                    state: &b3,
+                    realtime: &b4,
+                    data_dir: base,
+                    host_state,
+                    ingress_mode: ingress,
+                    actor: "desktop_owner:local-human",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: None,
+                    raw_query: None,
+                    body: &body,
+                };
+                try_handle_batch3(&Method::POST, &path, &ctx)
+                    .await
+                    .expect("handled")
+            }
+        };
+
+        let commit_path = format!("/api/sessions/{}/git/commit", sess.id);
+        let push_path = format!("/api/sessions/{}/git/push", sess.id);
+        let cursor = db.head_seq().expect("head");
+
+        let failed_commit = call(
+            &commit_path,
+            serde_json::to_vec(&serde_json::json!({ "message": "nothing staged" })).unwrap(),
+        )
+        .await;
+        assert_eq!(failed_commit.status(), StatusCode::CONFLICT);
+        let failed_push = call(
+            &push_path,
+            serde_json::to_vec(&serde_json::json!({ "remote": "origin" })).unwrap(),
+        )
+        .await;
+        assert_eq!(failed_push.status(), StatusCode::BAD_GATEWAY);
+        let head_after_fail = db.head_seq().expect("head");
+        assert!(
+            db.list_events_in_range(cursor, head_after_fail, 50)
+                .expect("events")
+                .is_empty()
+        );
+
+        fs::write(repo.join("a.txt"), "v2\n").expect("write v2");
+        let ok_commit = call(
+            &commit_path,
+            serde_json::to_vec(&serde_json::json!({ "message": "secret commit note" })).unwrap(),
+        )
+        .await;
+        assert_eq!(ok_commit.status(), StatusCode::OK);
+
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        let branch_name = git_in(&repo, &["symbolic-ref", "--short", "HEAD"])
+            .trim()
+            .to_string();
+        let ok_push = call(
+            &push_path,
+            serde_json::to_vec(&serde_json::json!({
+                "remote": "origin",
+                "branch": branch_name
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(ok_push.status(), StatusCode::OK);
+
+        let head_after_ok = db.head_seq().expect("head");
+        let events = db
+            .list_events_in_range(cursor, head_after_ok, 50)
+            .expect("events");
+        assert_eq!(events.len(), 2);
+        let expected_keys: std::collections::BTreeSet<String> =
+            ["projectId", "sessionId", "action", "branch", "commitSha"]
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+        for (ev, action) in events.iter().zip(["commit", "push"]) {
+            assert_eq!(ev.event_type, "git.updated");
+            let actual_keys: std::collections::BTreeSet<String> = ev
+                .payload
+                .as_object()
+                .expect("obj")
+                .keys()
+                .cloned()
+                .collect();
+            assert_eq!(actual_keys, expected_keys);
+            assert_eq!(ev.payload["projectId"], proj.id);
+            assert_eq!(ev.payload["sessionId"], sess.id);
+            assert_eq!(ev.payload["action"], action);
+            assert!(
+                ev.payload["commitSha"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(!ev.payload.to_string().contains("secret commit note"));
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

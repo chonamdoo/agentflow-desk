@@ -274,7 +274,11 @@ impl Registry {
                 | "factory.loop.updated"
                 | "factory.item.updated"
                 | "factory.lesson.updated"
-                | "factory.digest.created" => "/projectId",
+                | "factory.digest.created"
+                | "git.updated"
+                | "github.updated"
+                | "recall.memory.approved"
+                | "recall.memory.revoked" => "/projectId",
                 "session.created" | "session.updated" => "/session/projectId",
                 "inbox.created" | "inbox.updated" => "/item/projectId",
                 _ => continue,

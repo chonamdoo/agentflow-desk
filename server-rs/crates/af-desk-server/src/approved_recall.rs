@@ -1132,6 +1132,9 @@ pub async fn handle_recall_memories(
                 Ok(approve_memory_scoped_on_db(db, &actor, &scope, &req))
             })
             .await;
+            if matches!(res, Ok(Ok((StatusCode::CREATED, _)))) {
+                crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
             respond(ctx, res)
         }
         (&Method::GET, [id]) => {
@@ -1150,6 +1153,11 @@ pub async fn handle_recall_memories(
                         .map(|v| (StatusCode::OK, v)))
                 })
                 .await;
+            if let Ok(Ok((_, payload))) = &res
+                && payload.get("alreadyRevoked") != Some(&Value::Bool(true))
+            {
+                crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
             respond(ctx, res)
         }
         _ => json_error_opts(

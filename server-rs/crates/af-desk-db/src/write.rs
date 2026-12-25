@@ -2958,6 +2958,23 @@ impl DeskDb {
     }
 
     pub fn upsert_github_issue(&self, project_id: &str, input: &Value) -> Result<Value, DbError> {
+        self.upsert_github_issue_inner(project_id, input, false)
+    }
+
+    pub fn record_created_github_issue(
+        &self,
+        project_id: &str,
+        input: &Value,
+    ) -> Result<Value, DbError> {
+        self.upsert_github_issue_inner(project_id, input, true)
+    }
+
+    fn upsert_github_issue_inner(
+        &self,
+        project_id: &str,
+        input: &Value,
+        emit_created_event: bool,
+    ) -> Result<Value, DbError> {
         let now = now_iso();
         let bad = |m: &str| DbError::InvalidInput {
             code: "invalid_request",
@@ -2976,7 +2993,20 @@ impl DeskDb {
             .ok_or_else(|| bad("Valid GitHub issue URL is required"))?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                upsert_github_issue_tx(tx, project_id, number, title, url, input, &now)
+                upsert_github_issue_tx(tx, project_id, number, title, url, input, &now)?;
+                if emit_created_event {
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "github.updated",
+                        &json!({
+                            "projectId": project_id,
+                            "kind": "issue_created",
+                            "number": number,
+                        }),
+                    )?;
+                }
+                Ok(())
             })
         })?;
         self.get_github_issue(project_id, number)
@@ -3023,6 +3053,36 @@ impl DeskDb {
         })
     }
 
+    pub fn upsert_github_prs_reconciled(
+        &self,
+        project_id: &str,
+        prs: &[Value],
+        number: Option<i64>,
+    ) -> Result<(), DbError> {
+        if prs.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for pr in prs {
+                    upsert_github_pr_tx(tx, project_id, pr, &now)?;
+                }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "github.updated",
+                    &json!({
+                        "projectId": project_id,
+                        "kind": "pr_reconciled",
+                        "number": number,
+                    }),
+                )?;
+                Ok(())
+            })
+        })
+    }
+
     pub fn sync_github_cache(
         &self,
         project_id: &str,
@@ -3042,6 +3102,16 @@ impl DeskDb {
                 "INSERT INTO github_sync_state (project_id, last_sync_at, last_error, updated_at) VALUES (?1,?2,NULL,?2)
                  ON CONFLICT(project_id) DO UPDATE SET last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
                 params![project_id, now],
+            )?;
+            append_event_on_conn(
+                tx,
+                None,
+                "github.updated",
+                &json!({
+                    "projectId": project_id,
+                    "kind": "sync",
+                    "number": Value::Null,
+                }),
             )?;
             Ok(())
         }))?;
@@ -3162,6 +3232,16 @@ impl DeskDb {
                 if n == 0 {
                     return Err(DbError::NotFound { code: "pr_not_found", message: format!("No pull request #{number}") });
                 }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "github.updated",
+                    &json!({
+                        "projectId": project_id,
+                        "kind": "pr_merged",
+                        "number": number,
+                    }),
+                )?;
                 Ok(())
             })
         })?;

@@ -1247,6 +1247,16 @@ impl DeskDb {
                     void_pending_outbound_sends_for_bot_connector_on_tx(tx, &canonical, connector_id)?;
                 }
                 crate::telegram_receive::note_bot_bound_on_tx(tx, connector_id, now)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.channel_binding.updated",
+                    &json!({
+                        "botId": canonical,
+                        "connectorId": connector_id,
+                        "mode": checked_mode,
+                    }),
+                )?;
                 let base = json!({
                     "botId": canonical,
                     "connectorId": connector_id,

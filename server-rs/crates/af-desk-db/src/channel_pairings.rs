@@ -4,9 +4,10 @@ use std::hint::black_box;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::migrate::{DbError, DeskDb};
-use crate::write::{new_uuid, with_write_tx};
+use crate::write::{append_event_on_conn, new_uuid, with_write_tx};
 
 pub const CHANNEL_PROVIDERS: [&str; 6] = [
     "telegram", "slack", "discord", "whatsapp", "matrix", "webhook",
@@ -346,6 +347,16 @@ impl DeskDb {
                     "INSERT INTO channel_pairing_requests (pairing_id, provider, sender_id, display_name, requested_scopes_json, allowed_projects_json, confirmation_code_hash, failed_attempts, created_at, expires_at, consumed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, NULL)",
                     params![pairing_id, provider, sender_id, display_name, scopes_json, projects_json, code_hash, created_at, expires_at],
                 )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "channel_pairing.requested",
+                    &json!({
+                        "id": pairing_id,
+                        "provider": provider,
+                        "status": "pending",
+                    }),
+                )?;
                 Ok(PendingChannelPairingRecord {
                     id: pairing_id.clone(),
                     pairing_id,
@@ -472,6 +483,16 @@ impl DeskDb {
                     "INSERT INTO channel_pairings (id, pairing_id, provider, sender_id, display_name, provenance, scopes_json, allowed_projects_json, is_owner, token_hash, created_at, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
                     params![record_id, pairing_id, provider, sender_id, display_name, provenance, scopes_json, projects_json, i64::from(input.is_owner), token_hash, now_iso, token_expires_at],
                 )?;
+                append_event_on_conn(
+                    conn,
+                    None,
+                    "channel_pairing.confirmed",
+                    &json!({
+                        "id": record_id,
+                        "provider": provider,
+                        "status": "confirmed",
+                    }),
+                )?;
                 Ok(PairedChannelRecord {
                     id: record_id,
                     provider,
@@ -524,14 +545,14 @@ impl DeskDb {
         let revoked_at = format_ts(Utc::now());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let paired_req_id: Option<String> = tx
+                let paired_meta: Option<(Option<String>, String)> = tx
                     .query_row(
-                        "SELECT pairing_id FROM channel_pairings WHERE id = ?1 AND revoked_at IS NULL",
+                        "SELECT pairing_id, provider FROM channel_pairings WHERE id = ?1 AND revoked_at IS NULL",
                         [t],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()?
-                    .flatten();
+                    .optional()?;
+                let paired_req_id = paired_meta.as_ref().and_then(|(pid, _)| pid.clone());
                 let revoked = tx.execute(
                     "UPDATE channel_pairings SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
                     params![revoked_at, t],
@@ -543,8 +564,27 @@ impl DeskDb {
                          WHERE status = 'pending' AND (record_id = ?2 OR (?3 IS NOT NULL AND record_id = ?3))",
                         params![revoked_at, t, paired_req_id],
                     )?;
+                    if let Some((_, provider)) = paired_meta {
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "channel_pairing.revoked",
+                            &json!({
+                                "id": t,
+                                "provider": provider,
+                                "status": "revoked",
+                            }),
+                        )?;
+                    }
                     return Ok(true);
                 }
+                let pending_provider: Option<String> = tx
+                    .query_row(
+                        "SELECT provider FROM channel_pairing_requests WHERE pairing_id = ?1 AND consumed_at IS NULL",
+                        [t],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 let cancelled = tx.execute(
                     "DELETE FROM channel_pairing_requests WHERE pairing_id = ?1 AND consumed_at IS NULL",
                     [t],
@@ -556,6 +596,18 @@ impl DeskDb {
                          WHERE status = 'pending' AND record_id = ?2",
                         params![revoked_at, t],
                     )?;
+                    if let Some(provider) = pending_provider {
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "channel_pairing.revoked",
+                            &json!({
+                                "id": t,
+                                "provider": provider,
+                                "status": "revoked",
+                            }),
+                        )?;
+                    }
                 }
                 Ok(cancelled > 0)
             })
