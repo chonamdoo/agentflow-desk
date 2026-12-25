@@ -282,6 +282,84 @@ async fn workbench_git_status_preserves_ahead_behind_across_diverged_commit_and_
     assert_eq!(after_push["ahead"], 0);
     assert_eq!(after_push["behind"], 0);
 
+    let feat_repo = root.join("feat-work");
+    run_git_sync(
+        &root,
+        &["clone", upstream.to_str().expect("upstream"), "feat-work"],
+    );
+    configure_git_identity(&feat_repo);
+    run_git_sync(
+        &feat_repo,
+        &["checkout", "-b", "feat/upstream-fix", "origin/main"],
+    );
+
+    let (st, s_feat_resp) = http_req(
+        server.port(),
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "role": "worker",
+            "cwd": feat_repo.to_str().expect("feat repo path")
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid_feat = s_feat_resp["session"]["id"]
+        .as_str()
+        .expect("sid feat")
+        .to_string();
+
+    fs::write(feat_repo.join("feat.txt"), "branch work\n").expect("write feat");
+    let (st, _) = http_req(
+        server.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid_feat}/git/commit"),
+        Some(json!({ "message": "commit on new branch" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, feat_before_push) = http_req(
+        server.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid_feat}/git/status"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(feat_before_push["branch"], "feat/upstream-fix");
+    assert_eq!(feat_before_push["ahead"], 1);
+    assert_eq!(feat_before_push["behind"], 0);
+
+    let (st, _) = http_req(
+        server.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid_feat}/git/push"),
+        Some(json!({ "remote": "origin", "branch": "feat/upstream-fix" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, feat_after_push) = http_req(
+        server.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid_feat}/git/status"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(feat_after_push["branch"], "feat/upstream-fix");
+    assert_eq!(feat_after_push["ahead"], 0);
+    assert_eq!(feat_after_push["behind"], 0);
+    assert_eq!(
+        run_git_sync(
+            &feat_repo,
+            &["config", "--get", "branch.feat/upstream-fix.merge"]
+        )
+        .trim(),
+        "refs/heads/feat/upstream-fix"
+    );
+
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
