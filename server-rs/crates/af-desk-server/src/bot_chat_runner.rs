@@ -7857,6 +7857,25 @@ async fn verify_direct_api_turn_pin_unchanged(
     .map_err(bot_db_error)
 }
 
+fn direct_api_owner_cancelled(cancel: Option<&mut oneshot::Receiver<()>>) -> bool {
+    cancel.is_some_and(|rx| {
+        matches!(
+            rx.try_recv(),
+            Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+        )
+    })
+}
+
+fn direct_api_stopped_turn_error(
+    owner_cancelled: bool,
+    watch_stop: &OnceLock<(&'static str, String)>,
+) -> CliTurnError {
+    match watch_stop.get() {
+        Some((code, message)) if !owner_cancelled => CliTurnError::new(code, message.clone()),
+        _ => CliTurnError::new("direct_api_cancelled", "Direct API turn was cancelled"),
+    }
+}
+
 async fn run_direct_api_turn(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
@@ -7908,8 +7927,11 @@ async fn run_direct_api_turn(
     let poll_estop_epoch = turn.estop_epoch;
     let poll_target = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
     let poll_tx = cancel_watch_tx.clone();
+    let watch_stop = Arc::new(OnceLock::new());
+    let poll_stop = Arc::clone(&watch_stop);
     let _poll_guard = DirectApiAbortOnDrop(tokio::spawn(async move {
-        let _ = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
+        let error = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
+        poll_stop.get_or_init(|| (error.code, error.message));
         poll_tx.send_replace(true);
     }));
 
@@ -7927,18 +7949,9 @@ async fn run_direct_api_turn(
                 "Direct API turn exceeded its deadline",
             ));
         }
-        if *cancel_watch_rx.borrow()
-            || cancel.as_deref_mut().is_some_and(|rx| {
-                matches!(
-                    rx.try_recv(),
-                    Ok(()) | Err(oneshot::error::TryRecvError::Closed)
-                )
-            })
-        {
-            return Err(CliTurnError::new(
-                "direct_api_cancelled",
-                "Direct API turn was cancelled",
-            ));
+        let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
+        if owner_cancelled || *cancel_watch_rx.borrow() {
+            return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
         }
         if let Some(gate) = before_delivery
             && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
@@ -7966,7 +7979,7 @@ async fn run_direct_api_turn(
             max_output_tokens: DIRECT_API_MAX_OUTPUT_TOKENS,
             max_input_tokens: None,
         };
-        let outcome = run_direct_api_executor_call(
+        let call_result = run_direct_api_executor_call(
             &executor,
             &call_ctx,
             &req,
@@ -7975,8 +7988,15 @@ async fn run_direct_api_turn(
             &cancel_watch_tx,
             &mut cancel_watch_rx,
         )
-        .await
-        .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+        .await;
+        let outcome = match call_result {
+            Ok(outcome) => outcome,
+            Err(err) if err.code() == "direct_api_cancelled" && watch_stop.get().is_some() => {
+                let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
+                return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
+            }
+            Err(err) => return Err(CliTurnError::new(err.code(), err.message())),
+        };
         let (response, pin) = match outcome {
             DirectApiCallOutcome::Executed { response, turn_pin } => (response, turn_pin),
             DirectApiCallOutcome::Replayed(_) => {
