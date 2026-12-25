@@ -1470,24 +1470,36 @@ fn sinks11(s: &State11) -> Vec<&'static str> {
     if s[2] != 0 { vec!["C"] } else { Vec::new() }
 }
 
-fn run_suite<S, C, Tr, Sk>(
-    ok: &mut bool,
-    tr_flag: bool,
-    title: &str,
+struct Suite<'a, S, C, Tr, Sk> {
+    title: &'a str,
     init: S,
     base: C,
-    names: &[&str],
-    props: &[&str],
-    muts: Vec<(C, &str)>,
-    overlaps: Vec<(C, &str)>,
+    names: &'a [&'a str],
+    props: &'a [&'a str],
+    muts: Vec<(C, &'a str)>,
+    overlaps: Vec<(C, &'a str)>,
     tr: Tr,
     sinks: Sk,
-) where
+}
+
+fn run_suite<S, C, Tr, Sk>(ok: &mut bool, tr_flag: bool, suite: Suite<'_, S, C, Tr, Sk>)
+where
     S: Clone + Eq + std::hash::Hash + AsRef<[i32]>,
     C: Copy,
     Tr: Fn(&S, &C) -> Vec<Step<S>>,
     Sk: Fn(&S) -> Vec<&'static str>,
 {
+    let Suite {
+        title,
+        init,
+        base,
+        names,
+        props,
+        muts,
+        overlaps,
+        tr,
+        sinks,
+    } = suite;
     println!("== {title} ==");
     let base_res = explore(
         init.clone(),
@@ -1540,367 +1552,381 @@ fn main() -> ExitCode {
     run_suite(
         &mut ok,
         tr,
-        "모델 5: 일시정지의 세대와 낡은 조정, 잎 안에서 부른 일시정지 요청",
-        INIT5,
-        Cfg5::default(),
-        &F5,
-        &["I7", "I1b", "R1", "C", "L1p"],
-        vec![
-            (
-                Cfg5 {
-                    recheck_desired: false,
-                    recheck_empty: false,
-                    ..Cfg5::default()
-                },
-                "낡은 조정이 lock 아래에서 다시 읽지 않음",
-            ),
-            (
-                Cfg5 {
-                    recheck_empty: false,
-                    ..Cfg5::default()
-                },
-                "동결 해제 전에 '비었음'을 다시 확인하지 않음(desired 만 다시 읽음)",
-            ),
-            (
-                Cfg5 {
-                    req_owner_check: false,
-                    ..Cfg5::default()
-                },
-                "일시정지 요청의 주인(감독자)을 확인하지 않음",
-            ),
-            (
-                Cfg5 {
-                    req_gc: false,
-                    ..Cfg5::default()
-                },
-                "주인이 죽은 일시정지 요청을 지우지 않음",
-            ),
-            (
-                Cfg5 {
-                    sup_handles_req: false,
-                    ..Cfg5::default()
-                },
-                "감독자가 일시정지 요청을 보지 않음",
-            ),
-        ],
-        vec![],
-        trans5,
-        sinks5,
+        Suite {
+            title: "모델 5: 일시정지의 세대와 낡은 조정, 잎 안에서 부른 일시정지 요청",
+            init: INIT5,
+            base: Cfg5::default(),
+            names: &F5,
+            props: &["I7", "I1b", "R1", "C", "L1p"],
+            muts: vec![
+                (
+                    Cfg5 {
+                        recheck_desired: false,
+                        recheck_empty: false,
+                        ..Cfg5::default()
+                    },
+                    "낡은 조정이 lock 아래에서 다시 읽지 않음",
+                ),
+                (
+                    Cfg5 {
+                        recheck_empty: false,
+                        ..Cfg5::default()
+                    },
+                    "동결 해제 전에 '비었음'을 다시 확인하지 않음(desired 만 다시 읽음)",
+                ),
+                (
+                    Cfg5 {
+                        req_owner_check: false,
+                        ..Cfg5::default()
+                    },
+                    "일시정지 요청의 주인(감독자)을 확인하지 않음",
+                ),
+                (
+                    Cfg5 {
+                        req_gc: false,
+                        ..Cfg5::default()
+                    },
+                    "주인이 죽은 일시정지 요청을 지우지 않음",
+                ),
+                (
+                    Cfg5 {
+                        sup_handles_req: false,
+                        ..Cfg5::default()
+                    },
+                    "감독자가 일시정지 요청을 보지 않음",
+                ),
+            ],
+            overlaps: vec![],
+            tr: trans5,
+            sinks: sinks5,
+        },
     );
 
     run_suite(
         &mut ok,
         tr,
-        "모델 6: 보류(취소 보류의 이행, 전체 보류와 genesis, 역할 세션)",
-        INIT6,
-        Cfg6::default(),
-        &F6,
-        &["H1", "H2", "H4", "H4b", "H5", "C", "L1"],
-        vec![
-            (
-                Cfg6 {
-                    start_reads_hold: false,
-                    ..Cfg6::default()
-                },
-                "af start 의 최종 확인이 보류를 읽지 않음",
-            ),
-            (
-                Cfg6 {
-                    drain: false,
-                    ..Cfg6::default()
-                },
-                "보류 명령이 저장소 lock 을 거치지 않음",
-            ),
-            (
-                Cfg6 {
-                    spawn_gate: false,
-                    ..Cfg6::default()
-                },
-                "실행 게이트가 보류를 보지 않음",
-            ),
-            (
-                Cfg6 {
-                    role_gate: false,
-                    ..Cfg6::default()
-                },
-                "역할 게이트가 보류를 보지 않음",
-            ),
-            (
-                Cfg6 {
-                    clear_guard: false,
-                    ..Cfg6::default()
-                },
-                "hold --clear 가 미이행 취소를 확인하지 않음",
-            ),
-            (
-                Cfg6 {
-                    cancel_obligation: false,
-                    ..Cfg6::default()
-                },
-                "조정이 취소 보류를 이행하지 않음(일시정지처럼 복구)",
-            ),
-            (
-                Cfg6 {
-                    reconcile_anyone: false,
-                    ..Cfg6::default()
-                },
-                "조정을 보류 명령만 함",
-            ),
-            (
-                Cfg6 {
-                    clear_needs_drain: false,
-                    ..Cfg6::default()
-                },
-                "7판: 취소 보류의 --clear 가 drain 의 기록을 확인하지 않음",
-            ),
-            (
-                Cfg6 {
-                    obligation_covers_paused: false,
-                    ..Cfg6::default()
-                },
-                "7판: 취소 보류의 의무가 일시정지된 run 에 미치지 않음",
-            ),
-            (
-                Cfg6 {
-                    global_guard: false,
-                    ..Cfg6::default()
-                },
-                "7판: 전체 보류의 감시자 없음(후속 호출이 자기 저장소만 봄)",
-            ),
-        ],
-        vec![],
-        trans6,
-        sinks6,
+        Suite {
+            title: "모델 6: 보류(취소 보류의 이행, 전체 보류와 genesis, 역할 세션)",
+            init: INIT6,
+            base: Cfg6::default(),
+            names: &F6,
+            props: &["H1", "H2", "H4", "H4b", "H5", "C", "L1"],
+            muts: vec![
+                (
+                    Cfg6 {
+                        start_reads_hold: false,
+                        ..Cfg6::default()
+                    },
+                    "af start 의 최종 확인이 보류를 읽지 않음",
+                ),
+                (
+                    Cfg6 {
+                        drain: false,
+                        ..Cfg6::default()
+                    },
+                    "보류 명령이 저장소 lock 을 거치지 않음",
+                ),
+                (
+                    Cfg6 {
+                        spawn_gate: false,
+                        ..Cfg6::default()
+                    },
+                    "실행 게이트가 보류를 보지 않음",
+                ),
+                (
+                    Cfg6 {
+                        role_gate: false,
+                        ..Cfg6::default()
+                    },
+                    "역할 게이트가 보류를 보지 않음",
+                ),
+                (
+                    Cfg6 {
+                        clear_guard: false,
+                        ..Cfg6::default()
+                    },
+                    "hold --clear 가 미이행 취소를 확인하지 않음",
+                ),
+                (
+                    Cfg6 {
+                        cancel_obligation: false,
+                        ..Cfg6::default()
+                    },
+                    "조정이 취소 보류를 이행하지 않음(일시정지처럼 복구)",
+                ),
+                (
+                    Cfg6 {
+                        reconcile_anyone: false,
+                        ..Cfg6::default()
+                    },
+                    "조정을 보류 명령만 함",
+                ),
+                (
+                    Cfg6 {
+                        clear_needs_drain: false,
+                        ..Cfg6::default()
+                    },
+                    "7판: 취소 보류의 --clear 가 drain 의 기록을 확인하지 않음",
+                ),
+                (
+                    Cfg6 {
+                        obligation_covers_paused: false,
+                        ..Cfg6::default()
+                    },
+                    "7판: 취소 보류의 의무가 일시정지된 run 에 미치지 않음",
+                ),
+                (
+                    Cfg6 {
+                        global_guard: false,
+                        ..Cfg6::default()
+                    },
+                    "7판: 전체 보류의 감시자 없음(후속 호출이 자기 저장소만 봄)",
+                ),
+            ],
+            overlaps: vec![],
+            tr: trans6,
+            sinks: sinks6,
+        },
     );
 
     run_suite(
         &mut ok,
         tr,
-        "모델 7: managed task 의 취소와 역할 세션",
-        INIT7,
-        Cfg7::default(),
-        &F7,
-        &["T1", "T2", "T3", "T4", "C"],
-        vec![
-            (
-                Cfg7 {
-                    task_gate: false,
-                    ..Cfg7::default()
-                },
-                "task 게이트가 attempt.cancelled 를 보지 않음",
-            ),
-            (
-                Cfg7 {
-                    task_leaf: false,
-                    reconcile: false,
-                    ..Cfg7::default()
-                },
-                "task 잎 없음(기준 코드: 감독자에게 신호만 요청)",
-            ),
-            (
-                Cfg7 {
-                    task_leaf: false,
-                    verify_empty: false,
-                    ..Cfg7::default()
-                },
-                "잎 없이, 빈 것을 확인하지 않고 stopped:true",
-            ),
-            (
-                Cfg7 {
-                    reconcile: false,
-                    ..Cfg7::default()
-                },
-                "취소된 task 잎의 조정 없음(cancel 명령이 기록 뒤에 죽으면 남는다)",
-            ),
-            (
-                Cfg7 {
-                    role_orphan: false,
-                    ..Cfg7::default()
-                },
-                "감독자가 죽은 역할 범위를 끝내지 않음",
-            ),
-            (
-                Cfg7 {
-                    runtasks_outside: false,
-                    ..Cfg7::default()
-                },
-                "7판: 워커 잎 안의 run-tasks 를 허용(task 워커가 task 잎 밖에 뜬다)",
-            ),
-            (
-                Cfg7 {
-                    pause_cancels_tasks: false,
-                    ..Cfg7::default()
-                },
-                "7판: 일시정지·보류가 attempt.cancelled 없이 task 잎을 끝냄",
-            ),
-        ],
-        vec![],
-        trans7,
-        sinks7,
+        Suite {
+            title: "모델 7: managed task 의 취소와 역할 세션",
+            init: INIT7,
+            base: Cfg7::default(),
+            names: &F7,
+            props: &["T1", "T2", "T3", "T4", "C"],
+            muts: vec![
+                (
+                    Cfg7 {
+                        task_gate: false,
+                        ..Cfg7::default()
+                    },
+                    "task 게이트가 attempt.cancelled 를 보지 않음",
+                ),
+                (
+                    Cfg7 {
+                        task_leaf: false,
+                        reconcile: false,
+                        ..Cfg7::default()
+                    },
+                    "task 잎 없음(기준 코드: 감독자에게 신호만 요청)",
+                ),
+                (
+                    Cfg7 {
+                        task_leaf: false,
+                        verify_empty: false,
+                        ..Cfg7::default()
+                    },
+                    "잎 없이, 빈 것을 확인하지 않고 stopped:true",
+                ),
+                (
+                    Cfg7 {
+                        reconcile: false,
+                        ..Cfg7::default()
+                    },
+                    "취소된 task 잎의 조정 없음(cancel 명령이 기록 뒤에 죽으면 남는다)",
+                ),
+                (
+                    Cfg7 {
+                        role_orphan: false,
+                        ..Cfg7::default()
+                    },
+                    "감독자가 죽은 역할 범위를 끝내지 않음",
+                ),
+                (
+                    Cfg7 {
+                        runtasks_outside: false,
+                        ..Cfg7::default()
+                    },
+                    "7판: 워커 잎 안의 run-tasks 를 허용(task 워커가 task 잎 밖에 뜬다)",
+                ),
+                (
+                    Cfg7 {
+                        pause_cancels_tasks: false,
+                        ..Cfg7::default()
+                    },
+                    "7판: 일시정지·보류가 attempt.cancelled 없이 task 잎을 끝냄",
+                ),
+            ],
+            overlaps: vec![],
+            tr: trans7,
+            sinks: sinks7,
+        },
     );
 
     run_suite(
         &mut ok,
         tr,
-        "모델 8: 범위 밖의 제어 프로세스",
-        INIT8,
-        Cfg8::default(),
-        &F8,
-        &["O1", "I3", "C", "L1"],
-        vec![
-            (
-                Cfg8 {
-                    control_in_scope: false,
-                    ..Cfg8::default()
-                },
-                "제어 프로세스가 범위에 들어가지 않음(5판까지의 명세)",
-            ),
-            (
-                Cfg8 {
-                    reconcile: false,
-                    ..Cfg8::default()
-                },
-                "조정 없음",
-            ),
-            (
-                Cfg8 {
-                    empty_under_lock: false,
-                    ..Cfg8::default()
-                },
-                "7판: 조정이 run lock 없이 '비었다'를 확인함(가입 직전의 제어 프로세스를 놓친다)",
-            ),
-            (
-                Cfg8 {
-                    post_join_recheck: false,
-                    ..Cfg8::default()
-                },
-                "설계 변경 #63: 가입한 뒤 같은 lock 아래에서 표지를 다시 보지 않음",
-            ),
-        ],
-        vec![],
-        trans8,
-        sinks8,
+        Suite {
+            title: "모델 8: 범위 밖의 제어 프로세스",
+            init: INIT8,
+            base: Cfg8::default(),
+            names: &F8,
+            props: &["O1", "I3", "C", "L1"],
+            muts: vec![
+                (
+                    Cfg8 {
+                        control_in_scope: false,
+                        ..Cfg8::default()
+                    },
+                    "제어 프로세스가 범위에 들어가지 않음(5판까지의 명세)",
+                ),
+                (
+                    Cfg8 {
+                        reconcile: false,
+                        ..Cfg8::default()
+                    },
+                    "조정 없음",
+                ),
+                (
+                    Cfg8 {
+                        empty_under_lock: false,
+                        ..Cfg8::default()
+                    },
+                    "7판: 조정이 run lock 없이 '비었다'를 확인함(가입 직전의 제어 프로세스를 놓친다)",
+                ),
+                (
+                    Cfg8 {
+                        post_join_recheck: false,
+                        ..Cfg8::default()
+                    },
+                    "설계 변경 #63: 가입한 뒤 같은 lock 아래에서 표지를 다시 보지 않음",
+                ),
+            ],
+            overlaps: vec![],
+            tr: trans8,
+            sinks: sinks8,
+        },
     );
 
     run_suite(
         &mut ok,
         tr,
-        "모델 9: 표지의 내구성(전원 장애)",
-        INIT9,
-        Cfg9::default(),
-        &F9,
-        &["D1", "C", "L1"],
-        vec![
-            (
-                Cfg9 {
-                    fsync_before_ack: false,
-                    ..Cfg9::default()
-                },
-                "디렉터리 fsync 전에 접수를 보고함(6.1판)",
-            ),
-            (
-                Cfg9 {
-                    reconcile: false,
-                    ..Cfg9::default()
-                },
-                "조정 없음",
-            ),
-        ],
-        vec![],
-        trans9,
-        sinks9,
+        Suite {
+            title: "모델 9: 표지의 내구성(전원 장애)",
+            init: INIT9,
+            base: Cfg9::default(),
+            names: &F9,
+            props: &["D1", "C", "L1"],
+            muts: vec![
+                (
+                    Cfg9 {
+                        fsync_before_ack: false,
+                        ..Cfg9::default()
+                    },
+                    "디렉터리 fsync 전에 접수를 보고함(6.1판)",
+                ),
+                (
+                    Cfg9 {
+                        reconcile: false,
+                        ..Cfg9::default()
+                    },
+                    "조정 없음",
+                ),
+            ],
+            overlaps: vec![],
+            tr: trans9,
+            sinks: sinks9,
+        },
     );
 
     run_suite(
         &mut ok,
         tr,
-        "모델 10: 이전 감독자와 같은 이름의 잎에 붙은 새 워커",
-        INIT10,
-        Cfg10::default(),
-        &F10,
-        &["I7", "C"],
-        vec![(
-            Cfg10 {
-                gate_sees_live_sup: false,
-                sup_identity: false,
-            },
-            "게이트도 감독자도 영수증의 주인을 보지 않음(6.1판)",
-        )],
-        vec![
-            (
+        Suite {
+            title: "모델 10: 이전 감독자와 같은 이름의 잎에 붙은 새 워커",
+            init: INIT10,
+            base: Cfg10::default(),
+            names: &F10,
+            props: &["I7", "C"],
+            muts: vec![(
                 Cfg10 {
                     gate_sees_live_sup: false,
-                    ..Cfg10::default()
-                },
-                "겹침: 게이트가 살아 있는 감독자를 보지 않음(감독자의 주인 확인이 덮는다)",
-            ),
-            (
-                Cfg10 {
                     sup_identity: false,
-                    ..Cfg10::default()
                 },
-                "겹침: 감독자가 영수증의 주인을 확인하지 않음(게이트가 덮는다)",
-            ),
-        ],
-        trans10,
-        sinks10,
+                "게이트도 감독자도 영수증의 주인을 보지 않음(6.1판)",
+            )],
+            overlaps: vec![
+                (
+                    Cfg10 {
+                        gate_sees_live_sup: false,
+                        ..Cfg10::default()
+                    },
+                    "겹침: 게이트가 살아 있는 감독자를 보지 않음(감독자의 주인 확인이 덮는다)",
+                ),
+                (
+                    Cfg10 {
+                        sup_identity: false,
+                        ..Cfg10::default()
+                    },
+                    "겹침: 감독자가 영수증의 주인을 확인하지 않음(게이트가 덮는다)",
+                ),
+            ],
+            tr: trans10,
+            sinks: sinks10,
+        },
     );
 
     run_suite(
         &mut ok,
         tr,
-        "모델 11: 범위 안의 호출자와 다음 run 의 pin 입력",
-        INIT11,
-        Cfg11::default(),
-        &F11,
-        &["N1", "N1a", "N2", "C"],
-        vec![
-            (
+        Suite {
+            title: "모델 11: 범위 안의 호출자와 다음 run 의 pin 입력",
+            init: INIT11,
+            base: Cfg11::default(),
+            names: &F11,
+            props: &["N1", "N1a", "N2", "C"],
+            muts: vec![
+                (
+                    Cfg11 {
+                        pin_verb_guard: false,
+                        ..Cfg11::default()
+                    },
+                    "DC-1a: 범위 안의 쓰기 동사를 거부하지 않음",
+                ),
+                (
+                    Cfg11 {
+                        pin_write_guard: false,
+                        ..Cfg11::default()
+                    },
+                    "DC-1b(M7 G7 전제): 워커 잎에 pin 입력 직접 쓰기 차단 없음",
+                ),
+                (
+                    Cfg11 {
+                        error_fail_closed: false,
+                        ..Cfg11::default()
+                    },
+                    "DC-1a: 범위 판정의 근거가 없으면 범위 밖으로 봄",
+                ),
+                (
+                    Cfg11 {
+                        pin_verb_guard: false,
+                        apply_human_only: false,
+                        ..Cfg11::default()
+                    },
+                    "DC-1a: 동사 게이트도 적용 층의 사람 확인도 없음",
+                ),
+                (
+                    Cfg11 {
+                        run_hole: false,
+                        ..Cfg11::default()
+                    },
+                    "DC-1b(M7 G7 전제): 쓰기 차단이 자기 run 디렉터리까지 막음",
+                ),
+            ],
+            overlaps: vec![(
                 Cfg11 {
-                    pin_verb_guard: false,
-                    ..Cfg11::default()
-                },
-                "DC-1a: 범위 안의 쓰기 동사를 거부하지 않음",
-            ),
-            (
-                Cfg11 {
-                    pin_write_guard: false,
-                    ..Cfg11::default()
-                },
-                "DC-1b(M7 G7 전제): 워커 잎에 pin 입력 직접 쓰기 차단 없음",
-            ),
-            (
-                Cfg11 {
-                    error_fail_closed: false,
-                    ..Cfg11::default()
-                },
-                "DC-1a: 범위 판정의 근거가 없으면 범위 밖으로 봄",
-            ),
-            (
-                Cfg11 {
-                    pin_verb_guard: false,
                     apply_human_only: false,
                     ..Cfg11::default()
                 },
-                "DC-1a: 동사 게이트도 적용 층의 사람 확인도 없음",
-            ),
-            (
-                Cfg11 {
-                    run_hole: false,
-                    ..Cfg11::default()
-                },
-                "DC-1b(M7 G7 전제): 쓰기 차단이 자기 run 디렉터리까지 막음",
-            ),
-        ],
-        vec![(
-            Cfg11 {
-                apply_human_only: false,
-                ..Cfg11::default()
-            },
-            "겹침: 적용 층이 사람 주체를 요구하지 않음(DC-1a 동사 게이트가 덮는다)",
-        )],
-        trans11,
-        sinks11,
+                "겹침: 적용 층이 사람 주체를 요구하지 않음(DC-1a 동사 게이트가 덮는다)",
+            )],
+            tr: trans11,
+            sinks: sinks11,
+        },
     );
 
     println!("결과: {}", if ok { "기대대로" } else { "기대와 다른 항목 있음" });
