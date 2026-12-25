@@ -939,14 +939,13 @@ fn hangul_trigram_fts_search_matches_independent_scan_with_cursors() {
         [(None, false), (None, true), (Some("p1"), true)];
 
     for (project_id, exclude_archived) in scopes {
-        for query in queries {
+        for (query, page_limit) in queries.iter().flat_map(|q| [(*q, 2usize), (*q, 25)]) {
             let expected_scope = TranscriptSearchScope {
                 project_id,
                 exclude_archived,
                 ..Default::default()
             };
             let expected = expected_hits(&db, query, &expected_scope);
-            let page_limit = 2usize;
             let mut cursor: Option<i64> = None;
             let mut offset = 0usize;
             let mut iterations = 0usize;
