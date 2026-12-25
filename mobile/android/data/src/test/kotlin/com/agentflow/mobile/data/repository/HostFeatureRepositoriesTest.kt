@@ -9,8 +9,11 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.domain.repository.PushQuietHours
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import com.agentflow.mobile.core.model.VisualEvidence
@@ -820,6 +823,51 @@ class HostFeatureRepositoriesTest {
         assertEquals("fcm", sent?.platform)
         assertEquals("token-12345678", sent?.token)
         assertFalse(enabled)
+    }
+
+    @Test
+    fun pushRegistrationSerializesQuietHoursInWireShapeAndOmitsWhenNull() = runTest {
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val json = NetworkModule.provideJson()
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = PushRegistrationRepositoryImpl(hosts, api)
+            val serverBody = """{"ok":true,"registered":true,"platform":"fcm","serverPushEnabled":false}"""
+            server.enqueue(MockResponse().setBody(serverBody))
+            server.enqueue(MockResponse().setBody(serverBody))
+
+            val enabled = repo.registerFcmToken(
+                token = "token-quiet-1",
+                quietHours = PushQuietHours(
+                    enabled = false,
+                    start = "22:00",
+                    end = "07:00",
+                    timezone = "Asia/Seoul",
+                ),
+            ).getOrThrow()
+            assertFalse(enabled)
+
+            val withQuiet = server.takeRequest()
+            assertEquals("POST", withQuiet.method)
+            assertEquals("/api/mobile/push-token", withQuiet.path)
+            val body = json.parseToJsonElement(withQuiet.body.readUtf8()).jsonObject
+            assertEquals("fcm", body["platform"]?.jsonPrimitive?.content)
+            assertEquals("token-quiet-1", body["token"]?.jsonPrimitive?.content)
+            val quiet = requireNotNull(body["quietHours"]?.jsonObject)
+            assertEquals(false, quiet["enabled"]?.jsonPrimitive?.boolean)
+            assertEquals("22:00", quiet["start"]?.jsonPrimitive?.content)
+            assertEquals("07:00", quiet["end"]?.jsonPrimitive?.content)
+            assertEquals("Asia/Seoul", quiet["timezone"]?.jsonPrimitive?.content)
+
+            repo.registerFcmToken("token-legacy-1").getOrThrow()
+            val withoutQuiet = server.takeRequest()
+            val legacyBody = json.parseToJsonElement(withoutQuiet.body.readUtf8()).jsonObject
+            assertNull(legacyBody["quietHours"])
+        }
     }
 
     private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

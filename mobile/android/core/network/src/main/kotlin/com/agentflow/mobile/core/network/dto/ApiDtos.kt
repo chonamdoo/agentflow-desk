@@ -1198,9 +1198,18 @@ data class RevokeDeviceResponseDto(
 )
 
 @Serializable
+data class PushQuietHoursDto(
+    val enabled: Boolean,
+    val start: String,
+    val end: String,
+    val timezone: String,
+)
+
+@Serializable
 data class PushTokenRequestDto(
     val platform: String,
     val token: String,
+    val quietHours: PushQuietHoursDto? = null,
 )
 
 @Serializable
