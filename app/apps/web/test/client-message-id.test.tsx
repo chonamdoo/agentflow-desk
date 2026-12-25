@@ -1,8 +1,4 @@
-import {
-  type MaterialRef,
-  RoleMessageResponse,
-  SendMessageResponse,
-} from "@codeden/contracts";
+import { type MaterialRef, RoleMessageResponse, SendMessageResponse } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";

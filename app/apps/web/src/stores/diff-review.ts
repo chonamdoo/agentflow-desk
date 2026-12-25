@@ -9,10 +9,7 @@ import {
   type ReviewRange,
   sameRange,
 } from "@/lib/diff-review";
-import {
-  getComposerDraftAuthEpoch,
-  useComposerDraftAuthEpoch,
-} from "./composer-draft-storage";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "./composer-draft-storage";
 
 /** A line comment drafted in the Diff panel, waiting to be sent to the agent. */
 export interface ReviewComment {
