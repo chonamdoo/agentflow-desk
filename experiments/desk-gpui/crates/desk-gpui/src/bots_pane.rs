@@ -6541,7 +6541,7 @@ impl BotsPane {
             .collect()
     }
 
-    fn mutate_bot_subagent_config(
+    pub(crate) fn mutate_bot_subagent_config(
         &mut self,
         bot_id: &str,
         cx: &mut Context<Self>,
@@ -16027,15 +16027,7 @@ impl BotsPane {
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child(format!(
-                                "{mode_label} · 최대 {}개{}",
-                                config.max_concurrency,
-                                if config.failover_on_limit {
-                                    " · 한도 자동 전환"
-                                } else {
-                                    ""
-                                }
-                            )),
+                            .child(format!("{mode_label} · 최대 {}개", config.max_concurrency)),
                     ),
             );
 
@@ -16123,8 +16115,6 @@ impl BotsPane {
             return card;
         }
 
-        let bid_failover = bot.bot_id.clone();
-        let failover_on = config.failover_on_limit;
         let mut conc_row = div().flex().items_center().gap(px(space::S1U));
         for count in 1u8..=3 {
             let active = config.max_concurrency == count;
@@ -16166,43 +16156,11 @@ impl BotsPane {
 
         card = card.child(
             render_wrap_row_between_tight_clamped()
-                .child(
-                    div()
-                        .id("bots-insp-subagent-failover")
-                        .flex_shrink_0()
-                        .px(px(space::S2U))
-                        .py(px(space::legacy::PX3))
-                        .rounded(px(radius::SM))
-                        .bg(if failover_on {
-                            rgb(palette.s2)
-                        } else {
-                            crate::theme::transparent()
-                        })
-                        .border_1()
-                        .border_color(if failover_on {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .text_size(px(type_scale::legacy::T10_5))
-                        .text_color(if failover_on {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg3)
-                        })
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mutate_bot_subagent_config(&bid_failover, cx, |cfg, _| {
-                                cfg.failover_on_limit = !cfg.failover_on_limit;
-                            });
-                        }))
-                        .child(if failover_on {
-                            "✓ 한도 자동 전환"
-                        } else {
-                            "한도 자동 전환"
-                        }),
-                )
+                .child(crate::ui_components::render_limit_switch(
+                    "bots-insp-subagent-failover",
+                    "한도 자동 전환",
+                    palette,
+                ))
                 .child(
                     div()
                         .flex()
@@ -16218,6 +16176,7 @@ impl BotsPane {
                         .child(conc_row),
                 ),
         );
+        card = card.child(crate::ui_components::render_limit_switch_reason(palette));
 
         for (slot_ix, spec) in config.sub_agents.iter().enumerate() {
             let spec_norm = self
@@ -19492,11 +19451,10 @@ pub fn format_bot_subagent_badge(config: &BotSubagentConfig) -> Option<(String, 
     match mode.as_str() {
         "off" => None,
         "manual" => {
-            let label = match (count > 0, config.failover_on_limit) {
-                (true, true) => format!("서브 {count}개 · 한도 자동 전환"),
-                (true, false) => format!("서브 {count}개"),
-                (false, true) => "서브 지정 · 한도 자동 전환".to_string(),
-                (false, false) => "서브 에이전트 · 직접 지정".to_string(),
+            let label = if count > 0 {
+                format!("서브 {count}개")
+            } else {
+                "서브 에이전트 · 직접 지정".to_string()
             };
             Some((
                 label,
@@ -19508,21 +19466,12 @@ pub fn format_bot_subagent_badge(config: &BotSubagentConfig) -> Option<(String, 
             ))
         }
         _ => {
-            let label = if count > 0 && config.failover_on_limit {
-                format!("서브 {count}개 · 한도 자동 전환")
-            } else if count > 0 {
+            let label = if count > 0 {
                 format!("서브 {count}개 · 자동")
             } else {
                 "서브 에이전트 · 자동".to_string()
             };
-            Some((
-                label,
-                if config.failover_on_limit {
-                    StatusTone::Running
-                } else {
-                    StatusTone::Idle
-                },
-            ))
+            Some((label, StatusTone::Running))
         }
     }
 }
@@ -24755,8 +24704,22 @@ mod tests {
         };
         assert_eq!(
             format_bot_subagent_badge(&manual_cfg),
-            Some(("서브 2개 · 한도 자동 전환".to_string(), StatusTone::Done))
+            Some(("서브 2개".to_string(), StatusTone::Done))
         );
+        for failover_on_limit in [true, false] {
+            for mode in ["auto", "manual"] {
+                for sub_agents in [Vec::new(), manual_cfg.sub_agents.clone()] {
+                    let saved = BotSubagentConfig {
+                        mode: mode.to_string(),
+                        failover_on_limit,
+                        sub_agents,
+                        ..BotSubagentConfig::default()
+                    };
+                    let (label, _) = format_bot_subagent_badge(&saved).expect("badge");
+                    assert!(!label.contains("한도"), "{mode}: {label}");
+                }
+            }
+        }
 
         let off_no_failover = BotSubagentConfig {
             mode: "off".to_string(),

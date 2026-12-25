@@ -56,6 +56,8 @@ pub mod global_search_real_server_journey;
 #[cfg(unix)]
 #[path = "../kept_folder_real_server_journey.rs"]
 pub mod kept_folder_real_server_journey;
+#[path = "../limit_switch_real_server_journey.rs"]
+pub mod limit_switch_real_server_journey;
 #[cfg(unix)]
 #[path = "../mac_app_update_real_server_journey.rs"]
 pub mod mac_app_update_real_server_journey;

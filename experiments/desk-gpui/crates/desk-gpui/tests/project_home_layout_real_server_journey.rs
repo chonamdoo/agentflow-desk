@@ -510,7 +510,7 @@ fn assert_product_header(nodes: &[gpui::observe::ObservedNode], stage: &str, wid
 }
 
 #[cfg(feature = "gallery-observe")]
-fn observe_frame(
+pub(crate) fn observe_frame(
     cx: &mut gpui::AsyncApp,
     window: AnyWindowHandle,
 ) -> Vec<gpui::observe::ObservedNode> {
@@ -596,7 +596,7 @@ fn press_and_release(
 }
 
 #[cfg(feature = "gallery-observe")]
-fn click_node(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, id: &str) {
+pub(crate) fn click_node(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, id: &str) {
     let position = visible_center(&observe_frame(cx, window), id);
     window
         .update(cx, |_, win, cx| {
