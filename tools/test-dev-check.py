@@ -67,7 +67,7 @@ class BuildChecks(unittest.TestCase):
                 fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_two_lanes_exclude_duplicates_and_serial_runs(self):
-        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2):
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2, client=1):
             with contextlib.ExitStack() as first:
                 self.assertEqual(self.enter(first, "rust"), (1, True))
                 with contextlib.ExitStack() as other:
@@ -132,6 +132,40 @@ class BuildChecks(unittest.TestCase):
         with lock_handle(self.legacy) as waiter:
             with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
                 API["acquire_blocking"](waiter, fcntl.LOCK_EX, "af-heavy", time.monotonic() + 5)
+
+    def test_client_lane_allows_two_with_rust_and_serializes_same_worktree_platform(self):
+        self.assertEqual(API["LANE_SLOTS"]["client"], 2)
+        self.assertEqual(API["client_platform"]("web"), API["client_platform"]("web-shared"))
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2):
+            with contextlib.ExitStack() as held:
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0), (1, True))
+                self.assertEqual(API["admit"](held, self.folder, "client", True, 0, scope=("/wt1", "web")), (1, True))
+                with contextlib.ExitStack() as dup, self.assertRaisesRegex(TimeoutError, "^client-web$"):
+                    API["admit"](dup, self.folder, "client", True, 0, scope=("/wt1", "web"))
+                self.assertEqual(API["admit"](held, self.folder, "client", True, 0, scope=("/wt1", "android")), (1, True))
+                with contextlib.ExitStack() as third, self.assertRaisesRegex(TimeoutError, "^client$"):
+                    API["admit"](third, self.folder, "client", True, 0, scope=("/wt2", "ios"))
+                with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "^af-heavy$"):
+                    API["admit"](serial, self.folder, "rust", False, 0)
+        with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as held:
+            self.assertEqual(API["admit"](held, self.folder, "client", True, 0, scope=("/wt1", "web")), (1, True))
+            with contextlib.ExitStack() as other:
+                self.assertEqual(API["admit"](other, self.folder, "client", True, 0, scope=("/wt2", "web")), (1, True))
+            with patch.dict(API, pressure=lambda: 2), contextlib.ExitStack() as other:
+                with self.assertRaisesRegex(TimeoutError, "af-heavy"):
+                    API["admit"](other, self.folder, "client", True, 0, scope=("/wt3", "ios"))
+
+    def test_ios_runs_of_two_worktrees_take_turns_because_they_share_user_defaults(self):
+        def scope(root, task):
+            with patch.dict(API, ROOT=Path(root)):
+                return API["client_scope"](task)
+
+        with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as held:
+            API["admit"](held, self.folder, "client", True, 0, scope=scope("/wt1", "ios"))
+            with contextlib.ExitStack() as other, self.assertRaisesRegex(TimeoutError, "^client-ios$"):
+                API["admit"](other, self.folder, "client", True, 0, scope=scope("/wt2", "ios"))
+            self.assertEqual(
+                API["admit"](held, self.folder, "client", True, 0, scope=scope("/wt2", "android")), (1, True))
 
     def test_memory_pressure_and_missing_probe_allow_only_exclusive_runs(self):
         for level in (None, 2, 4):
@@ -368,8 +402,8 @@ class ChangeSelection(unittest.TestCase):
             with patch.dict(API, run=fake, changed_files=lambda base: files), contextlib.redirect_stderr(output):
                 self.assertEqual(API["main"](), 3)
         android = API["CHANGED_ARGS"]["android"]
-        self.assertEqual(calls, [("web", [], 9, False, False), ("web-shared", [], 9, False, False),
-                                 ("android", android, 9, False, False)])
+        self.assertEqual(calls, [("web", [], 9, True, False), ("web-shared", [], 9, True, False),
+                                 ("android", android, 9, True, False)])
         plan = json.loads(output.getvalue().splitlines()[0])
         self.assertEqual(plan["tasks"], ["web", "web-shared", "android"])
         self.assertEqual(plan["scope"], "targeted")
@@ -506,6 +540,32 @@ class ChangeSelection(unittest.TestCase):
                 full_plan = json.loads(output.getvalue().splitlines()[0])
                 self.assertEqual(full_plan["scope"], "full")
                 self.assertFalse(full_plan["skipped_full_server"])
+
+    def test_changed_client_only_enables_parallel_and_mixed_keeps_serial(self):
+        for files, expected in [
+            (["app/apps/web/src/main.tsx"], True),
+            (["mobile/android/x.kt"], True),
+            (["mobile/ios/Foo.swift"], True),
+            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"], False),
+            (["experiments/desk-gpui/src/main.rs"], False),
+        ]:
+            calls = []
+
+            def fake(task, args, wait, parallel, force, spent):
+                calls.append((task, parallel))
+                return 0
+
+            with self.subTest(files=files), patch.object(sys, "argv", ["dev-check", "changed"]), \
+                    patch.dict(API, run=fake, changed_files=lambda base, f=files: f), \
+                    patch.dict(API, select_server_steps=lambda f: (
+                        {"steps": [("server-check", ["-p", "af-protocol"])], "check_only": True,
+                         "unmatched": [], "full_reasons": []}
+                        if any(p.startswith("server-rs/") for p in f)
+                        else {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
+                    )), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(API["main"](), 0)
+            self.assertTrue(calls)
+            self.assertEqual([parallel for _, parallel in calls], [expected] * len(calls))
 
     def test_changed_marks_unclassified_files_and_rejects_empty_non_doc_runs(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1745,18 +1805,83 @@ class GpuiObserveGate(unittest.TestCase):
                 self.assertEqual(self.run_gpui(args), 0)
                 patched = self.patch_log.read_text().splitlines()
                 self.assertEqual(len(patched), 1)
-                dest = patched[0]
-                self.assertTrue(os.path.isabs(dest))
                 recorded = json.loads(self.cargo_log.read_text())
                 argv = recorded["args"]
                 flags = argv[:argv.index("--")] if "--" in argv else argv
                 self.assertEqual(argv[:2], ["test", "--locked"])
                 self.assertEqual(flags[flags.index("--features") + 1], "desk-gpui/gallery-observe")
-                self.assertEqual(flags[flags.index("--config") + 1], f"paths=[{json.dumps(dest)}]")
+                dest = json.loads(flags[flags.index("--config") + 1][len("paths="):])[0]
+                expected_dest = Path(os.path.realpath(self.root)) / "experiments/desk-gpui/target/dev-check-gpui-observe"
+                self.assertEqual(dest, str(expected_dest))
                 if args:
                     self.assertEqual(argv[-len(args):], args)
                 self.assertEqual(recorded["paths_exists"], {dest: True})
-                self.assertFalse(Path(dest).exists())
+                self.assertTrue(Path(dest).exists())
+
+    def test_gpui_observe_fixed_path_reuses_and_rebuilds_on_change_or_corruption(self):
+        self.patch_script.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+            'PATCH=${GPUI_OBSERVE_PATCH:-"$SCRIPT_DIR/gpui-observe.patch"}\n'
+            '[ -f "$PATCH" ] || { echo "missing patch" >&2; exit 2; }\n'
+            'mkdir -p "$1/src"\n'
+            'printf \'[package]\\nname = "gpui"\\n\' > "$1/Cargo.toml"\n'
+            'cp "$PATCH" "$1/src/lib.rs"\n'
+            'ln -s Cargo.toml "$1/link"\n'
+            'printf \'%s\\n\' "$1" >> "$FAKE_PATCH_LOG"\n'
+        )
+        self.patch_script.chmod(0o755)
+        args = ["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run"]
+        dest = Path(os.path.realpath(self.root)) / "experiments/desk-gpui/target/dev-check-gpui-observe"
+        toml, lib, link = dest / "Cargo.toml", dest / "src" / "lib.rs", dest / "link"
+        pin = 1_000_000_000
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(lib.read_text(), "dummy\n")
+        os.utime(toml, ns=(pin, pin))
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(toml.stat().st_mtime_ns, pin)
+        self.assertEqual([p.name for p in dest.parent.glob(f".{dest.name}.tmp-*")], [])
+        self.patch_file.write_text("v2\n")
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(lib.read_text(), "v2\n")
+        self.assertNotEqual(toml.stat().st_mtime_ns, pin)
+        os.utime(toml, ns=(pin, pin))
+        link.unlink()
+        link.symlink_to("other")
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertEqual(os.readlink(link), "Cargo.toml")
+        self.assertNotEqual(toml.stat().st_mtime_ns, pin)
+        os.utime(toml, ns=(pin, pin))
+        toml.unlink()
+        self.assertEqual(self.run_gpui(args), 0)
+        self.assertTrue(toml.is_file())
+        self.assertNotEqual(toml.stat().st_mtime_ns, pin)
+        os.utime(toml, ns=(pin, pin))
+        self.patch_file.unlink()
+        with self.assertRaises(ValueError):
+            self.run_gpui(args)
+        self.assertFalse(self.cargo_log.exists())
+        self.assertEqual(toml.stat().st_mtime_ns, pin)
+        self.assertEqual(lib.read_text(), "v2\n")
+        self.patch_file.write_text("v2\n")
+        with lock_handle(dest.with_name(f"{dest.name}.lock")) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            err = io.StringIO()
+            with patch.object(API["sys"], "platform", "darwin"), contextlib.redirect_stderr(err):
+                with patch.dict(API, admit=lambda *_, **__: self.fail("took a Rust slot while waiting")):
+                    self.assertEqual(RUN("gpui", args, 0, False, self.folder), 75)
+        self.assertEqual(json.loads(err.getvalue())["waiting_for"], "gpui-observe")
+        self.assertFalse(self.cargo_log.exists())
+        elsewhere = self.root.parent / "elsewhere"
+        elsewhere.mkdir()
+        shutil.rmtree(dest)
+        dest.symlink_to(elsewhere)
+        with self.assertRaises(ValueError):
+            self.run_gpui(args)
+        self.assertFalse(self.cargo_log.exists())
+        self.assertTrue(dest.is_symlink())
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_missing_patch_fails_closed_without_running_cargo(self):
         self.patch_file.unlink()
