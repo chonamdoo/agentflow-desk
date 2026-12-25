@@ -114,6 +114,9 @@ LANE_SLOTS = {
 }
 
 
+MACHINE_WIDE_CLIENTS = ("ios",)
+
+
 def client_platform(task):
     return "web" if task in ("web", "web-shared") else task
 
@@ -121,7 +124,8 @@ def client_platform(task):
 def client_scope(task):
     if TASKS[task][0] != "client":
         return None
-    return os.path.realpath(ROOT), client_platform(task)
+    platform = client_platform(task)
+    return "/" if platform in MACHINE_WIDE_CLIENTS else os.path.realpath(ROOT), platform
 
 
 def client_scope_lock_path(folder, scope):
@@ -1403,12 +1407,12 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     spent.append(waited)
                 report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
                 return 0
-            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=client_scope(task))
             observe_dest = None
             if gpui_observe_required(task, args):
                 observe_dest = gpui_observe_dest()
                 lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                 acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
+            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=client_scope(task))
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75

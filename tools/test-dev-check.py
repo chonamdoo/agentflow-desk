@@ -155,6 +155,18 @@ class BuildChecks(unittest.TestCase):
                 with self.assertRaisesRegex(TimeoutError, "af-heavy"):
                     API["admit"](other, self.folder, "client", True, 0, scope=("/wt3", "ios"))
 
+    def test_ios_runs_of_two_worktrees_take_turns_because_they_share_user_defaults(self):
+        def scope(root, task):
+            with patch.dict(API, ROOT=Path(root)):
+                return API["client_scope"](task)
+
+        with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as held:
+            API["admit"](held, self.folder, "client", True, 0, scope=scope("/wt1", "ios"))
+            with contextlib.ExitStack() as other, self.assertRaisesRegex(TimeoutError, "^client-ios$"):
+                API["admit"](other, self.folder, "client", True, 0, scope=scope("/wt2", "ios"))
+            self.assertEqual(
+                API["admit"](held, self.folder, "client", True, 0, scope=scope("/wt2", "android")), (1, True))
+
     def test_memory_pressure_and_missing_probe_allow_only_exclusive_runs(self):
         for level in (None, 2, 4):
             with self.subTest(level=level), patch.dict(API, pressure=lambda: level):
@@ -1857,7 +1869,8 @@ class GpuiObserveGate(unittest.TestCase):
             fcntl.flock(holder, fcntl.LOCK_EX)
             err = io.StringIO()
             with patch.object(API["sys"], "platform", "darwin"), contextlib.redirect_stderr(err):
-                self.assertEqual(RUN("gpui", args, 0, False, self.folder), 75)
+                with patch.dict(API, admit=lambda *_, **__: self.fail("took a Rust slot while waiting")):
+                    self.assertEqual(RUN("gpui", args, 0, False, self.folder), 75)
         self.assertEqual(json.loads(err.getvalue())["waiting_for"], "gpui-observe")
         self.assertFalse(self.cargo_log.exists())
         elsewhere = self.root.parent / "elsewhere"
