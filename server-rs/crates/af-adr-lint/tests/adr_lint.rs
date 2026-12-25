@@ -1576,6 +1576,20 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         tracked_py.push('\n');
     }
     sandbox.write("tracked-py.txt", &tracked_py);
+    let mut mock_lib_tests = String::from("mock_test: test\n");
+    for filter in script_body
+        .lines()
+        .skip_while(|line| *line != "SERVER_LIB_TEST_FILTERS=(")
+        .skip(1)
+        .take_while(|line| *line != ")")
+    {
+        let filter = filter.trim().trim_matches('"');
+        if !filter.is_empty() {
+            mock_lib_tests.push_str(filter);
+            mock_lib_tests.push_str(": test\n");
+        }
+    }
+    sandbox.write("mock-lib-tests.txt", &mock_lib_tests);
     sandbox.write(
         "tools/lint-diff.sh",
         "#!/bin/sh\nif [ \"${MOCK_FAIL_REPO_GUARDS:-0}\" = \"1\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"--check-repo-guards\" ]; then\n      echo \"mock repo guards failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexit 0\n",
@@ -1596,9 +1610,20 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         "server-rs/target/debug/af-desk-server",
         "#!/bin/sh\nexit 0\n",
     );
+    sandbox.write(
+        "server-rs/target/debug/af-desk-tools",
+        "#!/bin/sh\nexit 0\n",
+    );
+    sandbox.write(
+        "server-rs/target/debug/af-feature-map-check",
+        "#!/bin/sh\nexit 0\n",
+    );
     sandbox.write("bin/pnpm", "#!/bin/sh\nexit 0\n");
     sandbox.write("bin/node", "#!/bin/sh\nexit 0\n");
-    sandbox.write("bin/cargo", "#!/bin/sh\necho mock_test: test\nexit 0\n");
+    sandbox.write(
+        "bin/cargo",
+        "#!/bin/sh\ncat \"$(dirname \"$0\")/../mock-lib-tests.txt\"\nexit 0\n",
+    );
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
     sandbox.write(
         "bin/git",
@@ -1615,6 +1640,8 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
             "server-rs/target/dist/af-desk-server",
             "server-rs/target/release/af-journey-runner",
             "server-rs/target/debug/af-desk-server",
+            "server-rs/target/debug/af-desk-tools",
+            "server-rs/target/debug/af-feature-map-check",
             "bin/pnpm",
             "bin/node",
             "bin/cargo",
