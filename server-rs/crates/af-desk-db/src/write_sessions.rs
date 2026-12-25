@@ -1515,6 +1515,7 @@ impl DeskDb {
         self.with_write_tx(|tx| {
             queued_owner_item_on_tx(tx, sid, turn_id)?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
+            crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
             interrupt_running_turn_on_tx(tx, sid, &now_iso())?;
             Ok(())
         })?;
@@ -3648,6 +3649,9 @@ impl DeskDb {
                 }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
                     ensure_session_worktree_available_on_conn(tx, &sid)?;
+                    crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(
+                        tx, &sid,
+                    )?;
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
                 let thread_id = payload
@@ -4363,6 +4367,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, &sid)?;
                 let changed = tx.execute(
                     "UPDATE turns SET status = 'running' \
                      WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
@@ -5337,6 +5342,7 @@ impl DeskDb {
                         message: format!("Session {sid} is archived"),
                     });
                 }
+                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, &sid)?;
                 let active_turn_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM turns

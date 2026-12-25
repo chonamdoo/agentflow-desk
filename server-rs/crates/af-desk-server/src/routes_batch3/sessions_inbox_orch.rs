@@ -901,6 +901,9 @@ async fn dispatch_session_turn_action_locked(
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
     }
+    if !is_control {
+        crate::session_cli_process::refresh_unverified_for_session(env.db, &sid).await;
+    }
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = env.data_dir.to_path_buf();
@@ -3567,6 +3570,7 @@ pub async fn handle(
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
+                crate::session_cli_process::refresh_unverified_for_session(ctx.db, &sid).await;
                 let has_live_runner = ctx
                     .state
                     .active_turns

@@ -3471,3 +3471,586 @@ done
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_restart_reaps_matching_cli_before_resumed_turn_runs() {
+    use af_desk_db::rusqlite::{Connection, OpenFlags};
+    use af_qa_node::process_identity::is_process_group_alive;
+
+    let root = unique_temp_dir("sigkill-orphan-cli");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let db_path = data_dir.join("agentflow.db");
+
+    let started = root.join("first-started.pid");
+    let bg_pgid_file = root.join("second-bg.pgid");
+    let log1 = root.join("first-cli.log");
+    let log2 = root.join("second-cli.log");
+    let fake_cli = root.join("fake-orphan-cli.sh");
+    write_executable(
+        &fake_cli,
+        &format!(
+            r#"#!/bin/sh
+STARTED="{started}"
+BG_PGID="{bg_pgid}"
+LOG1="{log1}"
+LOG2="{log2}"
+if [ ! -f "$STARTED" ]; then
+  printf '%s' "$$" > "$STARTED.tmp"
+  mv "$STARTED.tmp" "$STARTED"
+  i=0
+  while [ "$i" -lt 600 ]; do
+    printf 'tick-%s\n' "$i" >> "$LOG1"
+    i=$((i + 1))
+    sleep 0.05
+  done
+  exit 0
+fi
+if [ ! -f "$BG_PGID" ]; then
+  printf '%s' "$$" > "$BG_PGID.tmp"
+  mv "$BG_PGID.tmp" "$BG_PGID"
+  sleep 30 >/dev/null 2>&1 </dev/null &
+fi
+printf 'second\n' >> "$LOG2"
+printf '%s\n' '{{"type":"result","result":"resumed ok","session_id":"sess-resumed-1"}}'
+"#,
+            started = started.display(),
+            bg_pgid = bg_pgid_file.display(),
+            log1 = log1.display(),
+            log2 = log2.display(),
+        ),
+    );
+
+    let mut srv1 = spawn_server_subprocess(&root, &fake_cli).await;
+    let (st, created) = http_req(
+        srv1.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string(),
+            "input": { "text": "first turn" }
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let first_pid: u32 = loop {
+        if started.exists()
+            && let Ok(conn) =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            && let Ok((cli_pid, cli_pgid)) = conn.query_row(
+                "SELECT cli_pid, cli_pgid FROM session_cli_processes \
+                 WHERE session_id = ?1 AND cli_start_time IS NOT NULL AND cli_boot_id IS NOT NULL \
+                 LIMIT 1",
+                [&sid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            && let Ok(pid) = u32::try_from(cli_pid)
+            && cli_pid == cli_pgid
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for first CLI start and DB record"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    srv1.child.kill().expect("sigkill server");
+    let _ = srv1.child.wait();
+    drop(srv1);
+
+    assert!(
+        is_process_group_alive(first_pid),
+        "first CLI must survive server SIGKILL before restart"
+    );
+
+    let srv2 = spawn_server_subprocess(&root, &fake_cli).await;
+    assert!(
+        !is_process_group_alive(first_pid),
+        "restarted server must reap matching orphan CLI before serving"
+    );
+
+    let ticks_after_restart = fs::read_to_string(&log1)
+        .unwrap_or_default()
+        .lines()
+        .count();
+
+    let (st, resumed) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/resume-recovery"),
+        Some(json!({})),
+    )
+    .await
+    .expect("resume recovery");
+    assert!(st.is_success(), "{st} {resumed}");
+
+    wait_for_session_idle(srv2.port, &sid, 2).await;
+    assert!(log2.exists(), "resumed turn must have executed");
+    let ticks_after_resume = fs::read_to_string(&log1)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        ticks_after_resume, ticks_after_restart,
+        "old CLI must not write after restart during resumed turn"
+    );
+
+    let bg_pgid: u32 = fs::read_to_string(&bg_pgid_file)
+        .expect("read bg pgid")
+        .trim()
+        .parse()
+        .expect("parse bg pgid");
+    assert!(
+        is_process_group_alive(bg_pgid),
+        "background job left by finished CLI must stay alive"
+    );
+
+    let remaining_rows: i64 =
+        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open ro")
+            .query_row("SELECT COUNT(*) FROM session_cli_processes", [], |r| {
+                r.get(0)
+            })
+            .expect("count rows");
+    assert_eq!(remaining_rows, 0);
+
+    let (st, after_bg) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "input": { "text": "next turn after background child" } })),
+    )
+    .await
+    .expect("next turn after background child");
+    assert!(st.is_success(), "{st} {after_bg}");
+    wait_for_session_idle(srv2.port, &sid, 3).await;
+    assert!(
+        is_process_group_alive(bg_pgid),
+        "next turn must not signal background job left by finished CLI"
+    );
+
+    drop(srv2);
+    for pgid in [first_pid, bg_pgid] {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pgid}")])
+            .status();
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_never_signals_unowned_or_reused_pid_and_blocks_turns_when_cli_unverified() {
+    use af_desk_db::session_cli_processes::{
+        PREVIOUS_CLI_UNVERIFIED_CODE, RecordSessionCliProcessInput,
+    };
+    use af_desk_server::server::ServerState;
+    use af_qa_node::process_identity::{
+        capture_leader_lstart, current_boot_id, is_process_group_alive,
+    };
+
+    let root = unique_temp_dir("orphan-cli-safety");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    for dir in [&data_dir, &lock_dir, &repo_dir] {
+        fs::create_dir_all(dir).expect("create dir");
+    }
+
+    let fake_cli = root.join("fake-claude.sh");
+    write_executable(
+        &fake_cli,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"unblocked ok\",\"session_id\":\"s-unblocked\"}'\n",
+    );
+
+    let db_path = data_dir.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+
+    let make_session = |label: &str| {
+        db.create_session(
+            &json!({
+                "provider": "claude",
+                "cwd": repo_dir.display().to_string(),
+                "title": label,
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session")
+        .0
+    };
+    let s_reused = make_session("reused");
+    let s_boot = make_session("boot");
+    let s_pgid = make_session("pgid");
+    let s_leftover = make_session("leftover");
+    let s_unprov = make_session("unprov");
+
+    let spawn_sleeper = || {
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        let pid = child.id().expect("sleeper pid");
+        (child, pid)
+    };
+    let (mut reused_child, reused_pid) = spawn_sleeper();
+    let (mut wrong_boot_child, wrong_boot_pid) = spawn_sleeper();
+    let (mut wrong_pgid_child, wrong_pgid_pid) = spawn_sleeper();
+    let (mut unprov_child, unprov_pid) = spawn_sleeper();
+
+    let ready_file = root.join("grandchild-ready");
+    let mut leader_exits = tokio::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!(
+                "(printf '%s' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{ready}\"; sleep 30) >/dev/null 2>&1 </dev/null & exit 0",
+                tmp = ready_file.with_extension("tmp").display(),
+                ready = ready_file.display(),
+            ),
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn leader_exits");
+    let leftover_pgid = leader_exits.id().expect("leftover pgid");
+    let _ = leader_exits.wait().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (wrong_boot_lstart, wrong_pgid_lstart) = loop {
+        if ready_file.exists()
+            && let (Some(a), Some(b)) = (
+                capture_leader_lstart(wrong_boot_pid),
+                capture_leader_lstart(wrong_pgid_pid),
+            )
+            && capture_leader_lstart(reused_pid).is_some()
+            && capture_leader_lstart(unprov_pid).is_some()
+        {
+            break (a, b);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out capturing child process identities"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let boot_id = current_boot_id().expect("boot id");
+
+    for input in [
+        RecordSessionCliProcessInput {
+            session_id: &s_reused.id,
+            turn_id: "t-reused",
+            cli_pid: reused_pid,
+            cli_pgid: reused_pid,
+            cli_start_time: Some("Mon Jan  1 00:00:00 2020"),
+            cli_boot_id: Some(&boot_id),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_boot.id,
+            turn_id: "t-boot",
+            cli_pid: wrong_boot_pid,
+            cli_pgid: wrong_boot_pid,
+            cli_start_time: Some(&wrong_boot_lstart),
+            cli_boot_id: Some("different-boot-id"),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_pgid.id,
+            turn_id: "t-pgid",
+            cli_pid: wrong_pgid_pid,
+            cli_pgid: reused_pid,
+            cli_start_time: Some(&wrong_pgid_lstart),
+            cli_boot_id: Some(&boot_id),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_leftover.id,
+            turn_id: "t-leftover",
+            cli_pid: leftover_pgid,
+            cli_pgid: leftover_pgid,
+            cli_start_time: Some("Mon Jan  1 00:00:00 2026"),
+            cli_boot_id: Some(&boot_id),
+        },
+        RecordSessionCliProcessInput {
+            session_id: &s_unprov.id,
+            turn_id: "t-unprov",
+            cli_pid: unprov_pid,
+            cli_pgid: unprov_pid,
+            cli_start_time: None,
+            cli_boot_id: Some(&boot_id),
+        },
+    ] {
+        db.record_session_cli_process(&input)
+            .expect("record cli process");
+    }
+    db.close().expect("close db");
+    drop(db);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "orphan-cli-safety-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    for (pgid, label) in [
+        (reused_pid, "reused pid"),
+        (wrong_boot_pid, "different boot_id process"),
+        (wrong_pgid_pid, "mismatched pgid process"),
+        (leftover_pgid, "leftover grandchild group after CLI exit"),
+        (unprov_pid, "unprovable living CLI"),
+    ] {
+        assert!(
+            is_process_group_alive(pgid),
+            "{label} must not receive any signal"
+        );
+    }
+
+    let (st, leftover_msg) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_leftover.id),
+        Some(json!({ "text": "after leader exited with leftover child" })),
+    )
+    .await
+    .expect("leftover message");
+    assert!(st.is_success(), "{st} {leftover_msg}");
+    wait_for_session_idle(port, &s_leftover.id, 1).await;
+
+    let (st, blocked_msg) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_unprov.id),
+        Some(json!({ "text": "blocked turn" })),
+    )
+    .await
+    .expect("blocked message");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_msg}");
+    assert_eq!(blocked_msg["error"]["code"], PREVIOUS_CLI_UNVERIFIED_CODE);
+    assert!(
+        blocked_msg["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Nara"),
+        "{blocked_msg}"
+    );
+
+    let (st, blocked_resume) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/resume-recovery", s_unprov.id),
+        Some(json!({})),
+    )
+    .await
+    .expect("blocked resume");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_resume}");
+    assert_eq!(
+        blocked_resume["error"]["code"],
+        PREVIOUS_CLI_UNVERIFIED_CODE
+    );
+
+    let (st, blocked_pgid) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_pgid.id),
+        Some(json!({ "text": "blocked by pgid mismatch" })),
+    )
+    .await
+    .expect("blocked pgid message");
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_pgid}");
+    assert_eq!(blocked_pgid["error"]["code"], PREVIOUS_CLI_UNVERIFIED_CODE);
+
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{unprov_pid}")])
+        .status();
+    let _ = unprov_child.wait().await;
+    let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_process_group_alive(unprov_pid) {
+        assert!(
+            tokio::time::Instant::now() < gone_deadline,
+            "timed out waiting for unprov CLI to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (st, unblocked) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s_unprov.id),
+        Some(json!({ "text": "after old cli exited" })),
+    )
+    .await
+    .expect("unblocked message");
+    assert!(st.is_success(), "{st} {unblocked}");
+    wait_for_session_idle(port, &s_unprov.id, 1).await;
+
+    for pgid in [reused_pid, wrong_boot_pid, wrong_pgid_pid, leftover_pgid] {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pgid}")])
+            .status();
+    }
+    let _ = reused_child.wait().await;
+    let _ = wrong_boot_child.wait().await;
+    let _ = wrong_pgid_child.wait().await;
+    srv.shutdown().await;
+
+    let hold_data_dir = root.join("hold-data");
+    let hold_lock_dir = root.join("hold-lock");
+    for dir in [&hold_data_dir, &hold_lock_dir] {
+        fs::create_dir_all(dir).expect("create hold dir");
+    }
+    let hold_db_path = hold_data_dir.join("agentflow.db");
+    let hold_db = DeskDb::open(&hold_db_path, Some(&migrations_dir())).expect("open hold db");
+    let s_hold = hold_db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "cwd": repo_dir.display().to_string(),
+                "title": "boot-hold",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create hold session")
+        .0;
+    let (mut boot_orphan_child, boot_orphan_pid) = spawn_sleeper();
+    let (mut post_boot_child, post_boot_pid) = spawn_sleeper();
+    let hold_cap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (boot_orphan_lstart, post_boot_lstart) = loop {
+        if let (Some(a), Some(b)) = (
+            capture_leader_lstart(boot_orphan_pid),
+            capture_leader_lstart(post_boot_pid),
+        ) {
+            break (a, b);
+        }
+        assert!(
+            tokio::time::Instant::now() < hold_cap_deadline,
+            "timed out capturing hold sleeper identities"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    hold_db
+        .record_session_cli_process(&RecordSessionCliProcessInput {
+            session_id: &s_hold.id,
+            turn_id: "t-boot-orphan",
+            cli_pid: boot_orphan_pid,
+            cli_pgid: boot_orphan_pid,
+            cli_start_time: Some(&boot_orphan_lstart),
+            cli_boot_id: Some(&boot_id),
+        })
+        .expect("record boot orphan");
+    hold_db.close().expect("close hold db");
+    drop(hold_db);
+
+    let boot_reap_waiter = tokio::spawn(async move {
+        let _ = boot_orphan_child.wait().await;
+    });
+    let hold_cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: hold_lock_dir,
+        data_dir: Some(hold_data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "orphan-cli-hold-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::BootHold,
+        resume_cmd: None,
+    };
+    let hold_state = ServerState::from_config(hold_cfg, 0, None)
+        .await
+        .expect("boot hold server");
+    let hold_db_ref = hold_state.db.as_ref().expect("hold server db");
+    hold_db_ref
+        .record_session_cli_process(&RecordSessionCliProcessInput {
+            session_id: &s_hold.id,
+            turn_id: "t-post-boot",
+            cli_pid: post_boot_pid,
+            cli_pgid: post_boot_pid,
+            cli_start_time: Some(&post_boot_lstart),
+            cli_boot_id: Some(&boot_id),
+        })
+        .expect("record post-boot cli");
+    hold_state.host_state.mark_resumed(HostMode::Normal);
+
+    let hold_reap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = hold_db_ref
+            .list_session_cli_processes(Some(&s_hold.id))
+            .expect("list hold cli processes");
+        if !rows.iter().any(|r| r.turn_id == "t-boot-orphan") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < hold_reap_deadline,
+            "timed out waiting for boot-hold orphan reconcile after Normal"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), boot_reap_waiter).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        !is_process_group_alive(boot_orphan_pid),
+        "boot orphan recorded before BootHold boot must be reaped after Normal"
+    );
+    assert!(
+        post_boot_child
+            .try_wait()
+            .expect("try_wait post-boot cli")
+            .is_none(),
+        "CLI started after BootHold boot must not be signaled when transitioning to Normal"
+    );
+    assert!(
+        is_process_group_alive(post_boot_pid),
+        "CLI started after BootHold boot must remain alive after Normal reconcile"
+    );
+    let remaining_hold_rows = hold_db_ref
+        .list_session_cli_processes(Some(&s_hold.id))
+        .expect("list remaining hold cli processes");
+    assert_eq!(remaining_hold_rows.len(), 1);
+    assert_eq!(remaining_hold_rows[0].turn_id, "t-post-boot");
+    assert_eq!(remaining_hold_rows[0].cli_pid, i64::from(post_boot_pid));
+    assert!(remaining_hold_rows[0].unverified_at.is_none());
+
+    let _ = hold_state.shutdown_tx.send(true);
+    hold_state.release_lock();
+    drop(hold_state);
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{post_boot_pid}")])
+        .status();
+    let _ = post_boot_child.wait().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -174,6 +174,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) clear_inherited_env: bool,
     pub(crate) auth_records: &'a AgyProvenanceUsageCache,
     pub(crate) chat_id: Option<String>,
+    pub(crate) cli_process_tracker: Option<crate::session_cli_process::CliProcessTracker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4201,6 +4202,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             clear_inherited_env: false,
             auth_records: &AgyProvenanceUsageCache::default(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         None,
         support,
@@ -4239,6 +4241,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             clear_inherited_env: false,
             auth_records: crate::providers::agy::process_agy_auth_records(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         Some(config),
         support,
@@ -4277,6 +4280,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             clear_inherited_env,
             auth_records: crate::providers::agy::process_agy_auth_records(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         None,
         support,
@@ -4884,6 +4888,11 @@ where
             "agy acp 표준 입출력을 열 수 없습니다",
         ));
     };
+    let tracked_process = crate::session_cli_process::record_spawned_cli_process(
+        request.cli_process_tracker.as_ref(),
+        child_pgid,
+    )
+    .await;
     let stderr_task = child
         .stderr
         .take()
@@ -4984,6 +4993,7 @@ where
         Ok(stop_reason) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let routing_call = state
                 .routing
                 .as_mut()
@@ -5004,6 +5014,7 @@ where
         Err(TurnInterrupt::Failure(AcpFailure::SessionNotFound { detail })) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let _ = collect_stderr(stderr_task).await;
             let provider_err = ProviderError::SessionNotFound {
                 provider: ACP_PROVIDER,
@@ -5026,6 +5037,7 @@ where
             }
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let _ = collect_stderr(stderr_task).await;
             Err(state.attach_usage(CliTurnError::new(
                 reason.error_code(),
@@ -5035,6 +5047,7 @@ where
         Err(TurnInterrupt::Failure(failure)) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let stderr = collect_stderr(stderr_task).await;
             let raw_desc = failure.describe(&stderr);
             let attributed = state
@@ -5059,6 +5072,7 @@ where
         Err(TurnInterrupt::Cancelled) => {
             reap_child_process_group(child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             Err(state.attach_usage(CliTurnError::new(
                 "turn_cancelled",
                 "Antigravity 응답이 취소되었습니다.",
@@ -5067,6 +5081,7 @@ where
         Err(TurnInterrupt::TimedOut) => {
             reap_child_process_group(child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             Err(state.attach_usage(CliTurnError::new(
                 "cli_timeout",
                 format!(
@@ -6719,6 +6734,7 @@ done
                 sandbox_host: None,
                 clear_inherited_env: true,
                 auth_records: &AgyProvenanceUsageCache::default(),
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -6820,6 +6836,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -6908,6 +6925,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -8729,6 +8747,7 @@ done
                 clear_inherited_env: false,
                 auth_records,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -8898,6 +8917,7 @@ done
                 live_progress: None,
                 subagent_control: None,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             auth_records,
             |_| {},
@@ -8987,6 +9007,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -11470,6 +11491,7 @@ done
                     clear_inherited_env: false,
                     auth_records: &AgyProvenanceUsageCache::default(),
                     chat_id: None,
+                    cli_process_tracker: None,
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),

@@ -527,6 +527,7 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
     pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
+    pub(crate) cli_process_tracker: Option<crate::session_cli_process::CliProcessTracker>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -569,6 +570,7 @@ pub(crate) struct TurnExecutionControl {
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
     pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
     pub(crate) chat_id: Option<String>,
+    pub(crate) cli_process_tracker: Option<crate::session_cli_process::CliProcessTracker>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -593,6 +595,7 @@ where
             live_progress,
             subagent_control: None,
             chat_id: None,
+            cli_process_tracker: None,
         },
         on_progress,
     )
@@ -637,6 +640,7 @@ where
         live_progress,
         subagent_control,
         chat_id,
+        cli_process_tracker,
     } = exec_control;
     match transport {
         TurnTransport::OneShotCli {
@@ -654,6 +658,7 @@ where
             let retry_evidence = evidence_sink.clone();
             let retry_approval = tool_approval.clone();
             let retry_live_progress = live_progress.clone();
+            let retry_cli_process_tracker = cli_process_tracker.clone();
             let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
@@ -666,6 +671,7 @@ where
                     tool_approval,
                     live_progress,
                     subagent_control,
+                    cli_process_tracker,
                 },
                 &mut on_progress,
             )
@@ -710,6 +716,7 @@ where
                             tool_approval: retry_approval,
                             live_progress: retry_live_progress,
                             subagent_control: None,
+                            cli_process_tracker: retry_cli_process_tracker,
                         },
                         &mut on_progress,
                     )
@@ -738,6 +745,7 @@ where
                     clear_inherited_env: cli.clear_inherited_env,
                     auth_records,
                     chat_id,
+                    cli_process_tracker,
                 },
                 on_progress,
             )
@@ -804,6 +812,7 @@ where
             tool_approval: None,
             live_progress: None,
             subagent_control: None,
+            cli_process_tracker: None,
         },
         on_progress,
     )
@@ -824,6 +833,7 @@ where
 {
     let evidence_sink = control.evidence_sink.take();
     let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
+    let cli_process_tracker = control.cli_process_tracker.take();
     let mut cmd = cli.command_from_spec(spawn);
     if let Some(context) = &mut control.tool_approval {
         context.execution_cwd = cmd
@@ -863,6 +873,11 @@ where
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let tracked_process = crate::session_cli_process::record_spawned_cli_process(
+        cli_process_tracker.as_ref(),
+        child_pgid,
+    )
+    .await;
     let timeout = turn_timeout_duration();
     let inactivity_timeout = inactivity_timeout_duration().min(timeout);
     let startup_timeout = match startup_timeout_policy {
@@ -909,12 +924,14 @@ where
     } = match collected {
         Ok(Ok(ChildCollectOutcome::Completed(output))) => {
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             output
         }
         Ok(Ok(ChildCollectOutcome::Cancelled { usage })) => {
             #[cfg(not(unix))]
             let _ = child.start_kill();
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
             cli_err.usage = usage
                 .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()))
@@ -927,6 +944,7 @@ where
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             });
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err =
                 if err.kind() == ErrorKind::TimedOut && err.to_string() == "cli_startup_timeout" {
                     CliTurnError::new(
@@ -958,6 +976,7 @@ where
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             });
             pgid_guard.disarm();
+            crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err = CliTurnError::new(
                 "turn_timeout",
                 format!("Turn timed out after {}s", timeout.as_secs()),
@@ -1033,6 +1052,7 @@ where
             tool_approval: None,
             live_progress: None,
             subagent_control: None,
+            cli_process_tracker: None,
         },
         on_progress,
     )
@@ -3089,6 +3109,7 @@ where
             tool_approval: None,
             live_progress: None,
             subagent_control: None,
+            cli_process_tracker: None,
         },
         None,
         on_progress,
@@ -4656,6 +4677,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -4736,6 +4758,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -4794,6 +4817,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )

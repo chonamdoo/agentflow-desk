@@ -1,0 +1,265 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::session_cli_processes::{RecordSessionCliProcessInput, SessionCliProcessRecord};
+use af_desk_db::{DbError, DeskDb};
+use af_qa_node::process_identity::{
+    RestartReapOutcome, VerifiedCliProcessIdentity, capture_verified_cli_process_identity,
+    probe_verified_cli_process_state, reap_verified_cli_process_group_async,
+};
+
+use crate::blocking_db::run_db;
+use crate::routes_batch3::Batch3State;
+
+const RESTART_REAP_GRACE: Duration = Duration::from_secs(2);
+const CLEAR_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const CLEAR_REAP_POLL_WINDOW: Duration = Duration::from_millis(250);
+const BOOT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+pub(crate) struct CliProcessTracker {
+    db: Arc<DeskDb>,
+    session_id: String,
+    turn_id: String,
+}
+
+impl CliProcessTracker {
+    pub(crate) fn new(db: Arc<DeskDb>, session_id: String, turn_id: String) -> Self {
+        Self {
+            db,
+            session_id,
+            turn_id,
+        }
+    }
+}
+
+pub(crate) struct RecordedCliProcess {
+    tracker: CliProcessTracker,
+    ident: VerifiedCliProcessIdentity,
+}
+
+pub(crate) async fn record_spawned_cli_process(
+    tracker: Option<&CliProcessTracker>,
+    child_pid: Option<u32>,
+) -> Option<RecordedCliProcess> {
+    let tracker = tracker?.clone();
+    let pid = child_pid?;
+    let ident = tokio::task::spawn_blocking(move || capture_verified_cli_process_identity(pid))
+        .await
+        .ok()
+        .flatten()?;
+    let db = Arc::clone(&tracker.db);
+    let sid = tracker.session_id.clone();
+    let tid = tracker.turn_id.clone();
+    let ident_for_db = ident.clone();
+    if let Err(err) = run_db(&db, move |d| {
+        d.record_session_cli_process(&RecordSessionCliProcessInput {
+            session_id: &sid,
+            turn_id: &tid,
+            cli_pid: ident_for_db.pid,
+            cli_pgid: ident_for_db.pgid,
+            cli_start_time: ident_for_db.start_time.as_deref(),
+            cli_boot_id: ident_for_db.boot_id.as_deref(),
+        })
+    })
+    .await
+    {
+        eprintln!("session_cli_process record warning: {err}");
+        return None;
+    }
+    Some(RecordedCliProcess { tracker, ident })
+}
+
+pub(crate) async fn clear_spawned_cli_process_if_gone(recorded: Option<RecordedCliProcess>) {
+    let Some(rec) = recorded else {
+        return;
+    };
+    let ident = rec.ident;
+    let probe = |id: VerifiedCliProcessIdentity| async move {
+        tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&id))
+            .await
+            .unwrap_or(RestartReapOutcome::UnprovableAlive)
+    };
+    let mut outcome = probe(ident.clone()).await;
+    if outcome == RestartReapOutcome::UnprovableAlive {
+        let deadline = tokio::time::Instant::now() + CLEAR_REAP_POLL_WINDOW;
+        while outcome == RestartReapOutcome::UnprovableAlive {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(CLEAR_REAP_POLL_INTERVAL.min(deadline - now)).await;
+            outcome = probe(ident.clone()).await;
+        }
+    }
+    let sid = rec.tracker.session_id;
+    let tid = rec.tracker.turn_id;
+    let pid = ident.pid;
+    if outcome != RestartReapOutcome::UnprovableAlive {
+        let _ = run_db(&rec.tracker.db, move |d| {
+            d.clear_session_cli_process(&sid, &tid, Some(pid))
+        })
+        .await;
+    } else {
+        let _ = run_db(&rec.tracker.db, move |d| {
+            d.mark_session_cli_process_unverified(&sid, &tid, pid)
+        })
+        .await;
+    }
+}
+
+fn record_to_identity(row: &SessionCliProcessRecord) -> Option<VerifiedCliProcessIdentity> {
+    let pid = u32::try_from(row.cli_pid).ok()?;
+    let pgid = u32::try_from(row.cli_pgid).ok()?;
+    Some(VerifiedCliProcessIdentity {
+        pid,
+        pgid,
+        start_time: row.cli_start_time.clone(),
+        boot_id: row.cli_boot_id.clone(),
+    })
+}
+
+async fn reconcile_single_record(
+    db: &Arc<DeskDb>,
+    row: &SessionCliProcessRecord,
+    allow_signal: bool,
+) -> RestartReapOutcome {
+    let sid = row.session_id.clone();
+    let tid = row.turn_id.clone();
+    let Some(ident) = record_to_identity(row) else {
+        let _ = run_db(db, move |d| d.clear_session_cli_process(&sid, &tid, None)).await;
+        return RestartReapOutcome::ClearMismatch;
+    };
+    let pid = ident.pid;
+    let outcome = if allow_signal {
+        reap_verified_cli_process_group_async(&ident, RESTART_REAP_GRACE).await
+    } else {
+        tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&ident))
+            .await
+            .unwrap_or(RestartReapOutcome::UnprovableAlive)
+    };
+    match outcome {
+        RestartReapOutcome::Reaped
+        | RestartReapOutcome::AlreadyGone
+        | RestartReapOutcome::ClearMismatch => {
+            let _ = run_db(db, move |d| {
+                d.clear_session_cli_process(&sid, &tid, Some(pid))
+            })
+            .await;
+        }
+        RestartReapOutcome::UnprovableAlive => {
+            if row.unverified_at.is_none() {
+                let _ = run_db(db, move |d| {
+                    d.mark_session_cli_process_unverified(&sid, &tid, pid)
+                })
+                .await;
+            }
+        }
+    }
+    outcome
+}
+
+async fn reconcile_boot_records(db: &Arc<DeskDb>, rows: Vec<SessionCliProcessRecord>) {
+    let mut set = tokio::task::JoinSet::new();
+    for row in rows {
+        let db = Arc::clone(db);
+        set.spawn(async move {
+            reconcile_single_record(&db, &row, true).await;
+        });
+    }
+    while set.join_next().await.is_some() {}
+}
+
+pub async fn reconcile_orphaned_session_cli_processes_on_boot(db: &Arc<DeskDb>) {
+    let rows = match run_db(db, |d| d.list_session_cli_processes(None)).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("session_cli_process boot reconcile warning: {err}");
+            return;
+        }
+    };
+    reconcile_boot_records(db, rows).await;
+}
+
+pub async fn spawn_boot_reconcile_when_normal(db: Arc<DeskDb>, state: Arc<Batch3State>) {
+    let rows = match run_db(&db, |d| d.list_session_cli_processes(None)).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("session_cli_process boot reconcile warning: {err}");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        while state.current_host_mode() != af_protocol::host_mode::HostMode::Normal {
+            let Some(mut shutdown) = state.subscribe_shutdown() else {
+                tokio::time::sleep(BOOT_WAIT_INTERVAL).await;
+                continue;
+            };
+            if *shutdown.borrow() {
+                return;
+            }
+            let keep_waiting = tokio::select! {
+                _ = tokio::time::sleep(BOOT_WAIT_INTERVAL) => true,
+                _ = shutdown.changed() => false,
+            };
+            if !keep_waiting {
+                return;
+            }
+        }
+        reconcile_boot_records(&db, rows).await;
+    });
+}
+
+pub async fn try_refresh_unverified_for_session(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let sid = session_id.to_string();
+    let rows = run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await?;
+    let mut clear = true;
+    for row in &rows {
+        if row.unverified_at.is_some()
+            && reconcile_single_record(db, row, false).await == RestartReapOutcome::UnprovableAlive
+        {
+            clear = false;
+        }
+    }
+    Ok(clear)
+}
+
+pub async fn refresh_unverified_for_session(db: &Arc<DeskDb>, session_id: &str) -> bool {
+    try_refresh_unverified_for_session(db, session_id)
+        .await
+        .unwrap_or(false)
+}
+
+pub async fn ensure_session_cli_clear_before_turn(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    current_turn_id: &str,
+) -> bool {
+    let sid = session_id.to_string();
+    let rows = match run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("session_cli_process pre-turn check warning: {err}");
+            return false;
+        }
+    };
+    for row in &rows {
+        if row.unverified_at.is_some() {
+            if reconcile_single_record(db, row, false).await == RestartReapOutcome::UnprovableAlive
+            {
+                return false;
+            }
+        } else if row.turn_id != current_turn_id
+            && reconcile_single_record(db, row, true).await == RestartReapOutcome::UnprovableAlive
+        {
+            return false;
+        }
+    }
+    true
+}
