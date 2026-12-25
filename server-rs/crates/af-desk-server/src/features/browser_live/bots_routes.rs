@@ -1,4 +1,4 @@
-use af_desk_db::bot_browser_db::BotBrowserDbPolicy;
+use af_desk_db::bot_browser_db::{BotBrowserDbPolicy, BotHumanWallDetails};
 use af_desk_db::write::{new_uuid, now_iso};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -355,14 +355,16 @@ async fn handle_action(
         None
     };
 
-    let current_wall = guard.as_ref().and_then(|s| s.active_wall.as_ref());
-    let effective_state = run_state.as_deref().unwrap_or("RUNNING");
-    if let Err(err) = guard_browser_interaction(effective_state, current_wall) {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "blocked_by_human_wall",
-            &err.to_string(),
-        );
+    if run_id.is_some() || decision.tool != BrowserTool::BrowserClose {
+        let current_wall = guard.as_ref().and_then(|s| s.active_wall.as_ref());
+        let effective_state = run_state.as_deref().unwrap_or("RUNNING");
+        if let Err(err) = guard_browser_interaction(effective_state, current_wall) {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "blocked_by_human_wall",
+                &err.to_string(),
+            );
+        }
     }
 
     let exec = BotToolExecContext {
@@ -786,7 +788,15 @@ async fn handle_detected_wall(
             });
     sess.active_wall = Some(wall.clone());
     sess.latest_artifact_id = artifact_id.clone();
-    let run_state = pause_run_on_wall(ctx, exec.bot_id, exec.run_id, &wall, &inspection.url).await;
+    let run_state = pause_run_on_wall(
+        ctx,
+        exec.bot_id,
+        exec.run_id,
+        &wall,
+        &inspection.url,
+        effective_origin,
+    )
+    .await;
     emit_browser_wall(
         ctx,
         exec.bot_id,
@@ -882,14 +892,29 @@ async fn pause_run_on_wall(
     run_id: Option<&str>,
     wall: &WallDetection,
     url: &str,
+    origin: &str,
 ) -> Option<String> {
     let rid = run_id?.to_string();
     let bid = bot_id.to_string();
     let kind = wall.kind.as_str().to_string();
     let signal = wall.signal.clone();
     let url_owned = url.to_string();
+    let origin_owned = origin.to_string();
+    let site_etld1 = wall.site_etld1.clone();
+    let message = wall.message.clone();
     let ok = run_db(ctx.db, move |db| {
-        db.pause_bot_run_for_human_wall(&bid, &rid, &kind, &signal, &url_owned)
+        db.pause_bot_run_for_human_wall(
+            &bid,
+            &rid,
+            BotHumanWallDetails {
+                wall_kind: &kind,
+                signal: &signal,
+                url: &url_owned,
+                origin: &origin_owned,
+                site_etld1: &site_etld1,
+                message: &message,
+            },
+        )
     })
     .await
     .is_ok();

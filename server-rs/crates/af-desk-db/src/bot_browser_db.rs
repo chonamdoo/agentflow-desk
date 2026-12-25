@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::get_bot_on_conn;
-use crate::write::{append_event_on_conn, now_millis, with_write_tx};
+use crate::write::{append_event_on_conn, now_iso, now_millis, with_write_tx};
 use crate::write_bots::append_bot_run_event_on_conn;
 
 #[derive(Debug, Clone)]
@@ -17,6 +17,16 @@ pub struct BotBrowserDbPolicy {
     pub has_interact_capability: bool,
     pub read_scope_json: Option<String>,
     pub interact_scope_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BotHumanWallDetails<'a> {
+    pub wall_kind: &'a str,
+    pub signal: &'a str,
+    pub url: &'a str,
+    pub origin: &'a str,
+    pub site_etld1: &'a str,
+    pub message: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -208,11 +218,10 @@ impl DeskDb {
         &self,
         bot_id: &str,
         run_id: &str,
-        wall_kind: &str,
-        signal: &str,
-        url: &str,
+        wall: BotHumanWallDetails<'_>,
     ) -> Result<Value, DbError> {
         let now = now_millis();
+        let at = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let bot = get_bot_on_conn(tx, bot_id)?;
@@ -250,9 +259,13 @@ impl DeskDb {
                     "runId": run_id,
                     "previousState": state,
                     "state": "WAITING_HUMAN_WALL",
-                    "wallKind": wall_kind,
-                    "signal": signal,
-                    "url": url,
+                    "wallKind": wall.wall_kind,
+                    "signal": wall.signal,
+                    "url": wall.url,
+                    "origin": wall.origin,
+                    "siteEtld1": wall.site_etld1,
+                    "message": wall.message,
+                    "at": at,
                     "updatedAt": now,
                 });
                 append_bot_run_event_on_conn(tx, run_id, "bot.browser.wall", &payload, Some(now))?;
@@ -367,5 +380,74 @@ impl DeskDb {
                 }))
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn pause_bot_run_for_human_wall_persists_ios_alert_fields() {
+        let root =
+            std::env::temp_dir().join(format!("af-db-wall-payload-{}", crate::write::new_uuid()));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/migrations");
+        let db = DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Wall Bot", "role": "researcher" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        let run_id = "run-wall-1";
+        let now = now_millis();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, routine_id, root_principal, taint, \
+                 authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+                 VALUES (?1, ?2, 'browser_ops', 'chain-1', NULL, 'owner', 0, 1, 1, 'RUNNING', 1000, ?3, ?3)",
+                params![run_id, bot_id, now],
+            )?;
+            Ok(())
+        })
+        .expect("insert bot run");
+
+        db.pause_bot_run_for_human_wall(
+            &bot_id,
+            run_id,
+            BotHumanWallDetails {
+                wall_kind: "sign_in",
+                signal: "dom:password-field",
+                url: "https://login.example.com/auth",
+                origin: "https://login.example.com",
+                site_etld1: "example.com",
+                message: "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+            },
+        )
+        .expect("pause run");
+
+        let events = db
+            .list_bot_run_events_in_range(&bot_id, 0, i64::MAX, 10)
+            .expect("list events");
+        let wall_ev = events
+            .iter()
+            .find(|ev| ev.event_type == "bot.browser.wall")
+            .expect("bot.browser.wall event");
+        assert_eq!(wall_ev.payload["origin"], "https://login.example.com");
+        assert_eq!(wall_ev.payload["siteEtld1"], "example.com");
+        assert_eq!(
+            wall_ev.payload["message"],
+            "Sign-in gate detected; run paused in WAITING_HUMAN_WALL"
+        );
+        assert!(
+            wall_ev.payload["at"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "expected non-empty ISO timestamp in at: {}",
+            wall_ev.payload
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
