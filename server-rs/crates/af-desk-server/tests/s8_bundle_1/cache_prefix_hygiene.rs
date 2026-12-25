@@ -310,8 +310,9 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
     let prompt3 = inv3.input.as_deref().expect("prompt3");
     assert!(prompt1.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt1}");
     assert!(
-        prompt1.contains("code-generation-discipline@sha256:")
-            && !prompt1.contains("coding-and-review-principles@sha256:"),
+        !prompt1.contains("code-generation-discipline@sha256:")
+            && !prompt1.contains("coding-and-review-principles@sha256:")
+            && prompt1.contains("android-clean-architecture@sha256:"),
         "{prompt1}"
     );
     assert!(prompt2.contains(AUTO_SKILLS_REMINDER_HEADER), "{prompt2}");
