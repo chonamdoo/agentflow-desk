@@ -897,7 +897,18 @@ async fn dispatch_session_turn_action_locked(
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
 
-    let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
+    let compact_already_pending = if action == "compact" {
+        let sid_noop = sid.clone();
+        run_db(env.db, move |db| {
+            db.is_session_manual_compact_noop(&sid_noop)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    let stopped_a_turn =
+        is_control && !compact_already_pending && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
     }
@@ -916,7 +927,7 @@ async fn dispatch_session_turn_action_locked(
         std::sync::Mutex<Option<crate::routes_batch3::ActiveAccountTurnReservation>>,
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
-    let (val, spawn_info) = match run_db(env.db, move |db| {
+    let (mut val, spawn_info) = match run_db(env.db, move |db| {
         if is_control && interrupts_queued {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
         }
@@ -1402,6 +1413,11 @@ async fn dispatch_session_turn_action_locked(
             },
             turn_provenance,
         );
+    }
+    if action == "compact"
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.remove("duplicate");
     }
     Ok(val)
 }
@@ -4827,6 +4843,15 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             }
             policy_enforced.resolved_model.provider
         } else {
+            let disabled = read_disabled_providers(&data_dir_side);
+            if is_provider_disabled(&norm_provider, &disabled) {
+                return Err(DbError::Conflict {
+                    code: "provider_disabled",
+                    message: format!(
+                        "Provider '{norm_provider}' is disabled in Settings -> Providers"
+                    ),
+                });
+            }
             norm_provider
         };
         if crate::providers::is_agy_read_only_session_input(
@@ -6286,6 +6311,277 @@ mod tests {
         .await
         .expect("archived side-chat route matched");
         assert_eq!(archived_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn compact_route_is_idempotent_without_double_counting_or_cancelling_drained_turn() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        use crate::auth::IngressMode;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch2::Batch2State;
+        use crate::routes_batch3::{ActiveTurnHandle, Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let data_dir =
+            std::env::temp_dir().join(format!("af-compact-idem-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let empty_body: &'static [u8] = b"{}";
+
+        let make_ctx = || Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "owner",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: empty_body,
+        };
+        let manual_count = |sid: &str| -> u64 {
+            let raw: Option<String> = db
+                .with_conn(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT value FROM desk_flags WHERE key = ?1",
+                            [format!("session_compact_counts:{sid}")],
+                            |r| r.get(0),
+                        )
+                        .ok())
+                })
+                .expect("read compact counts");
+            raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v["manualCompactCount"].as_u64())
+                .unwrap_or(0)
+        };
+
+        let (idle_s, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create idle session");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET resume_token = 'tok-idle-1' WHERE id = ?1",
+                [idle_s.id.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("set resume token");
+
+        for _ in 0..2 {
+            let resp = super::handle(
+                &Method::POST,
+                &format!("/sessions/{}/compact", idle_s.id),
+                &make_ctx(),
+            )
+            .await
+            .expect("idle compact route");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(body["status"], "idle");
+            assert!(body.get("duplicate").is_none());
+        }
+        assert_eq!(manual_count(&idle_s.id), 1);
+
+        let (run_s, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create running session");
+        let _ = db
+            .append_session_turn_message(
+                &run_s.id,
+                "messages",
+                &json!({ "text": "turn 1" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn 1");
+        let q = db
+            .append_session_turn_message(
+                &run_s.id,
+                "messages",
+                &json!({ "text": "turn 2" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn 2");
+        let queued_id = q["turnId"].as_str().expect("queued turnId").to_string();
+
+        let first = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", run_s.id),
+            &make_ctx(),
+        )
+        .await
+        .expect("first compact");
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(manual_count(&run_s.id), 1);
+
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        let (_done_tx, done_rx) = tokio::sync::oneshot::channel();
+        b3.active_turns.lock().expect("active_turns").insert(
+            run_s.id.clone(),
+            ActiveTurnHandle {
+                turn_id: queued_id.clone(),
+                cancel_tx,
+                done_rx: Some(done_rx),
+                af_bound: false,
+            },
+        );
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE turns SET status = 'running' WHERE session_id = ?1 AND id = ?2",
+                [run_s.id.as_str(), queued_id.as_str()],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET status = 'running' WHERE id = ?1",
+                [run_s.id.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("mark drained turn running");
+
+        let second = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", run_s.id),
+            &make_ctx(),
+        )
+        .await
+        .expect("second compact");
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_bytes = second.into_body().collect().await.expect("body").to_bytes();
+        let second_body: Value = serde_json::from_slice(&second_bytes).expect("json");
+        assert_eq!(second_body["status"], "queued");
+        assert!(second_body.get("duplicate").is_none());
+        assert!(matches!(
+            cancel_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            b3.active_turns
+                .lock()
+                .expect("active_turns")
+                .contains_key(&run_s.id)
+        );
+        assert_eq!(manual_count(&run_s.id), 1);
+        let turns = db.list_turns(&run_s.id).expect("turns");
+        assert_eq!(
+            turns
+                .iter()
+                .find(|t| t.id == queued_id)
+                .map(|t| t.status.as_str()),
+            Some("running")
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn empty_side_chat_rejects_disabled_provider_without_creating_session() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        use crate::auth::IngressMode;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch2::Batch2State;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let data_dir =
+            std::env::temp_dir().join(format!("af-side-chat-disabled-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"providers":{"disabled":["claude"]}}"#,
+        )
+        .expect("write settings");
+
+        let (parent, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create parent");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "owner",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: b"{}",
+        };
+
+        let resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/side-chat", parent.id),
+            &ctx,
+        )
+        .await
+        .expect("side-chat route matched");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(parsed["error"]["code"], "provider_disabled");
+        assert_eq!(
+            db.list_sessions(None, None, None, true)
+                .expect("list")
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]

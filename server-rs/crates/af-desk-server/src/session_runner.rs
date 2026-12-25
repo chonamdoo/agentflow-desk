@@ -5725,7 +5725,8 @@ fn assess_session_reseed(
             use_structured_handoff: true,
         };
     } else if decision.effective_resume_token.is_none()
-        && crate::work_items::has_session_compaction_pending(d, sid)
+        && (crate::work_items::has_session_compaction_pending(d, sid)
+            || d.has_session_manual_compact_handoff_pending(sid)?)
     {
         decision.use_structured_handoff = true;
     }
@@ -5799,7 +5800,10 @@ async fn resolve_session_resume_decision(
             context_tokens: observed_compaction_tokens,
         });
         let mut drop_baseline_tokens = previous_context_tokens;
-        if d.idle_compaction_explains_context_drop(sid, Some(&tid), previous_context_tokens)? {
+        if decision.effective_resume_token.is_none()
+            || decision.reseed_reason.is_some()
+            || d.idle_compaction_explains_context_drop(sid, Some(&tid), previous_context_tokens)?
+        {
             drop_baseline_tokens = None;
         }
         if decision.reseed_reason.is_none()
@@ -5843,8 +5847,7 @@ async fn resolve_handoff_context_for_session(
         true,
     )
     .await?;
-    if context.is_none()
-        && session.resume_token.is_none()
+    if session.resume_token.is_none()
         && let Some(forked) = session.forked_from.as_ref()
         && forked.get("kind").and_then(Value::as_str) == Some("side_chat")
         && let Some(parent_id) = forked.get("sessionId").and_then(Value::as_str)
@@ -5855,7 +5858,12 @@ async fn resolve_handoff_context_for_session(
             .map(ToString::to_string);
         let parent_ctx =
             load_side_chat_parent_handoff_context(db, parent_id, up_to_turn.as_deref()).await?;
-        return Ok((parent_ctx, floor));
+        let combined = match (parent_ctx, context) {
+            (Some(parent), Some(child)) => Some(format!("{parent}\n\n{child}")),
+            (Some(parent), None) => Some(parent),
+            (None, child) => child,
+        };
+        return Ok((combined, floor));
     }
     Ok((context, floor))
 }
@@ -9746,7 +9754,7 @@ pub fn spawn_session_turn_with_provenance(
             1
         };
 
-        let (mut resume_decision, prev_last_context_tokens, mut pending_compaction) =
+        let (mut resume_decision, mut prev_last_context_tokens, mut pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
                 &data_dir,
@@ -9823,6 +9831,7 @@ pub fn spawn_session_turn_with_provenance(
                 reseed_reason: Some(SessionReseedReason::OneShotQuoteIsolation),
                 use_structured_handoff: true,
             };
+            prev_last_context_tokens = None;
         }
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
@@ -11348,6 +11357,12 @@ pub fn spawn_session_turn_with_provenance(
                 let login_sid = session.id.clone();
                 let _ = run_db(&db, move |d| {
                     d.confirm_session_login(&login_sid, provider.id())
+                })
+                .await;
+                let sid_clear_manual = session.id.clone();
+                let _ = run_db(&db, move |d| {
+                    let _ = d.clear_session_manual_compact_handoff_pending(&sid_clear_manual)?;
+                    Ok(())
                 })
                 .await;
                 let compact_boundary = output
@@ -19268,6 +19283,100 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         assert_eq!(ctx_auto, Some(text_disabled));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn side_chat_turn_two_without_resume_token_prepends_parent_handoff() {
+        let data_dir =
+            std::env::temp_dir().join(format!("af-side-chat-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let db = super::Arc::new(
+            super::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let (parent, _) = db
+            .create_session(
+                &json!({
+                    "title": "Parent chat",
+                    "provider": "claude",
+                    "startedBy": { "kind": "user" }
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create parent");
+        let p_turn = db
+            .append_session_turn_message(
+                &parent.id,
+                "messages",
+                &json!({ "text": "PARENT_CONTEXT_SENTINEL_1" }),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("append parent turn");
+        let p_tid = p_turn["turnId"].as_str().expect("parent turnId");
+        let p_thid = p_turn["threadId"].as_str().expect("parent threadId");
+        db.complete_session_turn(
+            &parent.id,
+            p_thid,
+            p_tid,
+            "PARENT_REPLY_SENTINEL_1",
+            None,
+            None,
+        )
+        .expect("complete parent turn");
+
+        let (child_created, _) = db
+            .create_side_chat_session(
+                &parent.id,
+                &json!({ "provider": "claude", "turnId": p_tid }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create side chat");
+        let c_t1 = db
+            .append_session_turn_message(
+                &child_created.id,
+                "messages",
+                &json!({ "text": "CHILD_TURN_ONE_SENTINEL" }),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("append child t1");
+        let c_t1_id = c_t1["turnId"].as_str().expect("child t1 id");
+        let c_thid = c_t1["threadId"].as_str().expect("child thread id");
+        db.complete_session_turn(
+            &child_created.id,
+            c_thid,
+            c_t1_id,
+            "CHILD_REPLY_ONE_SENTINEL",
+            None,
+            None,
+        )
+        .expect("complete child t1");
+        let c_t2 = db
+            .append_session_turn_message(
+                &child_created.id,
+                "messages",
+                &json!({ "text": "CHILD_TURN_TWO_QUESTION" }),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("append child t2");
+        let c_t2_id = c_t2["turnId"].as_str().expect("child t2 id");
+
+        let child = db.get_session(&child_created.id).expect("reload child");
+        assert!(child.resume_token.is_none());
+        let state = super::Arc::new(super::Batch3State::default());
+        let (handoff, _) = super::resolve_handoff_context_for_session(
+            &db, &state, &data_dir, &child, c_t2_id, false,
+        )
+        .await
+        .expect("resolve handoff");
+        let text = handoff.expect("combined handoff");
+        let parent_pos = text
+            .find("PARENT_CONTEXT_SENTINEL_1")
+            .expect("parent context missing");
+        let child_pos = text
+            .find("CHILD_TURN_ONE_SENTINEL")
+            .expect("child context missing");
+        assert!(parent_pos < child_pos, "{text}");
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[test]

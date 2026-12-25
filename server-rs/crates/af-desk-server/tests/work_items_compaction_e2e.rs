@@ -735,7 +735,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("trigger /compact");
     assert_eq!(st_compact, StatusCode::OK);
 
-    fs::write(&mode_file, "auto_compact_token_drop").expect("set token drop mode");
+    fs::write(&mode_file, "normal").expect("keep normal mode right after manual compact");
     let (st_t2, _) = http_req(
         srv.port,
         Method::POST,
@@ -813,6 +813,24 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
 
     assert_prompt_matches_open_ledger("post-manual-compact", &post_compact_prompt);
 
+    fs::write(&mode_file, "auto_compact_token_drop").expect("set token drop mode");
+    let (st_t2_drop, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Resumed turn that experiences CLI token-drop auto-compaction" })),
+    )
+    .await
+    .expect("send resumed token drop turn");
+    assert_eq!(st_t2_drop, StatusCode::OK);
+    let _ = wait_for_prompt_file(&calls_dir, 5).await;
+    let snap_after_t2_drop = wait_for_session_idle(srv.port, &sid, false).await;
+    assert_eq!(
+        snap_after_t2_drop["session"]["resumeToken"].as_str(),
+        Some("fake-resume-1"),
+        "resumed token-drop turn must keep fake-resume-1"
+    );
+
     fs::write(&mode_file, "auto_compact_boundary").expect("set compact_boundary mode");
     let (st_t3, _) = http_req(
         srv.port,
@@ -823,7 +841,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send turn 3 after token drop");
     assert_eq!(st_t3, StatusCode::OK);
-    let post_token_drop_prompt = wait_for_prompt_file(&calls_dir, 5).await;
+    let post_token_drop_prompt = wait_for_prompt_file(&calls_dir, 6).await;
     let snap_after_t3 = wait_for_session_idle(srv.port, &sid, false).await;
     assert_eq!(
         snap_after_t3["session"]["resumeToken"].as_str(),
@@ -842,7 +860,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send turn 4 after compact_boundary");
     assert_eq!(st_t4, StatusCode::OK);
-    let post_boundary_prompt = wait_for_prompt_file(&calls_dir, 6).await;
+    let post_boundary_prompt = wait_for_prompt_file(&calls_dir, 7).await;
     let final_snap = wait_for_session_idle(srv.port, &sid, false).await;
     assert_prompt_matches_open_ledger("post-compact-boundary", &post_boundary_prompt);
     assert_eq!(
@@ -866,7 +884,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send unchanged resumed turn 5");
     assert_eq!(st_t5_unchanged, StatusCode::OK);
-    let turn5_unchanged_prompt = wait_for_prompt_file(&calls_dir, 7).await;
+    let turn5_unchanged_prompt = wait_for_prompt_file(&calls_dir, 8).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
         turn5_unchanged_prompt.contains("Unchanged resumed turn should skip redundant block"),
@@ -899,7 +917,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send turn 6 after work item change");
     assert_eq!(st_t6_changed, StatusCode::OK);
-    let turn6_prompt = wait_for_prompt_file(&calls_dir, 8).await;
+    let turn6_prompt = wait_for_prompt_file(&calls_dir, 9).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     let turn6_block = extract_open_work_items_block(&turn6_prompt);
     assert!(!turn6_block.contains("wi-3"));
@@ -915,7 +933,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send unchanged turn 7");
     assert_eq!(st_t7_unchanged, StatusCode::OK);
-    let turn7_prompt = wait_for_prompt_file(&calls_dir, 9).await;
+    let turn7_prompt = wait_for_prompt_file(&calls_dir, 10).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
         turn7_prompt.contains("Another unchanged resumed turn"),
@@ -936,7 +954,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send failing boundary turn 8");
     assert_eq!(st_t8_fail, StatusCode::OK);
-    let _ = wait_for_prompt_file(&calls_dir, 10).await;
+    let _ = wait_for_prompt_file(&calls_dir, 11).await;
     wait_for_session_idle(srv.port, &sid, true).await;
 
     fs::write(&mode_file, "normal").expect("restore normal mode");
@@ -949,7 +967,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send recovery turn 9");
     assert_eq!(st_t9_recover, StatusCode::OK);
-    let turn9_prompt = wait_for_prompt_file(&calls_dir, 11).await;
+    let turn9_prompt = wait_for_prompt_file(&calls_dir, 12).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     let turn9_block = extract_open_work_items_block(&turn9_prompt);
     assert!(turn9_block.contains("wi-4"));
