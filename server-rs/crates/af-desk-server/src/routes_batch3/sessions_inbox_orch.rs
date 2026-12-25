@@ -542,33 +542,32 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
-    if crate::providers::read_only_supported(
-        Some(data_dir),
-        crate::providers::SupportedProvider::Agy,
-    ) {
+    let effective_provider = provider_override.unwrap_or(&session.provider);
+    let Ok(resolved_provider) = crate::providers::SupportedProvider::from_id(effective_provider)
+    else {
+        return false;
+    };
+    if crate::providers::read_only_supported(Some(data_dir), resolved_provider) {
         return false;
     }
     let settings = af_desk_db::read_settings_json(data_dir);
     let (enforced_autonomy, enforced_ask) =
         crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, session, None, None);
-    let effective_provider = provider_override.unwrap_or(&session.provider);
     let permission = crate::providers::ResolvedPermission::from_session_policy(
         session,
         enforced_autonomy,
         enforced_ask,
     );
-    crate::providers::SupportedProvider::from_id(effective_provider).ok()
-        == Some(crate::providers::SupportedProvider::Agy)
-        && (crate::providers::is_read_only_or_unattended_permission(
-            permission.profile(),
-            permission.policy(),
-        ) || crate::providers::is_agy_read_only_session_input(
-            data_dir,
-            effective_provider,
-            &session.role,
-            Some(enforced_autonomy.as_str()),
-            session.plan_mode,
-        ))
+    crate::providers::is_read_only_or_unattended_permission(
+        permission.profile(),
+        permission.policy(),
+    ) || crate::providers::is_agy_read_only_session_input(
+        data_dir,
+        effective_provider,
+        &session.role,
+        Some(enforced_autonomy.as_str()),
+        session.plan_mode,
+    )
 }
 
 async fn dispatch_session_turn_action(
@@ -1498,12 +1497,9 @@ fn ensure_role_session_with_enabled_provider(
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body, initiator)?;
         if is_write_request
-            && !crate::providers::read_only_supported(
-                Some(data_dir),
-                crate::providers::SupportedProvider::Agy,
-            )
-            && crate::providers::SupportedProvider::from_id(&session.provider).ok()
-                == Some(crate::providers::SupportedProvider::Agy)
+            && let Ok(resolved_provider) =
+                crate::providers::SupportedProvider::from_id(&session.provider)
+            && !crate::providers::read_only_supported(Some(data_dir), resolved_provider)
         {
             return Err(agy_ro_conflict_err());
         }
