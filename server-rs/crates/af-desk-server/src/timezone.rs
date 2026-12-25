@@ -1,11 +1,8 @@
 use af_desk_db::budget_periods::BudgetPeriods;
 use af_desk_db::migrate::DbError;
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 
-pub fn budget_periods(
-    tz_name: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<BudgetPeriods, DbError> {
+pub fn budget_periods(tz_name: Option<&str>, now: DateTime<Utc>) -> Result<BudgetPeriods, DbError> {
     match CronTimezone::resolve(tz_name) {
         CronTimezone::Iana(tz) => BudgetPeriods::at(&tz, now),
         CronTimezone::Local => BudgetPeriods::at(&chrono::Local, now),
@@ -35,6 +32,41 @@ impl CronTimezone {
             return Self::Iana(tz);
         }
         Self::Local
+    }
+
+    pub fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
+        match self {
+            Self::Iana(tz) => {
+                let local = dt_utc.with_timezone(&tz);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Local => {
+                let local = dt_utc.with_timezone(&chrono::Local);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Fixed(offset) => {
+                let local = dt_utc.with_timezone(&offset);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+        }
     }
 }
 

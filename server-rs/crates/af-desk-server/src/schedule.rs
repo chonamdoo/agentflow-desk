@@ -325,44 +325,6 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
         .map(|d| d.day())
 }
 
-impl CronTimezone {
-
-    fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
-        match self {
-            Self::Iana(tz) => {
-                let local = dt_utc.with_timezone(&tz);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-            Self::Local => {
-                let local = dt_utc.with_timezone(&chrono::Local);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-            Self::Fixed(offset) => {
-                let local = dt_utc.with_timezone(&offset);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-        }
-    }
-}
-
 impl ParsedCron {
     pub(crate) fn expand_in_range_tz(
         &self,
