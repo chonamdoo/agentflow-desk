@@ -152,6 +152,7 @@ pub struct ConnectorRuntimePatch {
     pub credential_fingerprint: Option<Option<String>>,
     pub configured_secret_keys: Option<Vec<String>>,
     pub event_kind: Option<&'static str>,
+    pub keep_paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -866,6 +867,13 @@ impl DeskDb {
                         });
                     }
                     None => existing.state.clone(),
+                };
+                let next_state = if existing.state == "paused"
+                    && (patch.keep_paused || next_state == "error")
+                {
+                    existing.state.clone()
+                } else {
+                    next_state
                 };
                 let next_last_error = match &patch.last_error {
                     Some(val) => val.clone(),
