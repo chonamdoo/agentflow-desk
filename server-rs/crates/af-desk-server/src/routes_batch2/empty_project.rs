@@ -138,7 +138,7 @@ fn default_place(home: Option<OsString>) -> Result<PathBuf, Failure> {
             (
                 StatusCode::BAD_REQUEST,
                 "project_folder_unavailable",
-                "이 컴퓨터의 홈 폴더를 찾지 못했어요. 프로젝트를 둘 폴더를 정해 주세요."
+                "이 컴퓨터의 홈 폴더를 찾지 못했어요. 이미 있는 폴더를 등록하거나 Git에서 복제해 주세요."
                     .to_string(),
             )
         })?
@@ -148,7 +148,7 @@ fn default_place(home: Option<OsString>) -> Result<PathBuf, Failure> {
             StatusCode::BAD_REQUEST,
             "project_folder_unavailable",
             format!(
-                "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 프로젝트를 둘 폴더를 정해 주세요.",
+                "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 이미 있는 폴더를 등록해 주세요.",
                 place.display()
             ),
         )),
