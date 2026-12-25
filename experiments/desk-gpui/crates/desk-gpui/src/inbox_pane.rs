@@ -763,11 +763,23 @@ impl Render for InboxPane {
                 .flex_col()
                 .pb(px(space::S7U));
             for (ix, card) in visible_bot_cards.into_iter().enumerate() {
+                let is_skill_script = card.is_skill_script();
                 queue_col = queue_col.child(
                     div()
                         .w_full()
                         .min_w_0()
                         .pb(px(space::S2_5U))
+                        .when(is_skill_script, |el| {
+                            el.when_some(self.layout_probe.clone(), |el, probe| {
+                                el.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock()
+                                        && let Some(b) = children.first().copied()
+                                    {
+                                        map.insert("inbox-skill-script-card", b);
+                                    }
+                                })
+                            })
+                        })
                         .child(render_bot_approval_inbox_card(ix, card, self, palette, cx)),
                 );
             }
@@ -1974,6 +1986,23 @@ fn render_bot_approval_inbox_card(
     let (badge_glyph, badge_text, badge_tone) = bot_approval_badge_spec(&card);
 
     let mut card_el = amber_rimmed_card(palette)
+        .when(is_skill_script, |el| {
+            el.when_some(pane.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("inbox-skill-script-title", b);
+                        }
+                        if let Some(b) = children.get(2).copied() {
+                            map.insert("inbox-skill-script-files", b);
+                        }
+                        if let Some(b) = children.get(3).copied() {
+                            map.insert("inbox-skill-script-reason", b);
+                        }
+                    }
+                })
+            })
+        })
         .id(("inbox-bot-approval", ix))
         .w_full()
         .flex_shrink_0()
@@ -2179,6 +2208,20 @@ fn render_bot_approval_inbox_card(
                     .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
+                    .when(is_skill_script, |el| {
+                        el.when_some(pane.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock() {
+                                    if let Some(b) = children.first().copied() {
+                                        map.insert("inbox-skill-script-approve", b);
+                                    }
+                                    if let Some(b) = children.get(1).copied() {
+                                        map.insert("inbox-skill-script-deny", b);
+                                    }
+                                }
+                            })
+                        })
+                    })
                     .child(
                         div()
                             .id(("inbox-bot-approve", ix))
