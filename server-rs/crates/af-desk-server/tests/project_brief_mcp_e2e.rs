@@ -31,8 +31,8 @@ use af_desk_server::readonly_brief_mcp::{
     ProjectBriefBackend, ProjectQaReadResult, ProjectReadTarget, QA_STATUS_SCHEMA_VERSION,
     READONLY_BRIEF_AUDIT_LOG_FILE, READONLY_BRIEF_SERVER_NAME, READONLY_BRIEF_TOKEN_ENV_VAR,
     READONLY_BRIEF_TOOLS, ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt,
-    SourceError, SourceStatus, TOOL_GET_AF_RUNS, TOOL_GET_PROJECT_BRIEF, TOOL_GET_QA_STATUS,
-    TOOL_LIST_INCOMPLETE_ITEMS, TempMcpConfigFile, TurnReadOnlyCallBudget,
+    SourceError, SourceStatus, TOOL_GET_AF_RUNS, TOOL_GET_BOT_DASHBOARD, TOOL_GET_PROJECT_BRIEF,
+    TOOL_GET_QA_STATUS, TOOL_LIST_INCOMPLETE_ITEMS, TempMcpConfigFile, TurnReadOnlyCallBudget,
     maybe_start_readonly_brief_mcp_for_bot, maybe_start_readonly_brief_mcp_for_bot_with_budget,
     persist_readonly_brief_turn_audit, readonly_brief_tool_definitions,
 };
@@ -569,7 +569,7 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
 
     let listed = rpc_call(&server, 2, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let mut output_schemas: BTreeMap<String, Value> = BTreeMap::new();
     for tool_name in READONLY_BRIEF_TOOLS {
         let def = tools
@@ -1033,13 +1033,18 @@ async fn zero_side_effects_on_db_tables_and_af_calls_log_and_redaction() {
     server.open();
 
     for (idx, tool) in READONLY_BRIEF_TOOLS.iter().enumerate() {
+        let arguments = if *tool == TOOL_GET_BOT_DASHBOARD {
+            json!({})
+        } else {
+            json!({ "projectId": fixture.p1_id })
+        };
         let resp = rpc_call(
             &server,
             (idx + 1) as u64,
             "tools/call",
             json!({
                 "name": tool,
-                "arguments": { "projectId": fixture.p1_id }
+                "arguments": arguments
             }),
         )
         .await;
@@ -1095,12 +1100,13 @@ async fn brief_rejects_direct_and_nested_mutations_before_any_source_read() {
 
     let listed = rpc_call(&server, 9, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     for name in [
         TOOL_GET_PROJECT_BRIEF,
         TOOL_GET_QA_STATUS,
         TOOL_GET_AF_RUNS,
         TOOL_LIST_INCOMPLETE_ITEMS,
+        TOOL_GET_BOT_DASHBOARD,
     ] {
         let descriptor = tools
             .iter()
@@ -2378,13 +2384,18 @@ async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
         )
         .expect("snapshot fixture conforms to Rust outputSchema");
 
+        let arguments = if *tool_name == TOOL_GET_BOT_DASHBOARD {
+            json!({})
+        } else {
+            json!({ "projectId": fixture.p1_id })
+        };
         let live_resp = rpc_call(
             &server,
             (idx + 1) as u64,
             "tools/call",
             json!({
                 "name": tool_name,
-                "arguments": { "projectId": fixture.p1_id }
+                "arguments": arguments
             }),
         )
         .await;
