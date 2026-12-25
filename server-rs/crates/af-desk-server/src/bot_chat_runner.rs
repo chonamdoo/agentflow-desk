@@ -5373,34 +5373,6 @@ impl SubagentPoolResolution {
         )
     }
 
-    fn claim_candidate(
-        &mut self,
-        cursor: &mut FailoverCursor,
-        candidate: &ResolvedSubagentSlot,
-    ) -> bool {
-        if !self.candidate_allowed(cursor, candidate) {
-            return false;
-        }
-        let auth_mode = self.auth_mode(candidate).map(str::to_string);
-        self.turn_history.record(
-            &candidate.harness,
-            candidate.account_id.as_deref(),
-            auth_mode.as_deref(),
-        );
-        if let Some(ref cid) = candidate.account_id
-            && !cursor.attempted.iter().any(|ex| ex == cid)
-        {
-            cursor.attempted.push(cid.clone());
-        }
-        if auth_mode.as_deref() != Some("api_key") {
-            let p = normalize_provider_id(&candidate.harness.to_ascii_lowercase()).to_string();
-            if !cursor.attempted_providers.iter().any(|ex| ex == &p) {
-                cursor.attempted_providers.push(p);
-            }
-        }
-        true
-    }
-
     fn endpoint_meta(
         &self,
         provider: &str,
@@ -6784,18 +6756,10 @@ async fn run_pass_with_failover_and_evidence(
         return Err((first_err, first_evidence));
     }
 
-    let backup_context = if primary_cli.context.is_some() {
-        primary_cli.context.clone()
-    } else if req.resume_token.is_some() {
-        load_turn_context(runtime, turn).await.ok().flatten()
-    } else {
-        None
-    };
-
     let effective_failed_account = pool
         .effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref())
         .map(str::to_string);
-    let mut cursor = pool.begin_failover(
+    let _ = pool.begin_failover(
         &primary_cli.provider,
         primary_cli.account_id.as_deref(),
         effective_failed_account.as_deref(),
@@ -6830,212 +6794,15 @@ async fn run_pass_with_failover_and_evidence(
             primary_cli.model.as_deref(),
         ),
     };
-    let event_resets_at = req
-        .proactive_from
-        .and_then(|o| o.resets_at.as_deref())
-        .or(primary_resets_at.as_deref());
-    let candidates = pool.eligible_candidates_for_turn(
-        Some(&runtime.data_dir),
-        &cursor,
-        &turn.bot,
-        req.pass_context,
-        primary_cli.cwd_kind,
-    );
-    let mut earliest_resets_at = crate::account_failover::earliest_rfc3339(
+    let earliest_resets_at = crate::account_failover::earliest_rfc3339(
         req.proactive_from.and_then(|o| o.resets_at.as_deref()),
         primary_resets_at.as_deref(),
     );
-    let mut last_err = (first_err, first_evidence);
-    let mut tried_same_provider = false;
-    let mut attempt_idx = 0usize;
-    for candidate in &candidates {
-        if !pool.claim_candidate(&mut cursor, candidate) {
-            continue;
-        }
-        let mut backup_slot = candidate.clone();
-        if backup_slot.model.is_none() {
-            backup_slot.model = primary_cli.model.clone();
-        }
-        if backup_slot.model != primary_cli.model {
-            continue;
-        }
-        let Some(backup_acc_id) = backup_slot.account_id.clone() else {
-            continue;
-        };
-        let policy_data_dir = runtime.data_dir.clone();
-        let policy_host_mode = runtime.state.current_host_mode();
-        let policy_bot_id = turn.bot_id().to_owned();
-        let policy_provider = primary_cli.provider.clone();
-        let policy_model = primary_cli.model.clone();
-        let policy_primary_acc = effective_failed_account.clone();
-        let policy_backup_acc = backup_acc_id.clone();
-        let policy_grant = turn.elevation_grant;
-        let backup_policy = run_db(&runtime.db, move |db| {
-            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
-            let settings = af_desk_db::read_settings_json(&policy_data_dir);
-            let stored_grant =
-                crate::policy_shadow::bot_write_mode_elevation_grant(db, &policy_bot_id);
-            let autonomy = crate::policy_shadow::autonomy_input_for_kind(
-                crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
-                &settings,
-                crate::policy_shadow::narrow_elevation_grant(stored_grant, policy_grant),
-                crate::policy_shadow::is_blackbox_model(
-                    &settings,
-                    &policy_provider,
-                    policy_model.as_deref(),
-                ),
-            );
-            Ok(crate::policy_shadow::enforce_provider_policy(
-                crate::policy_shadow::ProviderPolicyParams {
-                    db,
-                    data_dir: &policy_data_dir,
-                    host_mode: policy_host_mode,
-                    scope_paused: bot_paused,
-                    project_paused: false,
-                    requested_provider: &policy_provider,
-                    requested_model: policy_model.as_deref(),
-                    requested_account: policy_primary_acc.as_deref(),
-                    account_ready: false,
-                    backup_accounts: vec![af_protocol::policy::AccountCandidate {
-                        account: policy_backup_acc,
-                        ready: true,
-                    }],
-                    write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
-                    autonomy,
-                },
-            ))
-        })
-        .await;
-        if !matches!(backup_policy, Ok(Ok(_))) {
-            continue;
-        }
-        let Ok(backup_cli) = resolve_cli_for_slot(
-            runtime,
-            turn,
-            &backup_slot,
-            SlotCliContext {
-                context: backup_context.clone(),
-                instructions: primary_cli.instructions.clone(),
-                bound_memory: if req.pass_context == BotTurnContext::Subagent {
-                    BoundDirectMemory::Forbidden
-                } else {
-                    primary_cli.bound_memory.clone()
-                },
-                bot_tone_section: primary_cli.bot_tone_section.clone(),
-                skill_events: primary_cli.skill_events.clone(),
-            },
-            primary_cli.trace.clone(),
-            primary_cli.usage_attribution.clone(),
-            req.pass_context,
-        )
-        .await
-        else {
-            continue;
-        };
-        if normalize_provider_id(&backup_cli.provider.to_ascii_lowercase())
-            == normalize_provider_id(&event_from_ep.0.to_ascii_lowercase())
-        {
-            tried_same_provider = true;
-        }
-        let failover_turn_id = format_failover_turn_id(req.turn_id, attempt_idx);
-        attempt_idx += 1;
-        let backup_attempt = backup_cli
-            .run_pass_output_with_evidence(
-                BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
-                BotPassParams {
-                    thread_id: req.thread_id,
-                    turn_id: &failover_turn_id,
-                    prompt: req.prompt,
-                    resume_token: None,
-                    instructions: req.instructions,
-                    heartbeat_interval,
-                    pass_context: req.pass_context,
-                },
-                req.tool_profile,
-                req.include_subagent_roster.then_some(pool.slots.as_slice()),
-                |signal| {
-                    emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
-                },
-            )
-            .await;
-        match backup_attempt {
-            Ok(output) => {
-                set_bot_account_rate_limit(
-                    &runtime.db,
-                    &backup_cli.provider,
-                    backup_cli.account_id.as_deref(),
-                    backup_cli.auth_generation,
-                    None,
-                    false,
-                )
-                .await;
-                let failover_event = build_failover_tool_event(
-                    event_from_ep.0,
-                    event_from_ep.2,
-                    event_from_ep.1,
-                    &backup_cli.provider,
-                    backup_cli.model.as_deref(),
-                    backup_cli.account_id.as_deref(),
-                    Some(pool),
-                );
-                emit_bot_failover_realtime_event(
-                    runtime,
-                    turn,
-                    pool,
-                    event_from_ep,
-                    Some((
-                        &backup_cli.provider,
-                        backup_cli.account_id.as_deref(),
-                        backup_cli.model.as_deref(),
-                    )),
-                    "usage_limit_reached",
-                    event_resets_at,
-                )
-                .await;
-                return Ok(PassOutputWithFailover {
-                    text: output.text,
-                    resume_token: output.resume_token,
-                    cli_events: output.tool_events,
-                    routing_call: output.routing_call,
-                    used_provider: backup_cli.provider.clone(),
-                    used_model: backup_cli.model.clone(),
-                    used_account_id: backup_cli.account_id.clone(),
-                    failover_event: Some(failover_event),
-                    failover_cli: Some(backup_cli),
-                });
-            }
-            Err((backup_err, backup_evidence)) => {
-                if is_rate_limit_turn_error(&backup_err) {
-                    let b_reset = crate::account_failover::extract_reset_hint(
-                        backup_err.resets_at.as_deref(),
-                        &backup_err.message,
-                    );
-                    set_bot_account_rate_limit(
-                        &runtime.db,
-                        &backup_cli.provider,
-                        backup_cli.account_id.as_deref(),
-                        backup_cli.auth_generation,
-                        b_reset.as_deref(),
-                        true,
-                    )
-                    .await;
-                    earliest_resets_at = crate::account_failover::earliest_rfc3339(
-                        earliest_resets_at.as_deref(),
-                        b_reset.as_deref(),
-                    );
-                    last_err = (backup_err, backup_evidence);
-                    continue;
-                }
-                return Err((backup_err, backup_evidence));
-            }
-        }
-    }
     let proactive_same_provider = req.proactive_from.is_some_and(|origin| {
         normalize_provider_id(&origin.provider.to_ascii_lowercase())
             == normalize_provider_id(&primary_cli.provider.to_ascii_lowercase())
     });
-    if tried_same_provider
-        || proactive_same_provider
+    if proactive_same_provider
         || (!pool.class_b_disabled
             && pool
                 .account_failover
@@ -7053,7 +6820,7 @@ async fn run_pass_with_failover_and_evidence(
         )
         .await;
     }
-    Err(last_err)
+    Err((first_err, first_evidence))
 }
 
 struct SubagentTaskOutcome {
@@ -7152,14 +6919,8 @@ async fn run_single_subagent_task(
     )
     .await;
 
-    let (
-        attempt_res,
-        mut used_provider,
-        mut used_model,
-        mut used_account,
-        used_auth_generation,
-        mut failover_from,
-    ) = match sub_cli {
+    let (attempt_res, used_provider, used_model, used_account, used_auth_generation) = match sub_cli
+    {
         Ok(mut cli) => {
             cli.subagent_pending = Some(pending_registry.clone());
             let res = cli
@@ -7192,7 +6953,6 @@ async fn run_single_subagent_task(
                 cli.model.clone(),
                 cli.account_id.clone(),
                 cli.auth_generation,
-                None,
             )
         }
         Err(err) => (
@@ -7200,7 +6960,6 @@ async fn run_single_subagent_task(
             primary_slot.harness.clone(),
             primary_slot.model.clone(),
             primary_slot.account_id.clone(),
-            None,
             None,
         ),
     };
@@ -7219,7 +6978,6 @@ async fn run_single_subagent_task(
                     err.resets_at.as_deref(),
                     &err.message,
                 );
-                let mut retried = Err(err);
                 let eff = pool
                     .effective_account_id(&used_provider, used_account.as_deref())
                     .map(str::to_string);
@@ -7237,196 +6995,10 @@ async fn run_single_subagent_task(
                     true,
                 )
                 .await;
-                let from_ep = (
-                    used_provider.as_str(),
-                    eff.as_deref(),
-                    used_model.as_deref(),
-                );
-                let mut cursor =
+                let _ =
                     pool.begin_failover(&used_provider, used_account.as_deref(), eff.as_deref());
-                let mut attempt_idx = 0usize;
-                let sub_cwd_kind = turn.origin.executed_cwd_kind(&cwd);
-                for candidate in pool.eligible_candidates_for_turn(
-                    Some(&runtime.data_dir),
-                    &cursor,
-                    &turn.bot,
-                    BotTurnContext::Subagent,
-                    sub_cwd_kind,
-                ) {
-                    if !pool.claim_candidate(&mut cursor, &candidate) {
-                        continue;
-                    }
-                    let mut backup_slot = candidate.clone();
-                    if backup_slot.model.is_none() {
-                        backup_slot.model = used_model.clone();
-                    }
-                    if backup_slot.model != used_model {
-                        continue;
-                    }
-                    let Some(backup_acc_id) = backup_slot.account_id.clone() else {
-                        continue;
-                    };
-                    let policy_data_dir = runtime.data_dir.clone();
-                    let policy_host_mode = runtime.state.current_host_mode();
-                    let policy_bot_id = turn.bot_id().to_owned();
-                    let policy_provider = used_provider.clone();
-                    let policy_model = used_model.clone();
-                    let policy_primary_acc = eff.clone();
-                    let policy_backup_acc = backup_acc_id.clone();
-                    let policy_grant = turn.elevation_grant;
-                    let backup_policy = run_db(&runtime.db, move |db| {
-                        let bot_paused =
-                            crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
-                        let settings = af_desk_db::read_settings_json(&policy_data_dir);
-                        let stored_grant = crate::policy_shadow::bot_write_mode_elevation_grant(
-                            db,
-                            &policy_bot_id,
-                        );
-                        let autonomy = crate::policy_shadow::autonomy_input_for_kind(
-                            crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
-                            &settings,
-                            crate::policy_shadow::narrow_elevation_grant(
-                                stored_grant,
-                                policy_grant,
-                            ),
-                            crate::policy_shadow::is_blackbox_model(
-                                &settings,
-                                &policy_provider,
-                                policy_model.as_deref(),
-                            ),
-                        );
-                        Ok(crate::policy_shadow::enforce_provider_policy(
-                            crate::policy_shadow::ProviderPolicyParams {
-                                db,
-                                data_dir: &policy_data_dir,
-                                host_mode: policy_host_mode,
-                                scope_paused: bot_paused,
-                                project_paused: false,
-                                requested_provider: &policy_provider,
-                                requested_model: policy_model.as_deref(),
-                                requested_account: policy_primary_acc.as_deref(),
-                                account_ready: false,
-                                backup_accounts: vec![af_protocol::policy::AccountCandidate {
-                                    account: policy_backup_acc,
-                                    ready: true,
-                                }],
-                                write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
-                                autonomy,
-                            },
-                        ))
-                    })
-                    .await;
-                    if !matches!(backup_policy, Ok(Ok(_))) {
-                        continue;
-                    }
-                    let Ok(mut backup_cli) = resolve_cli_for_slot(
-                        runtime,
-                        turn,
-                        &backup_slot,
-                        SlotCliContext {
-                            context: None,
-                            instructions: base_instructions.clone(),
-                            bound_memory: BoundDirectMemory::Forbidden,
-                            bot_tone_section: bot_tone_section.clone(),
-                            skill_events: skill_events.clone(),
-                        },
-                        sub_trace.clone(),
-                        sub_attr.clone(),
-                        BotTurnContext::Subagent,
-                    )
-                    .await
-                    else {
-                        continue;
-                    };
-                    backup_cli.subagent_pending = Some(pending_registry.clone());
-                    let failover_turn_id = format_failover_turn_id(&sub_turn_id, attempt_idx);
-                    attempt_idx += 1;
-                    let backup_res = backup_cli
-                        .run_cancellable_pass(
-                            BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
-                            BotPassParams {
-                                thread_id: &sub_thread_id,
-                                turn_id: &failover_turn_id,
-                                prompt: &task_call.task,
-                                resume_token: None,
-                                instructions: &turn_instructions,
-                                heartbeat_interval,
-                                pass_context: BotTurnContext::Subagent,
-                            },
-                            |signal| {
-                                emit_bot_progress(
-                                    runtime,
-                                    turn,
-                                    &sub_trace,
-                                    "subagent",
-                                    &format!("하위 에이전트 {} 전환 실행 중…", backup_cli.provider),
-                                    signal,
-                                );
-                            },
-                        )
-                        .await;
-                    if backup_res.is_ok() {
-                        set_bot_account_rate_limit(
-                            &runtime.db,
-                            &backup_cli.provider,
-                            backup_cli.account_id.as_deref(),
-                            backup_cli.auth_generation,
-                            None,
-                            false,
-                        )
-                        .await;
-                        emit_bot_failover_realtime_event(
-                            runtime,
-                            turn,
-                            pool,
-                            from_ep,
-                            Some((
-                                &backup_cli.provider,
-                                backup_cli.account_id.as_deref(),
-                                backup_cli.model.as_deref(),
-                            )),
-                            "usage_limit_reached",
-                            first_reset.as_deref(),
-                        )
-                        .await;
-                        failover_from = Some((
-                            used_provider.clone(),
-                            used_model.clone(),
-                            used_account.clone(),
-                        ));
-                        used_provider = backup_cli.provider.clone();
-                        used_model = backup_cli.model.clone();
-                        used_account = backup_cli.account_id.clone();
-                        retried = backup_res;
-                        break;
-                    }
-                    let is_lim = backup_res.as_ref().is_err_and(is_rate_limit_turn_error);
-                    if let Err(ref be) = backup_res
-                        && is_lim
-                    {
-                        let b_reset = crate::account_failover::extract_reset_hint(
-                            be.resets_at.as_deref(),
-                            &be.message,
-                        );
-                        set_bot_account_rate_limit(
-                            &runtime.db,
-                            &backup_cli.provider,
-                            backup_cli.account_id.as_deref(),
-                            backup_cli.auth_generation,
-                            b_reset.as_deref(),
-                            true,
-                        )
-                        .await;
-                    }
-                    retried = backup_res;
-                    if !is_lim {
-                        break;
-                    }
-                }
-                retried
-            } else {
-                Err(err)
             }
+            Err(err)
         }
     };
 
@@ -7443,9 +7015,7 @@ async fn run_single_subagent_task(
                     used_account.as_deref(),
                     "handed_back",
                     &handback_note,
-                    failover_from
-                        .as_ref()
-                        .map(|(p, m, a)| (p.as_str(), m.as_deref(), a.as_deref())),
+                    None,
                 );
                 Ok(SubagentTaskOutcome {
                     slot: task_call.slot,
@@ -7461,9 +7031,7 @@ async fn run_single_subagent_task(
                     used_account.as_deref(),
                     "done",
                     &clean,
-                    failover_from
-                        .as_ref()
-                        .map(|(p, m, a)| (p.as_str(), m.as_deref(), a.as_deref())),
+                    None,
                 );
                 Ok(SubagentTaskOutcome {
                     slot: task_call.slot,
@@ -7488,9 +7056,7 @@ async fn run_single_subagent_task(
                 used_account.as_deref(),
                 "error",
                 &sanitized,
-                failover_from
-                    .as_ref()
-                    .map(|(p, m, a)| (p.as_str(), m.as_deref(), a.as_deref())),
+                None,
             );
             Ok(SubagentTaskOutcome {
                 slot: task_call.slot,
@@ -8432,116 +7998,17 @@ async fn run_bot_passes(
         pool.failover_on_limit = false;
     }
 
-    let mut proactive_from: Option<FailoverOriginEndpoint> = None;
+    let proactive_from: Option<FailoverOriginEndpoint> = None;
     if pool.primary_limited && pool.failover_on_limit {
         let effective_primary = pool
             .effective_primary_account_id
             .clone()
             .or_else(|| cli.account_id.clone());
-        let mut cursor = pool.begin_failover(
+        let _ = pool.begin_failover(
             &cli.provider,
             cli.account_id.as_deref(),
             effective_primary.as_deref(),
         );
-        let proactive_pass_context = if turn.is_deep_drill() {
-            BotTurnContext::DeepDrillPass1
-        } else {
-            turn.origin.turn_context()
-        };
-        for candidate in pool.eligible_candidates_for_turn(
-            Some(&runtime.data_dir),
-            &cursor,
-            &turn.bot,
-            proactive_pass_context,
-            cli.cwd_kind,
-        ) {
-            if !pool.claim_candidate(&mut cursor, &candidate) {
-                continue;
-            }
-            let mut backup_slot = candidate.clone();
-            if backup_slot.model.is_none() {
-                backup_slot.model = cli.model.clone();
-            }
-            if backup_slot.model != cli.model {
-                continue;
-            }
-            let Some(backup_acc_id) = backup_slot.account_id.clone() else {
-                continue;
-            };
-            let policy_data_dir = runtime.data_dir.clone();
-            let policy_host_mode = runtime.state.current_host_mode();
-            let policy_bot_id = turn.bot_id().to_owned();
-            let policy_provider = cli.provider.clone();
-            let policy_model = cli.model.clone();
-            let policy_primary_acc = effective_primary.clone();
-            let policy_grant = turn.elevation_grant;
-            let backup_policy = run_db(&runtime.db, move |db| {
-                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
-                let settings = af_desk_db::read_settings_json(&policy_data_dir);
-                let stored_grant =
-                    crate::policy_shadow::bot_write_mode_elevation_grant(db, &policy_bot_id);
-                let autonomy = crate::policy_shadow::autonomy_input_for_kind(
-                    crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
-                    &settings,
-                    crate::policy_shadow::narrow_elevation_grant(stored_grant, policy_grant),
-                    crate::policy_shadow::is_blackbox_model(
-                        &settings,
-                        &policy_provider,
-                        policy_model.as_deref(),
-                    ),
-                );
-                Ok(crate::policy_shadow::enforce_provider_policy(
-                    crate::policy_shadow::ProviderPolicyParams {
-                        db,
-                        data_dir: &policy_data_dir,
-                        host_mode: policy_host_mode,
-                        scope_paused: bot_paused,
-                        project_paused: false,
-                        requested_provider: &policy_provider,
-                        requested_model: policy_model.as_deref(),
-                        requested_account: policy_primary_acc.as_deref(),
-                        account_ready: false,
-                        backup_accounts: vec![af_protocol::policy::AccountCandidate {
-                            account: backup_acc_id,
-                            ready: true,
-                        }],
-                        write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
-                        autonomy,
-                    },
-                ))
-            })
-            .await;
-            if !matches!(backup_policy, Ok(Ok(_))) {
-                continue;
-            }
-            let Ok(backup_cli) = resolve_cli_for_slot(
-                runtime,
-                turn,
-                &backup_slot,
-                SlotCliContext {
-                    context: None,
-                    instructions: cli.instructions.clone(),
-                    bound_memory: BoundDirectMemory::Forbidden,
-                    bot_tone_section: cli.bot_tone_section.clone(),
-                    skill_events: cli.skill_events.clone(),
-                },
-                cli.trace.clone(),
-                cli.usage_attribution.clone(),
-                proactive_pass_context,
-            )
-            .await
-            else {
-                continue;
-            };
-            proactive_from = Some(FailoverOriginEndpoint {
-                provider: cli.provider.clone(),
-                account_id: effective_primary,
-                model: cli.model.clone(),
-                resets_at: pool.primary_resets_at.clone(),
-            });
-            cli = backup_cli;
-            break;
-        }
     }
 
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
