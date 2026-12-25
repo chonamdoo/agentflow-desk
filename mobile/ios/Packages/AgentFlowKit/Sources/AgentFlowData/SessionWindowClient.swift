@@ -97,12 +97,21 @@ extension WorkspaceClient {
         messages: [ProjectSessionMessage]
     ) -> SessionWindow.Anchor {
         if messages.contains(where: { $0.id == itemId }) { return .message(itemId) }
-        for page in [older, latest] {
+        let shown = Set(messages.map(\.id))
+        for (isOlder, page) in [(true, older), (false, latest)] {
             guard let hit = page.first(where: { Self.itemId($0) == itemId }) else { continue }
-            if let turn = hit.turnId, let near = messages.first(where: { $0.turnId == turn }) {
-                return .sameTurn(near.id)
+            if let turn = hit.turnId {
+                if let near = messages.first(where: { $0.turnId == turn }) {
+                    return .sameTurn(near.id)
+                }
+                let sameTurn = page
+                    .filter { $0.turnId == turn }
+                    .sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+                    .lazy
+                    .compactMap(Self.itemId)
+                    .first { shown.contains($0) }
+                if let sameTurn { return .sameTurn(sameTurn) }
             }
-            let shown = Set(messages.map(\.id))
             let before = page
                 .filter { ($0.position ?? 0) < (hit.position ?? 0) }
                 .sorted { ($0.position ?? 0) > ($1.position ?? 0) }
@@ -110,6 +119,12 @@ extension WorkspaceClient {
                 .compactMap(Self.itemId)
                 .first { shown.contains($0) }
             if let before { return .sameTurn(before) }
+            if isOlder {
+                let pageIds = Set(page.compactMap(Self.itemId))
+                if let owner = messages.first(where: { pageIds.contains($0.id) }) {
+                    return .sameTurn(owner.id)
+                }
+            }
         }
         return .missing
     }

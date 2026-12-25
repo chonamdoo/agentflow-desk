@@ -183,11 +183,22 @@ final class SearchJumpTests: XCTestCase {
 
     func testAHitInASubagentTurnLeadsToTheTurnThatOwnsIt() async throws {
         let desk = try await ScreenActionDesk(scope: .readonly)
+        let workspace = desk.repository.workspace(for: desk.profile)
         let child = item("child-tool", 8, kind: "tool_call", turn: 999)
         desk.server.reply(window, snapshot(latest(), focused: [item("m-7", 7), child], hasMore: true, earlierTurns: 7))
-        let result = try await desk.repository.workspace(for: desk.profile)
-            .sessionWindow(sessionId: "s", itemId: "child-tool")
+        var result = try await workspace.sessionWindow(sessionId: "s", itemId: "child-tool")
         XCTAssertEqual(result.anchor, .sameTurn("m-7"))
+
+        let earlyChild = item("child-early", 6, kind: "tool_call", turn: 999)
+        desk.server.reply(window, snapshot(latest(), focused: [earlyChild, item("m-7", 7)], hasMore: true, earlierTurns: 7))
+        result = try await workspace.sessionWindow(sessionId: "s", itemId: "child-early")
+        XCTAssertEqual(result.anchor, .sameTurn("m-7"))
+
+        let tool = item("tool-7", 7, kind: "tool_call", turn: 7)
+        let errorAfter = item("err-8", 8, kind: "error", turn: 7)
+        desk.server.reply(window, snapshot(latest(), focused: [tool, errorAfter], hasMore: true, earlierTurns: 7))
+        result = try await workspace.sessionWindow(sessionId: "s", itemId: "tool-7")
+        XCTAssertEqual(result.anchor, .sameTurn("err-8"))
     }
 
     func testACancelledOpeningStopsInsteadOfReturningHalfAnAnswer() async throws {
