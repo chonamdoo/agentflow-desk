@@ -659,7 +659,13 @@ class DeskRealtimeClient(
                         }
                         val resync = DeskRealtimeEventParser.parseResync(text)
                         if (resync != null) {
-                            resync.resumeSeq?.let(lastSeenSeq::set)
+                            resync.resumeSeq?.let { seq ->
+                                if (resync.reason == "server_restarted") {
+                                    lastSeenSeq.set(seq)
+                                } else {
+                                    lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
+                                }
+                            }
                             trySend(
                                 DeskRealtimeEvent.Reconnected(
                                     reason = resync.reason,
