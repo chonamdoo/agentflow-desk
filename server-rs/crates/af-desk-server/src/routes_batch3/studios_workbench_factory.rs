@@ -901,45 +901,115 @@ async fn run_git_readonly(workdir: &Path, args: &[&str]) -> Result<std::process:
     run_git_with_timeout(workdir, args, true, GIT_COMMAND_TIMEOUT).await
 }
 
-fn is_binary_buffer(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .take(CONFLICT_BINARY_PROBE_BYTES)
-        .any(|&b| b == 0)
+#[derive(Clone, Copy)]
+enum MarkerState {
+    Idle,
+    SawStart,
+    SawSeparator,
 }
 
-fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
-    if is_binary_buffer(bytes) {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamScanResult {
+    is_binary: bool,
+    has_conflict_markers: bool,
+}
+
+struct ConflictStreamScanner {
+    probed_bytes: usize,
+    is_binary: bool,
+    has_conflict_markers: bool,
+    state: MarkerState,
+    line_prefix: [u8; 9],
+    line_len: usize,
+}
+
+impl ConflictStreamScanner {
+    fn new() -> Self {
+        Self {
+            probed_bytes: 0,
+            is_binary: false,
+            has_conflict_markers: false,
+            state: MarkerState::Idle,
+            line_prefix: [0u8; 9],
+            line_len: 0,
+        }
     }
-    #[derive(Clone, Copy)]
-    enum MarkerState {
-        Idle,
-        SawStart,
-        SawSeparator,
+
+    fn can_stop_early(&self) -> bool {
+        self.is_binary
+            || (self.probed_bytes >= CONFLICT_BINARY_PROBE_BYTES && self.has_conflict_markers)
     }
-    let mut state = MarkerState::Idle;
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        match state {
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.is_binary || chunk.is_empty() {
+            return;
+        }
+        if self.probed_bytes < CONFLICT_BINARY_PROBE_BYTES {
+            let probe_len = (CONFLICT_BINARY_PROBE_BYTES - self.probed_bytes).min(chunk.len());
+            if chunk[..probe_len].contains(&0) {
+                self.is_binary = true;
+                self.has_conflict_markers = false;
+                self.probed_bytes += probe_len;
+                return;
+            }
+            self.probed_bytes += probe_len;
+        }
+        if self.has_conflict_markers {
+            return;
+        }
+        let mut rest = chunk;
+        while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+            self.push_line_bytes(&rest[..nl_pos]);
+            self.finish_line();
+            if self.has_conflict_markers {
+                return;
+            }
+            rest = &rest[nl_pos + 1..];
+        }
+        self.push_line_bytes(rest);
+    }
+
+    fn push_line_bytes(&mut self, bytes: &[u8]) {
+        if self.line_len < self.line_prefix.len() {
+            let copy_len = (self.line_prefix.len() - self.line_len).min(bytes.len());
+            self.line_prefix[self.line_len..self.line_len + copy_len]
+                .copy_from_slice(&bytes[..copy_len]);
+            self.line_len += copy_len;
+        }
+    }
+
+    fn finish_line(&mut self) {
+        match self.state {
             MarkerState::Idle => {
-                if line.starts_with(b"<<<<<<< ") {
-                    state = MarkerState::SawStart;
+                if self.line_len >= 8 && &self.line_prefix[..8] == b"<<<<<<< " {
+                    self.state = MarkerState::SawStart;
                 }
             }
             MarkerState::SawStart => {
-                if line == b"=======" {
-                    state = MarkerState::SawSeparator;
+                if (self.line_len == 7 && &self.line_prefix[..7] == b"=======")
+                    || (self.line_len == 8 && &self.line_prefix[..8] == b"=======\r")
+                {
+                    self.state = MarkerState::SawSeparator;
                 }
             }
             MarkerState::SawSeparator => {
-                if line.starts_with(b">>>>>>> ") {
-                    return true;
+                if self.line_len >= 8 && &self.line_prefix[..8] == b">>>>>>> " {
+                    self.has_conflict_markers = true;
                 }
             }
         }
+        self.line_len = 0;
     }
-    false
+
+    fn finish(mut self) -> StreamScanResult {
+        if !self.is_binary && self.line_len > 0 {
+            self.finish_line();
+        }
+        StreamScanResult {
+            is_binary: self.is_binary,
+            has_conflict_markers: !self.is_binary && self.has_conflict_markers,
+        }
+    }
 }
 
 fn normalize_git_repo_rel_path(raw: &str) -> Option<String> {
@@ -1015,24 +1085,40 @@ fn inspect_worktree_entry(repo_root: &Path, rel_path: &str) -> (WorktreeEntryKin
     }
 }
 
-fn read_worktree_regular_file_bytes(repo_root: &Path, rel_path: &str) -> Option<Vec<u8>> {
+fn scan_worktree_regular_file(repo_root: &Path, rel_path: &str) -> Option<StreamScanResult> {
+    use std::io::Read;
+
     let (kind, full) = inspect_worktree_entry(repo_root, rel_path);
     if !matches!(kind, WorktreeEntryKind::RegularFile) {
         return None;
     }
-    let meta = fs::symlink_metadata(&full).ok()?;
+    let (mut file, meta) = af_skill_bundle::fs_no_follow::open_regular_no_follow(&full).ok()?;
     if meta.len() > MAX_CONFLICT_SCAN_BYTES {
         return None;
     }
-    af_skill_bundle::fs_no_follow::read_opened_regular_no_follow(&full, MAX_CONFLICT_SCAN_BYTES)
-        .ok()
+    let mut scanner = ConflictStreamScanner::new();
+    let mut remaining = MAX_CONFLICT_SCAN_BYTES;
+    let mut buf = [0u8; 8192];
+    while remaining > 0 && !scanner.can_stop_early() {
+        let to_read = buf.len().min(remaining as usize);
+        let n = file.read(&mut buf[..to_read]).ok()?;
+        if n == 0 {
+            break;
+        }
+        scanner.push(&buf[..n]);
+        remaining -= n as u64;
+    }
+    if remaining == 0 && !scanner.can_stop_early() {
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra).ok()? > 0 {
+            return None;
+        }
+    }
+    Some(scanner.finish())
 }
 
 fn worktree_file_has_conflict_markers(repo_root: &Path, rel_path: &str) -> bool {
-    let Some(bytes) = read_worktree_regular_file_bytes(repo_root, rel_path) else {
-        return false;
-    };
-    bytes_have_conflict_markers(&bytes)
+    scan_worktree_regular_file(repo_root, rel_path).is_some_and(|scan| scan.has_conflict_markers)
 }
 
 fn parse_nul_utf8_paths(raw: &[u8]) -> Vec<String> {
@@ -1142,7 +1228,7 @@ fn parse_batch_blob_header(header: &str) -> Option<(&str, u64)> {
 
 enum BlobInspection {
     OversizedOrInvalid,
-    Bytes(Vec<u8>),
+    Scanned(StreamScanResult),
 }
 
 async fn fetch_cat_file_blobs(
@@ -1262,11 +1348,23 @@ async fn fetch_cat_file_blobs(
                         "mismatched git cat-file blob",
                     ));
                 }
-                let mut blob = vec![0u8; size as usize];
-                buf_reader.read_exact(&mut blob).await?;
+                let mut scanner = ConflictStreamScanner::new();
+                let mut remaining = size;
+                let mut buf = [0u8; 8192];
+                while remaining > 0 {
+                    let to_read = buf.len().min(remaining as usize);
+                    buf_reader.read_exact(&mut buf[..to_read]).await?;
+                    if !scanner.can_stop_early() {
+                        scanner.push(&buf[..to_read]);
+                    }
+                    remaining -= to_read as u64;
+                }
                 let mut nl = [0u8; 1];
                 buf_reader.read_exact(&mut nl).await?;
-                blobs.insert(expected_oid.clone(), BlobInspection::Bytes(blob));
+                blobs.insert(
+                    expected_oid.clone(),
+                    BlobInspection::Scanned(scanner.finish()),
+                );
             }
             Ok::<(), std::io::Error>(())
         };
@@ -1321,14 +1419,62 @@ async fn fetch_cat_file_blobs(
     }
 }
 
+fn parse_unsafe_attrs_z(
+    raw: &[u8],
+    merge_default_is_safe: bool,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut unsafe_paths = std::collections::BTreeSet::new();
+    if raw.is_empty() {
+        return Ok(unsafe_paths);
+    }
+    let Some(body) = raw.strip_suffix(&[0]) else {
+        return Err("Unexpected git check-attr output".to_string());
+    };
+    let tokens: Vec<&[u8]> = body.split(|&b| b == 0).collect();
+    if !tokens.len().is_multiple_of(3) {
+        return Err("Unexpected git check-attr output".to_string());
+    }
+    for chunk in tokens.chunks_exact(3) {
+        if chunk[0].is_empty() || chunk[1].is_empty() {
+            return Err("Unexpected git check-attr output".to_string());
+        }
+        let path = String::from_utf8_lossy(chunk[0]).into_owned();
+        let attr = String::from_utf8_lossy(chunk[1]);
+        let value = String::from_utf8_lossy(chunk[2]);
+        let forbidden = match attr.as_ref() {
+            "merge" => match value.as_ref() {
+                "unspecified" => !merge_default_is_safe,
+                "set" | "text" => false,
+                _ => true,
+            },
+            "binary" => !matches!(value.as_ref(), "unspecified" | "unset"),
+            "conflict-marker-size" => !matches!(value.as_ref(), "unspecified" | "7"),
+            _ => false,
+        };
+        if forbidden {
+            unsafe_paths.insert(path);
+        }
+    }
+    Ok(unsafe_paths)
+}
+
 async fn find_unmerged_paths_with_unsafe_attrs(
     repo_root: &Path,
     paths: &[String],
 ) -> Result<std::collections::BTreeSet<String>, GitRefusal> {
-    let mut unsafe_paths = std::collections::BTreeSet::new();
     if paths.is_empty() {
-        return Ok(unsafe_paths);
+        return Ok(std::collections::BTreeSet::new());
     }
+    let merge_default_out = run_git_readonly(repo_root, &["config", "--get", "merge.default"])
+        .await
+        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+    let merge_default_is_safe = if merge_default_out.status.success() {
+        String::from_utf8_lossy(&merge_default_out.stdout).trim() == "text"
+    } else if merge_default_out.status.code() == Some(1) {
+        true
+    } else {
+        return Err(git_commit_output_error(&merge_default_out));
+    };
     let mut stdin_bytes = Vec::new();
     for path in paths {
         stdin_bytes.extend_from_slice(path.as_bytes());
@@ -1353,33 +1499,8 @@ async fn find_unmerged_paths_with_unsafe_attrs(
     if !out.status.success() {
         return Err(git_commit_output_error(&out));
     }
-    let tokens: Vec<&[u8]> = out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if !tokens.len().is_multiple_of(3) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "git_commit_failed",
-            "Unexpected git check-attr output".to_string(),
-        ));
-    }
-    for chunk in tokens.chunks_exact(3) {
-        let path = String::from_utf8_lossy(chunk[0]).into_owned();
-        let attr = String::from_utf8_lossy(chunk[1]);
-        let value = String::from_utf8_lossy(chunk[2]);
-        let forbidden = match attr.as_ref() {
-            "merge" => value != "unspecified",
-            "binary" => value == "set",
-            "conflict-marker-size" => value != "unspecified" && value != "7",
-            _ => false,
-        };
-        if forbidden {
-            unsafe_paths.insert(path);
-        }
-    }
-    Ok(unsafe_paths)
+    parse_unsafe_attrs_z(&out.stdout, merge_default_is_safe)
+        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))
 }
 
 async fn find_staged_blobs_with_conflict_markers(
@@ -1434,8 +1555,8 @@ async fn find_staged_blobs_with_conflict_markers(
     let inspected = fetch_cat_file_blobs(repo_root, &oid_set).await?;
     let mut conflicted = Vec::new();
     for (oid, blob_state) in inspected {
-        if let BlobInspection::Bytes(blob) = blob_state
-            && bytes_have_conflict_markers(&blob)
+        if let BlobInspection::Scanned(scan) = blob_state
+            && scan.has_conflict_markers
             && let Some(matched) = oid_to_paths.get(&oid)
         {
             conflicted.extend(matched.iter().cloned());
@@ -1569,11 +1690,11 @@ async fn ensure_no_unresolved_conflicts(
                 unresolved_unmerged.push(rel.clone());
                 continue;
             }
-            let Some(bytes) = read_worktree_regular_file_bytes(repo_root, rel) else {
+            let Some(scan) = scan_worktree_regular_file(repo_root, rel) else {
                 unresolved_unmerged.push(rel.clone());
                 continue;
             };
-            if is_binary_buffer(&bytes) || bytes_have_conflict_markers(&bytes) {
+            if scan.is_binary || scan.has_conflict_markers {
                 unresolved_unmerged.push(rel.clone());
                 continue;
             }
@@ -1605,7 +1726,7 @@ async fn ensure_no_unresolved_conflicts(
             let has_non_text_stage = entry.stages.iter().any(|(_, oid)| {
                 !matches!(
                     stage_blobs.get(oid),
-                    Some(BlobInspection::Bytes(bytes)) if !is_binary_buffer(bytes)
+                    Some(BlobInspection::Scanned(scan)) if !scan.is_binary
                 )
             });
             if has_non_text_stage {
@@ -4143,7 +4264,17 @@ mod workbench_conflict_commit_tests {
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
 
-    use super::{bytes_have_conflict_markers, git_subcommand_label, run_git_with_timeout};
+    use super::{
+        CONFLICT_BINARY_PROBE_BYTES, ConflictStreamScanner, find_unmerged_paths_with_unsafe_attrs,
+        git_subcommand_label, parse_unsafe_attrs_z, run_git_with_timeout,
+        scan_worktree_regular_file,
+    };
+
+    fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
+        let mut scanner = ConflictStreamScanner::new();
+        scanner.push(bytes);
+        scanner.finish().has_conflict_markers
+    }
     use crate::auth::IngressMode;
     use crate::batch2_state::Batch2State;
     use crate::config::HostMode;
@@ -4342,6 +4473,187 @@ mod workbench_conflict_commit_tests {
         assert!(!bytes_have_conflict_markers(
             b"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n\0binary"
         ));
+    }
+
+    #[test]
+    fn conflict_stream_scanner_handles_chunk_boundaries_long_lines_and_nul_probe() {
+        let block = b"<<<<<<< HEAD\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> branch\r";
+        let mut scanner = ConflictStreamScanner::new();
+        for b in block {
+            scanner.push(std::slice::from_ref(b));
+        }
+        let res = scanner.finish();
+        assert!(!res.is_binary);
+        assert!(res.has_conflict_markers);
+
+        let mut split_nul = ConflictStreamScanner::new();
+        split_nul.push(b"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n");
+        assert!(!split_nul.can_stop_early());
+        split_nul.push(b"padding");
+        split_nul.push(b"\0tail");
+        assert!(split_nul.can_stop_early());
+        let res = split_nul.finish();
+        assert!(res.is_binary);
+        assert!(!res.has_conflict_markers);
+
+        let mut edge_binary = vec![b'a'; CONFLICT_BINARY_PROBE_BYTES - 1];
+        edge_binary.push(0);
+        edge_binary.extend_from_slice(b"\n<<<<<<< HEAD\n=======\n>>>>>>> branch\n");
+        let mut s = ConflictStreamScanner::new();
+        s.push(&edge_binary[..100]);
+        s.push(&edge_binary[100..]);
+        let res = s.finish();
+        assert!(res.is_binary);
+        assert!(!res.has_conflict_markers);
+
+        let mut late_nul = vec![b'a'; CONFLICT_BINARY_PROBE_BYTES];
+        late_nul.push(0);
+        late_nul.extend_from_slice(b"\n<<<<<<< HEAD\n=======\n>>>>>>> branch\n");
+        let mut s = ConflictStreamScanner::new();
+        s.push(&late_nul[..CONFLICT_BINARY_PROBE_BYTES - 10]);
+        s.push(&late_nul[CONFLICT_BINARY_PROBE_BYTES - 10..]);
+        let res = s.finish();
+        assert!(!res.is_binary);
+        assert!(res.has_conflict_markers);
+
+        let mut early_stop = Vec::from(&b"<<<<<<< HEAD\n=======\n>>>>>>> branch\n"[..]);
+        early_stop.resize(CONFLICT_BINARY_PROBE_BYTES, b'x');
+        let mut s = ConflictStreamScanner::new();
+        s.push(&early_stop);
+        assert!(s.can_stop_early());
+        s.push(b"\0after-probe-window");
+        let res = s.finish();
+        assert!(!res.is_binary);
+        assert!(res.has_conflict_markers);
+
+        let mut long_block = b"<<<<<<< ".to_vec();
+        long_block.extend(std::iter::repeat_n(b'h', 12_000));
+        long_block.extend_from_slice(b"\n=======\n>>>>>>> ");
+        long_block.extend(std::iter::repeat_n(b'b', 12_000));
+        long_block.push(b'\n');
+        assert!(bytes_have_conflict_markers(&long_block));
+
+        assert!(!bytes_have_conflict_markers(
+            b"<<<<<<<\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> branch\n"
+        ));
+        assert!(!bytes_have_conflict_markers(
+            b"<<<<<<< HEAD\nours\n======= \ntheirs\n>>>>>>> branch\n"
+        ));
+        assert!(!bytes_have_conflict_markers(
+            b"<<<<<<< HEAD\nours\n=======\r\r\ntheirs\n>>>>>>> branch\n"
+        ));
+        assert!(!bytes_have_conflict_markers(
+            b"<<<<<<< HEAD\nours\n=======\rx\ntheirs\n>>>>>>> branch\n"
+        ));
+
+        let tr = TempRepo::new("wb-stream-scan");
+        let file_path = tr.repo.join("stream.txt");
+        let mut content = vec![b'a'; 10_000];
+        content.push(b'\n');
+        content.extend_from_slice(b"<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> side\n");
+        fs::write(&file_path, content).expect("write stream file");
+        let scan = scan_worktree_regular_file(&tr.repo, "stream.txt").expect("scan file");
+        assert!(!scan.is_binary);
+        assert!(scan.has_conflict_markers);
+
+        let bin_path = tr.repo.join("stream.bin");
+        let mut bin_content = b"<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> side\n".to_vec();
+        bin_content.push(0);
+        bin_content.resize(20_000, b'z');
+        fs::write(&bin_path, bin_content).expect("write bin file");
+        let scan = scan_worktree_regular_file(&tr.repo, "stream.bin").expect("scan bin");
+        assert!(scan.is_binary);
+        assert!(!scan.has_conflict_markers);
+    }
+
+    #[test]
+    fn parse_unsafe_attrs_z_handles_merge_values_empty_attr_and_malformed_output() {
+        assert!(parse_unsafe_attrs_z(b"", true).expect("empty").is_empty());
+
+        let raw = concat!(
+            "unspec.txt\0merge\0unspecified\0",
+            "set.txt\0merge\0set\0",
+            "text.txt\0merge\0text\0",
+            "unset.txt\0merge\0unset\0",
+            "bin_driver.txt\0merge\0binary\0",
+            "empty.txt\0merge\0\0",
+            "union.txt\0merge\0union\0",
+            "bin_attr.txt\0binary\0set\0",
+            "nobin_attr.txt\0binary\0unset\0",
+            "marker7.txt\0conflict-marker-size\07\0",
+            "marker20.txt\0conflict-marker-size\020\0",
+            "marker_empty.txt\0conflict-marker-size\0\0",
+        )
+        .as_bytes();
+
+        let safe_default = parse_unsafe_attrs_z(raw, true).expect("safe default");
+        let expected_safe: std::collections::BTreeSet<String> = [
+            "unset.txt",
+            "bin_driver.txt",
+            "empty.txt",
+            "union.txt",
+            "bin_attr.txt",
+            "marker20.txt",
+            "marker_empty.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(safe_default, expected_safe);
+
+        let unsafe_default = parse_unsafe_attrs_z(raw, false).expect("unsafe default");
+        let mut expected_unsafe = expected_safe;
+        expected_unsafe.insert("unspec.txt".to_string());
+        assert_eq!(unsafe_default, expected_unsafe);
+
+        assert!(parse_unsafe_attrs_z(b"a.txt\0merge\0set", true).is_err());
+        assert!(parse_unsafe_attrs_z(b"a.txt\0merge\0", true).is_err());
+        assert!(parse_unsafe_attrs_z(b"\0merge\0set\0", true).is_err());
+        assert!(parse_unsafe_attrs_z(b"a.txt\0\0set\0", true).is_err());
+        assert!(parse_unsafe_attrs_z(b"\0", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn find_unmerged_paths_with_unsafe_attrs_respects_merge_default_binary() {
+        let tr = TempRepo::new("wb-merge-default-bin");
+        tr.git_ok(&["config", "merge.default", "binary"]);
+        fs::write(
+            tr.repo.join(".gitattributes"),
+            "set.txt merge\ntext.txt merge=text\nunset.txt -merge\nbindrv.txt merge=binary\nempty.txt merge=\n",
+        )
+        .expect("write gitattributes");
+        let paths: Vec<String> = [
+            "set.txt",
+            "text.txt",
+            "unset.txt",
+            "bindrv.txt",
+            "empty.txt",
+            "unspec.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let flagged = find_unmerged_paths_with_unsafe_attrs(&tr.repo, &paths)
+            .await
+            .expect("check attrs");
+        let expected: std::collections::BTreeSet<String> =
+            ["unset.txt", "bindrv.txt", "empty.txt", "unspec.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert_eq!(flagged, expected);
+
+        tr.git_ok(&["config", "merge.default", "text"]);
+        let flagged_text_default = find_unmerged_paths_with_unsafe_attrs(&tr.repo, &paths)
+            .await
+            .expect("check attrs with text default");
+        let expected_text_default: std::collections::BTreeSet<String> =
+            ["unset.txt", "bindrv.txt", "empty.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert_eq!(flagged_text_default, expected_text_default);
     }
 
     #[tokio::test]
