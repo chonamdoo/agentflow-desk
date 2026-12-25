@@ -1,4 +1,5 @@
-import type { ForkOrigin, Session } from "@codeden/contracts";
+import type { AutonomyLevel, ForkOrigin, Session } from "@codeden/contracts";
+import { ApiRequestError } from "@/lib/api/http";
 
 /**
  * How a fork describes where it came from (§9): `upTo` finishes "the conversation and the code
@@ -63,6 +64,15 @@ export const isReview = (origin: ForkOrigin | null | undefined) => origin?.kind 
 
 /** Whether a session is a read-only side chat started from another session. */
 export const isSideChat = (origin: ForkOrigin | null | undefined) => origin?.kind === "side_chat";
+
+export const isReadOnlyChat = (session: Pick<Session, "forkedFrom">) =>
+  isReview(session.forkedFrom) || isSideChat(session.forkedFrom);
+
+export const shownAutonomy = (session: Pick<Session, "autonomy" | "forkedFrom">): AutonomyLevel =>
+  isReadOnlyChat(session) ? "read_only" : session.autonomy;
+
+export const isReadOnlyRefusal = (error: unknown) =>
+  error instanceof ApiRequestError && error.code === "session_read_only";
 
 /**
  * How a session made from another one names it: `from` in Details and tooltips, `chip` in the

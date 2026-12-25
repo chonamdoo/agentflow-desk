@@ -1,9 +1,8 @@
-import type { AutonomyLevel, Session, Snapshot } from "@codeden/contracts";
+import type { AutonomyLevel, Session } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
-import { AUTONOMY } from "@/components/thread/autonomy";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -16,13 +15,15 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { applyLevels } from "@/lib/apply-level";
+import { useI18n } from "@/lib/i18n";
 import {
   appliedNote,
   type LevelChange,
   planLevelChanges,
   sessionsKeepingLevel,
 } from "@/lib/project-permissions";
-import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 
 /** How many sessions on another permission level are named before "and N more". */
 const SHOWN = 3;
@@ -33,12 +34,6 @@ const WHEN = {
   next_tool_call: "from its next tool call",
   next_turn: "from its next turn",
 } as const;
-
-interface Outcome {
-  change: LevelChange;
-  updated?: Session;
-  error?: string;
-}
 
 /** The sessions the last apply couldn't change, by id with the server's reason, and its level. */
 interface Failures {
@@ -53,24 +48,11 @@ interface Failures {
  */
 function useApplyLevel(onFailed: (failed: Failures) => void) {
   const client = useClient();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (changes: LevelChange[]): Promise<Outcome[]> =>
-      Promise.all(
-        changes.map((change) =>
-          client.updateSession(change.session.id, { autonomy: change.to }).then(
-            (updated) => ({ change, updated }),
-            (e: unknown) => ({ change, error: e instanceof Error ? e.message : String(e) }),
-          ),
-        ),
-      ),
+    mutationFn: (changes: LevelChange[]) => applyLevels(client, queryClient, changes),
     onSuccess: (outcomes) => {
-      const updated = new Map(
-        outcomes.flatMap((o) => (o.updated ? [[o.updated.id, o.updated]] : [])),
-      );
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s ? { ...s, sessions: s.sessions.map((x) => updated.get(x.id) ?? x) } : s,
-      );
       const to = outcomes[0]?.change.to;
       if (!to) return;
       const failed = outcomes.filter((o) => o.error !== undefined);
@@ -79,7 +61,7 @@ function useApplyLevel(onFailed: (failed: Failures) => void) {
         reasons: new Map(failed.map((o) => [o.change.session.id, o.error as string])),
       });
       const applied = outcomes.filter((o) => o.updated).map((o) => o.change);
-      const level = AUTONOMY[to].label;
+      const level = t(`composer.level.${to}`);
       if (applied.length === 0) {
         toast.error("Couldn't change the sessions' permissions", {
           description: "The project's Settings tab lists them with the reason.",
@@ -108,6 +90,7 @@ export function SessionsKeepingLevel({
   projectId: string;
   level: AutonomyLevel;
 }) {
+  const { t } = useI18n();
   const keeping = useSnapshotData((s) => sessionsKeepingLevel(s.sessions, projectId, level), []);
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const [confirming, setConfirming] = useState<LevelChange[] | null>(null);
@@ -127,7 +110,7 @@ export function SessionsKeepingLevel({
   // Reasons from applying another level no longer say anything about this one.
   const reasons = failed?.level === level ? failed.reasons : new Map<string, string>();
   const notChanged = keeping.filter((s) => reasons.has(s.id));
-  const short = AUTONOMY[level].short;
+  const short = t(`composer.level.${level}`);
 
   return (
     <div className="mt-2 space-y-2 text-2xs leading-relaxed text-muted-foreground">
@@ -145,7 +128,7 @@ export function SessionsKeepingLevel({
             >
               {sessionName(s)}
             </Link>{" "}
-            ({AUTONOMY[s.autonomy].short})
+            ({t(`composer.level.${s.autonomy}`)})
           </span>
         ))}
         {keeping.length > SHOWN && ` and ${keeping.length - SHOWN} more`}. Apply {short} to{" "}
@@ -193,9 +176,10 @@ function ConfirmRaise({
   onCancel: () => void;
   onConfirm: (changes: LevelChange[]) => void;
 }) {
+  const { t } = useI18n();
   const raised = changes?.filter((c) => c.raises) ?? [];
   const lowered = (changes?.length ?? 0) - raised.length;
-  const to = changes?.[0] ? AUTONOMY[changes[0].to].label : "";
+  const to = changes?.[0] ? t(`composer.level.${changes[0].to}`) : "";
   return (
     <AlertDialog open={changes !== null} onOpenChange={(open) => !open && onCancel()}>
       <AlertDialogContent>
@@ -217,7 +201,8 @@ function ConfirmRaise({
             <li key={c.session.id} className="min-w-0">
               <div className="truncate">{sessionName(c.session)}</div>
               <div className="text-2xs text-muted-foreground">
-                {AUTONOMY[c.from].short} → {AUTONOMY[c.to].short}, {WHEN[c.appliesFrom]}
+                {t(`composer.level.${c.from}`)} → {t(`composer.level.${c.to}`)},{" "}
+                {WHEN[c.appliesFrom]}
               </div>
             </li>
           ))}

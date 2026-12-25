@@ -18,6 +18,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AutomationsPane, SOURCES;
     "empty", Empty, empty, || sv(&["자동화 관리", "등록된 자동화가 없습니다."]), None;
     "dense", Dense, dense, || sv(&["자동화 관리", "아침 PR 요약", "야간 회귀 점검"]), None;
     "long-text", LongText, long_text, || sv(&["자동화 관리", LONG_NAME]), None;
+    "edit-kept-values", LongText, edit_kept_values, || sv(&["자동화 수정", "아래 값은 이 화면에서 고칠 수 없습니다. 저장해도 그대로 남습니다."]), None;
 );
 
 fn sample_automation(
@@ -164,4 +165,53 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         Vec::new(),
         None,
     )
+}
+
+fn edit_kept_values(fx: &mut FixtureCx) -> GalleryView {
+    let auto = AutomationRecord {
+        id: "e7814308-f4bd-4ff1-b7c8-33f973f1da15".to_string(),
+        name: "병합된 PR 정리".to_string(),
+        description: Some("main에 병합된 PR을 분류합니다.".to_string()),
+        enabled: true,
+        source: "user".to_string(),
+        trigger: json!({
+            "event": "pr.merged",
+            "filter": { "branches": ["main"] },
+            "type": "event"
+        }),
+        action: json!({
+            "autonomy": "read_only",
+            "effort": "high",
+            "instructions": "병합된 PR의 후속 이슈를 찾아 분류해 주세요.",
+            "model": "opus",
+            "type": "triage"
+        }),
+        target: json!({ "projectId": "proj-1", "type": "project" }),
+        guards: json!({
+            "catchUpMissed": false,
+            "maxConcurrent": 1,
+            "maxPerDay": 5,
+            "overlapPolicy": "skip-if-running"
+        }),
+        created_at: "2026-12-22T15:30:01.028016+00:00".to_string(),
+        updated_at: "2026-12-22T15:30:01.028016+00:00".to_string(),
+        ..Default::default()
+    };
+    let theme = fx.theme;
+    let runtime = rt();
+    let entity = fx.app.new(|cx| {
+        let mut pane = AutomationsPane::new(
+            cx,
+            runtime,
+            AutomationsPaneCallbacks {
+                on_open_schedule: Arc::new(|| {}),
+                on_open_session: Arc::new(|_| {}),
+            },
+        );
+        pane.set_theme(theme, cx);
+        pane.open_edit_editor(&auto, cx);
+        pane.seed_fixtures(vec![auto], Vec::new(), None);
+        pane
+    });
+    Box::new(move || div().size_full().child(entity.clone()).into_any_element())
 }

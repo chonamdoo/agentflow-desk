@@ -6,9 +6,9 @@ import {
   type ItemDelta,
   OUTPUT_PREVIEW_CHARS,
   type SessionSnapshot,
-  type TurnKind,
   type TurnStatus,
   type Usage,
+  type WireTurnKind,
 } from "@codeden/contracts";
 import { sanitizeSubagentItem } from "./subagent-control";
 
@@ -23,7 +23,7 @@ export interface TurnState {
   /** Set when the conversation can be forked through this turn ("Fork from here", §9). */
   forkPoint?: string | null;
   /** `compact` for a compaction ("Compact now"); absent or null: a work turn. */
-  kind?: TurnKind | null;
+  kind?: WireTurnKind | null;
 }
 
 export interface ThreadState {

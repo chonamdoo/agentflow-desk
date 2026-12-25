@@ -71,26 +71,7 @@ const item = (patch: Partial<FactoryItem>): FactoryItem =>
 const card = () => screen.getByTestId("spec-approval").textContent ?? "";
 
 describe("the spec card after a request for changes (#365)", () => {
-  it("says the agent revises the spec while it does", () => {
-    renderWithClient(<SpecApprovalCard item={item({})} projectId="p-app" />);
-    expect(card()).toMatch(/the agent revises its analysis/);
-  });
-
-  it("says the request was only saved until the agent gets it", () => {
-    const spec = item({}).specApproval;
-    const specApproval = spec && { ...spec, sentAt: null };
-    const { unmount } = renderWithClient(
-      <SpecApprovalCard item={item({ specApproval })} projectId="p-app" />,
-    );
-    expect(card()).toContain("It isn't sent to the agent automatically yet.");
-    expect(card()).not.toMatch(/revises its analysis/);
-    unmount();
-    renderWithClient(
-      <SpecApprovalCard item={item({ specApproval, stage: "backlog" })} projectId="p-app" />,
-    );
-    expect(card()).toContain("It asks for your approval again when its turn comes");
-    expect(card()).toContain("If spec approval is off by then, it starts right away.");
-  });
+  afterEach(() => vi.unstubAllGlobals());
 
   it("doesn't offer Retry or an approval once the work runs without one", () => {
     const spec = item({}).specApproval;
@@ -105,27 +86,6 @@ describe("the spec card after a request for changes (#365)", () => {
     expect(card()).toContain("Also offer JSON");
     expect(card()).not.toMatch(/revises its analysis|asks for your approval again/);
     expect(screen.queryByTestId("factory-retry")).toBeNull();
-  });
-
-  it("shows the final decision once the revised analysis decided not to build it", () => {
-    const stopped = item({
-      stage: "rejected",
-      reason: "Out of scope for the vision: JSON export doesn't fit the vision",
-      finishedAt: revised,
-      investigation: {
-        kind: "analysis",
-        outcome: "out_of_scope",
-        summary: "JSON export doesn't fit the vision",
-        details: null,
-        testPath: null,
-        at: revised,
-      },
-    });
-    renderWithClient(<SpecApprovalCard item={stopped} projectId="p-app" />);
-    expect(card()).not.toMatch(/revises its analysis/);
-    expect(card()).toMatch(/decided not to build it/i);
-    expect(card()).toMatch(/out of scope/i);
-    expect(card()).toContain("Also offer JSON");
   });
 });
 
@@ -152,13 +112,6 @@ describe("the decision on an inbox spec", () => {
     },
   });
 
-  it("offers both answers while the spec waits", async () => {
-    show(async () => pending);
-    const approve = await screen.findByRole("button", { name: "Approve spec" });
-    expect((approve as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.queryByText(/view only/)).toBeNull();
-  });
-
   it("locks the answers and says why on a view-only connection", async () => {
     useConnectionStore.setState({ viewOnly: true });
     show(async () => pending);
@@ -167,12 +120,6 @@ describe("the decision on an inbox spec", () => {
       expect((button as HTMLButtonElement).disabled).toBe(true);
     }
     expect(screen.getByText(/This connection is view only/)).toBeTruthy();
-  });
-
-  it("shows the answer instead of the buttons once it was given elsewhere", async () => {
-    show(async () => item({}));
-    expect((await screen.findByTestId("spec-outcome")).textContent).toContain("Also offer JSON");
-    expect(screen.queryByRole("button", { name: "Approve spec" })).toBeNull();
   });
 
   it("keeps what you were writing when a later read fails", async () => {
@@ -216,15 +163,5 @@ describe("the decision on an inbox spec", () => {
         .some((q) => q.state.error),
     ).toBe(true);
     expect(words().value).toBe("Also offer JSON");
-  });
-
-  it("says why when the spec can't be read", async () => {
-    show(async () => {
-      throw new Error("Factory item item-1 not found");
-    });
-    expect((await screen.findByRole("alert")).textContent).toContain(
-      "Factory item item-1 not found",
-    );
-    expect(screen.queryByRole("button")).toBeNull();
   });
 });

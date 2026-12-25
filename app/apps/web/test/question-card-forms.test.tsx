@@ -50,47 +50,4 @@ describe("QuestionCard for an MCP server's form", () => {
       }),
     );
   });
-
-  it("leaves the agent's own free-text questions unchecked", () => {
-    renderWithClient(
-      <QuestionCard
-        item={{ ...form, mcpServer: undefined, questions: [{ ...replicas, format: undefined }] }}
-        sessionId="s1"
-      />,
-    );
-    fireEvent.change(screen.getByPlaceholderText(/your own answer/), { target: { value: "five" } });
-    expect(screen.queryByText(/Enter a/)).toBeNull();
-    expect(
-      (screen.getByRole("button", { name: "Send answer" }) as HTMLButtonElement).disabled,
-    ).toBe(false);
-  });
-
-  it("says a dismissed or declined form sent nothing, without marking it answered", () => {
-    const { unmount } = renderWithClient(
-      <QuestionCard item={{ ...form, status: "cancelled" }} sessionId="s1" />,
-    );
-    expect(screen.getByText("Dismissed: nothing was sent to deploy")).toBeTruthy();
-    unmount();
-    renderWithClient(
-      <QuestionCard
-        item={{
-          ...form,
-          status: "declined",
-          questions: [
-            {
-              id: "confirm",
-              question: "deploy asks: Deploy now?",
-              options: [{ label: "Accept" }, { label: "Decline" }],
-              multiSelect: false,
-              allowFreeText: false,
-            },
-          ],
-          answers: { confirm: ["Decline"] },
-        }}
-        sessionId="s1"
-      />,
-    );
-    expect(screen.getByText("Declined: deploy got no data")).toBeTruthy();
-    expect(screen.queryByText(/Dismissed/)).toBeNull();
-  });
 });

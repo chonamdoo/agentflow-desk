@@ -134,7 +134,7 @@ fun GlobalHaltScreen(
         }
         item {
             DsCard {
-                KeyValueRow("격리 등급", state.estop.containmentGrade)
+                KeyValueRow("격리 등급", state.estop.containmentGrade ?: "확인할 수 없음")
                 KeyValueRow("상태", if (active) "전체 정지" else "정상")
             }
         }

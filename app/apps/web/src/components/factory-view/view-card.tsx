@@ -125,7 +125,7 @@ export function ViewCardButton({
   // The checks matter while it's reviewed and queued; elsewhere they're old news.
   const checks = card.place === "reviewing" || card.place === "merge" ? w.checks : null;
   const cost = hasCost(w.cost) ? w.cost : null;
-  const since = ageShort(card.since, now);
+  const since = ageShort(card.since, "en", now);
   return (
     <button
       type="button"
