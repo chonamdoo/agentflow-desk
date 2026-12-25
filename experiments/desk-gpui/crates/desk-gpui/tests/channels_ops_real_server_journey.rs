@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{ConfirmChannelPairingBody, DeskClient, DeskConfig, RequestChannelPairingBody};
+use desk_protocol::{
+    Capabilities, ConfirmChannelPairingBody, ConnectorTransportMode, DeskClient, DeskConfig,
+    ExternalConnectorKind, RequestChannelPairingBody, UpsertConnectorRequest,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, AvailableSpace, Bounds, Context,
     Entity, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
@@ -19,6 +22,8 @@ use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks};
 use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
 use crate::composer::decode_base64;
 use crate::theme::{ThemeMode, ThemePalette, space};
+
+const WEBHOOK_SECRET: &str = "synthetic-signing-value";
 
 struct TempDirGuard(PathBuf);
 
@@ -142,6 +147,7 @@ fn start_isolated_desk_server(
 
 struct SeededServerState {
     client: DeskClient,
+    capabilities: Option<Capabilities>,
     confirmed_id: String,
     pending_id: String,
 }
@@ -241,12 +247,41 @@ fn seed_real_pairings_and_verify_501(
             .await
             .expect("real server should list channel action tickets");
         assert_eq!(tickets_list.tickets.len(), 1);
+        client
+            .upsert_unified_connector(&UpsertConnectorRequest {
+                id: "slack".to_string(),
+                kind: ExternalConnectorKind::Slack,
+                label: "Journey Slack".to_string(),
+                transport_mode: ConnectorTransportMode::Webhook,
+                account_label: None,
+                allowlist: None,
+                secrets: Some(serde_json::json!({
+                    "botToken": "synthetic-bot-value",
+                    "signingSecret": WEBHOOK_SECRET,
+                })),
+            })
+            .await
+            .expect("register the webhook connector");
+        client
+            .upsert_unified_connector(&UpsertConnectorRequest {
+                id: "telegram-primary".to_string(),
+                kind: ExternalConnectorKind::Telegram,
+                label: "Journey Telegram".to_string(),
+                transport_mode: ConnectorTransportMode::Polling,
+                account_label: None,
+                allowlist: None,
+                secrets: Some(serde_json::json!({ "botToken": "synthetic-bot-value" })),
+            })
+            .await
+            .expect("register a connector the way the Mac wizard does");
         let ingress = client
             .get_channel_ingress()
             .await
             .expect("real server should return channel ingress");
         assert!(ingress.ok);
-        assert!(ingress.webhook_ingress.is_some());
+        let webhook = ingress.webhook_ingress.as_ref().expect("webhook ingress");
+        assert_eq!(webhook["configured"], true);
+        assert!(!webhook.to_string().contains(WEBHOOK_SECRET));
         assert!(!ingress.email_approval_enabled);
         let status = client
             .get_channel_status()
@@ -255,8 +290,11 @@ fn seed_real_pairings_and_verify_501(
         assert!(status.ok);
         assert!(status.webhook_ingress.is_some());
 
+        let capabilities = client.get_snapshot().await.expect("snapshot").capabilities;
+
         SeededServerState {
             client,
+            capabilities,
             confirmed_id,
             pending_id,
         }
@@ -545,6 +583,8 @@ pub fn run() {
     let client_slot = Arc::new(Mutex::new(Some(seeded.client)));
     let confirmed_id = seeded.confirmed_id;
     let pending_id = seeded.pending_id;
+    let capabilities = seeded.capabilities;
+    let webhook_url = format!("{}/api/webhooks/slack", base_url.trim_end_matches('/'));
 
     Application::new().run(move |cx: &mut App| {
         let ops_view = cx.new(ChannelsOpsView::new);
@@ -575,6 +615,7 @@ pub fn run() {
         let rt_for_view = Arc::clone(&runtime);
         let slot_for_view = Arc::clone(&client_slot);
         ops_view.update(cx, |view, cx| {
+            view.set_capabilities(capabilities, cx);
             view.set_backend_context(slot_for_view, rt_for_view, cx);
         });
 
@@ -610,6 +651,16 @@ pub fn run() {
                     assert_eq!(view.pending_pairings().len(), 1, "expected 1 pending pairing");
                     assert_eq!(view.pending_pairings()[0].effective_id(), pending_id);
                     assert_eq!(view.ticket_record_id_text(), confirmed_id);
+                    let addresses = view.webhook_addresses();
+                    let shown = |provider: &str| {
+                        addresses
+                            .iter()
+                            .find(|address| address.provider == provider)
+                            .map(|address| address.url.as_deref())
+                    };
+                    assert_eq!(addresses.len(), 2, "{addresses:?}");
+                    assert_eq!(shown("slack"), Some(Some(webhook_url.as_str())));
+                    assert_eq!(shown("telegram"), Some(None));
                     assert_eq!(view.tickets().len(), 1, "expected 1 created ticket");
                     assert!(
                         matches!(view.tickets_load_state(), TicketsLoadState::Loaded),
