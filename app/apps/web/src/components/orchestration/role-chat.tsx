@@ -608,6 +608,7 @@ export function StartComposer({
                 title={suggestions.title}
                 items={suggestions.items}
                 active={suggestions.active}
+                loading={suggestions.loading}
                 isSlash={suggestions.trigger?.kind === "command"}
                 onHover={suggestions.setActive}
                 onPick={(s) => {

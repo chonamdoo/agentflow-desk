@@ -173,6 +173,18 @@ export class MockWorld {
     });
   }
 
+  deleteSession(id: string): Session | undefined {
+    const s = this.session(id);
+    if (!s) return undefined;
+    this.transcripts.delete(id);
+    this.emitDomain({
+      type: "session.deleted",
+      sessionId: null,
+      payload: { sessionId: id, projectId: s.projectId },
+    });
+    return s;
+  }
+
   sessionSnapshot(sessionId: string): SessionSnapshot {
     const session = this.session(sessionId);
     if (!session) throw new Error(`Unknown session ${sessionId}`);

@@ -1,6 +1,7 @@
 import {
   ArchiveSessionResponse,
   ConflictRecord,
+  DeleteSessionResponse,
   GithubConnection,
   GithubIssueDetails,
   GithubIssuesResponse,
@@ -378,6 +379,7 @@ type SessionAndConflictApi = Pick<
   | "setSessionAccount"
   | "archiveSession"
   | "unarchiveSession"
+  | "deleteSession"
   | "getSessionWorktreeRemoval"
   | "removeSessionWorktree"
   | "listConflicts"
@@ -423,6 +425,8 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
     unarchiveSession: (id) =>
       http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => UnarchiveSessionResponse.parse(v)),
+    deleteSession: (id) =>
+      http.call("DELETE", `/sessions/${enc(id)}`, undefined, (v) => DeleteSessionResponse.parse(v)),
     getSessionWorktreeRemoval: (id) =>
       http.get(`/sessions/${enc(id)}/worktree-removal`, (v) => WorktreeRemovalTarget.parse(v)),
     removeSessionWorktree: (id, request) =>

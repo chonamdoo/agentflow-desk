@@ -4,11 +4,13 @@ import {
   isKnownInboxItemKind,
   WORK_REQUEST_ID_PREFIX,
 } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
+import { usePendingToolApprovals } from "@/components/shell/sidebar/sidebar-bots";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { QuestionCard } from "@/components/thread/cards/question-card";
 import { Markdown } from "@/components/thread/markdown";
@@ -29,6 +31,11 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isBudgetAlert } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useProject, useSession, useTranscript } from "@/lib/queries";
+import {
+  extractToolApprovalId,
+  submitSessionToolApprovalDecision,
+  toApprovalRequestItem,
+} from "@/lib/tool-approvals";
 import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
@@ -48,7 +55,65 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
   return undefined;
 }
 
-function MirroredRequest({ item }: { item: InboxItem }) {
+function MirroredFallback({ item }: { item: InboxItem }) {
+  return (
+    <div className="rounded-xl border border-border bg-card px-4 py-3">
+      <h3 className="text-[length:var(--t-body)] font-medium">{item.title}</h3>
+      {item.body && (
+        <p className="mt-1 text-[length:var(--t-ui)] text-muted-foreground">{item.body}</p>
+      )}
+    </div>
+  );
+}
+
+function MirroredToolApproval({
+  item,
+  approvalId,
+  onOpenDetail,
+}: {
+  item: InboxItem;
+  approvalId: string;
+  onOpenDetail?: () => void;
+}) {
+  const router = useRouter({ warn: false });
+  const queryClient = useQueryClient();
+  const approvalsQuery = usePendingToolApprovals();
+  const matched = approvalsQuery.data?.find((rec) => rec.approvalId === approvalId);
+  if (!item.sessionId) return null;
+  if (matched) {
+    return (
+      <ApprovalCard
+        item={toApprovalRequestItem(matched)}
+        sessionId={matched.sessionId}
+        approvalId={matched.approvalId}
+        actionHash={matched.actionHash}
+        compact
+        requireConfirmDialog
+        scopeRevision={item.updatedAt}
+        onOpenDetail={onOpenDetail}
+        onDecide={(decision) => submitSessionToolApprovalDecision(queryClient, matched, decision)}
+        onRevisionDraftReady={(targetSessionId) => {
+          void router?.navigate({
+            to: "/sessions/$sessionId",
+            params: { sessionId: targetSessionId },
+          });
+        }}
+      />
+    );
+  }
+  if (approvalsQuery.isLoading) {
+    return <Skeleton className="h-24 w-full rounded-xl" />;
+  }
+  return <MirroredFallback item={item} />;
+}
+
+function MirroredTranscriptRequest({
+  item,
+  onOpenDetail,
+}: {
+  item: InboxItem;
+  onOpenDetail?: () => void;
+}) {
   const router = useRouter({ warn: false });
   const session = useSession(item.sessionId ?? undefined);
   const { transcript, focusedTranscript } = useTranscript(item.sessionId ?? undefined, {
@@ -74,6 +139,7 @@ function MirroredRequest({ item }: { item: InboxItem }) {
         compact
         plan={plan}
         scopeRevision={item.updatedAt}
+        onOpenDetail={onOpenDetail}
         onRevisionDraftReady={(targetSessionId) => {
           void router?.navigate({
             to: "/sessions/$sessionId",
@@ -85,17 +151,20 @@ function MirroredRequest({ item }: { item: InboxItem }) {
   }
   if (mirrored?.kind === "user_question")
     return <QuestionCard item={mirrored} sessionId={item.sessionId} />;
-  const summary = (
-    <div className="rounded-xl border border-border bg-card px-4 py-3">
-      <h3 className="text-[14px] font-medium">{item.title}</h3>
-      {item.body && <p className="mt-1 text-[13px] text-muted-foreground">{item.body}</p>}
-    </div>
-  );
+  const summary = <MirroredFallback item={item} />;
   return session && item.requestId?.startsWith(WORK_REQUEST_ID_PREFIX) ? (
     <WorkRequests session={session} fallback={summary} />
   ) : (
     summary
   );
+}
+
+function MirroredRequest({ item, onOpenDetail }: { item: InboxItem; onOpenDetail?: () => void }) {
+  const approvalId = item.kind === "approval" ? extractToolApprovalId(item.id) : null;
+  if (approvalId !== null) {
+    return <MirroredToolApproval item={item} approvalId={approvalId} onOpenDetail={onOpenDetail} />;
+  }
+  return <MirroredTranscriptRequest item={item} onOpenDetail={onOpenDetail} />;
 }
 
 export function inboxEntryId(itemId: string): string {
@@ -392,7 +461,7 @@ export function InboxEntry({
       {isAfItem && !resolved ? (
         <AfInboxCard item={item} />
       ) : mirrors && !resolved ? (
-        <MirroredRequest item={item} />
+        <MirroredRequest item={item} onOpenDetail={onOpenDetail} />
       ) : item.kind === "triage" ? (
         <TriageCard item={item} />
       ) : factoryInboxKind(item) ? (
