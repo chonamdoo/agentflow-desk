@@ -323,6 +323,9 @@ pub async fn handle(
         if op == "act" {
             return Some(handle_af_act(ctx, &body).await);
         }
+        if op == "gc" {
+            return Some(super::gc::handle(ctx, &body).await);
+        }
         let discovery = ctx.model_discovery.cloned();
         let data_dir = ctx.data_dir.to_path_buf();
         let resolve = move |provider: SupportedProvider, id: &str| {
@@ -2030,7 +2033,7 @@ pub(crate) fn is_canonical_uuid(s: &str) -> bool {
         })
 }
 
-fn is_uuidv7(s: &str) -> bool {
+pub(super) fn is_uuidv7(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 36
         && bytes.iter().enumerate().all(|(i, b)| match i {
@@ -4669,7 +4672,7 @@ fn af_start_result_response(
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
-fn af_result_response(
+pub(super) fn af_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {

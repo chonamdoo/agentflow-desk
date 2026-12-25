@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::channel_pairings::ct_eq_hex_64;
 use crate::migrate::{DbError, DeskDb};
+use crate::telegram_receive::{RECEIVE_START_KEY, note_receive_start};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const CONNECTOR_PLAIN_FIELDS: [&str; 14] = [
@@ -129,6 +130,7 @@ impl ConnectorRuntimeRecord {
             "accountLabel": account_label,
             "scopes": scopes,
             "allowlist": self.allowlist,
+            "autoReceive": self.auto_receive(),
             "boundBotCount": self.bound_bot_count,
             "lastInboundAt": self.last_inbound_at,
             "lastOutboundAt": self.last_outbound_at,
@@ -152,6 +154,7 @@ pub struct ConnectorRuntimePatch {
     pub credential_fingerprint: Option<Option<String>>,
     pub configured_secret_keys: Option<Vec<String>>,
     pub event_kind: Option<&'static str>,
+    pub keep_paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,7 +431,7 @@ fn map_connector_row(r: &Row<'_>) -> rusqlite::Result<ConnectorRuntimeRecord> {
     })
 }
 
-fn get_connector_on_conn(
+pub(crate) fn get_connector_on_conn(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<ConnectorRuntimeRecord>, DbError> {
@@ -681,20 +684,19 @@ impl DeskDb {
                 });
             }
         };
-        let label = input
+        let requested_label = input
             .get("label")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&kind)
-            .to_string();
-        let transport_mode = match input
+            .map(str::to_string);
+        let requested_transport_mode = match input
             .get("transportMode")
             .and_then(Value::as_str)
             .map(str::trim)
         {
-            Some(m) if CONNECTOR_TRANSPORT_MODES.contains(&m) => m.to_string(),
-            None | Some("") => default_transport_mode_for_kind(&kind).to_string(),
+            Some(m) if CONNECTOR_TRANSPORT_MODES.contains(&m) => Some(m.to_string()),
+            None | Some("") => None,
             Some(other) => {
                 return Err(DbError::InvalidInput {
                     code: "invalid_transport_mode",
@@ -702,6 +704,15 @@ impl DeskDb {
                 });
             }
         };
+        if input
+            .pointer("/config/autoReceive")
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_auto_receive",
+                message: "config.autoReceive must be a boolean".to_string(),
+            });
+        }
         let requested_state = input
             .get("state")
             .and_then(Value::as_str)
@@ -729,7 +740,9 @@ impl DeskDb {
                     && let Value::Object(scrubbed) = scrub_secret_keys_from_value(cfg_val)
                 {
                     for (k, v) in scrubbed {
-                        merged_cfg.insert(k, v);
+                        if k != RECEIVE_START_KEY {
+                            merged_cfg.insert(k, v);
+                        }
                     }
                 }
                 if let Some(acct) = input
@@ -753,6 +766,12 @@ impl DeskDb {
                         merged_cfg.insert(nonsecret_field.to_string(), val.clone());
                     }
                 }
+                let new_token = credential_fingerprint.is_some_and(|fp| {
+                    merged_cfg
+                        .get("credentialFingerprint")
+                        .and_then(Value::as_str)
+                        != Some(fp)
+                });
                 if let Some(fp) = credential_fingerprint {
                     merged_cfg.insert(
                         "credentialFingerprint".to_string(),
@@ -763,6 +782,13 @@ impl DeskDb {
                     merged_cfg.insert("configuredSecretKeys".to_string(), json!(keys));
                 }
 
+                let same_kind = existing.as_ref().filter(|e| e.kind == kind);
+                let label = requested_label
+                    .or_else(|| same_kind.map(|e| e.label.clone()))
+                    .unwrap_or_else(|| kind.clone());
+                let transport_mode = requested_transport_mode
+                    .or_else(|| same_kind.map(|e| e.transport_mode.clone()))
+                    .unwrap_or_else(|| default_transport_mode_for_kind(&kind).to_string());
                 let final_vault_ref = vault_ref
                     .map(str::to_string)
                     .or_else(|| existing.as_ref().and_then(|e| e.vault_ref.clone()));
@@ -778,6 +804,11 @@ impl DeskDb {
                             "ownerOnlyChat": true,
                         })
                     });
+
+                let turned_on = kind == "telegram"
+                    && transport_mode == "polling"
+                    && existing.as_ref().is_some_and(|e| e.bound_bot_count > 0);
+                note_receive_start(&mut merged_cfg, turned_on, new_token, now);
 
                 let cfg_str = serde_json::to_string(&Value::Object(merged_cfg))?;
                 let allow_str = serde_json::to_string(&final_allowlist)?;
@@ -866,6 +897,13 @@ impl DeskDb {
                         });
                     }
                     None => existing.state.clone(),
+                };
+                let next_state = if existing.state == "paused"
+                    && (patch.keep_paused || next_state == "error")
+                {
+                    existing.state.clone()
+                } else {
+                    next_state
                 };
                 let next_last_error = match &patch.last_error {
                     Some(val) => val.clone(),
