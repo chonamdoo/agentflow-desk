@@ -4406,6 +4406,8 @@ async fn dispatch_authenticated(
             let missing = authorized
                 .missing_answer(args.csp_host.as_deref(), args.skip_csp)
                 .map(|answer| attach_cookie(answer, args.set_cookie.clone()));
+            let revalidation = (args.parts.method == Method::GET)
+                .then(|| crate::features::read_api::etag::presented(&args.parts.headers));
             let response = crate::mobile_project_guard::with_request_scope(
                 authorized.scope.clone(),
                 Box::pin(dispatch_in_request_scope(args, state)),
@@ -4416,15 +4418,22 @@ async fn dispatch_authenticated(
             if let Some(missing) = missing.filter(|_| is_refused) {
                 return Ok(finalize_local_response(missing, false));
             }
-            if !authorized.strip_foreign_items {
-                return Ok(response);
+            let response = if authorized.strip_foreign_items {
+                crate::mobile_project_guard::strip_foreign_items(
+                    state.db.as_ref(),
+                    authorized.scope,
+                    response,
+                )
+                .await?
+            } else {
+                response
+            };
+            match revalidation {
+                Some(presented) => {
+                    crate::features::read_api::etag::revalidate(&presented, response).await
+                }
+                None => Ok(response),
             }
-            crate::mobile_project_guard::strip_foreign_items(
-                state.db.as_ref(),
-                authorized.scope,
-                response,
-            )
-            .await
         }
         Err(denial) => Ok(finalize_local_response(
             attach_cookie(*denial, args.set_cookie),
