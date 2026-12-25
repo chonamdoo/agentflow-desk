@@ -1259,6 +1259,7 @@ impl BackendMsg {
                 | Self::RoomCardCommitted { .. }
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
+                | Self::SessionArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
                 | Self::BotPageRevoked { .. }
@@ -4322,7 +4323,7 @@ impl BackendController {
     }
 
     pub fn archive_session(&self, project_id: String, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
@@ -4330,12 +4331,22 @@ impl BackendController {
             });
             return;
         };
-        let tx = self.ui_tx.clone();
+        let ui_tx = self.ui_tx.clone();
+        let tx = self.scoped_tx(connection);
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let result = match client.archive_session(&session_id, false).await {
                 Ok(response) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    if rt_gen.load(Ordering::Acquire) == connection {
+                        refresh_connection_snapshot(
+                            &client,
+                            &rt_slot,
+                            &ui_tx,
+                            Some((&rt_gen, connection)),
+                        )
+                        .await;
+                    }
                     Ok(response.worktree)
                 }
                 Err(err) => Err(format_archive_session_error(&err)),

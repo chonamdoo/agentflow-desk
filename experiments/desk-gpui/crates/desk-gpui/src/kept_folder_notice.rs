@@ -12,11 +12,9 @@ fn reason_sentence(reason: &str) -> Option<&'static str> {
         "unknown_origin" => "생성 출처를 확인할 수 없어 폴더를 보존했습니다.",
         "unapproved_repository" | "unsafe_worktree" => PRESERVED_SAFE,
         "identity_unavailable" => "등록 지문을 확인할 수 없어 안전하게 삭제할 수 없습니다.",
-        "identity_mismatch" | "path_changed" => {
-            "경로나 워크트리가 변경되었습니다. 다시 확인하세요."
-        }
+        "identity_mismatch" | "path_changed" => "경로나 워크트리가 바뀌어 작업 폴더를 남겼어요.",
         "active_session" => "이 경로를 사용하는 실행 중인 세션이나 턴이 있어 삭제할 수 없습니다.",
-        "open_terminal" => "열린 터미널을 닫은 뒤 다시 확인하세요.",
+        "open_terminal" => "보관할 때 열린 터미널이 있어 작업 폴더를 남겼어요.",
         "dirty_files" => DIRTY,
         "ignored_files" => "Git이 무시하는 파일이 있어 삭제할 수 없습니다.",
         "git_locked" | "cleanup_busy" | "open_handles" => {
@@ -127,6 +125,27 @@ mod tests {
         ];
         for (worktree, shown) in cases {
             assert_eq!(notice(worktree.clone()), info(&shown), "{worktree}");
+        }
+    }
+
+    #[test]
+    fn reasons_without_review_ui_state_the_folder_was_kept() {
+        let cases = [
+            (
+                json!({"status":"kept_changes","reason":"open_terminal","message":"A terminal was open when archiving started, so the worktree was kept"}),
+                "보관할 때 열린 터미널이 있어 작업 폴더를 남겼어요.",
+            ),
+            (
+                json!({"status":"kept_changes","reason":"identity_mismatch","message":"The git registration points to another worktree, so the worktree was kept"}),
+                "경로나 워크트리가 바뀌어 작업 폴더를 남겼어요.",
+            ),
+            (
+                json!({"status":"kept_changes","reason":"path_changed","message":"The worktree was replaced during verification, so it was kept"}),
+                "경로나 워크트리가 바뀌어 작업 폴더를 남겼어요.",
+            ),
+        ];
+        for (worktree, shown) in cases {
+            assert_eq!(notice(worktree.clone()), info(shown), "{worktree}");
         }
     }
 
