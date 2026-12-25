@@ -1595,14 +1595,12 @@ fn refused_new_session_shows_the_words_the_server_sent() {
     let server = backend
         .draft_connection_scope(generation)
         .expect("draft connection scope");
-    let mut outbox = SendOutbox {
-        generation,
-        active: Some(Origin {
-            server,
-            chat: Chat::New(1),
-        }),
-        ..Default::default()
-    };
+    let mut outbox = SendOutbox::default();
+    outbox.generation = generation;
+    outbox.active = Some(Origin {
+        server,
+        chat: Chat::New(1),
+    });
     for (chat, start) in [
         (Chat::New(1), Some(request)),
         (Chat::Existing(Arc::from(existing_session_id)), None),
