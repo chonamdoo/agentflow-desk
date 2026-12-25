@@ -206,30 +206,30 @@ export function ThreadHeader({
       ) : (
         <RoleBadge role={session.role} short />
       )}
-      {projectMenu && (
-        <ProjectTitleMenu
-          project={projectMenu}
-          className="max-w-[calc(var(--sz-control-lg)*2+var(--s4u))] shrink-0 text-[length:var(--t-ui)] @[26rem]:max-w-[calc(var(--sz-control-lg)*3+var(--s3u))] @[36rem]:max-w-[calc(var(--sz-control-lg)*5)]"
-        />
-      )}
-      <div className="flex min-w-0 flex-1 items-baseline gap-[var(--s2u)] overflow-hidden">
-        <h1
-          title={title}
-          className={cn(
-            "min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]",
-            projectMenu && session.role === "pm" && "max-md:sr-only",
-          )}
-        >
-          {title}
-        </h1>
-        <span
-          className={cn(
-            "sr-only shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] @[26rem]:not-sr-only",
-            session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
-          )}
-        >
-          {statusLabel}
-        </span>
+      <div className="chat-head-main flex min-w-0 flex-1 items-center gap-[var(--s2u)] overflow-hidden">
+        {projectMenu && (
+          <ProjectTitleMenu
+            project={projectMenu}
+            subLabel={statusLabel}
+            className="chat-head-project max-w-[calc(var(--sz-control-lg)*2+var(--s4u))] shrink-0 text-[length:var(--t-ui)] @[26rem]:max-w-[calc(var(--sz-control-lg)*3+var(--s3u))] @[36rem]:max-w-[calc(var(--sz-control-lg)*5)]"
+          />
+        )}
+        <div className="chat-head-title-wrap flex min-w-0 flex-1 items-baseline gap-[var(--s2u)] overflow-hidden">
+          <h1
+            title={title}
+            className="chat-head-title min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]"
+          >
+            {title}
+          </h1>
+          <span
+            className={cn(
+              "chat-head-status sr-only shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] @[26rem]:not-sr-only",
+              session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
+            )}
+          >
+            {statusLabel}
+          </span>
+        </div>
       </div>
 
       {estopActive && (

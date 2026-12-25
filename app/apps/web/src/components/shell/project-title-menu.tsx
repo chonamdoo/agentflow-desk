@@ -17,9 +17,11 @@ const NO_PROJECTS: readonly Project[] = [];
 
 export function ProjectTitleMenu({
   project,
+  subLabel,
   className,
 }: {
   readonly project: Project;
+  readonly subLabel?: string;
   readonly className?: string;
 }) {
   const { t } = useI18n();
@@ -42,10 +44,17 @@ export function ProjectTitleMenu({
             className,
           )}
         >
-          <span className="min-w-0 truncate" title={project.name}>
-            {project.name}
+          <span className="chat-head-project-row flex min-w-0 max-w-full items-center gap-[var(--s1u)]">
+            <span data-project-name="true" className="min-w-0 truncate" title={project.name}>
+              {project.name}
+            </span>
+            {subLabel ? (
+              <span className="chat-head-project-status hidden shrink-0 whitespace-nowrap">
+                · {subLabel}
+              </span>
+            ) : null}
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--fg3)]" />
           </span>
-          <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--fg3)]" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent

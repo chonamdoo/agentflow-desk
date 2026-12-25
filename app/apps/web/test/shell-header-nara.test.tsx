@@ -65,6 +65,7 @@ function makeClient(
         ...snapshot,
         settings: {
           ...snapshot.settings,
+          appearance: { ...snapshot.settings.appearance, language: "ko" as const },
           setup: { ...snapshot.settings.setup, completed: true },
         },
         sessions: [...snapshot.sessions, ...sessions],

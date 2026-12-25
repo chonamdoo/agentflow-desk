@@ -118,12 +118,25 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
 
       let overlap = false;
       for (let i = 1; i < buttons.length; i += 1) {
-        if (buttons[i - 1].right > buttons[i].left + 0.5) overlap = true;
+        const prev = buttons[i - 1];
+        const next = buttons[i];
+        if (prev && next && prev.right > next.left + 0.5) overlap = true;
       }
 
+      const headerRect = topHeader.getBoundingClientRect();
+      const titleEl = titleNodes[0];
+      const titleRect = titleEl?.getBoundingClientRect();
+      const titleFontSize = titleEl
+        ? Number.parseFloat(getComputedStyle(titleEl).fontSize) || 14
+        : 14;
       const projectButton = topHeader.querySelector('[data-testid="project-title-menu"]');
-      const projectText = projectButton?.querySelector("span");
+      const projectBtnRect = projectButton?.getBoundingClientRect();
+      const projectText =
+        projectButton?.querySelector('[data-project-name="true"]') ??
+        projectButton?.querySelector("span");
       const projectRect = projectText?.getBoundingClientRect();
+      const projectStatus = projectButton?.querySelector(".chat-head-project-status");
+      const projectStatusRect = projectStatus?.getBoundingClientRect();
 
       return {
         chatHeaderCount: chatHeaders.length,
@@ -132,7 +145,36 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
         overflowX: document.documentElement.scrollWidth - window.innerWidth,
         overlap,
         buttons,
-        projectTextWidth: projectRect?.width ?? 0,
+        headerRect: {
+          top: headerRect.top,
+          bottom: headerRect.bottom,
+          height: headerRect.height,
+        },
+        titleRect: titleRect
+          ? {
+              top: titleRect.top,
+              bottom: titleRect.bottom,
+              left: titleRect.left,
+              width: titleRect.width,
+            }
+          : null,
+        titleFontSize,
+        projectBtnRect: projectBtnRect
+          ? {
+              top: projectBtnRect.top,
+              bottom: projectBtnRect.bottom,
+              right: projectBtnRect.right,
+              height: projectBtnRect.height,
+            }
+          : null,
+        projectTextRect: projectRect
+          ? {
+              top: projectRect.top,
+              bottom: projectRect.bottom,
+              width: projectRect.width,
+            }
+          : null,
+        projectStatusWidth: projectStatusRect?.width ?? 0,
       };
     }, longTitle);
 
@@ -142,9 +184,54 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     expect(metrics.overflowX, `zero horizontal overflow at ${width}px`).toBeLessThanOrEqual(0);
     expect(metrics.overlap, `no button overlap at ${width}px`).toBe(false);
     expect(
-      metrics.projectTextWidth,
+      metrics.projectTextRect?.width ?? 0,
       `project name >= 4 chars at ${width}px`,
     ).toBeGreaterThanOrEqual(32);
+
+    if (!metrics.titleRect || !metrics.projectBtnRect || !metrics.projectTextRect) {
+      throw new Error(`missing header geometry at ${width}px`);
+    }
+
+    if (width <= 700) {
+      const minChars = width >= 390 ? 8 : 5;
+      expect(
+        metrics.titleRect.width,
+        `phone title width >= ${minChars} chars at ${width}px`,
+      ).toBeGreaterThanOrEqual(minChars * metrics.titleFontSize);
+      expect(
+        metrics.titleRect.bottom,
+        `title sits above project line at ${width}px`,
+      ).toBeLessThanOrEqual(metrics.projectTextRect.top + 1);
+      expect(metrics.titleRect.top, `title inside header top at ${width}px`).toBeGreaterThanOrEqual(
+        metrics.headerRect.top - 0.5,
+      );
+      expect(
+        metrics.projectTextRect.bottom,
+        `project line inside header bottom at ${width}px`,
+      ).toBeLessThanOrEqual(metrics.headerRect.bottom + 0.5);
+      expect(metrics.headerRect.height, `single bar height kept at ${width}px`).toBeLessThanOrEqual(
+        60,
+      );
+      expect(
+        metrics.projectBtnRect.height,
+        `stacked project trigger height >= 44px at ${width}px`,
+      ).toBeGreaterThanOrEqual(44);
+      expect(
+        metrics.projectStatusWidth,
+        `status shown on second line at ${width}px`,
+      ).toBeGreaterThan(0);
+
+      if (width === 390) {
+        await header.getByTestId("project-title-menu").click();
+        await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
+        await page.keyboard.press("Escape");
+      }
+    } else {
+      expect(
+        metrics.projectBtnRect.right,
+        `wide project switcher sits beside title at ${width}px`,
+      ).toBeLessThanOrEqual(metrics.titleRect.left + 12);
+    }
 
     for (const button of metrics.buttons) {
       expect(
