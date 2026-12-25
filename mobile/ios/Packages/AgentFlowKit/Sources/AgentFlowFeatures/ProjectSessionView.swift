@@ -139,6 +139,7 @@ public struct ProjectSessionView: View {
         let state = store.state
         let session = state.session ?? cachedSession
         let resolvedTitle = session?.title.isEmpty == false ? session!.title : initialTitle
+        let requiresRepair = connectionStore?.state.requiresRepair ?? false
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -358,8 +359,8 @@ public struct ProjectSessionView: View {
         .sheet(item: $sideChatTarget) { target in
             sideChatSheet(target: target, palette: palette)
         }
-        .task(id: "\(sessionId)-\(scenePhase == .active)-\(state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true))") {
-            guard scenePhase == .active else { return }
+        .task(id: "\(sessionId)-\(scenePhase == .active)-\(requiresRepair)-\(state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true))") {
+            guard scenePhase == .active, !requiresRepair else { return }
             await Self.runSyncLoop(
                 sessionId: sessionId,
                 store: store,
@@ -369,8 +370,8 @@ public struct ProjectSessionView: View {
                 }
             )
         }
-        .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
-            guard scenePhase == .active, let realtimeClient else { return }
+        .task(id: "rt-\(sessionId)-\(scenePhase == .active)-\(requiresRepair)") {
+            guard scenePhase == .active, !requiresRepair, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
                 Self.handleRealtimeEvent(event, store: store) {
