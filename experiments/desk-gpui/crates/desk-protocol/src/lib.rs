@@ -57,6 +57,7 @@ pub mod resilience;
 pub mod rooms;
 pub mod routine_framing;
 pub mod schedule;
+pub mod schedule_words;
 pub mod search;
 pub mod session_question;
 pub mod sessions;

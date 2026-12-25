@@ -5054,6 +5054,11 @@ impl DeskApp {
                 }),
             )
         });
+        let words_backend = backend.clone();
+        routine_modal.update(cx, |modal, _| {
+            modal.read_words =
+                Arc::new(move |text, done| words_backend.read_schedule_words(text, done));
+        });
         let backend_for_workflow_save = backend.clone();
         let workflow_close_tx = backend.ui_tx.clone();
         let workflow_modal = cx.new(|cx| {

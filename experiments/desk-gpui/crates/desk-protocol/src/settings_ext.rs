@@ -378,6 +378,10 @@ pub struct SessionBehaviorSettings {
     pub pr_feedback: bool,
     #[serde(default = "default_true")]
     pub auto_retry: bool,
+    #[serde(default)]
+    pub conversation_quote: bool,
+    #[serde(default)]
+    pub approved_recall: bool,
 }
 
 impl Default for SessionBehaviorSettings {
@@ -385,7 +389,22 @@ impl Default for SessionBehaviorSettings {
         Self {
             pr_feedback: true,
             auto_retry: true,
+            conversation_quote: false,
+            approved_recall: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsSettings {
+    #[serde(default = "default_true")]
+    pub auto_load: bool,
+}
+
+impl Default for SkillsSettings {
+    fn default() -> Self {
+        Self { auto_load: true }
     }
 }
 
@@ -749,6 +768,8 @@ pub struct SettingsDocument {
     pub followups: FollowupsSettings,
     #[serde(default)]
     pub sessions: SessionBehaviorSettings,
+    #[serde(default)]
+    pub skills: SkillsSettings,
     #[serde(default)]
     pub compaction: CompactionSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
