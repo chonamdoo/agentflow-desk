@@ -2024,6 +2024,46 @@ pub struct AfStartShadowParams<'a> {
     pub actual: ActualExecution,
 }
 
+pub struct AfStartShadowRequest {
+    pub db: Arc<DeskDb>,
+    pub data_dir: PathBuf,
+    pub host_mode: HostMode,
+    pub site: &'static str,
+    pub ctx: ShadowContext,
+    pub scope_paused: bool,
+    pub project_paused: bool,
+    pub explicit_provider: Option<String>,
+    pub explicit_model: Option<String>,
+    pub write_target: Option<PathBuf>,
+}
+
+pub fn spawn_af_start_shadow(req: AfStartShadowRequest) {
+    let site = req.site;
+    spawn_shadow_task(site, move || {
+        let _ = evaluate_af_start_site_shadow(AfStartShadowParams {
+            db: &req.db,
+            data_dir: &req.data_dir,
+            host_mode: req.host_mode,
+            site: req.site,
+            ctx: req.ctx,
+            scope_paused: req.scope_paused,
+            project_paused: req.project_paused,
+            explicit_provider: req.explicit_provider.as_deref(),
+            explicit_model: req.explicit_model.as_deref(),
+            write_target: req.write_target.as_deref(),
+            actual: ActualExecution {
+                will_start: true,
+                deny_reason: None,
+                provider: req.explicit_provider.clone(),
+                model: req.explicit_model.clone(),
+                account: None,
+                autonomy: None,
+                ask: None,
+            },
+        });
+    });
+}
+
 pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {

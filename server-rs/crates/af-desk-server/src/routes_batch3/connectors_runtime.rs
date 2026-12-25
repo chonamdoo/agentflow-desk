@@ -1169,16 +1169,13 @@ pub async fn handle_connector_test(
         .and_then(Value::as_str)
         .map(str::to_string);
     let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
-        let cid_err = rec.id.clone();
-        let patch = ConnectorRuntimePatch {
-            state: Some("error".to_string()),
-            last_error: Some(Some("Credentials not loaded in vault".to_string())),
-            event_kind: Some("connector.test_failed"),
-            ..Default::default()
-        };
-        let _ = run_db(ctx.db, move |db| {
-            db.update_connector_runtime(&cid_err, &patch)
-        })
+        record_connector_error(
+            ctx,
+            &rec.id,
+            true,
+            "Credentials not loaded in vault",
+            "connector.test_failed",
+        )
         .await;
         return json_response_opts(
             StatusCode::OK,
@@ -1212,17 +1209,7 @@ pub async fn handle_connector_test(
             .to_string();
         if username.is_none() || password.is_none() || imap_host.is_empty() {
             let err_msg = "Missing IMAP username, password, or imapHost".to_string();
-            let cid_err = rec.id.clone();
-            let patch = ConnectorRuntimePatch {
-                state: Some("error".to_string()),
-                last_error: Some(Some(err_msg.clone())),
-                event_kind: Some("connector.test_failed"),
-                ..Default::default()
-            };
-            let _ = run_db(ctx.db, move |db| {
-                db.update_connector_runtime(&cid_err, &patch)
-            })
-            .await;
+            record_connector_error(ctx, &rec.id, true, &err_msg, "connector.test_failed").await;
             return json_response_opts(
                 StatusCode::OK,
                 &json!({
@@ -1286,17 +1273,7 @@ pub async fn handle_connector_test(
             }
             Err(fail) => {
                 let err_msg = af_redact::redact_sensitive_text(&fail.message);
-                let cid_err = rec.id.clone();
-                let patch = ConnectorRuntimePatch {
-                    state: Some("error".to_string()),
-                    last_error: Some(Some(err_msg.clone())),
-                    event_kind: Some("connector.test_failed"),
-                    ..Default::default()
-                };
-                let _ = run_db(ctx.db, move |db| {
-                    db.update_connector_runtime(&cid_err, &patch)
-                })
-                .await;
+                record_connector_error(ctx, &rec.id, true, &err_msg, "connector.test_failed").await;
                 json_response_opts(
                     StatusCode::OK,
                     &json!({
@@ -1362,17 +1339,8 @@ pub async fn handle_connector_test(
                 }
                 Err(rejection) => {
                     let redacted = af_redact::redact_sensitive_text(&rejection.message);
-                    let cid_err = rec.id.clone();
-                    let patch = ConnectorRuntimePatch {
-                        state: Some("error".to_string()),
-                        last_error: Some(Some(redacted.clone())),
-                        event_kind: Some("connector.test_failed"),
-                        ..Default::default()
-                    };
-                    let _ = run_db(ctx.db, move |db| {
-                        db.update_connector_runtime(&cid_err, &patch)
-                    })
-                    .await;
+                    record_connector_error(ctx, &rec.id, true, &redacted, "connector.test_failed")
+                        .await;
                     json_response_opts(
                         StatusCode::OK,
                         &json!({ "ok": false, "accountLabel": existing_account, "error": redacted }),
@@ -1385,32 +1353,13 @@ pub async fn handle_connector_test(
         Err(fail)
             if fail.status == StatusCode::FORBIDDEN || fail.status == StatusCode::BAD_REQUEST =>
         {
-            let cid_err = rec.id.clone();
-            let patch = ConnectorRuntimePatch {
-                state: Some("error".to_string()),
-                last_error: Some(Some(fail.message.clone())),
-                event_kind: Some("connector.test_failed"),
-                ..Default::default()
-            };
-            let _ = run_db(ctx.db, move |db| {
-                db.update_connector_runtime(&cid_err, &patch)
-            })
-            .await;
+            record_connector_error(ctx, &rec.id, true, &fail.message, "connector.test_failed")
+                .await;
             ctx.err(fail.status, fail.code, &fail.message)
         }
         Err(fail) => {
             let redacted = af_redact::redact_sensitive_text(&fail.message);
-            let cid_err = rec.id.clone();
-            let patch = ConnectorRuntimePatch {
-                state: Some("error".to_string()),
-                last_error: Some(Some(redacted.clone())),
-                event_kind: Some("connector.test_failed"),
-                ..Default::default()
-            };
-            let _ = run_db(ctx.db, move |db| {
-                db.update_connector_runtime(&cid_err, &patch)
-            })
-            .await;
+            record_connector_error(ctx, &rec.id, true, &redacted, "connector.test_failed").await;
             json_response_opts(
                 StatusCode::OK,
                 &json!({ "ok": false, "accountLabel": existing_account, "error": redacted }),
@@ -1431,27 +1380,7 @@ pub(super) fn random_hex(bytes_len: usize) -> Result<String, &'static str> {
     Ok(out)
 }
 
-pub(crate) fn base64url_no_pad(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        }
-        if i + 2 < input.len() {
-            out.push(TABLE[(n & 63) as usize] as char);
-        }
-        i += 3;
-    }
-    out
-}
+pub(crate) use crate::routes_batch2::base64url_encode as base64url_no_pad;
 
 pub(super) const GMAIL_READ_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 pub(crate) const GMAIL_SEND_SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
@@ -2588,17 +2517,8 @@ pub(crate) async fn sync_connector(
             Ok(s) => s,
             Err(fail) => {
                 let redacted = af_redact::redact_sensitive_text(&fail.message);
-                let cid_err = rec.id.clone();
-                let patch = ConnectorRuntimePatch {
-                    state: Some("error".to_string()),
-                    last_error: Some(Some(redacted.clone())),
-                    event_kind: Some("connector.sync_failed"),
-                    ..Default::default()
-                };
-                let _ = run_db(ctx.db, move |db| {
-                    db.update_connector_runtime(&cid_err, &patch)
-                })
-                .await;
+                record_connector_error(ctx, &rec.id, true, &redacted, "connector.sync_failed")
+                    .await;
                 return ctx.err(fail.status, fail.code, &redacted);
             }
         };

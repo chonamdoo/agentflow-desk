@@ -999,6 +999,67 @@ pub(crate) async fn read_run_facts(
         .collect())
 }
 
+fn check_batch_dispatch_gates(
+    state: &Batch3State,
+    estop: bool,
+    degraded: Option<&str>,
+    tracked: Result<Vec<String>, crate::swarm_scope_core::ScopeGitError>,
+    action: &str,
+) -> Result<Vec<String>, DbError> {
+    crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+        host_mode: state.current_host_mode(),
+        estop,
+        scope_paused: false,
+        project_paused: false,
+    })
+    .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    if state
+        .orchestration()
+        .fleet
+        .with_projector(|p| p.hold_gate().is_active())
+    {
+        return Err(DbError::Conflict {
+            code: "global_hold_active",
+            message: "Global hold is active".into(),
+        });
+    }
+    if let Some(reason) = degraded {
+        return Err(DbError::Conflict {
+            code: "scope_measurement_degraded",
+            message: format!("Cannot {action} batch while scope measurement is degraded: {reason}"),
+        });
+    }
+    tracked.map_err(|_| DbError::Conflict {
+        code: "invalid_base_oid",
+        message: "Cannot resolve the plan base".into(),
+    })
+}
+
+fn check_batch_slice_scopes(
+    project: &[PmSwarmSlice],
+    scope_measure: &super::scope_runtime::ProjectBoardScopeMeasurement,
+    candidates: &[CandidateSliceScope],
+    tracked: &[String],
+    reject_message: &str,
+) -> Result<(), DbError> {
+    let mut active_leases =
+        active_leases_from_slices_excluding_runs(project, &scope_measure.released_run_ids);
+    active_leases.extend(live_dirty_leases(&scope_measure.dirty_by_run));
+    let verdicts = crate::swarm_scope_core::plan_slices_scope_check(
+        candidates,
+        &active_leases,
+        &super::scope_runtime::default_frozen_for_tree(tracked),
+        tracked,
+    );
+    if verdicts.iter().any(|v| !v.accepted) {
+        return Err(DbError::Conflict {
+            code: "scope_rejected",
+            message: reject_message.into(),
+        });
+    }
+    Ok(())
+}
+
 impl DeskPmBackend {
     pub fn new(
         db: Arc<DeskDb>,
@@ -1351,35 +1412,13 @@ impl DeskPmBackend {
                 Ok(Vec::new())
             };
             db.decide_pm_batch(&project_id, &plan_id, &sha, true, |project, estop| {
-                crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
-                    host_mode: state.current_host_mode(),
-                    estop,
-                    scope_paused: false,
-                    project_paused: false,
-                })
-                .map_err(crate::policy_shadow::stop_deny_db_error)?;
-                if state
-                    .orchestration()
-                    .fleet
-                    .with_projector(|p| p.hold_gate().is_active())
-                {
-                    return Err(DbError::Conflict {
-                        code: "global_hold_active",
-                        message: "Global hold is active".into(),
-                    });
-                }
-                if needs_scope && let Some(reason) = scope_measure.status.degraded.as_deref() {
-                    return Err(DbError::Conflict {
-                        code: "scope_measurement_degraded",
-                        message: format!(
-                            "Cannot approve batch while scope measurement is degraded: {reason}"
-                        ),
-                    });
-                }
-                let tracked = tracked.map_err(|_| DbError::Conflict {
-                    code: "invalid_base_oid",
-                    message: "Cannot resolve the plan base".into(),
-                })?;
+                let degraded = if needs_scope {
+                    scope_measure.status.degraded.as_deref()
+                } else {
+                    None
+                };
+                let tracked =
+                    check_batch_dispatch_gates(&state, estop, degraded, tracked, "approve")?;
                 let plan_slices: Vec<_> = project
                     .iter()
                     .filter(|s| s.plan_id.as_deref() == Some(&plan_id))
@@ -1422,26 +1461,13 @@ impl DeskPmBackend {
                         owned_paths: s.owned_paths.clone(),
                     })
                     .collect::<Vec<_>>();
-                let mut active_leases = active_leases_from_slices_excluding_runs(
+                check_batch_slice_scopes(
                     project,
-                    &scope_measure.released_run_ids,
-                );
-                active_leases.extend(live_dirty_leases(&scope_measure.dirty_by_run));
-                let verdicts = crate::swarm_scope_core::plan_slices_scope_check(
+                    &scope_measure,
                     &candidates,
-                    &active_leases,
-                    &super::scope_runtime::default_frozen_for_tree(&tracked),
                     &tracked,
-                );
-                if verdicts.iter().any(|v| !v.accepted) {
-                    return Err(DbError::Conflict {
-                        code: "scope_rejected",
-                        message:
-                            "Approved paths must be disjoint from active leases and frozen paths"
-                                .into(),
-                    });
-                }
-                Ok(())
+                    "Approved paths must be disjoint from active leases and frozen paths",
+                )
             })
         })
         .await
@@ -2351,60 +2377,25 @@ impl DeskPmBackend {
                 &expected_latest,
                 new_slices,
                 |project, estop| {
-                    crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
-                        host_mode: state.current_host_mode(),
-                        estop,
-                        scope_paused: false,
-                        project_paused: false,
-                    })
-                    .map_err(crate::policy_shadow::stop_deny_db_error)?;
-                    if state
-                        .orchestration()
-                        .fleet
-                        .with_projector(|p| p.hold_gate().is_active())
-                    {
-                        return Err(DbError::Conflict {
-                            code: "global_hold_active",
-                            message: "Global hold is active".into(),
-                        });
-                    }
-                    if needs_scope && let Some(reason) = scope_measure.status.degraded.as_deref() {
-                        return Err(DbError::Conflict {
-                            code: "scope_measurement_degraded",
-                            message: format!(
-                                "Cannot retry batch while scope measurement is degraded: {reason}"
-                            ),
-                        });
-                    }
-                    let tracked = tracked.map_err(|_| DbError::Conflict {
-                        code: "invalid_base_oid",
-                        message: "Cannot resolve the plan base".into(),
-                    })?;
+                    let degraded = if needs_scope {
+                        scope_measure.status.degraded.as_deref()
+                    } else {
+                        None
+                    };
+                    let tracked =
+                        check_batch_dispatch_gates(&state, estop, degraded, tracked, "retry")?;
                     let remaining_project: Vec<_> = project
                         .iter()
                         .filter(|s| !retried_source_slice_ids.contains(&s.slice_id))
                         .cloned()
                         .collect();
-                    let mut active_leases = active_leases_from_slices_excluding_runs(
+                    check_batch_slice_scopes(
                         &remaining_project,
-                        &scope_measure.released_run_ids,
-                    );
-                    active_leases.extend(live_dirty_leases(&scope_measure.dirty_by_run));
-                    let verdicts = crate::swarm_scope_core::plan_slices_scope_check(
+                        &scope_measure,
                         &candidates,
-                        &active_leases,
-                        &super::scope_runtime::default_frozen_for_tree(&tracked),
                         &tracked,
-                    );
-                    if verdicts.iter().any(|v| !v.accepted) {
-                        return Err(DbError::Conflict {
-                            code: "scope_rejected",
-                            message:
-                                "Retry paths overlap active leases, live dirty worktrees, or frozen paths"
-                                    .into(),
-                        });
-                    }
-                    Ok(())
+                        "Retry paths overlap active leases, live dirty worktrees, or frozen paths",
+                    )
                 },
             )?;
             Ok((created, scope_measure))
@@ -2710,43 +2701,25 @@ impl DeskPmBackend {
         })
         .await
         .map_err(db_error)?;
-        let shadow_db = Arc::clone(&self.db);
-        let shadow_data_dir = self.data_dir.clone();
-        let shadow_host_mode = self.state.current_host_mode();
-        let shadow_project_id = slice.project_id.clone();
-        let shadow_cwd = cwd.clone();
-        let shadow_explicit_provider =
-            crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
-                .map(ToString::to_string);
-        let shadow_explicit_model = worker_model;
-        crate::policy_shadow::spawn_shadow_task("af_start_pm_slice", move || {
-            let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
-                crate::policy_shadow::AfStartShadowParams {
-                    db: &shadow_db,
-                    data_dir: &shadow_data_dir,
-                    host_mode: shadow_host_mode,
-                    site: "af_start_pm_slice",
-                    ctx: crate::policy_shadow::ShadowContext {
-                        bot_id: None,
-                        project_id: Some(shadow_project_id),
-                        reference_id: Some("pm_slice".to_string()),
-                    },
-                    scope_paused: false,
-                    project_paused: false,
-                    explicit_provider: shadow_explicit_provider.as_deref(),
-                    explicit_model: shadow_explicit_model.as_deref(),
-                    write_target: Some(&shadow_cwd),
-                    actual: crate::policy_shadow::ActualExecution {
-                        will_start: true,
-                        deny_reason: None,
-                        provider: shadow_explicit_provider.clone(),
-                        model: shadow_explicit_model.clone(),
-                        account: None,
-                        autonomy: None,
-                        ask: None,
-                    },
-                },
-            );
+        crate::policy_shadow::spawn_af_start_shadow(crate::policy_shadow::AfStartShadowRequest {
+            db: Arc::clone(&self.db),
+            data_dir: self.data_dir.clone(),
+            host_mode: self.state.current_host_mode(),
+            site: "af_start_pm_slice",
+            ctx: crate::policy_shadow::ShadowContext {
+                bot_id: None,
+                project_id: Some(slice.project_id.clone()),
+                reference_id: Some("pm_slice".to_string()),
+            },
+            scope_paused: false,
+            project_paused: false,
+            explicit_provider: crate::policy_shadow::extract_explicit_flag_value(
+                &argv,
+                "--provider",
+            )
+            .map(ToString::to_string),
+            explicit_model: worker_model,
+            write_target: Some(cwd.clone()),
         });
         let rt = self.state.orchestration();
         rt.fair.with_scheduler(|scheduler| {

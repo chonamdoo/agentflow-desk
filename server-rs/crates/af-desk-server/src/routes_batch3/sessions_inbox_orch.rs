@@ -2046,6 +2046,67 @@ fn swarm_batch_decision_denial(
     }
 }
 
+async fn run_pm_batch_op<Fut>(
+    ctx: &Batch3Context<'_>,
+    project: &str,
+    task_fail_msg: &'static str,
+    op: impl FnOnce(crate::orchestration::pm_runtime::DeskPmBackend) -> Fut,
+    map_status: impl FnOnce(&str) -> StatusCode,
+) -> Response<Full<Bytes>>
+where
+    Fut: std::future::Future<
+            Output = Result<serde_json::Value, crate::orchestration::pm_mcp::PmToolError>,
+        > + Send
+        + 'static,
+{
+    let mut id = project.to_string();
+    match run_db(ctx.db, Registry::aliases).await {
+        Ok(registry) => registry.storage_id(&mut id),
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    }
+    let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
+        Arc::clone(ctx.db),
+        Arc::clone(ctx.state),
+        Arc::clone(ctx.realtime),
+        ctx.data_dir.to_owned(),
+        id,
+        None,
+    );
+    let outcome = tokio::spawn(op(backend)).await.unwrap_or_else(|_| {
+        Err(crate::orchestration::pm_mcp::PmToolError::new(
+            "db_error",
+            task_fail_msg,
+        ))
+    });
+    match outcome {
+        Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
+        Err(err) => ctx.err(map_status(&err.code), &err.code, &err.message),
+    }
+}
+
+fn pm_read_error_status(code: &str, not_found_code: &str) -> StatusCode {
+    match code {
+        code if code == not_found_code => StatusCode::NOT_FOUND,
+        "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::CONFLICT,
+    }
+}
+
+fn pm_mutation_error_status(code: &str, bad_request_codes: &[&str]) -> StatusCode {
+    match code {
+        "plan_not_found" => StatusCode::NOT_FOUND,
+        code if bad_request_codes.contains(&code) => StatusCode::BAD_REQUEST,
+        "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
+        "af_board_unavailable"
+        | "boot_hold_active"
+        | "safe_read_only"
+        | "capability_unavailable"
+        | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+        "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::CONFLICT,
+    }
+}
+
 async fn authorize_swarm_batch_decision(
     ctx: &Batch3Context<'_>,
     project: &str,
@@ -2136,44 +2197,19 @@ pub async fn handle(
                 filter @ ("all" | "active" | "partial_failure" | "conflict" | "completed"
                 | "rejected"),
             ) => {
-                let mut id = project.to_string();
-                match run_db(ctx.db, Registry::aliases).await {
-                    Ok(registry) => registry.storage_id(&mut id),
-                    Err(err) => return Some(db_error_response(err, &b1)),
-                }
-                let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
-                    Arc::clone(ctx.db),
-                    Arc::clone(ctx.state),
-                    Arc::clone(ctx.realtime),
-                    ctx.data_dir.to_owned(),
-                    id,
-                    None,
-                );
                 let state_filter = (filter != "all").then(|| filter.to_string());
-                let listed = tokio::spawn(async move {
-                    backend.list_batches(state_filter.as_deref(), limit).await
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    Err(crate::orchestration::pm_mcp::PmToolError::new(
-                        "db_error",
+                return Some(
+                    run_pm_batch_op(
+                        ctx,
+                        project,
                         "Batch list task failed",
-                    ))
-                });
-                return Some(match listed {
-                    Ok(result) => {
-                        json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
-                    }
-                    Err(err) => ctx.err(
-                        match err.code.as_str() {
-                            "project_not_found" => StatusCode::NOT_FOUND,
-                            "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
-                            _ => StatusCode::CONFLICT,
+                        |backend| async move {
+                            backend.list_batches(state_filter.as_deref(), limit).await
                         },
-                        &err.code,
-                        &err.message,
-                    ),
-                });
+                        |code| pm_read_error_status(code, "project_not_found"),
+                    )
+                    .await,
+                );
             }
             Some(_) => {
                 return Some(ctx.err(
@@ -2264,102 +2300,56 @@ pub async fn handle(
                 composition: None,
             })
             .collect();
-        let mut id = project.to_string();
-        match run_db(ctx.db, Registry::aliases).await {
-            Ok(registry) => registry.storage_id(&mut id),
-            Err(err) => return Some(db_error_response(err, &b1)),
-        }
-        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
-            Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
-            Arc::clone(ctx.realtime),
-            ctx.data_dir.to_owned(),
-            id,
-            None,
-        );
         let batch_id = batch.to_string();
-        let outcome = tokio::spawn(async move {
-            backend
-                .revise_batch(
-                    batch_id,
-                    body.plan_sha,
-                    body.base_oid,
-                    slices,
-                    chosen_workflows,
-                    effort_not_sent,
-                )
-                .await
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(crate::orchestration::pm_mcp::PmToolError::new(
-                "db_error",
+        return Some(
+            run_pm_batch_op(
+                ctx,
+                project,
                 "Batch revise task failed",
-            ))
-        });
-        return Some(match outcome {
-            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
-                    "plan_not_found" => StatusCode::NOT_FOUND,
-                    "invalid_request"
-                    | "invalid_params"
-                    | "unsupported_af_coding_provider"
-                    | "composition_not_found"
-                    | "composition_invalid"
-                    | "composition_needs_managed" => StatusCode::BAD_REQUEST,
-                    "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
-                    "af_board_unavailable"
-                    | "boot_hold_active"
-                    | "safe_read_only"
-                    | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
-                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
-                    _ => StatusCode::CONFLICT,
+                |backend| async move {
+                    backend
+                        .revise_batch(
+                            batch_id,
+                            body.plan_sha,
+                            body.base_oid,
+                            slices,
+                            chosen_workflows,
+                            effort_not_sent,
+                        )
+                        .await
                 },
-                &err.code,
-                &err.message,
-            ),
-        });
+                |code| {
+                    pm_mutation_error_status(
+                        code,
+                        &[
+                            "invalid_request",
+                            "invalid_params",
+                            "unsupported_af_coding_provider",
+                            "composition_not_found",
+                            "composition_invalid",
+                            "composition_needs_managed",
+                        ],
+                    )
+                },
+            )
+            .await,
+        );
     }
     if *method == Method::GET
         && let ["", "projects", project, "swarm", "batches", batch] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        let mut id = project.to_string();
-        match run_db(ctx.db, Registry::aliases).await {
-            Ok(registry) => registry.storage_id(&mut id),
-            Err(err) => return Some(db_error_response(err, &b1)),
-        }
-        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
-            Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
-            Arc::clone(ctx.realtime),
-            ctx.data_dir.to_owned(),
-            id,
-            None,
-        );
         let batch_id = batch.to_string();
-        let detail = tokio::spawn(async move { backend.inspect_batch(batch_id).await })
-            .await
-            .unwrap_or_else(|_| {
-                Err(crate::orchestration::pm_mcp::PmToolError::new(
-                    "db_error",
-                    "Batch inspect task failed",
-                ))
-            });
-        return Some(match detail {
-            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
-                    "plan_not_found" => StatusCode::NOT_FOUND,
-                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
-                    _ => StatusCode::CONFLICT,
-                },
-                &err.code,
-                &err.message,
-            ),
-        });
+        return Some(
+            run_pm_batch_op(
+                ctx,
+                project,
+                "Batch inspect task failed",
+                |backend| async move { backend.inspect_batch(batch_id).await },
+                |code| pm_read_error_status(code, "plan_not_found"),
+            )
+            .await,
+        );
     }
     if *method == Method::POST
         && let ["", "projects", project, "swarm", "batches", batch, "retry"] =
@@ -2388,51 +2378,21 @@ pub async fn handle(
                 "Expected planSha and optional sliceRefs",
             ));
         };
-        let mut id = project.to_string();
-        match run_db(ctx.db, Registry::aliases).await {
-            Ok(registry) => registry.storage_id(&mut id),
-            Err(err) => return Some(db_error_response(err, &b1)),
-        }
-        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
-            Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
-            Arc::clone(ctx.realtime),
-            ctx.data_dir.to_owned(),
-            id,
-            None,
-        );
         let batch_id = batch.to_string();
-        let outcome = tokio::spawn(async move {
-            backend
-                .retry_batch_failed(batch_id, body.plan_sha, body.slice_refs)
-                .await
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(crate::orchestration::pm_mcp::PmToolError::new(
-                "db_error",
+        return Some(
+            run_pm_batch_op(
+                ctx,
+                project,
                 "Batch retry task failed",
-            ))
-        });
-        return Some(match outcome {
-            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
-                    "plan_not_found" => StatusCode::NOT_FOUND,
-                    "invalid_request" | "invalid_slice_ref" => StatusCode::BAD_REQUEST,
-                    "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
-                    "af_board_unavailable"
-                    | "boot_hold_active"
-                    | "safe_read_only"
-                    | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
-                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
-                    _ => StatusCode::CONFLICT,
+                |backend| async move {
+                    backend
+                        .retry_batch_failed(batch_id, body.plan_sha, body.slice_refs)
+                        .await
                 },
-                &err.code,
-                &err.message,
-            ),
-        });
+                |code| pm_mutation_error_status(code, &["invalid_request", "invalid_slice_ref"]),
+            )
+            .await,
+        );
     }
     if *method == Method::POST
         && let [
@@ -2470,50 +2430,21 @@ pub async fn handle(
                 "Expected planSha",
             ));
         };
-        let mut id = project.to_string();
-        match run_db(ctx.db, Registry::aliases).await {
-            Ok(registry) => registry.storage_id(&mut id),
-            Err(err) => return Some(db_error_response(err, &b1)),
-        }
-        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
-            Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
-            Arc::clone(ctx.realtime),
-            ctx.data_dir.to_owned(),
-            id,
-            None,
-        );
         let batch_id = batch.to_string();
-        let decision = tokio::spawn(async move {
-            backend
-                .decide_batch(batch_id, body.plan_sha, approve, body.compositions_shown)
-                .await
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(crate::orchestration::pm_mcp::PmToolError::new(
-                "db_error",
+        return Some(
+            run_pm_batch_op(
+                ctx,
+                project,
                 "Batch decision task failed",
-            ))
-        });
-        return Some(match decision {
-            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
-                    "plan_not_found" => StatusCode::NOT_FOUND,
-                    "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
-                    "af_board_unavailable"
-                    | "boot_hold_active"
-                    | "safe_read_only"
-                    | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
-                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
-                    _ => StatusCode::CONFLICT,
+                |backend| async move {
+                    backend
+                        .decide_batch(batch_id, body.plan_sha, approve, body.compositions_shown)
+                        .await
                 },
-                &err.code,
-                &err.message,
-            ),
-        });
+                |code| pm_mutation_error_status(code, &[]),
+            )
+            .await,
+        );
     }
     let resolution_id = path
         .strip_prefix("/conflicts/")

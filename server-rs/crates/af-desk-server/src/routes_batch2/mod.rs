@@ -1500,6 +1500,172 @@ pub async fn try_handle_batch2(
     automations_github_qa::handle(method, trimmed, ctx).await
 }
 
+pub(crate) fn bad_request(message: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    json_error_opts(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+pub(crate) fn decode_project_id(
+    raw: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<String, Box<Response<Full<Bytes>>>> {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
+        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed == "."
+        || trimmed.contains("..")
+    {
+        return Err(Box::new(bad_request("Project id is invalid", ctx)));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
+    let q = raw_query?;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+pub fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_limit_param(
+    raw_query: Option<&str>,
+    default_limit: usize,
+    max_limit: usize,
+    ctx: &Batch2Context<'_>,
+) -> Result<usize, Box<Response<Full<Bytes>>>> {
+    let Some(raw) = query_param(raw_query, "limit") else {
+        return Ok(default_limit);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Box::new(bad_request(
+            "Query parameter 'limit' must be a positive integer",
+            ctx,
+        )));
+    }
+    let parsed = trimmed
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            Box::new(bad_request(
+                "Query parameter 'limit' must be a positive integer",
+                ctx,
+            ))
+        })?;
+    Ok(parsed.clamp(1, max_limit))
+}
+
+pub(crate) fn parse_bool_param(
+    raw_query: Option<&str>,
+    key: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<bool, Box<Response<Full<Bytes>>>> {
+    let Some(raw) = query_param(raw_query, key) else {
+        return Ok(false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(Box::new(bad_request(
+            &format!("Query parameter '{key}' must be a boolean"),
+            ctx,
+        ))),
+    }
+}
+
+pub(crate) fn verify_non_qa_cds_token(
+    b2: &Batch2State,
+    bearer_token: Option<&str>,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Result<Option<VerifiedMobileSession>, Box<Response<Full<Bytes>>>> {
+    let Some(bearer) = bearer_token.filter(|tok| tok.starts_with("cds_")) else {
+        return Ok(None);
+    };
+    let Some(verified) = b2.verify_cds_token(bearer) else {
+        return Err(Box::new(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing or invalid token",
+            csp_host,
+            skip_csp,
+        )));
+    };
+    if verified.scope == SCOPE_QA_NODE {
+        return Err(Box::new(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This endpoint is not permitted for a qa:node session.",
+            csp_host,
+            skip_csp,
+        )));
+    }
+    Ok(Some(verified))
+}
+
+pub(crate) fn enforce_cds_project_scope(
+    project_id: &str,
+    allowed_project_ids: &[String],
+    ctx: &Batch2Context<'_>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    if allowed_project_ids.is_empty() {
+        return Ok(());
+    }
+    let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+        allowed_project_ids.to_vec(),
+    ));
+    let aliases =
+        crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+    if !scope.allows(Some(project_id), &aliases) {
+        return Err(Box::new(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "This session is not permitted to access this project.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

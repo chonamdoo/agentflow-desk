@@ -8,7 +8,6 @@ use url::Url;
 
 use crate::auth::IngressMode;
 use crate::capability::{Capability, Reason};
-use crate::features::browser_core::policy::PolicyError;
 use crate::features::browser_core::public_read::{
     ExtractionOutcome, PublicReadAction, PublicReadPolicyError, PublicSitePolicy,
     classify_extraction_outcome, detect_block_screen, matches_allowed_path,
@@ -22,7 +21,10 @@ use crate::routes_wave0::json_response_opts;
 
 use super::bots_routes::{capture_and_save_redacted_screenshot, detect_wall_from_inspection};
 use super::workbench_routes::live_error_response;
-use super::{LiveBrowserError, LiveBrowserManager, LiveBrowserResult};
+use super::{
+    LiveBrowserError, LiveBrowserManager, LiveBrowserResult, policy_error_response,
+    structured_error,
+};
 
 const MAX_PUBLIC_READ_BODY: usize = 16 * 1024;
 
@@ -39,58 +41,6 @@ struct PublicWebReadRequest {
     include_screenshot: bool,
     #[serde(default)]
     run_id: Option<String>,
-}
-
-fn structured_error(
-    ctx: &Batch3Context<'_>,
-    status: StatusCode,
-    code: &'static str,
-    outcome: &'static str,
-    message: &str,
-    extra: Value,
-) -> Response<Full<Bytes>> {
-    let mut payload = json!({
-        "ok": false,
-        "outcome": outcome,
-        "error": {
-            "code": code,
-            "message": message,
-        },
-        "observedAt": now_iso(),
-    });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
-}
-
-fn policy_error_response(
-    ctx: &Batch3Context<'_>,
-    err: PublicReadPolicyError,
-) -> Response<Full<Bytes>> {
-    let status = match &err {
-        PublicReadPolicyError::Policy(PolicyError::CredentialFillForbidden { .. })
-        | PublicReadPolicyError::Policy(PolicyError::BlockedSsrf { .. })
-        | PublicReadPolicyError::Policy(PolicyError::OriginNotAllowed { .. })
-        | PublicReadPolicyError::MutatingActionForbidden { .. }
-        | PublicReadPolicyError::AutomationNotVerified { .. }
-        | PublicReadPolicyError::ActionNotAllowed { .. }
-        | PublicReadPolicyError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,
-        PublicReadPolicyError::Policy(_)
-        | PublicReadPolicyError::UnknownAction { .. }
-        | PublicReadPolicyError::InvalidSitePolicy { .. }
-        | PublicReadPolicyError::InvalidRequestedFields { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-    };
-    structured_error(
-        ctx,
-        status,
-        err.code(),
-        "policy_denied",
-        &err.to_string(),
-        json!({}),
-    )
 }
 
 pub async fn handle_public_web_read(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {

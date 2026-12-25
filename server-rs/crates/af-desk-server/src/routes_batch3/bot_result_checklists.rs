@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use crate::routes_batch2::{SCOPE_MOBILE_READONLY, verify_non_qa_cds_token};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -95,39 +95,22 @@ async fn enforce_bot_checklist_access(
         )));
     }
 
-    let allowed_projects: Option<Vec<String>> =
-        if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-            let Some(verified) = ctx.b2.verify_cds_token(bearer) else {
-                return Err(Box::new(json_error_opts(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthorized",
-                    "Missing or invalid token",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )));
-            };
-            if verified.scope == SCOPE_QA_NODE {
-                return Err(Box::new(json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "This endpoint is not permitted for a qa:node session.",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )));
-            }
-            if is_write && verified.scope == SCOPE_MOBILE_READONLY {
-                return Err(Box::new(json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "readonly_forbidden",
-                    "Read-only mobile sessions cannot modify bot result checklists.",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )));
-            }
-            Some(verified.allowed_project_ids)
-        } else {
-            None
-        };
+    let allowed_projects: Option<Vec<String>> = if let Some(verified) =
+        verify_non_qa_cds_token(ctx.b2, ctx.bearer_token, ctx.csp_host, ctx.skip_csp)?
+    {
+        if is_write && verified.scope == SCOPE_MOBILE_READONLY {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "readonly_forbidden",
+                "Read-only mobile sessions cannot modify bot result checklists.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+        Some(verified.allowed_project_ids)
+    } else {
+        None
+    };
 
     let b1 = ctx.as_batch1();
     let bid_lookup = bot_id.to_string();

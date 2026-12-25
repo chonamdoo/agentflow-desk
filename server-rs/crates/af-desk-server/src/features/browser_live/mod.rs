@@ -1372,3 +1372,56 @@ fn has_url_scheme(raw: &str) -> bool {
     first.is_ascii_alphabetic()
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
+
+pub(super) fn structured_error(
+    ctx: &crate::routes_batch3::Batch3Context<'_>,
+    status: StatusCode,
+    code: &'static str,
+    outcome: &'static str,
+    message: &str,
+    extra: Value,
+) -> http::Response<http_body_util::Full<bytes::Bytes>> {
+    let mut payload = json!({
+        "ok": false,
+        "outcome": outcome,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+        "observedAt": af_desk_db::write::now_iso(),
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    crate::routes_wave0::json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
+}
+
+pub(super) fn policy_error_response(
+    ctx: &crate::routes_batch3::Batch3Context<'_>,
+    err: crate::features::browser_core::public_read::PublicReadPolicyError,
+) -> http::Response<http_body_util::Full<bytes::Bytes>> {
+    use crate::features::browser_core::public_read::PublicReadPolicyError;
+    let status = match &err {
+        PublicReadPolicyError::Policy(PolicyError::CredentialFillForbidden { .. })
+        | PublicReadPolicyError::Policy(PolicyError::BlockedSsrf { .. })
+        | PublicReadPolicyError::Policy(PolicyError::OriginNotAllowed { .. })
+        | PublicReadPolicyError::MutatingActionForbidden { .. }
+        | PublicReadPolicyError::AutomationNotVerified { .. }
+        | PublicReadPolicyError::ActionNotAllowed { .. }
+        | PublicReadPolicyError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,
+        PublicReadPolicyError::Policy(_)
+        | PublicReadPolicyError::UnknownAction { .. }
+        | PublicReadPolicyError::InvalidSitePolicy { .. }
+        | PublicReadPolicyError::InvalidRequestedFields { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    structured_error(
+        ctx,
+        status,
+        err.code(),
+        "policy_denied",
+        &err.to_string(),
+        json!({}),
+    )
+}

@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -12,10 +11,8 @@ use af_redact::{
     redact_sensitive_text_untruncated, redacted_marker,
 };
 use bytes::Bytes;
-use http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Body as _, Incoming};
+use http::Request;
+use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -25,12 +22,16 @@ use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
 use url::{Host, Url};
 
-use crate::auth::tokens_equal;
 use crate::decision_evidence::{
     CardEvidence, DECISION_EVIDENCE_GUIDANCE, EvidenceClaim, EvidenceNormalizationSummary,
     EvidenceStrictness, MAX_CLAIMS_PER_LIST, MAX_OPTIONS_JSON_BYTES,
     MAX_RECOMMENDATION_REASON_CHARS, evidence_claim_schema, evidence_rejected_card,
     normalize_room_evidence_agent_input, recommendation_schema, unverified_list_schema,
+};
+use crate::readonly_brief_mcp::{
+    ACCEPT_RETRY_DELAY, HEADER_READ_TIMEOUT, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
+    LATEST_PROTOCOL_VERSION, MCP_PATH, McpResponse, PROTOCOL_VERSIONS, handle_mcp_request,
+    random_bearer_token, respond_jsonrpc,
 };
 
 pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
@@ -51,9 +52,6 @@ pub(crate) const ALLOWED_ACTION_KINDS: [&str; 6] = [
     "dismiss",
 ];
 
-const MCP_PATH: &str = "/mcp";
-const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
-const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_LOOKUP_CALLS_PER_TURN: usize = 6;
 const MAX_LOOKUP_RESPONSE_BYTES: usize = 256 * 1024;
@@ -65,15 +63,6 @@ const MAX_ACTION_PROPOSAL_TTL_SECS: i64 = 604_800;
 const MAX_ACTION_PROPOSAL_OPTIONS: usize = 6;
 pub(crate) const MAX_TRIANGULATION_EVIDENCE_REFS: usize = 16;
 pub(crate) const MAX_TRIANGULATION_REF_CHARS: usize = 512;
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
-const JSONRPC_PARSE_ERROR: i64 = -32700;
-const JSONRPC_INVALID_REQUEST: i64 = -32600;
-const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
-const JSONRPC_INVALID_PARAMS: i64 = -32602;
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 const ALREADY_RECORDED: &str =
     "This turn already has a recorded routing decision. Do not call this tool again.";
 const PROPOSAL_ALREADY_RECORDED: &str =
@@ -1502,16 +1491,6 @@ impl RoutingMcpServer {
     }
 }
 
-fn random_bearer_token() -> std::io::Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes)?;
-    let mut token = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(token, "{byte:02x}");
-    }
-    Ok(token)
-}
-
 async fn accept_connections(listener: TcpListener, shared: Arc<RoutingShared>) {
     let mut connections = JoinSet::new();
     loop {
@@ -1553,141 +1532,22 @@ pub(crate) fn is_any_routing_tool_call(tool_call: &Value, tool_names: &[&str]) -
             .is_some_and(|tool| tool_names.contains(&tool))
 }
 
-type RoutingResponse = Response<Full<Bytes>>;
-
 async fn handle_request(
     request: Request<Incoming>,
     shared: Arc<RoutingShared>,
-) -> Result<RoutingResponse, Infallible> {
-    if let Err(status) = admit_request(&request, &shared) {
-        if status != StatusCode::PAYLOAD_TOO_LARGE {
-            discard_body(request.into_body()).await;
-        }
-        let mut rejection = status_response(status);
-        if status == StatusCode::METHOD_NOT_ALLOWED {
-            rejection
-                .headers_mut()
-                .insert(ALLOW, http::HeaderValue::from_static("POST"));
-        }
-        return Ok(rejection);
-    }
-    let limited = Limited::new(request.into_body(), MAX_REQUEST_BODY_BYTES).collect();
-    let body = match tokio::time::timeout(BODY_READ_TIMEOUT, limited).await {
-        Err(_) => return Ok(status_response(StatusCode::REQUEST_TIMEOUT)),
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(err)) if err.downcast_ref::<LengthLimitError>().is_some() => {
-            return Ok(status_response(StatusCode::PAYLOAD_TOO_LARGE));
-        }
-        Ok(Err(_)) => return Ok(status_response(StatusCode::BAD_REQUEST)),
-    };
-    Ok(shared.respond(&body).await)
-}
-
-async fn discard_body(body: Incoming) {
-    let mut limited = Limited::new(body, MAX_REQUEST_BODY_BYTES);
-    let drain = async { while let Some(Ok(_)) = limited.frame().await {} };
-    let _ = tokio::time::timeout(BODY_READ_TIMEOUT, drain).await;
-}
-
-fn is_loopback_host(host: &str, port: u16) -> bool {
-    let Some((name, host_port)) = host.rsplit_once(':') else {
-        return false;
-    };
-    host_port.parse::<u16>() == Ok(port)
-        && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
-}
-
-fn admit_request(request: &Request<Incoming>, shared: &RoutingShared) -> Result<(), StatusCode> {
-    if request.uri().path() != MCP_PATH {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let headers = request.headers();
-    let mut hosts = headers.get_all(HOST).iter();
-    let host = hosts.next().and_then(|value| value.to_str().ok());
-    let single_loopback_host =
-        hosts.next().is_none() && host.is_some_and(|host| is_loopback_host(host, shared.port));
-    if !single_loopback_host || headers.contains_key(ORIGIN) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let bearer = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !bearer.is_some_and(|candidate| tokens_equal(candidate, &shared.token)) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    if request.method() != Method::POST {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
-    }
-    let unsupported_version = headers
-        .get(MCP_PROTOCOL_VERSION_HEADER)
-        .is_some_and(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|version| PROTOCOL_VERSIONS.contains(&version))
-        });
-    if unsupported_version {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if request.body().size_hint().lower() > MAX_REQUEST_BODY_BYTES as u64 {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    Ok(())
-}
-
-fn status_response(status: StatusCode) -> RoutingResponse {
-    let mut response = Response::new(Full::new(Bytes::new()));
-    *response.status_mut() = status;
-    response
-}
-
-fn json_response(status: StatusCode, body: &Value) -> RoutingResponse {
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    response
-}
-
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-}
-
-fn invalid_request() -> RoutingResponse {
-    json_response(
-        StatusCode::BAD_REQUEST,
-        &rpc_error(
-            Value::Null,
-            JSONRPC_INVALID_REQUEST,
-            "Expected one JSON-RPC 2.0 message",
-        ),
+) -> Result<McpResponse, Infallible> {
+    let state = &*shared;
+    handle_mcp_request(
+        request,
+        state.port,
+        &state.token,
+        |body: Bytes| async move { state.respond(&body).await },
     )
+    .await
 }
 
 fn tool_result(text: &str, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
-}
-
-fn is_request_id(id: &Value) -> bool {
-    id.is_string() || id.is_i64() || id.is_u64()
-}
-
-fn is_valid_response(message: &Map<String, Value>) -> bool {
-    match (message.get("result"), message.get("error")) {
-        (Some(result), None) => result.is_object() && message.get("id").is_some_and(is_request_id),
-        (None, Some(Value::Object(error))) => {
-            error
-                .get("code")
-                .is_some_and(|code| code.is_i64() || code.is_u64())
-                && error.get("message").is_some_and(Value::is_string)
-                && message
-                    .get("id")
-                    .is_none_or(|id| id.is_null() || is_request_id(id))
-        }
-        _ => false,
-    }
 }
 
 impl RoutingShared {
@@ -1710,45 +1570,11 @@ impl RoutingShared {
         }
     }
 
-    async fn respond(&self, body: &[u8]) -> RoutingResponse {
-        let Ok(message) = serde_json::from_slice::<Value>(body) else {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &rpc_error(Value::Null, JSONRPC_PARSE_ERROR, "Parse error"),
-            );
-        };
-        let Some(message) = message
-            .as_object()
-            .filter(|object| object.get("jsonrpc").and_then(Value::as_str) == Some("2.0"))
-        else {
-            return invalid_request();
-        };
-        let Some(method) = message.get("method") else {
-            return if is_valid_response(message) {
-                status_response(StatusCode::ACCEPTED)
-            } else {
-                invalid_request()
-            };
-        };
-        let Some(method) = method.as_str() else {
-            return invalid_request();
-        };
-        let params = message.get("params");
-        if params.is_some_and(|params| !params.is_object()) {
-            return invalid_request();
-        }
-        let Some(id) = message.get("id") else {
-            return status_response(StatusCode::ACCEPTED);
-        };
-        if !is_request_id(id) {
-            return invalid_request();
-        }
-        let params = params.unwrap_or(&Value::Null);
-        let reply = match self.dispatch(method, params).await {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err((code, text)) => rpc_error(id.clone(), code, &text),
-        };
-        json_response(StatusCode::OK, &reply)
+    async fn respond(&self, body: &[u8]) -> McpResponse {
+        respond_jsonrpc(body, |method, params| async move {
+            self.dispatch(&method, &params).await
+        })
+        .await
     }
 
     async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
@@ -1959,7 +1785,10 @@ impl RoutingShared {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
+    use crate::readonly_brief_mcp::{JSONRPC_INVALID_REQUEST, MAX_REQUEST_BODY_BYTES};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
