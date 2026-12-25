@@ -26,14 +26,21 @@ import {
   useLiveSessionUsage,
 } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
-import { COMPACTION_SETTINGS_ANCHOR, useCompactSession } from "@/lib/compact-session";
+import {
+  COMPACTION_SETTINGS_ANCHOR,
+  COMPACTION_THRESHOLD_MAX,
+  COMPACTION_THRESHOLD_MIN,
+  formatCompactionThresholdError,
+  parseCompactionPercent,
+  useCompactSession,
+} from "@/lib/compact-session";
 import { compact } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { ComposerToolsMenu, type ComposerToolsOverflow } from "./composer-frame";
 
 function CompactNow({ session }: { session: Session }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [open, setOpen] = useState(false);
   const reasonId = useId();
@@ -79,7 +86,7 @@ function CompactNow({ session }: { session: Session }) {
         {action.blocked && <p role="status">{action.blocked}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-            {isKo ? "취소" : "Cancel"}
+            {t("ambient.cancel")}
           </Button>
           <Button
             type="button"
@@ -139,14 +146,6 @@ function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean
     : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`;
 }
 
-function parseCompactionThresholdPercent(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
-  return value;
-}
-
 function SessionCompactionControls({
   session,
   compaction,
@@ -176,12 +175,18 @@ function SessionCompactionControls({
     },
     onError: (err) => {
       toast.error(isKo ? "압축 정책을 저장하지 못했습니다" : "Could not update compaction policy", {
-        description: err instanceof Error ? err.message : String(err),
+        description:
+          formatCompactionThresholdError(err, lang) ??
+          (err instanceof Error ? err.message : String(err)),
       });
     },
   });
 
-  const parsedPct = parseCompactionThresholdPercent(draftPct);
+  const parsedPct = parseCompactionPercent(
+    draftPct,
+    COMPACTION_THRESHOLD_MIN,
+    COMPACTION_THRESHOLD_MAX,
+  );
   const validPct = parsedPct !== null;
   const hasSessionOverride =
     compaction.source === "session_override" || compaction.source === "session_provider_delegation";
@@ -193,8 +198,8 @@ function SessionCompactionControls({
     >
       <Input
         type="number"
-        min={1}
-        max={100}
+        min={COMPACTION_THRESHOLD_MIN}
+        max={COMPACTION_THRESHOLD_MAX}
         step={1}
         aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
         data-testid="compaction-threshold-input"

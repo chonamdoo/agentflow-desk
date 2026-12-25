@@ -111,7 +111,7 @@ test("create an automation in the editor, export it, delete it and import it bac
 
   await test.step("delete it", async () => {
     await page.getByRole("button", { name: `Delete ${name}` }).click();
-    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.getByRole("button", { name: /^(Delete|삭제)$/ }).click();
     await expect(page).toHaveURL(/\/automations$/);
     await expect(page.getByTestId("automation-row").filter({ hasText: name })).toHaveCount(0);
   });

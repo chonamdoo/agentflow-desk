@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
+import { useI18n } from "@/lib/i18n";
 import { TriageReportDialog } from "./triage-report-dialog";
 
 export function OriginBadges({ item }: { item: AutomationListItem }) {
@@ -58,6 +59,7 @@ export function DetailActions({
   item: AutomationListItem;
   projectId: string;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -114,9 +116,9 @@ export function DetailActions({
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
               <AlertDialogAction variant="destructive" onClick={() => remove.mutate()}>
-                Delete
+                {t("common.delete")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

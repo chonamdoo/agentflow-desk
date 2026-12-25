@@ -59,8 +59,9 @@ struct ReplyStyleSettingsView: View {
                 .disabled(!grant.settings.canSave(authority.exampleText))
             if grant.settings.count > 0 {
                 Button(role: .destructive) { confirming = true } label: { Text("모두 삭제하고 철회").frame(minHeight: 44) }
-                    .confirmationDialog("연결된 내 모든 기기에서 예문을 삭제할까요?", isPresented: $confirming, titleVisibility: .visible) {
+                    .alert("연결된 내 모든 기기에서 예문을 삭제할까요?", isPresented: $confirming) {
                         Button("모두 삭제하고 철회", role: .destructive) { authority.revokeExamples(grant) }
+                        Button("취소", role: .cancel) {}
                     }
             }
         }

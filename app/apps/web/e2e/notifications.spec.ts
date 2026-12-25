@@ -482,9 +482,9 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
           "data-item-id",
           `tool-approval:${toolApproval.approvalId}`,
         );
-        await expect(toast).toContainText("Approval needed");
+        await expect(toast).toContainText(/Approval needed|승인 필요/);
         await expect(toast).toContainText(`${toolApproval.toolName} (${toolApproval.riskLevel})`);
-        await expect(toast.getByRole("button", { name: "Open" })).toBeVisible();
+        await expect(toast.getByRole("button", { name: /^(Open|열기)$/ })).toBeVisible();
         await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
         await expect(icon).toHaveAttribute("data-attention", "waiting");
         await expect.poll(() => chimeNotes(page)).toBe(2);
@@ -496,7 +496,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
           document.hasFocus = () => false;
           window.dispatchEvent(new Event("blur"));
         });
-        await expect(page).toHaveTitle(/^\(\d+\) ⏳ Waiting on you · AgentFlow$/);
+        await expect(page).toHaveTitle(/^\(\d+\) ⏳ (Waiting on you|확인 대기 중) · AgentFlow$/);
         await expect(page).toHaveTitle(/^\(\d+\) AgentFlow$/);
         await page.evaluate(() => {
           document.hasFocus = () => true;
@@ -776,7 +776,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
           "data-item-id",
           `tool-approval:${second.toolApproval.approvalId}`,
         );
-        await expect(toast).toContainText("Approval needed");
+        await expect(toast).toContainText(/Approval needed|승인 필요/);
         await expect(toast).toContainText(
           `${second.toolApproval.toolName} (${second.toolApproval.riskLevel})`,
         );
