@@ -72,30 +72,21 @@ function capWorkersWhenBusy(): Promise<void> {
   return run.codedenBusyCheck;
 }
 
-const VALUE_FLAGS = new Set([
-  "-c",
-  "--config",
-  "-t",
-  "--testNamePattern",
-  "--project",
-  "--reporter",
-  "--root",
-  "--dir",
-  "--environment",
-  "--pool",
-  "--mode",
-  "--maxWorkers",
-  "--shard",
-  "--outputFile",
-  "--sequence",
-  "--retry",
-  "--bail",
-  "--testTimeout",
-  "--hookTimeout",
-  "--teardownTimeout",
-]);
+const VALUE_FLAGS = new Set(
+  [
+    "-c -p -r -t --config --configLoader --testNamePattern --project --reporter --root --dir",
+    "--environment --pool --mode --maxWorkers --maxConcurrency --shard --outputFile --sequence",
+    "--retry --repeats --bail --testTimeout --hookTimeout --teardownTimeout --slowTestThreshold",
+    "--exclude --coverage.exclude --changed --diff --vmMemoryLimit --execArgv --fsModuleCachePath",
+    "--attachmentsDir --tagsFilter --browser --experimental",
+  ]
+    .join(" ")
+    .split(" "),
+);
 
 const SUBCOMMANDS = new Set(["run", "watch", "bench", "related", "list", "typecheck"]);
+const GLOB_OR_REGEX_META = /[*?[\]{}()|^$+]/;
+const SINGLE_TEST_FILE = /(?:^|[/\\])[^/\\]*[A-Za-z0-9_-]\.(?:test|spec)\.[cm]?[jt]sx?$/;
 
 function isSingleTestFileRun(args: string[]): boolean {
   const files: string[] = [];
@@ -119,7 +110,9 @@ function isSingleTestFileRun(args: string[]): boolean {
     }
     files.push(arg);
   }
-  return files.length === 1 && /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(files[0]);
+  if (files.length !== 1) return false;
+  const target = files[0];
+  return !GLOB_OR_REGEX_META.test(target) && SINGLE_TEST_FILE.test(target);
 }
 
 async function checkBusy(): Promise<void> {
