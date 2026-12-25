@@ -1470,7 +1470,6 @@ fn sinks11(s: &State11) -> Vec<&'static str> {
     if s[2] != 0 { vec!["C"] } else { Vec::new() }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_suite<S, C, Tr, Sk>(
     ok: &mut bool,
     tr_flag: bool,
