@@ -8341,7 +8341,7 @@ done
                                 .push(serde_json::from_str::<Value>(&early_reply).expect("json"));
                         }
                         "session/set_mode" => {
-                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "modeId": "plan" } });
+                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "modeId": msg["params"]["modeId"] } });
                             agent_write
                                 .write_all(format!("{reply}\n").as_bytes())
                                 .await
