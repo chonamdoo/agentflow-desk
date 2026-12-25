@@ -323,7 +323,7 @@ fn is_valid_pem_label(label: &str) -> bool {
 }
 
 fn find_pem_header_end(text: &str, label_start: usize) -> Option<usize> {
-    let limit = text.len().min(label_start + 128);
+    let limit = text.floor_char_boundary(label_start + 128);
     let window = &text[label_start..limit];
     let line_len = window.find(['\r', '\n']).unwrap_or(window.len());
     let line = &window[..line_len];
@@ -873,7 +873,7 @@ fn scan_debug_endpoint_spans(text: &str, spans: &mut Vec<SecretSpan>) {
             None
         };
         let valid_before = i == 0
-            || text[..i]
+            || text[..text.floor_char_boundary(i)]
                 .chars()
                 .next_back()
                 .is_none_or(is_url_scheme_delimiter);

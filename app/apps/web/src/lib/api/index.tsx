@@ -13,6 +13,7 @@ export type {
   SendMode,
   SetBotRouteStepInput,
   SetBotRouteStepsBody,
+  SwitchBotBindingBody,
   UpsertProviderBindingBody,
 } from "./client";
 export { ApiRequestError } from "./http";

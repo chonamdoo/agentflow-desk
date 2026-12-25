@@ -139,6 +139,12 @@ export function localToday(now = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function localTzOffsetMinutes(now = new Date()): number {
+  const offset = -now.getTimezoneOffset();
+  if (!Number.isFinite(offset)) return 0;
+  return Math.max(-840, Math.min(840, Math.trunc(offset)));
+}
+
 /** `day` moved by `n` calendar days. */
 export function shiftDay(day: string, n: number): string {
   const d = new Date(`${day}T00:00:00Z`);

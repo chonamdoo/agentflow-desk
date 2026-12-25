@@ -331,6 +331,8 @@ async fn only_explicit_remember_survives_restart_and_storage_failure_never_falls
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(failed["error"]["code"], "protected_storage_unavailable");
     assert_eq!(vault.list_entries().len(), 2);
+    let (status, renewed) = post(&srv, "temporary", "refresh", temporary.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
     assert_eq!(
         fs::read(dir.join(af_desk_server::vault::VAULT_FILE_NAME)).unwrap(),
         encrypted

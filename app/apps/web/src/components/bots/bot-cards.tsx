@@ -1,5 +1,6 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { useState } from "react";
+import { useI18n } from "@/lib/i18n";
 import { useConnectionStore } from "@/stores/connection";
 import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
 import { BotCharacter, type BotCharacterState } from "./bot-character";
@@ -105,6 +106,10 @@ export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor):
   return parts.join(" · ");
 }
 
+export function isStoppedRunCard(card: BotCardItem): boolean {
+  return card.source === "needs_you_run" && card.descriptor.actionClass === "resume_run";
+}
+
 const CARD_KIND_META: Record<
   BotCardKind,
   {
@@ -170,12 +175,23 @@ export interface BotCardViewProps {
   card: BotCardItem;
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
   gateBlocked?: boolean;
+  error?: string;
 }
 
-export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: BotCardViewProps) {
+export function BotCardView({
+  card,
+  onDispatchTicket,
+  gateBlocked = false,
+  error,
+}: BotCardViewProps) {
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const { t } = useI18n();
+  const stoppedRun = isStoppedRunCard(card);
+  const actions: BotCardActionSpec[] = stoppedRun
+    ? [{ id: "deny", action: "deny", label: t("bots.cancelStoppedRun"), variant: "danger" }]
+    : (card.actions ?? []);
   const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
   const isAfReadOnlyLink =
     card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
@@ -342,6 +358,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
       ) : null}
 
       {!isAfReadOnlyLink &&
+      !stoppedRun &&
       card.kind === "question" &&
       card.questionOptions &&
       card.questionOptions.length > 0 ? (
@@ -387,6 +404,12 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
         </label>
       ) : null}
 
+      {stoppedRun ? (
+        <p className="text-[length:var(--t-ui)] break-keep text-foreground">
+          {t("bots.stoppedRun")}
+        </p>
+      ) : null}
+
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
         {isAfReadOnlyLink ? (
           <div className="flex flex-col gap-1">
@@ -403,7 +426,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
             </span>
           </div>
         ) : (
-          (card.actions ?? []).map((act) => (
+          actions.map((act) => (
             <button
               key={act.id}
               type="button"
@@ -421,6 +444,15 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
           ))
         )}
       </div>
+      {error ? (
+        <p
+          role="alert"
+          className="text-[length:var(--t-2xs)] font-semibold break-words"
+          style={{ color: TONE_VARS.failed }}
+        >
+          {error}
+        </p>
+      ) : null}
     </article>
   );
 }

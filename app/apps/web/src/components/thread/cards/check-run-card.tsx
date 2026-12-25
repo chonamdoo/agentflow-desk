@@ -16,19 +16,21 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { duration } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-const look: Record<CheckStatus, { icon: typeof CircleCheck; tone: string; label: string }> = {
-  pending: { icon: CircleDashed, tone: "text-muted-foreground/60", label: "Waiting" },
-  running: { icon: Loader2, tone: "text-status-running animate-spin", label: "Running" },
-  passed: { icon: CircleCheck, tone: "text-status-done", label: "Passed" },
-  failed: { icon: CircleX, tone: "text-status-failed", label: "Failed" },
-  timed_out: { icon: AlarmClockOff, tone: "text-status-failed", label: "Timed out" },
-  cancelled: { icon: CircleSlash, tone: "text-muted-foreground", label: "Not run" },
+const look: Record<CheckStatus, { icon: typeof CircleCheck; tone: string }> = {
+  pending: { icon: CircleDashed, tone: "text-muted-foreground/60" },
+  running: { icon: Loader2, tone: "text-status-running animate-spin" },
+  passed: { icon: CircleCheck, tone: "text-status-done" },
+  failed: { icon: CircleX, tone: "text-status-failed" },
+  timed_out: { icon: AlarmClockOff, tone: "text-status-failed" },
+  cancelled: { icon: CircleSlash, tone: "text-muted-foreground" },
 };
 
 /** One check: its status, command and duration; its output opens below it. */
 function CheckRow({ check }: { check: CheckResult }) {
+  const { lang, t } = useI18n();
   const [open, setOpen] = useState(false);
   const l = look[check.status];
   const output = check.output?.trim();
@@ -44,7 +46,7 @@ function CheckRow({ check }: { check: CheckResult }) {
         )}
         onClick={() => output && setOpen(!open)}
         aria-expanded={output ? open : undefined}
-        aria-label={`${check.command}: ${l.label}`}
+        aria-label={`${check.command}: ${t(`status.check.${check.status}`)}`}
       >
         <l.icon className={cn("size-3.5 shrink-0", l.tone)} />
         <code
@@ -56,7 +58,7 @@ function CheckRow({ check }: { check: CheckResult }) {
         {detail && <span className="shrink-0 text-status-failed">{detail}</span>}
         {check.durationMs !== undefined && (
           <span className="shrink-0 tabular-nums text-muted-foreground">
-            {duration(check.durationMs)}
+            {duration(check.durationMs, lang)}
           </span>
         )}
         {output && (
@@ -97,6 +99,7 @@ export function CheckRunCard({
   });
   const running = item.status === "in_progress";
   const failed = data.outcome !== undefined && data.outcome !== "passed";
+  const checks = data.checks.map((check, index) => ({ key: `${index}:${check.command}`, check }));
   return (
     <div
       className={cn(
@@ -128,10 +131,8 @@ export function CheckRunCard({
         )}
       </div>
       <ul>
-        {data.checks.map((check, i) => (
-          // Commands can repeat; their place in the run is stable.
-          // biome-ignore lint/suspicious/noArrayIndexKey: the order never changes
-          <CheckRow key={i} check={check} />
+        {checks.map(({ key, check }) => (
+          <CheckRow key={key} check={check} />
         ))}
       </ul>
     </div>

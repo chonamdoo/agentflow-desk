@@ -6,6 +6,7 @@ import { StatusDot } from "@/components/common/status-dot";
 import { SnippetText } from "@/components/search/snippet-text";
 import { CommandGroup, CommandItem } from "@/components/ui/command";
 import { ageShort } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import { hitKindLabel, hitLinkSearch, roleBadge, useTranscriptSearch } from "@/lib/search";
 
@@ -42,6 +43,7 @@ function HitRow({
   // An older archived session isn't in the snapshot: it is fetched by id.
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
+  const { lang, t } = useI18n();
   const role = session ? roleBadge(session.role) : null;
   return (
     <CommandItem
@@ -60,10 +62,10 @@ function HitRow({
           <span className="min-w-0 truncate text-xs text-muted-foreground">{project.name}</span>
         )}
         {role && <Badge>{role}</Badge>}
-        {session?.archivedAt && <Badge>Archived</Badge>}
+        {session?.archivedAt && <Badge>{t("palette.archived")}</Badge>}
         <span className="flex-1" />
         <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
-          {ageShort(hit.createdAt)}
+          {ageShort(hit.createdAt, lang)}
         </span>
       </div>
       <div className="flex min-w-0 gap-1.5 pl-6.5 text-xs text-muted-foreground">

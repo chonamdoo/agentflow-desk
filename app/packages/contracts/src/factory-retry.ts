@@ -45,12 +45,16 @@ export interface StoppedItem {
   attempts: number;
   reason: string | null;
   specApproval?: { state: string; sentAt: string | null } | string | null;
+  runId?: string | null;
 }
 
-export function specChangesUnsent(item: Pick<StoppedItem, "stage" | "specApproval">): boolean {
+export function specChangesUnsent(
+  item: Pick<StoppedItem, "stage" | "specApproval" | "runId">,
+): boolean {
   const spec = item.specApproval;
   return (
     item.stage === "building" &&
+    !item.runId &&
     typeof spec === "object" &&
     spec?.state === "changes_requested" &&
     spec.sentAt === null

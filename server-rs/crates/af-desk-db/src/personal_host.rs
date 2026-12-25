@@ -689,18 +689,21 @@ impl DeskDb {
                     message: "Headless Chrome is unavailable for web.read schedule".into(),
                 });
             }
-            let already_exists: i64 = tx.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM personal_scheduled_read_runs
-                    WHERE job_id = ?1 AND slot_key = ?2
-                )",
-                params![job.job_id, input.slot_key],
-                |r| r.get(0),
-            )?;
-            if already_exists != 0 {
+            let earlier: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, error_code FROM personal_scheduled_read_runs
+                     WHERE job_id = ?1 AND slot_key = ?2",
+                    params![job.job_id, input.slot_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((status, error_code)) = earlier {
+                let reason = error_code
+                    .map(|code| format!(" ({code})"))
+                    .unwrap_or_default();
                 return Err(DbError::Conflict {
                     code: "duplicate_scheduled_read",
-                    message: "Scheduled read slot already executed or running".into(),
+                    message: format!("Scheduled read slot is already recorded as {status}{reason}"),
                 });
             }
             if job.missed_run_policy == "skip" {
