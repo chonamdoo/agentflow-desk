@@ -91,7 +91,12 @@ export function UsageLimitCard({
   const matchedResume =
     limitResume && latestTurnId && limitResume.failedTurnId === latestTurnId ? limitResume : null;
   const calledBot = useTranscriptsStore((s) => mayCallBot(s.byId[sessionId], latestTurnId));
-  const own = Boolean(live) || matchedResume?.state === "scheduled" || !calledBot;
+  const ownLimitKnown =
+    matchedResume?.state === "scheduled" ||
+    (matchedResume?.state === "not_scheduled" &&
+      matchedResume.reason !== "policy_denied" &&
+      matchedResume.reason !== "reset_unknown");
+  const own = Boolean(live) || ownLimitKnown || !calledBot;
   const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
   const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
   const unconfirmed = useAccountRecovery(sessionId).data === true;

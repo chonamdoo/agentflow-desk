@@ -360,6 +360,20 @@ describe("usage limit card", () => {
       showsRetry: false,
     },
     {
+      name: "setting_off with @file mention after reload",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "setting_off",
+      },
+      resetsAt: resetAt,
+      text: "@src/app.ts를 고쳐 주세요",
+      skipLive: true,
+      expected: `${usableAt} 자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.`,
+      showsRetry: false,
+    },
+    {
       name: "reset_unknown",
       limitResume: {
         state: "not_scheduled",
