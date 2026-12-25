@@ -645,6 +645,92 @@ async fn deletion_keeps_usage_totals_run_records_and_unsaved_work() {
 }
 
 #[tokio::test]
+async fn deletion_cleans_only_session_checkpoint_refs_and_ignores_missing_repo() {
+    let root = temp_root("cp-cleanup");
+    let server = start(&root).await;
+    seed_conversation(&root, "s-del");
+    seed_conversation(&root, "s-missing");
+
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("f.txt"), "v1").expect("write v1");
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-q", "-m", "v1"]);
+    let sha1 = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    fs::write(repo.join("f.txt"), "v2").expect("write v2");
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-q", "-m", "v2"]);
+    let sha2 = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let target_0 = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s-del", 0);
+    let target_orphan = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s-del", 1);
+    let other_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s-other", 0);
+    let prefix_twin = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s-del2", 0);
+    let user_branch = "refs/heads/s-del";
+    git(&repo, &["update-ref", &target_0, &sha1]);
+    git(&repo, &["update-ref", &target_orphan, &sha2]);
+    git(&repo, &["update-ref", &other_ref, &sha1]);
+    git(&repo, &["update-ref", &prefix_twin, &sha1]);
+    git(&repo, &["update-ref", user_branch, &sha1]);
+
+    let missing_repo = root.join("already-deleted-repo");
+    change(
+        &root,
+        &format!(
+            "UPDATE sessions SET cwd = '{repo}', worktree_path = NULL WHERE id = 's-del';
+             UPDATE sessions SET cwd = '{missing}', worktree_path = '{missing}' WHERE id = 's-missing';
+             INSERT INTO checkpoints (session_id, idx, ref, commit_sha, turn_id, created_at)
+                 VALUES
+                 ('s-del', 0, '{target_0}', '{sha1}', 'turn-1', '2026-12-01T00:00:00Z'),
+                 ('s-del', 99, 'refs/heads/main', '{sha2}', NULL, '2026-12-01T00:00:00Z'),
+                 ('s-del', 100, '{other_ref}', '{sha1}', NULL, '2026-12-01T00:00:00Z');",
+            repo = repo.display(),
+            missing = missing_repo.display()
+        ),
+    );
+
+    let (status, body) = delete(server.port(), "s-del").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let refs = git(
+        &repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert!(
+        !refs.contains(&format!("{target_0} ")),
+        "target_0 leaked: {refs}"
+    );
+    assert!(
+        !refs.contains(&format!("{target_orphan} ")),
+        "orphan ref leaked: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("{other_ref} {sha1}")),
+        "other session ref disturbed: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("{prefix_twin} {sha1}")),
+        "prefix twin ref disturbed: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("refs/heads/main {sha2}")),
+        "main branch disturbed: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("{user_branch} {sha1}")),
+        "user branch disturbed: {refs}"
+    );
+
+    let (missing_status, missing_body) = delete(server.port(), "s-missing").await;
+    assert_eq!(missing_status, StatusCode::OK, "{missing_body}");
+    assert_eq!(missing_body["ok"], true);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn conversation_bound_to_a_run_is_deleted_only_when_the_run_is_over() {
     let root = temp_root("bound-run");
     let server = start(&root).await;

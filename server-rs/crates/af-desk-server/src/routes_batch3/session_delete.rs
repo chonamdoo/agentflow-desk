@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use af_desk_db::DbError;
 use http_body_util::Full;
@@ -80,6 +80,19 @@ pub(super) async fn handle_delete_session(
         Ok(deleted) => {
             ctx.state.clear_queued_turn_wakes(&session_id);
             remove_deleted_session_files(ctx.data_dir, &session_id);
+            let mut repo_candidates = Vec::new();
+            if let Some(ref wt) = deleted.worktree_path {
+                repo_candidates.push(PathBuf::from(wt));
+            }
+            if !deleted.cwd.trim().is_empty() {
+                repo_candidates.push(PathBuf::from(&deleted.cwd));
+            }
+            let _ = crate::git_checkpoint::cleanup_session_checkpoint_refs(
+                &repo_candidates,
+                &deleted.id,
+                &deleted.checkpoint_refs,
+            )
+            .await;
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             json_response_opts(
                 StatusCode::OK,

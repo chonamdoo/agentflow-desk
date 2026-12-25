@@ -8,10 +8,13 @@ use af_desk_db::write::now_iso;
 
 use crate::event_hub::sync_db_events_and_notify;
 pub use crate::git_checkpoint::{
-    checkpoint_ref, git_top_level, run_isolated_git_env, snapshot_tree,
+    checkpoint_ref, git_top_level, is_valid_oid, ref_exists, run_isolated_git_env, snapshot_tree,
+    update_checkpoint_ref_cas,
 };
 pub use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 use crate::session_runner::is_everyday_session_record;
+
+const MAX_CHECKPOINT_CAS_ATTEMPTS: usize = 8;
 
 pub fn is_af_run_session(session: &SessionRecord) -> bool {
     session.is_af_bound()
@@ -33,61 +36,75 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
     let top = git_top_level(workdir).await.ok()?;
     let sid = session.id.clone();
     let db_idx = Arc::clone(db);
-    let index = tokio::task::spawn_blocking(move || db_idx.next_checkpoint_index(&sid))
+    let mut index = tokio::task::spawn_blocking(move || db_idx.next_checkpoint_index(&sid))
         .await
         .ok()?
         .ok()?;
     let tree = snapshot_tree(&top, &session.id).await.ok()?;
-    let parent = if index > 0 {
-        git_resolve_commit(&top, &checkpoint_ref(&session.id, index - 1)).await
-    } else {
-        None
-    }
-    .or(git_resolve_commit(&top, "HEAD").await);
-
-    let mut msg = format!("AgentFlow checkpoint {index}\n\nSession: {}\n", session.id);
-    if let Some(tid) = turn_id {
-        msg.push_str(&format!("Turn: {tid}\n"));
-    }
-    let mut args = vec!["commit-tree", tree.as_str()];
-    if let Some(ref p) = parent {
-        args.extend(["-p", p.as_str()]);
-    }
-    args.extend(["-F", "-"]);
     let envs = [
         ("GIT_AUTHOR_NAME", "AgentFlow"),
         ("GIT_AUTHOR_EMAIL", "codeden@localhost"),
         ("GIT_COMMITTER_NAME", "AgentFlow"),
         ("GIT_COMMITTER_EMAIL", "codeden@localhost"),
     ];
-    let commit_out = run_isolated_git_env(&top, &args, &envs, Some(msg.as_bytes()))
-        .await
-        .ok()?;
-    if !commit_out.status.success() {
-        return None;
-    }
-    let commit_sha = String::from_utf8_lossy(&commit_out.stdout)
-        .trim()
-        .to_string();
-    if commit_sha.is_empty() {
-        return None;
-    }
-    let ref_name = checkpoint_ref(&session.id, index);
-    let up = run_isolated_git(
-        &top,
-        &[
-            "update-ref",
-            "-m",
-            "codeden checkpoint",
+    let mut chosen = None;
+    for _ in 0..MAX_CHECKPOINT_CAS_ATTEMPTS {
+        let parent = if index > 0 {
+            git_resolve_commit(&top, &checkpoint_ref(&session.id, index - 1)).await
+        } else {
+            None
+        }
+        .or(git_resolve_commit(&top, "HEAD").await);
+
+        let mut msg = format!("AgentFlow checkpoint {index}\n\nSession: {}\n", session.id);
+        if let Some(tid) = turn_id {
+            msg.push_str(&format!("Turn: {tid}\n"));
+        }
+        let mut args = vec!["commit-tree", tree.as_str()];
+        if let Some(ref p) = parent {
+            args.extend(["-p", p.as_str()]);
+        }
+        args.extend(["-F", "-"]);
+        let commit_out = run_isolated_git_env(&top, &args, &envs, Some(msg.as_bytes()))
+            .await
+            .ok()?;
+        if !commit_out.status.success() {
+            return None;
+        }
+        let commit_sha = String::from_utf8_lossy(&commit_out.stdout)
+            .trim()
+            .to_string();
+        if !is_valid_oid(&commit_sha) {
+            return None;
+        }
+        let ref_name = checkpoint_ref(&session.id, index);
+        if update_checkpoint_ref_cas(
+            &top,
+            &session.id,
             &ref_name,
             &commit_sha,
-        ],
-    )
-    .await
-    .ok()?;
-    if !up.status.success() {
-        return None;
+            None,
+            "codeden checkpoint",
+        )
+        .await
+        .is_ok()
+        {
+            chosen = Some((index, ref_name, commit_sha));
+            break;
+        }
+        if !ref_exists(&top, &ref_name).await {
+            return None;
+        }
+        let sid_next = session.id.clone();
+        let db_next = Arc::clone(db);
+        let next_db_index =
+            tokio::task::spawn_blocking(move || db_next.next_checkpoint_index(&sid_next))
+                .await
+                .ok()?
+                .ok()?;
+        index = next_db_index.max(index.saturating_add(1));
     }
+    let (index, ref_name, commit_sha) = chosen?;
     let created_at = now_iso();
     let sid_i = session.id.clone();
     let ref_i = ref_name.clone();

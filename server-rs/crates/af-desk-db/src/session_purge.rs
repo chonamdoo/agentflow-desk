@@ -69,7 +69,9 @@ const PERMISSION_ORIGIN_KEYS: [&str; 2] = ["sessionId", "kind"];
 pub struct DeletedSession {
     pub id: String,
     pub project_id: Option<String>,
+    pub cwd: String,
     pub worktree_path: Option<String>,
+    pub checkpoint_refs: Vec<String>,
 }
 
 impl DeskDb {
@@ -105,6 +107,13 @@ impl DeskDb {
                         ));
                     }
                 }
+                let checkpoint_refs = {
+                    let mut cp_stmt = tx.prepare(
+                        "SELECT ref FROM checkpoints WHERE session_id = ?1 ORDER BY idx ASC",
+                    )?;
+                    let rows = cp_stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
                 tx.execute(
                     "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
                      VALUES ('session', ?1, -1, ?2, 0, NULL)
@@ -121,7 +130,9 @@ impl DeskDb {
                 Ok(DeletedSession {
                     id: session_id.to_string(),
                     project_id: session.project_id,
+                    cwd: session.cwd,
                     worktree_path: session.worktree_path,
+                    checkpoint_refs,
                 })
             })
         })

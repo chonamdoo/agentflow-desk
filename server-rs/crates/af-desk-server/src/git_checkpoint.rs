@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -55,6 +56,179 @@ pub fn ref_component(session_id: &str) -> String {
 
 pub fn checkpoint_ref(session_id: &str, index: i64) -> String {
     format!("{CHECKPOINT_ROOT}/{}/{index}", ref_component(session_id))
+}
+
+pub fn session_checkpoint_prefix(session_id: &str) -> String {
+    format!("{CHECKPOINT_ROOT}/{}/", ref_component(session_id))
+}
+
+pub fn is_session_checkpoint_ref(session_id: &str, ref_name: &str) -> bool {
+    if session_id.trim().is_empty() {
+        return false;
+    }
+    let prefix = session_checkpoint_prefix(session_id);
+    ref_name
+        .strip_prefix(&prefix)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn is_valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn zero_oid_for(new_oid: &str) -> Result<String, String> {
+    if !is_valid_oid(new_oid) {
+        return Err("invalid oid".to_string());
+    }
+    Ok("0".repeat(new_oid.len()))
+}
+
+pub async fn ref_exists(top: &Path, ref_name: &str) -> bool {
+    run_isolated_git(top, &["show-ref", "--verify", "--quiet", ref_name])
+        .await
+        .is_ok_and(|out| out.status.success())
+}
+
+pub async fn update_checkpoint_ref_cas(
+    top: &Path,
+    session_id: &str,
+    ref_name: &str,
+    new_oid: &str,
+    expected_old_oid: Option<&str>,
+    message: &str,
+) -> Result<(), String> {
+    if !is_session_checkpoint_ref(session_id, ref_name) {
+        return Err(format!(
+            "ref outside session checkpoint namespace: {ref_name}"
+        ));
+    }
+    if !is_valid_oid(new_oid) {
+        return Err("invalid new oid".to_string());
+    }
+    let old_oid = match expected_old_oid {
+        Some(old) => {
+            if !is_valid_oid(old) || old.len() != new_oid.len() {
+                return Err("invalid expected old oid".to_string());
+            }
+            old.to_string()
+        }
+        None => zero_oid_for(new_oid)?,
+    };
+    let out = run_isolated_git(
+        top,
+        &["update-ref", "-m", message, ref_name, new_oid, &old_oid],
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(format!(
+            "git update-ref CAS failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointCleanupReport {
+    pub deleted_refs: Vec<String>,
+    pub skipped_repos: usize,
+    pub failed_refs: usize,
+}
+
+async fn resolve_repo_common_dir(top: &Path) -> PathBuf {
+    let resolved = run_isolated_git(top, &["rev-parse", "--git-common-dir"])
+        .await
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            let p = PathBuf::from(raw);
+            if p.is_relative() { top.join(p) } else { p }
+        })
+        .unwrap_or_else(|| top.to_path_buf());
+    fs::canonicalize(&resolved).unwrap_or(resolved)
+}
+
+pub async fn cleanup_session_checkpoint_refs(
+    repo_candidates: &[PathBuf],
+    session_id: &str,
+    recorded_refs: &[String],
+) -> CheckpointCleanupReport {
+    let mut report = CheckpointCleanupReport::default();
+    if session_id.trim().is_empty() {
+        return report;
+    }
+    let pattern = format!("{CHECKPOINT_ROOT}/{}", ref_component(session_id));
+    let mut seen_common_dirs = HashSet::new();
+
+    for candidate in repo_candidates {
+        if candidate.as_os_str().is_empty() || !candidate.is_dir() {
+            report.skipped_repos += 1;
+            continue;
+        }
+        let Ok(top) = git_top_level(candidate).await else {
+            report.skipped_repos += 1;
+            continue;
+        };
+        let common_dir = resolve_repo_common_dir(&top).await;
+        if !seen_common_dirs.insert(common_dir) {
+            continue;
+        }
+
+        let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let listed = run_isolated_git(
+            &top,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                &pattern,
+            ],
+        )
+        .await;
+        match listed {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    let mut parts = line.split_whitespace();
+                    let Some(ref_name) = parts.next() else {
+                        continue;
+                    };
+                    let oid = parts.next();
+                    if !is_session_checkpoint_ref(session_id, ref_name) {
+                        continue;
+                    }
+                    let expected = oid.filter(|s| is_valid_oid(s)).map(ToString::to_string);
+                    targets.insert(ref_name.to_string(), expected);
+                }
+            }
+            _ => {
+                for ref_name in recorded_refs {
+                    if is_session_checkpoint_ref(session_id, ref_name)
+                        && ref_exists(&top, ref_name).await
+                    {
+                        targets.entry(ref_name.clone()).or_insert(None);
+                    }
+                }
+            }
+        }
+
+        for (ref_name, expected_oid) in targets {
+            if !is_session_checkpoint_ref(session_id, &ref_name) {
+                continue;
+            }
+            let deleted = match expected_oid.as_deref() {
+                Some(oid) => run_isolated_git(&top, &["update-ref", "-d", &ref_name, oid]).await,
+                None => run_isolated_git(&top, &["update-ref", "-d", &ref_name]).await,
+            };
+            match deleted {
+                Ok(out) if out.status.success() => report.deleted_refs.push(ref_name),
+                _ => report.failed_refs += 1,
+            }
+        }
+    }
+
+    report
 }
 
 pub async fn run_isolated_git_env(
@@ -131,4 +305,169 @@ pub async fn snapshot_tree(top: &Path, session_id: &str) -> Result<String, Strin
         return Err("git write-tree returned empty tree sha".to_string());
     }
     Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = run_isolated_git(dir, args).await.expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    async fn init_temp_repo(label: &str) -> (PathBuf, String, String) {
+        let dir = std::env::temp_dir().join(format!("af-cp-test-{label}-{}", new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp repo");
+        git_ok(&dir, &["init", "-b", "main"]).await;
+        let envs = [
+            ("GIT_AUTHOR_NAME", "Test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "Test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ];
+        fs::write(dir.join("a.txt"), "one").expect("write a.txt");
+        git_ok(&dir, &["add", "a.txt"]).await;
+        let c1 = run_isolated_git_env(&dir, &["commit", "-m", "one"], &envs, None)
+            .await
+            .expect("commit one");
+        assert!(c1.status.success());
+        let sha1 = git_ok(&dir, &["rev-parse", "HEAD"]).await;
+        fs::write(dir.join("a.txt"), "two").expect("write a.txt v2");
+        git_ok(&dir, &["add", "a.txt"]).await;
+        let c2 = run_isolated_git_env(&dir, &["commit", "-m", "two"], &envs, None)
+            .await
+            .expect("commit two");
+        assert!(c2.status.success());
+        let sha2 = git_ok(&dir, &["rev-parse", "HEAD"]).await;
+        (dir, sha1, sha2)
+    }
+
+    #[tokio::test]
+    async fn checkpoint_ref_cas_rejects_mismatch_and_outside_namespace() {
+        let (repo, sha1, sha2) = init_temp_repo("cas").await;
+        let r0 = checkpoint_ref("s-cas", 0);
+
+        update_checkpoint_ref_cas(&repo, "s-cas", &r0, &sha1, None, "create")
+            .await
+            .expect("initial cas create");
+        assert_eq!(git_ok(&repo, &["rev-parse", &r0]).await, sha1);
+
+        assert!(
+            update_checkpoint_ref_cas(&repo, "s-cas", &r0, &sha2, None, "dup-create")
+                .await
+                .is_err()
+        );
+        assert_eq!(git_ok(&repo, &["rev-parse", &r0]).await, sha1);
+
+        let wrong_old = "a".repeat(sha1.len());
+        assert!(
+            update_checkpoint_ref_cas(&repo, "s-cas", &r0, &sha2, Some(&wrong_old), "mismatch")
+                .await
+                .is_err()
+        );
+        assert_eq!(git_ok(&repo, &["rev-parse", &r0]).await, sha1);
+
+        update_checkpoint_ref_cas(&repo, "s-cas", &r0, &sha2, Some(&sha1), "advance")
+            .await
+            .expect("matching cas update");
+        assert_eq!(git_ok(&repo, &["rev-parse", &r0]).await, sha2);
+
+        for bad_ref in [
+            "refs/heads/main".to_string(),
+            checkpoint_ref("other", 0),
+            format!("{}../other/0", session_checkpoint_prefix("s-cas")),
+            format!("{}notdigits", session_checkpoint_prefix("s-cas")),
+        ] {
+            assert!(
+                update_checkpoint_ref_cas(&repo, "s-cas", &bad_ref, &sha1, None, "bad")
+                    .await
+                    .is_err(),
+                "expected rejection for {bad_ref}"
+            );
+        }
+        assert_eq!(git_ok(&repo, &["rev-parse", "refs/heads/main"]).await, sha2);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_only_target_session_refs_and_skips_missing_repo() {
+        let (repo, sha1, sha2) = init_temp_repo("cleanup").await;
+        let target_0 = checkpoint_ref("s-del", 0);
+        let target_1 = checkpoint_ref("s-del", 1);
+        let sibling = checkpoint_ref("s-del-other", 0);
+        let prefix_twin = checkpoint_ref("s-del2", 0);
+        let other = checkpoint_ref("s-keep", 0);
+        let same_name_branch = "refs/heads/s-del";
+
+        update_checkpoint_ref_cas(&repo, "s-del", &target_0, &sha1, None, "cp")
+            .await
+            .expect("t0");
+        update_checkpoint_ref_cas(&repo, "s-del", &target_1, &sha2, None, "cp")
+            .await
+            .expect("t1");
+        update_checkpoint_ref_cas(&repo, "s-del-other", &sibling, &sha1, None, "cp")
+            .await
+            .expect("sibling");
+        update_checkpoint_ref_cas(&repo, "s-del2", &prefix_twin, &sha1, None, "cp")
+            .await
+            .expect("twin");
+        update_checkpoint_ref_cas(&repo, "s-keep", &other, &sha1, None, "cp")
+            .await
+            .expect("other");
+        git_ok(&repo, &["update-ref", same_name_branch, &sha1]).await;
+
+        let wt_dir = std::env::temp_dir().join(format!("af-cp-wt-{}", new_uuid()));
+        git_ok(
+            &repo,
+            &["worktree", "add", "--detach", &wt_dir.to_string_lossy()],
+        )
+        .await;
+
+        let tampered_recorded = vec![
+            target_0.clone(),
+            "refs/heads/main".to_string(),
+            same_name_branch.to_string(),
+            other.clone(),
+            format!("{}../s-keep/0", session_checkpoint_prefix("s-del")),
+        ];
+        let report = cleanup_session_checkpoint_refs(
+            &[wt_dir.clone(), repo.clone()],
+            "s-del",
+            &tampered_recorded,
+        )
+        .await;
+        assert_eq!(
+            report.deleted_refs,
+            vec![target_0.clone(), target_1.clone()]
+        );
+        assert_eq!(report.failed_refs, 0);
+
+        assert!(!ref_exists(&repo, &target_0).await);
+        assert!(!ref_exists(&repo, &target_1).await);
+        assert_eq!(git_ok(&repo, &["rev-parse", &sibling]).await, sha1);
+        assert_eq!(git_ok(&repo, &["rev-parse", &prefix_twin]).await, sha1);
+        assert_eq!(git_ok(&repo, &["rev-parse", &other]).await, sha1);
+        assert_eq!(git_ok(&repo, &["rev-parse", "refs/heads/main"]).await, sha2);
+        assert_eq!(git_ok(&repo, &["rev-parse", same_name_branch]).await, sha1);
+
+        let missing = repo.join("does-not-exist");
+        let missing_report = cleanup_session_checkpoint_refs(&[missing], "s-del", &[]).await;
+        assert_eq!(missing_report.skipped_repos, 1);
+        assert_eq!(missing_report.failed_refs, 0);
+
+        let _ = git_ok(
+            &repo,
+            &["worktree", "remove", "--force", &wt_dir.to_string_lossy()],
+        )
+        .await;
+        let _ = fs::remove_dir_all(&wt_dir);
+        let _ = fs::remove_dir_all(&repo);
+    }
 }
