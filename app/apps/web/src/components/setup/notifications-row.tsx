@@ -5,18 +5,15 @@ import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import { platform } from "@/lib/platform";
 
-function blockedHelp(osIntegration: boolean): string {
-  return osIntegration
-    ? "Turned off for AgentFlow in your system's notification settings. Turn them on there, then check again."
-    : "Blocked for this site. To allow them, open the site settings (the icon left of the address bar), allow notifications, then check again.";
-}
+const BLOCKED_HELP =
+  "Blocked for this site. To allow them, open the site settings (the icon left of the address bar), allow notifications, then check again.";
 
 export function NotificationsRow() {
   const { updateAsync } = useSettings();
   const [permission, setPermission] = useState(platform.notificationPermission());
   const [requesting, setRequesting] = useState(false);
   const insecure = typeof window !== "undefined" && window.isSecureContext === false;
-  const unavailable = permission !== "granted" && insecure && !platform.capabilities.osIntegration;
+  const unavailable = permission !== "granted" && insecure;
   const blocked = !unavailable && permission === "denied";
   const applyPermission = async (next: NotificationPermission | "unsupported") => {
     setPermission(next);
@@ -58,7 +55,7 @@ export function NotificationsRow() {
             {unavailable
               ? "Browsers only allow notifications on secure pages, and this one is plain http. Open AgentFlow on the computer that runs it to get them."
               : blocked
-                ? blockedHelp(platform.capabilities.osIntegration)
+                ? BLOCKED_HELP
                 : "Know when an agent needs you, even in another tab."}
           </div>
         </div>
@@ -102,7 +99,7 @@ export function NotificationsRow() {
           <Info className="mt-0.5 size-4 shrink-0 text-[var(--needs)]" aria-hidden="true" />
           <p className="t-2xs ink2 leading-relaxed">
             AgentFlow cannot lift a browser or OS block automatically. While notifications stay off,
-            the inbox counter and tray indicator still alert you.
+            the inbox counter still alerts you.
           </p>
         </div>
       )}

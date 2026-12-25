@@ -2,10 +2,6 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotDashboardPanel } from "@/components/bots/bot-dashboard-panel";
 import { BotMemoryPanel, syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
-import {
-  deleteBotDashboardResource,
-  proposeBotMemoryNote,
-} from "@/components/bots/dashboard-memory-api";
 import type { BotDashboardDecision } from "@/components/bots/dashboard-memory-schemas";
 import { createMockClient } from "@/lib/api/mock";
 import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
@@ -580,10 +576,7 @@ describe("BotDashboardPanel and dashboard API", () => {
           secretsRedacted: true,
         });
       }
-      if (
-        (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/delete") ||
-        (method === "DELETE" && url.pathname === "/api/bots/bot-1/dashboard")
-      ) {
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/delete") {
         state = {
           botId: "bot-1",
           starterQuestions: [],
@@ -698,10 +691,6 @@ describe("BotDashboardPanel and dashboard API", () => {
     fireEvent.click(screen.getByTestId("bot-dashboard-revoke-confirm-btn"));
     await screen.findByTestId("bot-dashboard-revoked");
     expect(revokeRequests).toBe(1);
-
-    const delDirect = await deleteBotDashboardResource("bot-1");
-    expect(delDirect.state).toBe("deleted");
-    expect(calls).toContain("DELETE /api/bots/bot-1/dashboard");
   });
 
   it("blocks dashboard preview submission until a milestone is entered", async () => {
@@ -769,7 +758,7 @@ describe("BotDashboardPanel and dashboard API", () => {
 });
 
 describe("BotMemoryPanel and memory API", () => {
-  it("handles 409 conflict->confirm->retry save, quarantined approval without editedTitle/editedBody, forget confirm, expire, pack, and propose", async () => {
+  it("handles 409 conflict->confirm->retry save, quarantined approval without editedTitle/editedBody, forget confirm, expire, and pack", async () => {
     let notes = [
       makeNote({ noteId: "note-1", title: "Active note", status: "active", rev: 1 }),
       makeNote({
@@ -864,9 +853,6 @@ describe("BotMemoryPanel and memory API", () => {
           skippedNoteIds: [],
         });
       }
-      if (method === "POST" && url.pathname === "/api/bots/bot-1/memory/propose") {
-        return jsonResp({ note: makeNote({ noteId: "prop-1", status: "pending" }) }, 201);
-      }
       return jsonResp({ error: { code: "not_found" } }, 404);
     });
 
@@ -920,13 +906,6 @@ describe("BotMemoryPanel and memory API", () => {
 
     fireEvent.click(screen.getByTestId("bot-memory-pack-btn"));
     await screen.findByTestId("bot-memory-pack-preview");
-
-    const proposed = await proposeBotMemoryNote("bot-1", {
-      sourceRunId: "run-1",
-      title: "Proposal",
-      body: "Body",
-    });
-    expect(proposed.note.noteId).toBe("prop-1");
   });
 
   it("drops a remotely revoked note even when the refetch fails and keeps the other bots' notes", async () => {

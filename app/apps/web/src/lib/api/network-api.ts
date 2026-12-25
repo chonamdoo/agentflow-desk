@@ -64,7 +64,6 @@ export interface NetworkApi {
 
 export interface AuthApi {
   status(): Promise<AuthStatus>;
-  signOut(): Promise<void>;
 }
 
 function revokeCurrentSession(epoch: number) {
@@ -215,11 +214,6 @@ export function httpAuthApi(origin: string): AuthApi {
       const status = AuthStatus.parse(await res.json());
       if (!status.signedIn) revokeCurrentSession(epoch);
       return status;
-    },
-    async signOut() {
-      const epoch = getComposerDraftAuthEpoch();
-      const res = await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
-      if (res.ok || res.status === 401) revokeCurrentSession(epoch);
     },
   };
 }
@@ -430,6 +424,13 @@ export function mockNetworkApi(): NetworkApi {
           env: "mock-host-id",
           scope,
         });
+        const pairParams = new URLSearchParams({
+          host: baseUrl,
+          code,
+          env: "mock-host-id",
+          version: "0.1.0",
+          scope,
+        });
         tailscaleStatus = {
           ...tailscaleStatus,
           state: "pairing_open",
@@ -439,6 +440,7 @@ export function mockNetworkApi(): NetworkApi {
           pairId,
           code,
           qrUri: `afdesk-pair://v1?${params.toString()}`,
+          pairUri: `agentflow://pair?${pairParams.toString()}`,
           scope,
           host,
           expiresAt,
@@ -453,6 +455,5 @@ export function mockNetworkApi(): NetworkApi {
 export function mockAuthApi(): AuthApi {
   return {
     status: async () => ({ remote: false, signedIn: true, networkEnabled: false }),
-    signOut: async () => useConnectionStore.getState().setAuth("unauthorized"),
   };
 }

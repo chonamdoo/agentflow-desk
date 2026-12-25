@@ -1,24 +1,18 @@
 import type {
   AfAttachRetryRequest,
   AfAttachRetryResponse,
-  AfCompareDiagnosticsRequest,
-  AfCompareDiagnosticsResponse,
-  AfDiagnosticsStateResponse,
-  AfDiagnosticsToggle,
   AfOperationResult,
-  AfRecordUiRenderRequest,
-  AfState,
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
-  BotResultChecklistResponse,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
   CompactSessionResponse,
   ConflictRecord,
+  CreateEmptyProjectRequest,
   CreateProjectRequest,
   CreateProjectResponse,
   DiffResult,
@@ -47,7 +41,6 @@ import type {
   MaterialRef,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
-  PatchBotResultChecklistItemRequest,
   Project,
   ProjectCheck,
   ProjectMaterialPreviewResponse,
@@ -106,6 +99,7 @@ import type { BotAnswerChange, ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
+import type { BotBackupsApi } from "./bot-backups-api";
 import type { DecisionMetricsApi } from "./decision-metrics-api";
 import type { DiagnosticsApi } from "./diagnostics-api";
 import type { FactoryApi } from "./factory-api";
@@ -124,6 +118,7 @@ import type { AuthApi, NetworkApi } from "./network-api";
 import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
+import type { SelfImprovementApi } from "./self-improvement-api";
 import type { StudiosApi } from "./studios-api";
 import type {
   AfCompositionsApi,
@@ -277,7 +272,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
     input: UserInputInit,
     mode: SendMode,
-    opts?: { materialRef?: MaterialRef },
+    opts?: { materialRef?: MaterialRef; clientMessageId?: string },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
@@ -326,15 +321,6 @@ export interface CodeDenClient extends AfCompositionsApi {
     }): Promise<RecallMemoryListResponse>;
     approveMemory(body: ApproveRecallMemoryRequest): Promise<ApproveRecallMemoryResponse>;
     revokeMemory(memoryId: string): Promise<RevokeRecallMemoryResponse>;
-  };
-  botResultChecklists?: {
-    get(botId: string, blockId: string): Promise<BotResultChecklistResponse>;
-    patchItem(
-      botId: string,
-      blockId: string,
-      itemId: string,
-      body: PatchBotResultChecklistItemRequest,
-    ): Promise<BotResultChecklistResponse>;
   };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**
@@ -404,6 +390,7 @@ export interface CodeDenClient extends AfCompositionsApi {
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
+  createEmptyProject(input: CreateEmptyProjectRequest): Promise<AfOperationResult>;
   cloneProject(input: CloneProjectRequest): Promise<CloneProjectResponse>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;
@@ -444,16 +431,13 @@ export interface CodeDenClient extends AfCompositionsApi {
   getHealth(): Promise<HealthResponse>;
   getHostStatus(): Promise<HostStatusResponse>;
   resumeHost(): Promise<HostResumeResponse>;
-  getAfState(): Promise<AfState>;
-  getAfDiagnostics(): Promise<AfDiagnosticsStateResponse>;
-  compareAfDiagnostics(input: AfCompareDiagnosticsRequest): Promise<AfCompareDiagnosticsResponse>;
-  reportAfRender(input: AfRecordUiRenderRequest): Promise<void>;
-  toggleAfDiagnostics(enabled: boolean): Promise<AfDiagnosticsToggle>;
   readonly incidents: IncidentsApi;
   readonly qa: QaApi;
   readonly studios: StudiosApi;
   readonly decisionMetrics: DecisionMetricsApi;
   readonly diagnostics: DiagnosticsApi;
+  readonly botBackups: BotBackupsApi;
+  readonly selfImprovement: SelfImprovementApi;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;

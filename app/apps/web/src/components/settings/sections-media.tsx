@@ -117,17 +117,11 @@ export function NotificationSettings() {
         </div>
       </SettingRow>
       <SettingRow
-        label={
-          platform.capabilities.osIntegration
-            ? t("settings.notifications.system")
-            : t("settings.notifications.browser")
-        }
+        label={t("settings.notifications.browser")}
         help={
           permission === "denied"
             ? t("settings.notifications.blocked")
-            : platform.capabilities.osIntegration
-              ? t("settings.notifications.windowUnfocused")
-              : t("settings.notifications.tabUnfocused")
+            : t("settings.notifications.tabUnfocused")
         }
       >
         <div className="flex items-center gap-2">

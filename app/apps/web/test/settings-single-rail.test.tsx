@@ -152,6 +152,15 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(screen.getByTestId("ambient-footer")).toBeTruthy();
   });
 
+  it("keeps backup in the system group", async () => {
+    mockDesktopViewport(1280);
+    await renderSettingsInShell(["/inbox", "/settings/backup"]);
+
+    expect(await screen.findByTestId("settings-bot-backups")).toBeTruthy();
+    expect(screen.getByTestId("settings-breadcrumb").textContent).toBe("설정 / 시스템");
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("백업");
+  });
+
   it("exits /settings/* directly after multiple mobile section switches", async () => {
     mockDesktopViewport(360);
     await renderSettingsInShell(["/inbox", "/settings/general"]);
