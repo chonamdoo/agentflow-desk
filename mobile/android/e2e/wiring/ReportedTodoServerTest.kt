@@ -7,6 +7,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -161,8 +164,8 @@ class ReportedTodoServerTest : WiringServerCase() {
         compose.onNodeWithTag("session_todo_row_$id").performScrollTo().assertIsDisplayed()
         assertEquals("1", sqlite("SELECT COUNT(*) FROM session_work_items WHERE session_id='$sessionId';"))
         await { compose.onAllNodesWithTag("session_todo_title_input").fetchSemanticsNodes().isEmpty() }
-        compose.onNodeWithText("할 일").assertIsDisplayed()
-        compose.onNodeWithText("0/1").assertIsDisplayed()
+        compose.onNode(hasText("할 일") and hasAnyAncestor(hasTestTag("session_todo_sheet"))).assertIsDisplayed()
+        compose.onNode(hasText("0/1") and hasAnyAncestor(hasTestTag("session_todo_sheet"))).assertIsDisplayed()
         compose.onAllNodesWithText("할 일 0/1").assertCountEquals(0)
         compose.onNodeWithTag("session_todo_row_$id").performScrollTo().performClick()
         compose.onNodeWithTag("session_todo_evidence_$id").performScrollTo().performTextReplacement("검사 통과")
