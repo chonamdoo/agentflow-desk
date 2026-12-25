@@ -5443,6 +5443,7 @@ impl ThreadPane {
                     .pending_attachments
                     .iter()
                     .any(|cur| cur.path == old.path)
+                && !self.waiting_sends.holds(&old.path)
             {
                 cleanup_clipboard_temp_attachment(&old.path);
             }
