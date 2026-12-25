@@ -4867,7 +4867,7 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
     let (_, before) = fx.get("/api/inbox").await;
     assert!(has_item(&before, &id), "{before}");
 
-    fx.af.knob("status_delay", "0.5");
+    fx.af.knob("status_hold", "");
     let calls_before = fx.af_calls_logged();
     let (st, body) = fx
         .request(
@@ -4877,7 +4877,7 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
         )
         .await;
     assert_eq!(fx.af_calls_logged(), calls_before);
-    let _ = fs::remove_file(fx.af.state.join("status_delay"));
+    fs::remove_file(fx.af.state.join("status_hold")).expect("release af status");
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "ok": true, "cleared": ["stalled"] }));
     let (_, after) = fx.get("/api/inbox").await;
