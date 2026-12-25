@@ -22,6 +22,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostModeRepository
 import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
+import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -229,5 +230,102 @@ class QaAndHostViewModelTest {
         assertEquals(QaRequestState.CLOSED, detail.state)
         assertTrue(detail.isDiscarded)
         assertFalse(vm.state.value.isMutating)
+    }
+
+    @Test
+    fun failedArtifactImageCanBeRetriedAndClearsWhenProfileDisconnectsOrSwitches() = runTest(mainDispatcher) {
+        val hostA = hostProfile("mobile:standard")
+        val hostB = hostA.copy(id = "pair-desk-b", baseUrl = "https://other.tail.ts.net")
+        val hostRepo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow(listOf(hostA, hostB))
+            override val activeProfile = MutableStateFlow<HostProfile?>(hostA)
+            override val vpnState = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = activeProfile.value
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(true)
+            override suspend fun activeBearerToken(): String = "tok"
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String) = HostPreview()
+        }
+        val hostModeRepo = object : HostModeRepository {
+            override suspend fun fetchStatus(): Result<HostStatus> = Result.success(
+                HostStatus(mode = HostMode.NORMAL, headlessHost = true, canResume = false, instanceId = "i1"),
+            )
+            override suspend fun resume(): Result<HostResumeResult> = Result.success(
+                HostResumeResult(ok = true, mode = HostMode.NORMAL, restarting = false),
+            )
+        }
+        var downloadCalls = 0
+        val qaRepo = object : QaRepository {
+            override suspend fun listRequests(projectId: String?, afRun: String?) = Result.success(emptyList<QaRequest>())
+            override suspend fun getRequest(requestId: String) = Result.success(sampleRequest())
+            override suspend fun approveRequest(requestId: String, expectedPayloadSha256: String) =
+                Result.success(sampleRequest())
+            override suspend fun discardRequest(requestId: String) = Result.success(sampleRequest())
+            override suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int) =
+                Result.success(QaAttempt(requestId, platform, attempt, QaJobState.CANCELLED))
+            override suspend fun rerunPlatform(requestId: String, platform: QaPlatform) =
+                Result.success(QaAttempt(requestId, platform, 2, QaJobState.QUEUED))
+            override suspend fun downloadArtifact(
+                requestId: String,
+                platform: QaPlatform,
+                attempt: Int,
+                artifact: QaArtifact,
+            ): Result<EvidenceImage> {
+                downloadCalls += 1
+                return if (downloadCalls == 1) {
+                    Result.failure(IllegalStateException("offline"))
+                } else {
+                    Result.success(EvidenceImage(byteArrayOf(1), "image/png", "actual", matchesRecorded = false))
+                }
+            }
+        }
+        val resumeStore = object : QaResumeStore {
+            override val current = MutableStateFlow<QaResumeAnchor?>(null)
+            override fun save(anchor: QaResumeAnchor) { current.value = anchor }
+            override fun clear() { current.value = null }
+        }
+        val artifact = QaArtifact(
+            artifactId = "art-1",
+            kind = "screenshot",
+            relPath = "screen.png",
+            sha256 = "expected",
+            bytes = 10L,
+        )
+        val key = QaAndHostViewModel.artifactImageKey("req-42", QaPlatform.ANDROID, 1, "art-1")
+
+        val vm = QaAndHostViewModel(hostRepo, hostModeRepo, qaRepo, resumeStore)
+        runCurrent()
+
+        vm.loadArtifactImage("req-42", QaPlatform.ANDROID, 1, artifact)
+        runCurrent()
+        assertEquals(1, downloadCalls)
+        assertEquals("offline", (vm.state.value.artifactImages[key] as EvidenceViewModel.ImageState.Failed).message)
+
+        vm.loadArtifactImage("req-42", QaPlatform.ANDROID, 1, artifact)
+        runCurrent()
+        assertEquals(2, downloadCalls)
+        assertEquals(
+            "받은 파일의 sha256이 기록된 값과 달라 표시하지 않습니다",
+            (vm.state.value.artifactImages[key] as EvidenceViewModel.ImageState.Failed).message,
+        )
+
+        hostRepo.activeProfile.value = null
+        runCurrent()
+        assertTrue(vm.state.value.artifactImages.isEmpty())
+
+        hostRepo.activeProfile.value = hostA
+        runCurrent()
+        vm.loadArtifactImage("req-42", QaPlatform.ANDROID, 1, artifact)
+        runCurrent()
+        assertEquals(3, downloadCalls)
+        assertTrue(vm.state.value.artifactImages.containsKey(key))
+
+        hostRepo.activeProfile.value = hostB
+        runCurrent()
+        assertTrue(vm.state.value.artifactImages.isEmpty())
     }
 }

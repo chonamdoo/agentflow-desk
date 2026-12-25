@@ -460,6 +460,12 @@ object AgUiStateReducer {
                                 BotBrowserEventMapper.parseWall(obj, event.timestamp),
                             )
                         }.getOrDefault(state.browserActivity)
+                        BotBrowserEventMapper.EVENT_WALL_RESOLVED -> runCatching {
+                            BotBrowserActivityReducer.reduceWallResolved(
+                                state.browserActivity,
+                                BotBrowserEventMapper.parseWallResolved(obj, event.timestamp),
+                            )
+                        }.getOrDefault(state.browserActivity)
                         else -> state.browserActivity
                     }
                 } ?: state.browserActivity
@@ -486,6 +492,11 @@ object AgUiStateReducer {
 
             is AgUiEvent.BotBrowserWallEvent -> state.copy(
                 browserActivity = BotBrowserActivityReducer.reduceWall(state.browserActivity, event),
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.BotBrowserWallResolvedEvent -> state.copy(
+                browserActivity = BotBrowserActivityReducer.reduceWallResolved(state.browserActivity, event),
                 lastEventTimestamp = event.timestamp,
             )
 

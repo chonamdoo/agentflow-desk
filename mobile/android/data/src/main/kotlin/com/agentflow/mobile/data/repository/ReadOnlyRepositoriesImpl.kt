@@ -90,6 +90,12 @@ class EvidenceRepositoryImpl @Inject constructor(
             val body = response.body()
             if (response.isSuccessful && body != null) {
                 files = body.files.map { UnifiedPatchParser.parse(it.path, it.patch, it.additions, it.deletions) }
+            } else if (
+                response.code() == 409 &&
+                parseApiError(response.errorBody()?.string())?.code == "session_file_evidence_unavailable"
+            ) {
+                files = emptyList()
+                unavailable = null
             } else {
                 unavailable = "Diff를 불러오지 못했습니다 (HTTP ${response.code()})."
             }

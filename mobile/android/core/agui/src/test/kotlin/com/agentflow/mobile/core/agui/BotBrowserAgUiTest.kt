@@ -127,4 +127,93 @@ class BotBrowserAgUiTest {
         assertNull(reset.browserActivity.activeWall)
         assertTrue(reset.browserActivity.steps.isEmpty())
     }
+
+    @Test
+    fun closeSucceededStepAndWallResolvedEventClearMatchingActiveWallOnly() {
+        fun wallFrame(botId: String, runId: String, ts: String) = """
+            {
+              "type": "bot.browser.wall",
+              "ts": "$ts",
+              "payload": {
+                "botId": "$botId",
+                "runId": "$runId",
+                "wallKind": "sign_in",
+                "url": "https://example.com/login",
+                "origin": "https://example.com",
+                "siteEtld1": "example.com",
+                "signal": "url:login",
+                "message": "보안 확인이 필요해 브라우저 작업을 멈췄습니다",
+                "at": "$ts"
+              }
+            }
+        """.trimIndent()
+
+        fun closeStepFrame(botId: String, runId: String, ts: String) = """
+            {
+              "type": "bot.browser.step",
+              "ts": "$ts",
+              "payload": {
+                "botId": "$botId",
+                "runId": "$runId",
+                "stepId": "close-$runId",
+                "kind": "close",
+                "url": "about:blank",
+                "origin": "",
+                "status": "succeeded",
+                "summary": "human_wall_finish",
+                "at": "$ts"
+              }
+            }
+        """.trimIndent()
+
+        var state = AgUiStateReducer.reduce(
+            AgUiStreamState(),
+            AgUiEventParser.parse(wallFrame("bot-1", "run-1", "2026-11-27T01:00:00Z")),
+        )
+        assertNotNull(state.browserActivity.activeWall)
+
+        state = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(closeStepFrame("bot-1", "run-2", "2026-11-27T01:00:01Z")),
+        )
+        assertEquals("run-1", state.browserActivity.activeWall?.runId)
+
+        state = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(closeStepFrame("bot-1", "run-1", "2026-11-27T01:00:02Z")),
+        )
+        assertNull(state.browserActivity.activeWall)
+
+        state = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(wallFrame("bot-1", "run-3", "2026-11-27T01:00:03Z")),
+        )
+        state = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(
+                """{"type":"bot.browser.wall_resolved","ts":"2026-11-27T01:00:04Z","payload":{"botId":"bot-2","runId":"run-3","state":"DONE"}}""",
+            ),
+        )
+        assertEquals("run-3", state.browserActivity.activeWall?.runId)
+
+        state = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(
+                """{"type":"bot.browser.wall_resolved","ts":"2026-11-27T01:00:05Z","payload":{"botId":"bot-1","runId":"run-3","state":"DONE"}}""",
+            ),
+        )
+        assertNull(state.browserActivity.activeWall)
+
+        state = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(wallFrame("bot-1", "run-4", "2026-11-27T01:00:06Z")),
+        )
+        state = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(
+                """{"type":"CUSTOM","name":"bot.browser.wall_resolved","timestamp":1764205207000,"value":{"botId":"bot-1","runId":"run-4","state":"CANCELLED"}}""",
+            ),
+        )
+        assertNull(state.browserActivity.activeWall)
+    }
 }
