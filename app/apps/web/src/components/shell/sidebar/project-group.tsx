@@ -280,7 +280,10 @@ function SessionTaskMenuRow({
           >
             <StatusDot tone={task.tone} />
             <span
-              className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}
+              className={cn(
+                "min-w-0 flex-1 truncate",
+                settled && !active && "text-sidebar-foreground/60",
+              )}
             >
               {task.title}
             </span>
@@ -425,7 +428,10 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             >
               <StatusDot tone={task.tone} />
               <span
-                className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}
+                className={cn(
+                  "min-w-0 flex-1 truncate",
+                  settled && !active && "text-sidebar-foreground/60",
+                )}
               >
                 {task.title}
               </span>
@@ -492,7 +498,12 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
       className={rowClassName}
     >
       <StatusDot tone={task.tone} />
-      <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
+      <span
+        className={cn(
+          "min-w-0 flex-1 truncate",
+          settled && !active && "text-sidebar-foreground/60",
+        )}
+      >
         {task.title}
       </span>
     </Link>

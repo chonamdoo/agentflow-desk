@@ -176,6 +176,7 @@
   --e-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   --radius: 0.75rem;
+  --paper: var(--s1);
   --background: var(--bg);
   --foreground: var(--fg);
   --card: var(--s1);
@@ -233,6 +234,7 @@
   --lift-3: inset 0 1px 0 var(--hl-2), 0 22px 54px -16px oklch(0 0 0 / 68%);
 
   --popover: var(--s3);
+  --paper: var(--bg);
   --muted: var(--s2);
   --accent: var(--s3);
   --glow: color-mix(in oklch, var(--ember) 12%, transparent);
@@ -3399,9 +3401,9 @@
   --set-compact-row-inset: calc(var(--s3u) + var(--shell-stroke));
   --shell-nav-height: calc(var(--sz-control-md) + var(--s1u));
   --shell-child-gap: calc(var(--s2u) + var(--shell-stroke));
-  --rail: var(--sunk);
+  --rail: var(--bg);
   --e810-accent: var(--ember);
-  --wash: color-mix(in oklch, var(--ember) 14%, transparent);
+  --wash: var(--s2);
   --on-wash: var(--fg);
   --warn: var(--needs);
   --warn-bg: color-mix(in oklch, var(--needs) 12%, transparent);
@@ -3444,7 +3446,7 @@
     height: var(--statusbar-height);
     min-height: var(--statusbar-height);
     padding: 0 var(--s4u);
-    background: var(--bg);
+    background: var(--paper);
     border-top: var(--shell-stroke) solid var(--line);
     box-shadow: none;
     color: var(--fg3);
@@ -3461,7 +3463,7 @@
   [data-e810-shell="true"] .mobile-bottom-nav {
     --nav-gutter: var(--s3_5u);
     padding: 0 var(--nav-gutter) max(var(--nav-gutter), env(safe-area-inset-bottom));
-    background: var(--bg);
+    background: var(--paper);
   }
 
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] {

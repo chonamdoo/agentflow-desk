@@ -73,7 +73,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
     <aside
       style={{ width: SIDEBAR.rail }}
       data-testid="app-sidebar-rail"
-      className="flex h-full shrink-0 flex-col items-center bg-[var(--sunk,var(--sidebar))]"
+      className="flex h-full shrink-0 flex-col items-center bg-[var(--rail,var(--sidebar))]"
     >
       <div className="flex h-12 items-center">
         <Logo className="size-[22px]" small />

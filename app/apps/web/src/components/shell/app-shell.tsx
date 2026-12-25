@@ -190,6 +190,7 @@ function Workspace() {
 
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
+  const hasUnifiedThreadHeader = Boolean(sessionId);
 
   return (
     <div
@@ -225,7 +226,7 @@ function Workspace() {
       <div className="flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
-          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--paper)]"
         >
           <div className="flex min-h-0 flex-1 flex-col">
             {pmProject ? (
@@ -249,7 +250,7 @@ function Workspace() {
                   </Link>
                 </Button>
               </div>
-            ) : shellChrome.isPhone || isSettingsRoute ? null : (
+            ) : shellChrome.isPhone || isSettingsRoute || hasUnifiedThreadHeader ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
             <HostDisconnectBanner />

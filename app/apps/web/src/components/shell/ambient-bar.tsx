@@ -56,7 +56,7 @@ import { useConfirmCount } from "./sidebar/sidebar-bots";
 
 const REMAINING_WARN_THRESHOLD = 20;
 
-function useDisplayedSocket() {
+export function useDisplayedSocket() {
   const socket = useConnectionStore((s) => s.socket);
   return useClientDisconnected() ? "closed" : socket;
 }
@@ -75,13 +75,31 @@ function selectLimitedScopeGrade(snapshot: Snapshot): string | null {
   );
 }
 
+export function useWorkspaceBarState(enableLiveEstopStatus?: boolean) {
+  const socket = useDisplayedSocket();
+  const runner = useConnectionStore((s) => s.runner);
+  const botsStatus = useBotsStatus(enableLiveEstopStatus, 15_000);
+  const estopActive = botsStatus.data?.estop ?? false;
+  const confirmCount = useConfirmCount();
+  const runningCount = useSnapshotData(selectRunningAgentCount, 0);
+  const afHold = useSnapshotData((s) => s.af?.hold ?? null, null);
+  const limitedGrade = useSnapshotData(selectLimitedScopeGrade, null);
+  return {
+    socket,
+    runner,
+    estopActive,
+    confirmCount,
+    runningCount,
+    afHold,
+    limitedGrade,
+  };
+}
+
 export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus?: boolean }) {
   const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
   const routeSession = useSession(params.sessionId);
   const project = useProject(params.projectId ?? routeSession?.projectId);
   const shellRoute = useShellRoute(routeSession);
-  const socket = useDisplayedSocket();
-  const runner = useConnectionStore((s) => s.runner);
   const { t } = useI18n();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openStopAll = useUiStore((s) => s.setStopAllOpen);
@@ -90,14 +108,8 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
 
   const routeTitle = resolveShellRouteTitle(shellRoute, t);
   const showRouteTitle = !project || Boolean(routeSession);
-
-  const botsStatus = useBotsStatus(enableLiveEstopStatus, 15_000);
-
-  const estopActive = botsStatus.data?.estop ?? false;
-  const confirmCount = useConfirmCount();
-  const runningCount = useSnapshotData(selectRunningAgentCount, 0);
-  const afHold = useSnapshotData((s) => s.af?.hold ?? null, null);
-  const limitedGrade = useSnapshotData(selectLimitedScopeGrade, null);
+  const { socket, runner, estopActive, confirmCount, runningCount, afHold, limitedGrade } =
+    useWorkspaceBarState(enableLiveEstopStatus);
 
   const openEstopDialog = () => {
     setActionsOpen(false);
@@ -113,7 +125,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
         "hidden shrink-0 items-center gap-[var(--s2u)] border-b pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex",
         estopActive
           ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
-          : "border-[var(--line)] bg-[var(--bg)]",
+          : "border-[var(--line)] bg-[var(--paper)]",
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
@@ -264,7 +276,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
               data-testid="ambient-actions"
               data-opens-stop-all=""
               aria-label={t("ambient.actions")}
-              className="pointer-coarse:size-11"
+              className="size-[var(--sz-control-md)] pointer-coarse:size-[var(--sz-control-lg)]"
               variant="ghost"
               size="icon"
             >
@@ -443,7 +455,7 @@ export function msUntilNextLocalMidnight(now: Date = new Date()): number {
   return Math.max(50, nextMidnight.getTime() - now.getTime() + 50);
 }
 
-function TodayUsageLink({
+export function TodayUsageLink({
   enabled,
   date,
   "data-testid": testId,
