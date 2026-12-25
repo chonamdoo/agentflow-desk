@@ -429,7 +429,7 @@ private struct ProjectVision: View {
                 }
                 TextEditor(text: $text).frame(minHeight: 200).accessibilityLabel("프로젝트 비전")
                     .accessibilityIdentifier("project-vision-editor")
-                    .disabled(action.busy || !connection.state.canEditWorkspace)
+                    .disabled(!connection.state.canEditWorkspace)
             } else if action.failure == nil { ProgressView() }
             if action.failure != nil { Button("다시 불러오기") { revision += 1 } }
         }
