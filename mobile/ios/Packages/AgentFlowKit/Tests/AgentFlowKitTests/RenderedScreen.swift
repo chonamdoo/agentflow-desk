@@ -49,22 +49,12 @@ final class RenderedScreen {
         (element(id) as AnyObject?)?.isAccessibilityEnabled?() ?? false
     }
 
-    func frame(_ id: String) -> NSRect? {
-        (element(id) as AnyObject?)?.accessibilityFrame?()
-    }
-
     func press(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
         settle()
         guard let target = element(id) as AnyObject? else { return XCTFail("화면에 없습니다: \(id)", file: file, line: line) }
         XCTAssertEqual(target.isAccessibilityEnabled?(), true, "꺼져 있습니다: \(id)", file: file, line: line)
         XCTAssertEqual(target.accessibilityPerformPress?(), true, "눌리지 않았습니다: \(id)", file: file, line: line)
         settle()
-    }
-
-    func assertDisabled(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
-        settle()
-        guard let target = element(id) as AnyObject? else { return XCTFail("화면에 없습니다: \(id)", file: file, line: line) }
-        XCTAssertEqual(target.isAccessibilityEnabled?(), false, "켜져 있습니다: \(id)", file: file, line: line)
     }
 
     func close() {

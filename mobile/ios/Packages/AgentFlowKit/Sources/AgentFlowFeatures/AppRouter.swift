@@ -131,6 +131,7 @@ public final class AppRouter {
         if let projectDetailId, !ids.contains(projectDetailId) {
             self.projectDetailId = nil
         }
+        openedFromArchive = openedFromArchive.filter { ids.contains($0.value.projectId) }
         homePath = reconciled(homePath, available: ids)
         projectsPath = reconciled(projectsPath, available: ids)
     }

@@ -191,6 +191,9 @@ final class ArchivedConversationTests: XCTestCase {
         XCTAssertEqual(router.knownConversation("s-pm", projectId: "p", projects: [listed]), open)
         router.openConversation(open, in: project)
         XCTAssertNil(router.knownConversation("s-pm", projectId: "p", projects: [project]))
+        router.openConversation(archived, in: project)
+        router.reconcileProjects([])
+        XCTAssertNil(router.knownConversation("s-pm", projectId: "p", projects: [project]))
     }
 
     func testAnArchivedConversationIsReadWithoutAComposer() async throws {

@@ -384,9 +384,12 @@ struct ArchivedSessions: View {
                 ForEach(sessions) { session in
                     Text(session.title).font(.headline)
                     if let open {
-                        Button("열기") { open(session, project) }
-                            .frame(minHeight: 44)
-                            .accessibilityIdentifier("archived-open-\(session.id)")
+                        Button { open(session, project) } label: {
+                            Text("열기")
+                                .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier("archived-open-\(session.id)")
                     }
                     SessionActions(
                         session: session,
@@ -399,7 +402,7 @@ struct ArchivedSessions: View {
                 }
             } else { ProgressView("보관함 불러오는 중") }
         }
-        .onChange(of: WorkspaceRequest(connection.state)) { clearNotices() }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in clearNotices() }
         .task(id: WorkspaceRequest(connection.state, revision: revision)) {
             let request = WorkspaceRequest(connection.state)
             failure = nil
