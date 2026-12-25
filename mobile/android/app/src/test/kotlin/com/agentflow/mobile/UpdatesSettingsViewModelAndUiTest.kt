@@ -254,7 +254,7 @@ class UpdatesSettingsViewModelAndUiTest {
     }
 
     @Test
-    @Config(qualifiers = "w360dp-h1400dp-xhdpi")
+    @Config(qualifiers = "w320dp-h900dp-xhdpi")
     fun aPickedAccountIsReleasedOnlyAfterTheNewTaskIsCreated() {
         val host = hostProfile()
         val snapshot = DeskSnapshot(
@@ -307,7 +307,7 @@ class UpdatesSettingsViewModelAndUiTest {
     }
 
     @Test
-    @Config(qualifiers = "w360dp-h1400dp-xhdpi")
+    @Config(qualifiers = "w320dp-h900dp-xhdpi")
     fun theNewTaskWindowHidesTheStartLineWhenTheDeviceBecomesViewOnly() {
         val host = hostProfile()
         val snapshot = DeskSnapshot(

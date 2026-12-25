@@ -231,7 +231,7 @@ internal fun WorkspaceScreen(
                             index = index,
                             count = projects.size,
                             isCurrent = selected == p.projectId,
-                            modifier = Modifier.testTag("project-${p.projectId}"),
+                            rowModifier = Modifier.testTag("project-${p.projectId}"),
                             onClick = {
                                 open(p.projectId)
                                 if ((start == ProjectStart.NEW_CHAT || start == ProjectStart.TASK) && writable && !busy) show(ProjectForm.START)

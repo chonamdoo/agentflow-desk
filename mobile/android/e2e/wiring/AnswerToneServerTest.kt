@@ -32,7 +32,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w320dp-h900dp-xhdpi")
 class AnswerToneServerTest : WiringServerCase() {
 
     private class Phone(val host: HostProfile, val workspace: WorkspaceViewModel)

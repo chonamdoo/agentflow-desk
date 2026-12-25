@@ -27,6 +27,7 @@ internal fun NavigationGroupRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     isCurrent: Boolean = false,
+    rowModifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val round = RoundedCornerShape(AgentFlowRadius.lg)
@@ -43,7 +44,7 @@ internal fun NavigationGroupRow(
             subtitle = subtitle,
             leading = icon,
             onClick = onClick,
-            modifier = if (isCurrent) Modifier.semantics { selected = true } else Modifier,
+            modifier = if (isCurrent) rowModifier.semantics { selected = true } else rowModifier,
         )
     }
 }
