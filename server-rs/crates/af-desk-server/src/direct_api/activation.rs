@@ -25,21 +25,19 @@ pub(crate) const ANTHROPIC_MESSAGES_APPROVED: bool = false;
 pub(crate) const OPENAI_RESPONSES_APPROVED: bool = false;
 pub(crate) const GOOGLE_GENERATE_CONTENT_APPROVED: bool = false;
 
+const fn approved_for_production(runtime: DirectApiRuntime) -> bool {
+    match runtime {
+        DirectApiRuntime::AnthropicMessages => ANTHROPIC_MESSAGES_APPROVED,
+        DirectApiRuntime::OpenaiResponses => OPENAI_RESPONSES_APPROVED,
+        DirectApiRuntime::GoogleGenerateContent => GOOGLE_GENERATE_CONTENT_APPROVED,
+    }
+}
+
 fn production_approved_runtimes() -> HashSet<DirectApiRuntime> {
-    [
-        (
-            DirectApiRuntime::AnthropicMessages,
-            ANTHROPIC_MESSAGES_APPROVED,
-        ),
-        (DirectApiRuntime::OpenaiResponses, OPENAI_RESPONSES_APPROVED),
-        (
-            DirectApiRuntime::GoogleGenerateContent,
-            GOOGLE_GENERATE_CONTENT_APPROVED,
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(runtime, approved)| approved.then_some(runtime))
-    .collect()
+    DirectApiRuntime::ALL
+        .into_iter()
+        .filter(|runtime| approved_for_production(*runtime))
+        .collect()
 }
 
 pub struct DirectApiRuntimeState {
@@ -50,6 +48,7 @@ pub struct DirectApiRuntimeState {
     transport: Mutex<Option<Arc<dyn DirectApiTransport>>>,
     pricing: Mutex<Arc<dyn DirectApiPricingCatalog>>,
     account_lock: Arc<tokio::sync::Mutex<()>>,
+    keychain_read_lock: Arc<tokio::sync::Mutex<()>>,
     keystore: Mutex<Option<Arc<dyn MasterKeyStore>>>,
     #[cfg(any(test, feature = "test-support"))]
     key_provider_override: Mutex<Option<Arc<dyn DirectApiKeyProvider>>>,
@@ -76,6 +75,7 @@ impl Default for DirectApiRuntimeState {
             transport: Mutex::new(transport),
             pricing: Mutex::new(Arc::new(StaticDirectApiPricingCatalog::default_verified())),
             account_lock: Arc::new(tokio::sync::Mutex::new(())),
+            keychain_read_lock: Arc::default(),
             keystore: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             key_provider_override: Mutex::new(None),
@@ -95,6 +95,10 @@ impl DirectApiRuntimeState {
 
     pub fn account_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.account_lock)
+    }
+
+    pub(crate) fn keychain_read_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.keychain_read_lock)
     }
 
     pub(crate) fn pricing_catalog(&self) -> Arc<dyn DirectApiPricingCatalog> {

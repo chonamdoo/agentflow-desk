@@ -44,6 +44,21 @@ export interface StoppedItem {
   /** Revise rounds used. */
   attempts: number;
   reason: string | null;
+  specApproval?: { state: string; sentAt: string | null } | string | null;
+  runId?: string | null;
+}
+
+export function specChangesUnsent(
+  item: Pick<StoppedItem, "stage" | "specApproval" | "runId">,
+): boolean {
+  const spec = item.specApproval;
+  return (
+    item.stage === "building" &&
+    !item.runId &&
+    typeof spec === "object" &&
+    spec?.state === "changes_requested" &&
+    spec.sentAt === null
+  );
 }
 
 /** What Retry offers a stopped item. */
@@ -69,7 +84,7 @@ const SIZE_FAILURE = /(^|; )size: /;
  * else (null) can't.
  */
 export function stoppedRetry(item: StoppedItem): StoppedRetry | null {
-  if (item.stage !== "failed" && item.stage !== "rejected") return null;
+  if (item.stage !== "failed" && item.stage !== "rejected" && !specChangesUnsent(item)) return null;
   const open = item.pr?.state === "open" || item.pr?.state === "draft";
   const pr = open ? item.pr : null;
   const needsReview =

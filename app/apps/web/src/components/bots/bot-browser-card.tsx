@@ -3,10 +3,10 @@ import type {
   BotBrowserStepEvent,
   BotBrowserStepKind,
   BotBrowserWallEvent,
-  BotBrowserWallKind,
 } from "@codeden/contracts";
 import { useState } from "react";
 import { serverOrigin } from "@/lib/api";
+import { BotBrowserWallCard, type BotBrowserWallError } from "./bot-browser-wall-card";
 import {
   AF_BTN_ACTION,
   AF_BTN_SECONDARY,
@@ -51,12 +51,14 @@ export interface BotBrowserCardProps {
   readonly botId: string;
   readonly botName?: string;
   readonly state: BotBrowserActivityState;
+  readonly waitingWallRunId?: string | null;
   readonly gateBlocked?: boolean;
   readonly busy?: boolean;
   readonly onApproveStep?: (approval: BotBrowserPendingApproval) => void;
   readonly onRejectStep?: (approval: BotBrowserPendingApproval) => void;
   readonly onLaterStep?: (approval: BotBrowserPendingApproval) => void;
-  readonly onResolveWall?: (action: "finish" | "abort", runId?: string | null) => void;
+  readonly wallError?: BotBrowserWallError | null;
+  readonly onResolveWall?: (action: "finish" | "abort", runId: string | null) => void;
 }
 
 const MAX_BROWSER_STEPS = 12;
@@ -73,13 +75,6 @@ const STEP_KIND_LABELS: Record<BotBrowserStepKind, string> = {
   click: "클릭",
   type: "입력",
   close: "닫기",
-};
-
-const WALL_KIND_LABELS: Record<BotBrowserWallKind, string> = {
-  captcha: "보안 확인",
-  two_factor: "2단계 인증",
-  sign_in: "로그인 확인",
-  interstitial: "사람 확인",
 };
 
 export function createEmptyBotBrowserState(): BotBrowserActivityState {
@@ -236,11 +231,13 @@ export function BotBrowserCard({
   botId,
   botName,
   state,
+  waitingWallRunId = null,
   gateBlocked = false,
   busy = false,
   onApproveStep,
   onRejectStep,
   onLaterStep,
+  wallError = null,
   onResolveWall,
 }: BotBrowserCardProps) {
   const [lightboxOpen, setLightboxOpen] = useState(false);
@@ -259,8 +256,20 @@ export function BotBrowserCard({
     state.untrustedExtracts.length > 0 ||
     state.pendingApproval !== null;
 
+  const wallArtifactId = state.activeWall?.artifactId ?? activeScreenshot?.artifactId ?? null;
+  const wallCard = (
+    <BotBrowserWallCard
+      wall={state.activeWall}
+      waitingRunId={waitingWallRunId}
+      thumbnailSrc={wallArtifactId ? buildBotBrowserScreenshotUrl(botId, wallArtifactId) : null}
+      busy={busy}
+      error={wallError}
+      onResolve={onResolveWall}
+    />
+  );
+
   if (!hasContent) {
-    return null;
+    return wallCard;
   }
 
   const statusBadge = resolveBrowserStatusBadge(state);
@@ -268,13 +277,9 @@ export function BotBrowserCard({
     state.steps.length > 0
       ? state.steps.map((s) => stepLabelKo(s.kind)).join(" → ")
       : "단계 기록 없음";
-  const wallArtifactId = state.activeWall?.artifactId ?? activeScreenshot?.artifactId ?? null;
   const screenshotArtifactId = activeScreenshot?.artifactId ?? wallArtifactId;
   const screenshotSrc = screenshotArtifactId
     ? buildBotBrowserScreenshotUrl(botId, screenshotArtifactId)
-    : null;
-  const wallThumbnailSrc = wallArtifactId
-    ? buildBotBrowserScreenshotUrl(botId, wallArtifactId)
     : null;
 
   return (
@@ -511,85 +516,7 @@ export function BotBrowserCard({
         </article>
       ) : null}
 
-      {state.activeWall ? (
-        <article
-          data-testid="bot-browser-wall-card"
-          className="rounded-[var(--r-xl,16px)] border-l-[3px] border-l-[var(--ember)] bg-[var(--s2,var(--secondary))] p-4 text-xs text-foreground"
-          style={{
-            boxShadow:
-              "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--ember) 38%, transparent), var(--lift-1)",
-          }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ToneBadge
-                tone="needs"
-                glyph="lock"
-                className="rounded-[var(--r-pill,999px)]"
-                testId="bot-browser-wall-badge"
-              >
-                확인 필요
-              </ToneBadge>
-              <span className="font-semibold text-foreground">
-                {WALL_KIND_LABELS[state.activeWall.wallKind]}
-              </span>
-            </div>
-            <span className="font-mono text-[10.5px] text-muted-foreground">
-              {state.activeWall.siteEtld1}
-            </span>
-          </div>
-
-          <p className="mt-2 text-[12.5px] font-semibold text-foreground">
-            보안 확인이 필요해 브라우저 작업을 멈췄습니다
-          </p>
-          <p className="mt-1 break-keep text-[11.5px] leading-relaxed text-muted-foreground">
-            직접 확인이 필요합니다. 보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속
-            진행하지 않습니다.
-          </p>
-
-          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-            <span
-              data-testid="bot-browser-wall-url"
-              className="max-w-full truncate rounded-[var(--r-sm,7px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-1 font-mono text-[10.5px] text-foreground"
-              title={state.activeWall.url}
-            >
-              {state.activeWall.url}
-            </span>
-          </div>
-
-          {wallThumbnailSrc ? (
-            <div className="mt-2.5 overflow-hidden rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]">
-              <img
-                src={wallThumbnailSrc}
-                crossOrigin="use-credentials"
-                alt={`${state.activeWall.siteEtld1} 보안 확인 화면`}
-                className="max-h-36 w-full object-contain"
-              />
-            </div>
-          ) : null}
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-testid="bot-browser-wall-finish-btn"
-              disabled={busy}
-              onClick={() => onResolveWall?.("finish", state.activeWall?.runId)}
-              className={AF_BTN_ACTION}
-            >
-              작업 끝내기
-            </button>
-            <button
-              type="button"
-              data-testid="bot-browser-wall-later-btn"
-              disabled={busy}
-              onClick={() => onResolveWall?.("abort", state.activeWall?.runId)}
-              className={AF_BTN_SECONDARY}
-            >
-              나중에
-            </button>
-          </div>
-        </article>
-      ) : null}
+      {wallCard}
 
       {lightboxOpen && screenshotSrc ? (
         <div

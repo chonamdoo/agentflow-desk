@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.SessionArchive
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -61,10 +62,14 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun imageEngines(host: HostProfile) = repository.imageEngines(host)
 
-    suspend fun apply(host: HostProfile, change: WorkspaceEdit): Result<String> {
+    suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))
         return try {
-            repository.edit(host, change)
+            if (change is WorkspaceEdit.Archive && !change.restore) {
+                repository.archiveSession(host, change.session).onSuccess(onArchived).map { it.session }
+            } else {
+                repository.edit(host, change)
+            }
         } finally {
             mutation.unlock()
         }
