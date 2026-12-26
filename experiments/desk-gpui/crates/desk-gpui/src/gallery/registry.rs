@@ -122,6 +122,12 @@ screens! {
         frame: Center,
         required: [Empty, Typical, Dense, LongText, Blocked],
     },
+    InlineReport => {
+        key: "thread.inline-report",
+        entries: fixtures::inline_report::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked],
+    },
     ConnectionsOverview => {
         key: "connections.overview",
         entries: fixtures::connections_overview::ENTRIES,

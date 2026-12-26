@@ -389,46 +389,49 @@ class ComposerFollowupsTest {
                 val realtime = FakeRealtimeRepo()
                 val vm = ProjectSessionViewModel(repository = repo, realtimeRepository = realtime, idlePollIntervalMs = 60_000L)
 
-                vm.openSession("s-live", "Project")
-                runCurrent()
-                assertEquals("fu-init", vm.state.value.followups?.itemId)
+                try {
+                    vm.openSession("s-live", "Project")
+                    runCurrent()
+                    assertEquals("fu-init", vm.state.value.followups?.itemId)
 
-                val refreshDeferred = CompletableDeferred<Result<ProjectSessionDetail>>()
-                repo.pendingLoad = refreshDeferred
-                vm.refresh()
-                runCurrent()
+                    val refreshDeferred = CompletableDeferred<Result<ProjectSessionDetail>>()
+                    repo.pendingLoad = refreshDeferred
+                    vm.refresh()
+                    runCurrent()
 
-                realtime.events.emit(
-                    DeskRealtimeEvent.SessionFollowupsUpdated(
-                        sessionId = "s-live",
-                        followups = live,
-                        timestampEpochMs = 1L,
-                    ),
-                )
-                runCurrent()
-                assertEquals("fu-live", vm.state.value.followups?.itemId)
-
-                refreshDeferred.complete(
-                    Result.success(
-                        ProjectSessionDetail(
-                            session = ProjectSessionSummary(sessionId = "s-live", projectId = "proj-1", title = "추천 대화", status = "idle"),
-                            followups = initial,
+                    realtime.events.emit(
+                        DeskRealtimeEvent.SessionFollowupsUpdated(
+                            sessionId = "s-live",
+                            followups = live,
+                            timestampEpochMs = 1L,
                         ),
-                    ),
-                )
-                runCurrent()
-                assertEquals("fu-live", vm.state.value.followups?.itemId)
+                    )
+                    runCurrent()
+                    assertEquals("fu-live", vm.state.value.followups?.itemId)
 
-                val sendDeferred = CompletableDeferred<Result<String>>()
-                repo.pendingSend = sendDeferred
-                vm.sendFollowup("회귀 테스트를 돌려줘")
-                runCurrent()
-                assertNull(vm.state.value.followups)
-                assertEquals(listOf("회귀 테스트를 돌려줘"), repo.sentMessages)
-                sendDeferred.complete(Result.success("ok"))
-                runCurrent()
-                vm.closeSession("s-live")
-                vm.resetConnection()
+                    refreshDeferred.complete(
+                        Result.success(
+                            ProjectSessionDetail(
+                                session = ProjectSessionSummary(sessionId = "s-live", projectId = "proj-1", title = "추천 대화", status = "idle"),
+                                followups = initial,
+                            ),
+                        ),
+                    )
+                    runCurrent()
+                    assertEquals("fu-live", vm.state.value.followups?.itemId)
+
+                    val sendDeferred = CompletableDeferred<Result<String>>()
+                    repo.pendingSend = sendDeferred
+                    vm.sendFollowup("회귀 테스트를 돌려줘")
+                    runCurrent()
+                    assertNull(vm.state.value.followups)
+                    assertEquals(listOf("회귀 테스트를 돌려줘"), repo.sentMessages)
+                    sendDeferred.complete(Result.success("ok"))
+                    runCurrent()
+                } finally {
+                    vm.closeSession("s-live")
+                    vm.resetConnection()
+                }
             }
         } finally {
             Dispatchers.resetMain()
@@ -445,20 +448,23 @@ class ComposerFollowupsTest {
                 val repo = FakeSessionRepo().apply { followups = initial }
                 val vm = ProjectSessionViewModel(repository = repo, idlePollIntervalMs = 60_000L)
 
-                vm.openSession("s-send", "Project")
-                runCurrent()
-                assertEquals("fu-1", vm.state.value.followups?.itemId)
+                try {
+                    vm.openSession("s-send", "Project")
+                    runCurrent()
+                    assertEquals("fu-1", vm.state.value.followups?.itemId)
 
-                val sendDeferred = CompletableDeferred<Result<String>>()
-                repo.pendingSend = sendDeferred
-                vm.editInput("직접 질문")
-                vm.sendMessage()
-                runCurrent()
-                assertNull(vm.state.value.followups)
-                sendDeferred.complete(Result.success("ok"))
-                runCurrent()
-                vm.closeSession("s-send")
-                vm.resetConnection()
+                    val sendDeferred = CompletableDeferred<Result<String>>()
+                    repo.pendingSend = sendDeferred
+                    vm.editInput("직접 질문")
+                    vm.sendMessage()
+                    runCurrent()
+                    assertNull(vm.state.value.followups)
+                    sendDeferred.complete(Result.success("ok"))
+                    runCurrent()
+                } finally {
+                    vm.closeSession("s-send")
+                    vm.resetConnection()
+                }
             }
         } finally {
             Dispatchers.resetMain()

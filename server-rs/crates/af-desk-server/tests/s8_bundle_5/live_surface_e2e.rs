@@ -1,0 +1,1989 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_server::auth::IngressMode;
+use af_desk_server::batch2_state::{PairExchangeInput, QaNodeGrantScope};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::live_surface_sessions::{
+    InputSinkFuture, LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE, LiveSurfaceBroadcast,
+    LiveSurfaceInputSink, LiveSurfaceSessionManager,
+};
+use af_desk_server::server::{
+    MAX_CONCURRENT_CONNECTIONS, RunningServer, serve_ingress_listener,
+    spawn_server_with_isolated_discovery,
+};
+use af_protocol::live_surface::{
+    LIVE_SURFACE_DEFAULT_TICKET_TTL_SECS, LIVE_SURFACE_ERROR_CONTROL_NOT_HELD,
+    LIVE_SURFACE_ERROR_DEVICE_LOCKED, LIVE_SURFACE_ERROR_FORBIDDEN,
+    LIVE_SURFACE_ERROR_INVALID_INPUT, LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+    LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH, LIVE_SURFACE_ERROR_TICKET_INVALID,
+    LIVE_SURFACE_FRAME_VERSION, LIVE_SURFACE_TICKET_SCOPE, LiveSurfaceFrameCodec,
+    LiveSurfaceFrameHeader, LiveSurfaceInputAction, LiveSurfaceKind, LiveSurfaceListResponse,
+    LiveSurfaceServerMessage, LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse,
+    LiveSurfaceViewerMode, decode_live_surface_frame,
+};
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const TOKEN: &str = "live-surface-e2e-token-0123456789abcdef";
+const REST_AND_TICKET_FIXTURE: &str =
+    include_str!("../../../../../design/fixtures/live-surface/v1/01-rest-and-ticket.json");
+const WS_CONTROL_FIXTURE: &str =
+    include_str!("../../../../../design/fixtures/live-surface/v1/02-ws-control-and-input.json");
+const ACCESS_AND_CAPS_FIXTURE: &str = include_str!(
+    "../../../../../design/fixtures/live-surface/v1/04-access-control-and-capabilities.json"
+);
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "af-d21-s1-{label}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct TestHarness {
+    server: RunningServer,
+    data_dir: PathBuf,
+    lock_home: PathBuf,
+    allowed_project_id: String,
+    foreign_project_id: String,
+    allowed_session_id: String,
+    foreign_session_id: String,
+}
+
+impl TestHarness {
+    async fn start(label: &str) -> Self {
+        let root = temp_dir(label);
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        let allowed_repo = root.join("repo-allowed");
+        let foreign_repo = root.join("repo-foreign");
+        fs::create_dir_all(&home_dir).expect("home dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&lock_home).expect("lock dir");
+        fs::create_dir_all(&allowed_repo).expect("allowed repo");
+        fs::create_dir_all(&foreign_repo).expect("foreign repo");
+
+        let config = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: Some(0),
+            token: TOKEN.to_string(),
+            version: "0.0.0-d21-s1-test".to_string(),
+            host_mode: HostMode::Normal,
+            headless_host: true,
+            instance_id: format!("inst-d21-s1-{label}"),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: lock_home.clone(),
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: None,
+        };
+        let server = spawn_server_with_isolated_discovery(config, home_dir, bin_dir, true)
+            .await
+            .expect("spawn server");
+
+        let (status, proj_a) = http_json(
+            server.port(),
+            Method::POST,
+            "/api/projects",
+            Some(&format!("Bearer {TOKEN}")),
+            None,
+            None,
+            Some(json!({ "name": "Allowed Project", "path": allowed_repo.to_string_lossy() })),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "create allowed project failed: {status} {proj_a}"
+        );
+        let allowed_project_id = proj_a["project"]["id"]
+            .as_str()
+            .or_else(|| proj_a["id"].as_str())
+            .expect("allowed project id")
+            .to_string();
+
+        let (status, proj_b) = http_json(
+            server.port(),
+            Method::POST,
+            "/api/projects",
+            Some(&format!("Bearer {TOKEN}")),
+            None,
+            None,
+            Some(json!({ "name": "Foreign Project", "path": foreign_repo.to_string_lossy() })),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "create foreign project failed: {status} {proj_b}"
+        );
+        let foreign_project_id = proj_b["project"]["id"]
+            .as_str()
+            .or_else(|| proj_b["id"].as_str())
+            .expect("foreign project id")
+            .to_string();
+
+        let (status, sess_a) = http_json(
+            server.port(),
+            Method::POST,
+            "/api/sessions",
+            Some(&format!("Bearer {TOKEN}")),
+            None,
+            None,
+            Some(json!({
+                "projectId": allowed_project_id,
+                "title": "Allowed Live Session",
+                "provider": "claude"
+            })),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "create allowed session failed: {status} {sess_a}"
+        );
+        let allowed_session_id = sess_a["session"]["id"]
+            .as_str()
+            .or_else(|| sess_a["id"].as_str())
+            .expect("allowed session id")
+            .to_string();
+
+        let (status, sess_b) = http_json(
+            server.port(),
+            Method::POST,
+            "/api/sessions",
+            Some(&format!("Bearer {TOKEN}")),
+            None,
+            None,
+            Some(json!({
+                "projectId": foreign_project_id,
+                "title": "Foreign Live Session",
+                "provider": "claude"
+            })),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "create foreign session failed: {status} {sess_b}"
+        );
+        let foreign_session_id = sess_b["session"]["id"]
+            .as_str()
+            .or_else(|| sess_b["id"].as_str())
+            .expect("foreign session id")
+            .to_string();
+
+        Self {
+            server,
+            data_dir,
+            lock_home,
+            allowed_project_id,
+            foreign_project_id,
+            allowed_session_id,
+            foreign_session_id,
+        }
+    }
+
+    async fn spawn_tailscale_ingress(&self, host: &str) -> (u16, watch::Sender<bool>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind tailscale ingress");
+        let port = listener.local_addr().expect("addr").port();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let state = self.server.state();
+        let ingress = IngressMode::TailscaleServe {
+            host: host.to_string(),
+        };
+        tokio::spawn(serve_ingress_listener(
+            listener,
+            state,
+            ingress,
+            MAX_CONCURRENT_CONNECTIONS,
+            stop_rx,
+        ));
+        (port, stop_tx)
+    }
+
+    fn issue_mobile_token(
+        &self,
+        label: &str,
+        scope: &str,
+        bound_host: &str,
+        allowed_projects: Vec<String>,
+    ) -> (String, String) {
+        let qa_grant = if scope == "qa:node" {
+            QaNodeGrantScope {
+                node_id: Some("qa-node-d21".to_string()),
+                project_ids: allowed_projects.clone(),
+                platforms: vec!["android".to_string()],
+            }
+        } else {
+            QaNodeGrantScope::default()
+        };
+        let issued = self
+            .server
+            .state()
+            .batch2_state
+            .issue_pair_code_with_qa_grant(
+                bound_host.to_string(),
+                "env-d21-test".to_string(),
+                scope.to_string(),
+                qa_grant,
+            );
+        let exchanged = self
+            .server
+            .state()
+            .batch2_state
+            .exchange_pair_code(PairExchangeInput {
+                code: issued.code,
+                device_name: label.to_string(),
+                platform: Some("ios".to_string()),
+                requested_scope: Some(scope.to_string()),
+                env: Some("env-d21-test".to_string()),
+                host: Some(bound_host.to_string()),
+                biometric_public_key: None,
+                node_id: (scope == "qa:node").then(|| "qa-node-d21".to_string()),
+                requested_project_ids: Some(allowed_projects.clone()),
+                requested_platforms: (scope == "qa:node").then(|| vec!["android".to_string()]),
+            })
+            .expect("exchange pair code");
+        if scope != "qa:node" {
+            assert!(
+                self.server
+                    .state()
+                    .batch2_state
+                    .set_mobile_session_allowed_projects(&exchanged.session_id, allowed_projects)
+            );
+        }
+        (exchanged.session_token, exchanged.session_id)
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(self.data_dir.parent().unwrap_or(&self.data_dir));
+        let _ = fs::remove_dir_all(&self.lock_home);
+    }
+}
+
+async fn http_json(
+    port: u16,
+    method: Method,
+    path: &str,
+    auth: Option<&str>,
+    host_header: Option<&str>,
+    extra_header: Option<(&str, &str)>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let host = host_header
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+    let bytes = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", host);
+    if let Some(auth_val) = auth {
+        builder = builder.header("authorization", auth_val);
+    }
+    if let Some((name, val)) = extra_header {
+        builder = builder.header(name, val);
+    }
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp.into_body().collect().await.expect("body").to_bytes();
+    let parsed = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw) }));
+    (status, parsed)
+}
+
+async fn ws_connect(
+    port: u16,
+    uri: &str,
+    host_header: Option<&str>,
+    auth_header: Option<&str>,
+    origin_header: Option<&str>,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    (StatusCode, Value),
+> {
+    let url = format!("ws://127.0.0.1:{port}{uri}");
+    let mut req = url.into_client_request().expect("client request");
+    if let Some(host) = host_header {
+        req.headers_mut()
+            .insert("host", host.parse().expect("host header"));
+    }
+    if let Some(auth) = auth_header {
+        req.headers_mut()
+            .insert("authorization", auth.parse().expect("auth header"));
+    }
+    if let Some(origin) = origin_header {
+        req.headers_mut()
+            .insert("origin", origin.parse().expect("origin header"));
+    }
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            let status = resp.status();
+            let raw = resp.into_body().unwrap_or_default();
+            let json_val = serde_json::from_slice(&raw)
+                .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw) }));
+            Err((status, json_val))
+        }
+        Err(err) => panic!("unexpected ws error: {err}"),
+    }
+}
+
+async fn recv_text_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) -> Value {
+    let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("ws recv timeout")
+        .expect("ws stream open")
+        .expect("ws frame");
+    match msg {
+        Message::Text(txt) => serde_json::from_str(&txt).expect("valid json text frame"),
+        other => panic!("expected text frame, got {other:?}"),
+    }
+}
+
+async fn recv_binary(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) -> Vec<u8> {
+    let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("ws binary timeout")
+        .expect("ws stream open")
+        .expect("ws frame");
+    match msg {
+        Message::Binary(bytes) => bytes.to_vec(),
+        other => panic!("expected binary frame, got {other:?}"),
+    }
+}
+
+async fn assert_ws_closed(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) {
+    let res = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+    assert!(
+        matches!(
+            res,
+            Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_)))
+        ),
+        "expected ws to close, got {res:?}"
+    );
+}
+
+struct RecordingInputSink {
+    actions: Arc<Mutex<Vec<(String, LiveSurfaceKind, String)>>>,
+}
+
+impl LiveSurfaceInputSink for RecordingInputSink {
+    fn dispatch_input<'a>(
+        &'a self,
+        surface_id: &'a str,
+        kind: LiveSurfaceKind,
+        action: &'a LiveSurfaceInputAction,
+    ) -> InputSinkFuture<'a> {
+        let recorded = serde_json::to_string(action).unwrap_or_default();
+        self.actions
+            .lock()
+            .expect("lock")
+            .push((surface_id.to_owned(), kind, recorded));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn rest_crud_fixture_shapes_and_ticket_cross_endpoint_rejection() {
+    let h = TestHarness::start("rest-ticket").await;
+    let auth = format!("Bearer {TOKEN}");
+    let rest_fixture: Value = serde_json::from_str(REST_AND_TICKET_FIXTURE).expect("fixture");
+
+    let list_path = format!("/api/sessions/{}/live-surfaces", h.allowed_session_id);
+    for case in rest_fixture["createValid"].as_array().expect("createValid") {
+        let (status, body) = http_json(
+            h.server.port(),
+            Method::POST,
+            &list_path,
+            Some(&auth),
+            None,
+            None,
+            Some(case["request"].clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "case={} body={body}",
+            case["name"]
+        );
+        let summary: LiveSurfaceSummary = serde_json::from_value(body).expect("LiveSurfaceSummary");
+        assert_eq!(summary.session_id, h.allowed_session_id);
+        assert!(summary.can_control);
+    }
+
+    for case in rest_fixture["createInvalid"]
+        .as_array()
+        .expect("createInvalid")
+    {
+        let (status, body) = http_json(
+            h.server.port(),
+            Method::POST,
+            &list_path,
+            Some(&auth),
+            None,
+            None,
+            Some(case["request"].clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "case={} body={body}",
+            case["name"]
+        );
+        assert_eq!(
+            body["error"]["code"].as_str(),
+            Some(LIVE_SURFACE_ERROR_INVALID_INPUT)
+        );
+    }
+
+    let (status, list_body) = http_json(
+        h.server.port(),
+        Method::GET,
+        &list_path,
+        Some(&auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let list: LiveSurfaceListResponse =
+        serde_json::from_value(list_body).expect("LiveSurfaceListResponse");
+    assert!(list.mobile_single_surface_enforced);
+    assert_eq!(list.surfaces.len(), 4);
+
+    let first_id = list.surfaces[0].surface_id.clone();
+    let second_id = list.surfaces[1].surface_id.clone();
+    let (status, got_body) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{first_id}"),
+        Some(&auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let got: LiveSurfaceSummary = serde_json::from_value(got_body).expect("summary");
+    assert_eq!(got.surface_id, first_id);
+
+    let (status, ticket_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{first_id}/ticket"),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket: LiveSurfaceTicketResponse =
+        serde_json::from_value(ticket_body).expect("ticket dto");
+    assert!(ticket.has_dedicated_scope());
+    assert_eq!(ticket.ticket_scope, LIVE_SURFACE_TICKET_SCOPE);
+    assert_eq!(ticket.ttl_secs, LIVE_SURFACE_DEFAULT_TICKET_TTL_SECS);
+    assert_eq!(ticket.surface_id, first_id);
+    assert!(ticket.can_control);
+    assert_eq!(
+        ticket.ws_path,
+        format!("/ws/live-surface?surfaceId={first_id}")
+    );
+
+    let (status, general_ticket_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        "/api/auth/ws-ticket",
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let general_ticket = general_ticket_body["ticket"]
+        .as_str()
+        .expect("general ticket");
+
+    let (err_status, err_body) = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={first_id}&ticket={general_ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("general ws ticket must be rejected on /ws/live-surface");
+    assert_eq!(err_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        err_body["error"]["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_TICKET_INVALID)
+    );
+
+    let (err_status, _) = ws_connect(
+        h.server.port(),
+        &format!("/ws?ticket={}", ticket.ticket),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("live_surface ticket must be rejected on /ws");
+    assert_eq!(err_status, StatusCode::UNAUTHORIZED);
+
+    let (err_status, _) = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={first_id}"),
+        None,
+        Some(&auth),
+        None,
+    )
+    .await
+    .expect_err("bare bearer without ticket must be rejected on /ws/live-surface");
+    assert_eq!(err_status, StatusCode::UNAUTHORIZED);
+
+    let (err_status, err_body) = ws_connect(
+        h.server.port(),
+        &format!(
+            "/ws/live-surface?surfaceId={second_id}&ticket={}",
+            ticket.ticket
+        ),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("ticket for wrong surface must be rejected");
+    assert_eq!(err_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        err_body["error"]["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_TICKET_INVALID)
+    );
+
+    let mut ws = ws_connect(
+        h.server.port(),
+        &format!(
+            "/ws/live-surface?surfaceId={first_id}&ticket={}",
+            ticket.ticket
+        ),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("valid dedicated ticket still connects after rejected wrong-surface attempt");
+    let ready_val = recv_text_json(&mut ws).await;
+    let ready: LiveSurfaceServerMessage = serde_json::from_value(ready_val).expect("ready message");
+    assert!(matches!(ready, LiveSurfaceServerMessage::Ready(_)));
+
+    let (replay_status, replay_body) = ws_connect(
+        h.server.port(),
+        &format!(
+            "/ws/live-surface?surfaceId={first_id}&ticket={}",
+            ticket.ticket
+        ),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("replayed ticket must be rejected");
+    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        replay_body["error"]["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_TICKET_INVALID)
+    );
+
+    let (status, deleted) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{first_id}"),
+        Some(&auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["deleted"].as_bool(), Some(true));
+
+    let ended_val = recv_text_json(&mut ws).await;
+    let ended: LiveSurfaceServerMessage = serde_json::from_value(ended_val).expect("ended");
+    assert!(matches!(ended, LiveSurfaceServerMessage::Ended(_)));
+
+    let (status, missing_body) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{first_id}"),
+        Some(&auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_body["error"]["code"].as_str(),
+        Some("live_surface_not_found")
+    );
+
+    match ws_connect(
+        h.server.port(),
+        &format!("/ws/browser?sessionId={}", h.allowed_session_id),
+        None,
+        Some(&auth),
+        None,
+    )
+    .await
+    {
+        Ok(mut browser_ws) => {
+            let legacy_state = recv_text_json(&mut browser_ws).await;
+            assert_eq!(legacy_state["type"].as_str(), Some("state"));
+            assert_eq!(legacy_state["open"].as_bool(), Some(false));
+            assert!(
+                legacy_state
+                    .get("viewerId")
+                    .and_then(Value::as_str)
+                    .is_some()
+            );
+        }
+        Err((status, _)) => {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_binary_afls_frames_pacer_control_lease_validation_and_forced_pause_locks() {
+    let h = TestHarness::start("ws-protocol").await;
+    let auth = format!("Bearer {TOKEN}");
+    let ws_fixture: Value = serde_json::from_str(WS_CONTROL_FIXTURE).expect("fixture");
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .set_input_sink(Some(Arc::new(RecordingInputSink {
+            actions: Arc::clone(&recorded),
+        })));
+
+    let (status, created_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-pixel-10",
+            "viewerMode": "docked",
+            "maxFps": 15
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let surface_id = created_val["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (_, t1_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let t1 = t1_val["ticket"].as_str().expect("t1").to_string();
+    let mut ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={t1}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws connect");
+    let ready = recv_text_json(&mut ws).await;
+    assert_eq!(ready["type"].as_str(), Some("ready"));
+    assert_eq!(ready["maxInFlightFrames"].as_u64(), Some(1));
+    assert_eq!(ready["controlEpoch"].as_u64(), Some(1));
+
+    let slot = h
+        .server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .get_slot(&surface_id)
+        .expect("slot");
+
+    let mk_hdr = |generation: u64, seq: u64| LiveSurfaceFrameHeader {
+        version: LIVE_SURFACE_FRAME_VERSION,
+        codec: LiveSurfaceFrameCodec::Jpeg,
+        rotation_deg: 0,
+        generation,
+        frame_seq: seq,
+        timestamp_ms: 1798296720000 + seq,
+        width: 1080,
+        height: 2400,
+    };
+    slot.publish_frame(mk_hdr(1, 1), vec![0xff, 0xd8, 0x01, 0xff, 0xd9])
+        .expect("frame 1");
+    let geom = recv_text_json(&mut ws).await;
+    assert_eq!(geom["type"].as_str(), Some("geometry"));
+    assert_eq!(geom["geometry"]["width"].as_u64(), Some(1080));
+
+    let raw_f1 = recv_binary(&mut ws).await;
+    let (h1, p1) = decode_live_surface_frame(&raw_f1).expect("decode AFLS frame 1");
+    assert_eq!(h1.frame_seq, 1);
+    assert_eq!(h1.codec, LiveSurfaceFrameCodec::Jpeg);
+    assert_eq!(p1, &[0xff, 0xd8, 0x01, 0xff, 0xd9]);
+
+    slot.publish_frame(mk_hdr(1, 2), vec![0xff, 0xd8, 0x02, 0xff, 0xd9])
+        .expect("frame 2");
+    slot.publish_frame(mk_hdr(1, 3), vec![0xff, 0xd8, 0x03, 0xff, 0xd9])
+        .expect("frame 3");
+
+    ws.send(Message::Text(
+        json!({ "type": "frame.ack", "generation": 1, "frameSeq": 99 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("stale ack");
+    ws.send(Message::Text(
+        json!({ "type": "frame.ack", "generation": 1, "frameSeq": 1, "droppedSinceLast": 1 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("valid ack");
+    let raw_f3 = recv_binary(&mut ws).await;
+    let (h3, p3) = decode_live_surface_frame(&raw_f3).expect("decode AFLS frame 3");
+    assert_eq!(h3.frame_seq, 3);
+    assert_eq!(p3, &[0xff, 0xd8, 0x03, 0xff, 0xd9]);
+
+    ws.send(Message::Text(
+        json!({ "type": "control.claim", "requestId": "req-1", "expectedEpoch": 1 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("claim");
+    let claimed = recv_text_json(&mut ws).await;
+    assert_eq!(claimed["type"].as_str(), Some("control.changed"));
+    assert_eq!(claimed["controlEpoch"].as_u64(), Some(2));
+    assert_eq!(claimed["previousEpoch"].as_u64(), Some(1));
+    assert_eq!(claimed["controlOwner"].as_str(), Some("user"));
+
+    for case in ws_fixture["clientMessagesInvalidSyntax"]
+        .as_array()
+        .expect("invalid syntax")
+    {
+        ws.send(Message::Text(case["message"].to_string().into()))
+            .await
+            .expect("send bad syntax");
+        let err = recv_text_json(&mut ws).await;
+        assert_eq!(err["type"].as_str(), Some("error"), "case={}", case["name"]);
+        assert_eq!(
+            err["code"].as_str(),
+            Some(LIVE_SURFACE_ERROR_INVALID_INPUT),
+            "case={}",
+            case["name"]
+        );
+    }
+
+    for case in ws_fixture["clientInputsInvalidValidation"]
+        .as_array()
+        .expect("invalid validation")
+    {
+        ws.send(Message::Text(case["message"].to_string().into()))
+            .await
+            .expect("send bad input");
+        let err = recv_text_json(&mut ws).await;
+        assert_eq!(err["type"].as_str(), Some("error"), "case={}", case["name"]);
+    }
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "inp-stale",
+            "controlEpoch": 1,
+            "action": { "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send stale input");
+    let stale_err = recv_text_json(&mut ws).await;
+    assert_eq!(
+        stale_err["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH)
+    );
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "inp-ok",
+            "controlEpoch": 2,
+            "action": { "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send valid input");
+    let ack = recv_text_json(&mut ws).await;
+    assert_eq!(ack["type"].as_str(), Some("input.ack"));
+    assert_eq!(ack["inputId"].as_str(), Some("inp-ok"));
+    assert_eq!(ack["accepted"].as_bool(), Some(true));
+    assert_eq!(recorded.lock().expect("lock").len(), 1);
+
+    let (_, t2_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let t2 = t2_val["ticket"].as_str().expect("t2").to_string();
+    let mut ws2 = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={t2}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws2 connect");
+    let _ = recv_text_json(&mut ws2).await;
+    ws2.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "inp-not-held",
+            "controlEpoch": 2,
+            "action": { "kind": "key", "key": "home" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send non-owner input");
+    let not_held = recv_text_json(&mut ws2).await;
+    assert_eq!(
+        not_held["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_CONTROL_NOT_HELD)
+    );
+
+    slot.publish_frame(mk_hdr(1, 4), vec![0xff, 0xd8, 0x04, 0xff, 0xd9])
+        .expect("pre-redaction queued frame");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .redact_sensitive_screen(&surface_id, "Authentication screen active.")
+        .expect("redact");
+    let state_ev = recv_text_json(&mut ws).await;
+    assert_eq!(state_ev["type"].as_str(), Some("state"));
+    assert_eq!(state_ev["state"].as_str(), Some("paused"));
+    assert_eq!(
+        state_ev["reasonCode"].as_str(),
+        Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+    );
+
+    for bypass in [
+        json!({ "type": "frame.ack", "generation": 1, "frameSeq": 3 }),
+        json!({ "type": "resume" }),
+        json!({ "type": "watch", "surfaceId": surface_id }),
+    ] {
+        ws.send(Message::Text(bypass.to_string().into()))
+            .await
+            .expect("send bypass attempt");
+        if bypass["type"].as_str() != Some("frame.ack") {
+            let err = recv_text_json(&mut ws).await;
+            assert_eq!(err["type"].as_str(), Some("error"));
+            assert_eq!(
+                err["code"].as_str(),
+                Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+            );
+        }
+    }
+    assert_eq!(slot.current_state(), LiveSurfaceState::Paused);
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "inp-sensitive",
+            "controlEpoch": 2,
+            "action": { "kind": "key", "key": "enter" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("input during redaction");
+    let redaction_err = recv_text_json(&mut ws).await;
+    assert_eq!(
+        redaction_err["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+    );
+
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .clear_server_forced_pause(&surface_id)
+        .expect("clear redaction");
+    let live_ev = recv_text_json(&mut ws).await;
+    assert_eq!(live_ev["type"].as_str(), Some("state"));
+    assert_eq!(live_ev["state"].as_str(), Some("live"));
+
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .pause_for_device_lock(&surface_id, "Device is locked.")
+        .expect("lock");
+    let lock_ev = recv_text_json(&mut ws).await;
+    assert_eq!(
+        lock_ev["reasonCode"].as_str(),
+        Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED)
+    );
+    ws.send(Message::Text(
+        json!({ "type": "resume" }).to_string().into(),
+    ))
+    .await
+    .expect("resume while locked");
+    let lock_err = recv_text_json(&mut ws).await;
+    assert_eq!(
+        lock_err["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED)
+    );
+    assert_eq!(slot.current_state(), LiveSurfaceState::Paused);
+
+    ws.send(Message::Text(
+        json!({ "type": "close", "reason": "done" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("close ws");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws2.next())
+            .await
+            .expect("ws2 recv timeout")
+            .expect("ws2 open")
+            .expect("ws2 frame");
+        let Message::Text(txt) = msg else {
+            continue;
+        };
+        let ev: Value = serde_json::from_str(&txt).expect("valid json");
+        if ev["type"].as_str() == Some("control.changed") {
+            assert_eq!(ev["controlOwner"].as_str(), Some("none"));
+            break;
+        }
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_readonly_forbidden_matrix_project_scope_shrink_revocation_and_qa_node_denial() {
+    let h = TestHarness::start("auth-matrix").await;
+    let access_fixture: Value = serde_json::from_str(ACCESS_AND_CAPS_FIXTURE).expect("fixture");
+    let expected_forbidden_msg =
+        access_fixture["mobileReadonlyControlForbiddenResponse"]["body"]["error"]["message"]
+            .as_str()
+            .expect("fixture message");
+    assert_eq!(
+        expected_forbidden_msg,
+        LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE
+    );
+
+    let owner_auth = format!("Bearer {TOKEN}");
+    let (status, allowed_surface) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "android", "viewerMode": "docked" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let allowed_surface_id = allowed_surface["surfaceId"]
+        .as_str()
+        .expect("allowed surfaceId")
+        .to_string();
+
+    let (status, foreign_surface) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "ios", "viewerMode": "pip" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let foreign_surface_id = foreign_surface["surfaceId"]
+        .as_str()
+        .expect("foreign surfaceId")
+        .to_string();
+
+    let tailnet_host = "desk-d21.tailnet.ts.net";
+    let (ts_port, ts_stop) = h.spawn_tailscale_ingress(tailnet_host).await;
+
+    let (ro_token, ro_session_id) = h.issue_mobile_token(
+        "Readonly Phone",
+        "mobile:readonly",
+        tailnet_host,
+        vec![h.allowed_project_id.clone()],
+    );
+    let ro_auth = format!("Bearer {ro_token}");
+
+    let (std_token, std_session_id) = h.issue_mobile_token(
+        "Standard Phone",
+        "mobile:standard",
+        tailnet_host,
+        vec![h.allowed_project_id.clone()],
+    );
+    let std_auth = format!("Bearer {std_token}");
+
+    let (qa_token, _) = h.issue_mobile_token(
+        "QA Node",
+        "qa:node",
+        tailnet_host,
+        vec![h.allowed_project_id.clone(), h.foreign_project_id.clone()],
+    );
+    let qa_auth = format!("Bearer {qa_token}");
+
+    let (status, list_body) = http_json(
+        ts_port,
+        Method::GET,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={list_body}");
+    assert_eq!(
+        list_body["surfaces"][0]["canControl"].as_bool(),
+        Some(false)
+    );
+
+    let (status, _) = http_json(
+        ts_port,
+        Method::GET,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = http_json(
+        ts_port,
+        Method::GET,
+        &format!("/api/live-surfaces/{foreign_surface_id}"),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({ "kind": "chrome" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_FORBIDDEN)
+    );
+    assert_eq!(
+        body["error"]["message"].as_str(),
+        Some(expected_forbidden_msg)
+    );
+
+    let (status, body) = http_json(
+        ts_port,
+        Method::DELETE,
+        &format!("/api/live-surfaces/{allowed_surface_id}"),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_FORBIDDEN)
+    );
+    assert_eq!(
+        body["error"]["message"].as_str(),
+        Some(expected_forbidden_msg)
+    );
+
+    let (status, _) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{foreign_surface_id}/ticket"),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, ticket_val) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{allowed_surface_id}/ticket"),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket_val={ticket_val}");
+    assert_eq!(ticket_val["canControl"].as_bool(), Some(false));
+    let ro_ticket = ticket_val["ticket"]
+        .as_str()
+        .expect("ro ticket")
+        .to_string();
+
+    let (cross_status, cross_body) = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={allowed_surface_id}&ticket={ro_ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("tailscale ticket must be rejected on Local ingress");
+    assert_eq!(cross_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        cross_body["error"]["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_TICKET_INVALID)
+    );
+
+    let mut ws = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={allowed_surface_id}&ticket={ro_ticket}"),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await
+    .expect("readonly ws connects on matching TailscaleServe after rejected Local attempt");
+    let ready = recv_text_json(&mut ws).await;
+    assert_eq!(ready["type"].as_str(), Some("ready"));
+    assert_eq!(ready["canControl"].as_bool(), Some(false));
+
+    for payload in [
+        json!({ "type": "control.claim", "requestId": "ro-claim", "expectedEpoch": 1 }),
+        json!({ "type": "control.release", "controlEpoch": 1 }),
+        json!({
+            "type": "input",
+            "inputId": "ro-inp",
+            "controlEpoch": 1,
+            "action": { "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }
+        }),
+    ] {
+        ws.send(Message::Text(payload.to_string().into()))
+            .await
+            .expect("send ro mutation");
+        let err = recv_text_json(&mut ws).await;
+        assert_eq!(err["type"].as_str(), Some("error"));
+        assert_eq!(err["code"].as_str(), Some(LIVE_SURFACE_ERROR_FORBIDDEN));
+        assert_eq!(err["message"].as_str(), Some(expected_forbidden_msg));
+    }
+
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .redact_sensitive_screen(&allowed_surface_id, "Password prompt visible.")
+        .expect("redact");
+    let _ = recv_text_json(&mut ws).await;
+    ws.send(Message::Text(
+        json!({ "type": "resume" }).to_string().into(),
+    ))
+    .await
+    .expect("readonly resume");
+    let ro_resume_err = recv_text_json(&mut ws).await;
+    assert_eq!(
+        ro_resume_err["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+    );
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .clear_server_forced_pause(&allowed_surface_id)
+        .expect("clear");
+    let _ = recv_text_json(&mut ws).await;
+
+    let (_, unused_ro_ticket_val) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{allowed_surface_id}/ticket"),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let unused_ro_ticket = unused_ro_ticket_val["ticket"]
+        .as_str()
+        .expect("unused ticket");
+
+    assert!(h.server.state().batch2_state.revoke_device(&ro_session_id));
+    assert_ws_closed(&mut ws).await;
+
+    let (revoked_status, _) = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={allowed_surface_id}&ticket={unused_ro_ticket}"),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await
+    .expect_err("revoked device ticket must be purged and rejected");
+    assert_eq!(revoked_status, StatusCode::UNAUTHORIZED);
+
+    let (status, std_ticket_val) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{allowed_surface_id}/ticket"),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(std_ticket_val["canControl"].as_bool(), Some(true));
+    let std_ticket = std_ticket_val["ticket"].as_str().expect("std ticket");
+
+    let mut std_ws = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={allowed_surface_id}&ticket={std_ticket}"),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await
+    .expect("std ws connects");
+    let _ = recv_text_json(&mut std_ws).await;
+
+    assert!(
+        h.server
+            .state()
+            .batch2_state
+            .set_mobile_session_allowed_projects(
+                &std_session_id,
+                vec![h.foreign_project_id.clone()]
+            )
+    );
+    let shrink_ev = recv_text_json(&mut std_ws).await;
+    assert_eq!(shrink_ev["type"].as_str(), Some("error"));
+    assert_eq!(
+        shrink_ev["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_FORBIDDEN)
+    );
+    assert_ws_closed(&mut std_ws).await;
+
+    let (status, _) = http_json(
+        ts_port,
+        Method::GET,
+        &format!("/api/live-surfaces/{allowed_surface_id}"),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for (method, path) in [
+        (
+            Method::GET,
+            format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        ),
+        (
+            Method::POST,
+            format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        ),
+        (
+            Method::GET,
+            format!("/api/live-surfaces/{allowed_surface_id}"),
+        ),
+        (
+            Method::POST,
+            format!("/api/live-surfaces/{allowed_surface_id}/ticket"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/live-surfaces/{allowed_surface_id}"),
+        ),
+    ] {
+        let (status, _) = http_json(
+            ts_port,
+            method,
+            &path,
+            Some(&qa_auth),
+            Some(tailnet_host),
+            None,
+            Some(json!({ "kind": "android" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "qa:node must be denied on {path}"
+        );
+    }
+
+    let _ = ts_stop.send(true);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn ingress_binding_and_ssh_attach_origin_are_enforced_without_burning_tickets() {
+    let h = TestHarness::start("ingress-bind").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let (status, created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "chrome" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let surface_id = created["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (status, local_ticket_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let local_ticket = local_ticket_val["ticket"].as_str().expect("local ticket");
+
+    let tailnet_host = "bind-check.tailnet.ts.net";
+    let (ts_port, ts_stop) = h.spawn_tailscale_ingress(tailnet_host).await;
+    let (ts_status, _) = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={local_ticket}"),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await
+    .expect_err("Local ticket must be rejected on TailscaleServe");
+    assert_eq!(ts_status, StatusCode::UNAUTHORIZED);
+
+    let attach_port = h
+        .server
+        .state()
+        .ssh_attach
+        .bound_port()
+        .expect("attach port");
+    let attach_origin = "http://127.0.0.1:4173";
+    let issued_attach = h
+        .server
+        .state()
+        .ssh_attach
+        .issue_code(HostMode::Normal, Some("Mac GPUI".to_owned()), Some(60))
+        .expect("issue attach code");
+    let exchanged = h
+        .server
+        .state()
+        .ssh_attach
+        .exchange_code(af_desk_server::ssh_attach::DeviceExchangeInput {
+            code: &issued_attach.code,
+            device_label: Some("Mac GPUI"),
+            instance_id: None,
+            origin: Some(attach_origin),
+            peer_key: Some("127.0.0.1"),
+        })
+        .expect("exchange device code");
+    let cookie_header = exchanged
+        .set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    let (missing_origin_status, missing_origin_body) = ws_connect(
+        attach_port,
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={local_ticket}"),
+        Some(&format!("127.0.0.1:{attach_port}")),
+        None,
+        None,
+    )
+    .await
+    .expect_err("ssh_attach /ws/live-surface without Origin must be 403 forbidden_origin");
+    assert_eq!(missing_origin_status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        missing_origin_body["error"]["code"].as_str(),
+        Some("forbidden_origin")
+    );
+
+    let (ssh_wrong_ticket_status, _) = ws_connect(
+        attach_port,
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={local_ticket}"),
+        Some(&format!("127.0.0.1:{attach_port}")),
+        None,
+        Some(attach_origin),
+    )
+    .await
+    .expect_err("Local ticket must be rejected on SshAttach");
+    assert_eq!(ssh_wrong_ticket_status, StatusCode::UNAUTHORIZED);
+
+    let mut local_ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={local_ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("Local ticket must remain unconsumed after cross-ingress rejections");
+    assert_eq!(
+        recv_text_json(&mut local_ws).await["type"].as_str(),
+        Some("ready")
+    );
+
+    let (missing_origin_ticket_status, _) = http_json(
+        attach_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        None,
+        Some(&format!("127.0.0.1:{attach_port}")),
+        Some(("cookie", &cookie_header)),
+        None,
+    )
+    .await;
+    assert_eq!(missing_origin_ticket_status, StatusCode::FORBIDDEN);
+
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, attach_port))
+        .await
+        .expect("connect attach");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/live-surfaces/{surface_id}/ticket"))
+        .header("host", format!("127.0.0.1:{attach_port}"))
+        .header("origin", attach_origin)
+        .header("cookie", &cookie_header)
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from_static(b"{}")))
+        .expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = resp.into_body().collect().await.expect("body").to_bytes();
+    let ssh_ticket_body: Value = serde_json::from_slice(&raw).expect("json");
+    let ssh_ticket = ssh_ticket_body["ticket"].as_str().expect("ssh ticket");
+
+    let (bad_origin_status, _) = ws_connect(
+        attach_port,
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ssh_ticket}"),
+        Some(&format!("127.0.0.1:{attach_port}")),
+        None,
+        Some("http://127.0.0.1:9999"),
+    )
+    .await
+    .expect_err("ssh_attach ticket must reject mismatched Origin");
+    assert_eq!(bad_origin_status, StatusCode::UNAUTHORIZED);
+
+    let (ssh_on_local_status, _) = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ssh_ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("ssh_attach ticket must be rejected on Local ingress");
+    assert_eq!(ssh_on_local_status, StatusCode::UNAUTHORIZED);
+
+    let mut ssh_ws = ws_connect(
+        attach_port,
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ssh_ticket}"),
+        Some(&format!("127.0.0.1:{attach_port}")),
+        None,
+        Some(attach_origin),
+    )
+    .await
+    .expect("ssh_attach ticket connects with exact bound_origin");
+    assert_eq!(
+        recv_text_json(&mut ssh_ws).await["type"].as_str(),
+        Some("ready")
+    );
+
+    let _ = ts_stop.send(true);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_single_enforced_on_docked_surfaces_reconnect_idle_gen_and_frame_flood_safety() {
+    let mgr = Arc::new(LiveSurfaceSessionManager::with_timeouts(
+        Duration::from_millis(80),
+        Duration::from_secs(30),
+    ));
+    let s1 = mgr
+        .create_surface(
+            "sess-1",
+            serde_json::from_value(json!({
+                "kind": "android",
+                "targetId": "avd-1",
+                "viewerMode": "docked"
+            }))
+            .expect("req1"),
+            true,
+        )
+        .expect("s1");
+    let s2 = mgr
+        .create_surface(
+            "sess-1",
+            serde_json::from_value(json!({
+                "kind": "ios",
+                "targetId": "sim-1",
+                "viewerMode": "pip"
+            }))
+            .expect("req2"),
+            true,
+        )
+        .expect("s2");
+    let slot1 = mgr.get_slot(&s1.surface_id).expect("slot1");
+    let slot2 = mgr.get_slot(&s2.surface_id).expect("slot2");
+
+    let mut v1 = mgr
+        .register_viewer(
+            &slot1,
+            "mobile:standard",
+            true,
+            LiveSurfaceViewerMode::Docked,
+            Some(15),
+            Some("mob-sess-1".to_owned()),
+        )
+        .expect("v1");
+    assert_eq!(v1.viewer_mode, LiveSurfaceViewerMode::MobileSingle);
+    mgr.update_viewer_mode(
+        &slot1,
+        &mut v1,
+        LiveSurfaceViewerMode::Pip,
+        Some("mob-sess-1".to_owned()),
+    );
+    assert_eq!(v1.viewer_mode, LiveSurfaceViewerMode::MobileSingle);
+
+    let mut rx1 = slot1.subscribe_control();
+    let v1_reconnect = mgr
+        .register_viewer(
+            &slot1,
+            "mobile:standard",
+            true,
+            LiveSurfaceViewerMode::Docked,
+            Some(15),
+            Some("mob-sess-1".to_owned()),
+        )
+        .expect("same surface reconnect");
+    assert_eq!(slot1.current_state(), LiveSurfaceState::Live);
+    let evicted = tokio::time::timeout(Duration::from_secs(1), rx1.recv())
+        .await
+        .expect("evict")
+        .expect("ev");
+    assert!(matches!(
+        evicted,
+        LiveSurfaceBroadcast::ViewerReplaced { viewer_id, .. } if viewer_id == v1.viewer_id
+    ));
+
+    let v2 = mgr
+        .register_viewer(
+            &slot2,
+            "mobile:standard",
+            true,
+            LiveSurfaceViewerMode::Pip,
+            Some(15),
+            Some("mob-sess-1".to_owned()),
+        )
+        .expect("switch to s2");
+    assert_eq!(slot1.current_state(), LiveSurfaceState::Paused);
+    assert_eq!(slot2.current_state(), LiveSurfaceState::Live);
+
+    let v1_back = mgr
+        .register_viewer(
+            &slot1,
+            "mobile:standard",
+            true,
+            LiveSurfaceViewerMode::Docked,
+            Some(15),
+            Some("mob-sess-1".to_owned()),
+        )
+        .expect("switch back to s1");
+    assert_eq!(slot1.current_state(), LiveSurfaceState::Live);
+    assert_eq!(slot2.current_state(), LiveSurfaceState::Paused);
+
+    let _ = v1_reconnect;
+    let _ = v2;
+    let mut rx1_idle = slot1.subscribe_control();
+    mgr.unregister_viewer(&slot1, &v1_back.viewer_id);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let v1_fast = mgr
+        .register_viewer(
+            &slot1,
+            "mobile:standard",
+            true,
+            LiveSurfaceViewerMode::MobileSingle,
+            Some(15),
+            Some("mob-sess-1".to_owned()),
+        )
+        .expect("fast reconnect cancels idle timer");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(slot1.current_state(), LiveSurfaceState::Live);
+    assert!(mgr.get_slot(&s1.surface_id).is_some());
+
+    mgr.unregister_viewer(&slot1, &v1_fast.viewer_id);
+    let shutdown_ev = tokio::time::timeout(Duration::from_secs(2), rx1_idle.recv())
+        .await
+        .expect("idle shutdown")
+        .expect("ev");
+    assert!(matches!(
+        shutdown_ev,
+        LiveSurfaceBroadcast::Shutdown { reason_code, .. } if reason_code == "idle_timeout"
+    ));
+    assert!(mgr.get_slot(&s1.surface_id).is_none());
+
+    let s3 = mgr
+        .create_surface(
+            "sess-1",
+            serde_json::from_value(json!({ "kind": "chrome" })).expect("req3"),
+            true,
+        )
+        .expect("s3");
+    let slot3 = mgr.get_slot(&s3.surface_id).expect("slot3");
+    let mut rx3 = slot3.subscribe_control();
+    for seq in 1..=200 {
+        slot3
+            .publish_frame(
+                LiveSurfaceFrameHeader {
+                    version: LIVE_SURFACE_FRAME_VERSION,
+                    codec: LiveSurfaceFrameCodec::Jpeg,
+                    rotation_deg: 0,
+                    generation: 1,
+                    frame_seq: seq,
+                    timestamp_ms: 1798296720000 + seq,
+                    width: 1280,
+                    height: 720,
+                },
+                vec![0xff, 0xd8, (seq & 0xff) as u8, 0xff, 0xd9],
+            )
+            .expect("publish flood");
+    }
+    mgr.redact_sensitive_screen(&s3.surface_id, "Auth wall")
+        .expect("redact");
+    mgr.shutdown().await;
+    let mut saw_redact = false;
+    let mut saw_shutdown = false;
+    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx3.recv()).await {
+        match ev {
+            LiveSurfaceBroadcast::Event(LiveSurfaceServerMessage::State(st))
+                if st.reason_code.as_deref() == Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN) =>
+            {
+                saw_redact = true;
+            }
+            LiveSurfaceBroadcast::Shutdown { reason_code, .. }
+                if reason_code == "server_shutdown" =>
+            {
+                saw_shutdown = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_redact, "frame flood must never drop redaction state");
+    assert!(saw_shutdown, "frame flood must never drop shutdown event");
+}
+
+#[tokio::test]
+async fn client_pause_rejects_server_forced_reasons_and_redaction_join_resumes_automatically() {
+    let h = TestHarness::start("r3-regressions").await;
+    let auth = format!("Bearer {TOKEN}");
+
+    let (status, created_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-pixel-10",
+            "viewerMode": "docked",
+            "maxFps": 15
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let surface_id = created_val["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (_, t1_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let t1 = t1_val["ticket"].as_str().expect("t1").to_string();
+    let mut ws1 = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={t1}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws1 connect");
+    let ready1 = recv_text_json(&mut ws1).await;
+    assert_eq!(ready1["type"].as_str(), Some("ready"));
+
+    let slot = h
+        .server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .get_slot(&surface_id)
+        .expect("slot");
+
+    for forged_reason in ["sensitive_screen", "device_locked", "unknown_reason"] {
+        ws1.send(Message::Text(
+            json!({ "type": "pause", "reason": forged_reason })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send forged pause");
+        let err = recv_text_json(&mut ws1).await;
+        assert_eq!(err["type"].as_str(), Some("error"));
+        assert_eq!(
+            err["code"].as_str(),
+            Some(LIVE_SURFACE_ERROR_INVALID_INPUT),
+            "forged reason={forged_reason} err={err}"
+        );
+        assert_eq!(slot.current_state(), LiveSurfaceState::Live);
+    }
+
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .redact_sensitive_screen(&surface_id, "Authentication screen active.")
+        .expect("redact");
+    let redact_ev = recv_text_json(&mut ws1).await;
+    assert_eq!(redact_ev["type"].as_str(), Some("state"));
+    assert_eq!(
+        redact_ev["reasonCode"].as_str(),
+        Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+    );
+
+    let (_, t2_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let t2 = t2_val["ticket"].as_str().expect("t2").to_string();
+    let mut ws2 = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={t2}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws2 connect while redacted");
+    let ready2 = recv_text_json(&mut ws2).await;
+    assert_eq!(ready2["type"].as_str(), Some("ready"));
+    assert_eq!(ready2["state"].as_str(), Some("paused"));
+
+    let (_, summary_val) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surface_id}"),
+        Some(&auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(summary_val["activeViewers"].as_u64(), Some(2));
+
+    let no_frame = tokio::time::timeout(Duration::from_millis(120), ws2.next()).await;
+    assert!(
+        no_frame.is_err(),
+        "viewer joining during redaction must not receive frames"
+    );
+
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .clear_server_forced_pause(&surface_id)
+        .expect("clear redaction");
+    let live2 = recv_text_json(&mut ws2).await;
+    assert_eq!(live2["type"].as_str(), Some("state"));
+    assert_eq!(live2["state"].as_str(), Some("live"));
+    let live_gen = live2["generation"].as_u64().expect("live generation");
+
+    slot.publish_frame(
+        LiveSurfaceFrameHeader {
+            version: LIVE_SURFACE_FRAME_VERSION,
+            codec: LiveSurfaceFrameCodec::Jpeg,
+            rotation_deg: 0,
+            generation: live_gen,
+            frame_seq: 1,
+            timestamp_ms: 1798296720500,
+            width: 1080,
+            height: 2400,
+        },
+        vec![0xff, 0xd8, 0x0a, 0xff, 0xd9],
+    )
+    .expect("publish post-redaction frame");
+
+    let mut saw_binary = false;
+    for _ in 0..3 {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws2.next())
+            .await
+            .expect("ws2 recv timeout")
+            .expect("ws2 open")
+            .expect("ws2 frame");
+        if let Message::Binary(bytes) = msg {
+            let (hdr, payload) = decode_live_surface_frame(&bytes).expect("decode AFLS frame");
+            assert_eq!(hdr.generation, live_gen);
+            assert_eq!(hdr.frame_seq, 1);
+            assert_eq!(payload, &[0xff, 0xd8, 0x0a, 0xff, 0xd9]);
+            saw_binary = true;
+            break;
+        }
+    }
+    assert!(
+        saw_binary,
+        "viewer connected during redaction must receive frames after clear without client resume"
+    );
+
+    h.shutdown().await;
+}

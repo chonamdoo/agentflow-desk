@@ -265,6 +265,12 @@ object DeskRealtimeEventParser {
                     DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
                 }
 
+            "bot.approval.created",
+            "bot.approval.approved",
+            "bot.approval.denied",
+            "bot.approval.consumed",
+            -> DeskRealtimeEvent.BotApprovalsChanged(timestampMs)
+
             "bot.page_updated" -> {
                 val botId = payload.optionalString("botId") ?: return null
                 val pageId = payload.optionalString("pageId") ?: return null

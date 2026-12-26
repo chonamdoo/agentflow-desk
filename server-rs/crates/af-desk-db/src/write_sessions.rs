@@ -4253,7 +4253,8 @@ impl DeskDb {
                         "sessionId": sid,
                         "threadId": tid,
                         "turnId": trid,
-                        "item": item_json
+                        "itemId": item_id,
+                        "bodyOmitted": true
                     }),
                 )?;
                 append_event_on_conn(
@@ -4322,9 +4323,19 @@ impl DeskDb {
             )?;
             if inserted != 0 {
                 upsert_item_search_on_conn(tx, session_id, &id, "assistant_message", &item)?;
-                append_event_on_conn(tx, Some(session_id), "agent.item.completed", &json!({
-                    "type": "item.completed", "sessionId":session_id, "threadId":thread_id, "turnId":turn_id, "item":item,
-                }))?;
+                append_event_on_conn(
+                    tx,
+                    Some(session_id),
+                    "agent.item.completed",
+                    &json!({
+                        "type": "item.completed",
+                        "sessionId": session_id,
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": id,
+                        "bodyOmitted": true,
+                    }),
+                )?;
             }
             Ok(())
         }))

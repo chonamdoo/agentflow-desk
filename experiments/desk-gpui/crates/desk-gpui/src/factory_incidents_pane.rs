@@ -2435,16 +2435,19 @@ impl FactoryIncidentsPane {
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let incidents = client.get_incidents_store().await;
-            let project_bundle = match pid.as_deref() {
-                Some(project_id) => {
-                    let factory = client.get_factory_state(project_id).await;
-                    let scorecard = client.get_factory_scorecard(project_id, 30).await;
-                    let vision = client.get_project_vision(project_id).await;
-                    Some((factory, scorecard, vision))
+            let (incidents, project_bundle) = tokio::join!(client.get_incidents_store(), async {
+                match pid.as_deref() {
+                    Some(project_id) => {
+                        let (factory, scorecard, vision) = tokio::join!(
+                            client.get_factory_state(project_id),
+                            client.get_factory_scorecard(project_id, 30),
+                            client.get_project_vision(project_id),
+                        );
+                        Some((factory, scorecard, vision))
+                    }
+                    None => None,
                 }
-                None => None,
-            };
+            });
             let _ = tx.send((incidents, project_bundle)).await;
         });
         cx.spawn(async move |this, cx| {
@@ -2502,11 +2505,16 @@ impl FactoryIncidentsPane {
                             pane.scorecard = Some(sc);
                         }
                         if !pane.vision_saving
+                            && !pane.vision_editor.is_composing()
                             && let Ok(vis) = vision_res
                         {
                             let text = ProjectVisionResponse::vision_text(&vis);
+                            let unchanged =
+                                pane.vision_raw == text && pane.vision_editor.text() == text;
                             pane.vision_raw = text.clone();
-                            pane.vision_editor.reset(&text);
+                            if !unchanged {
+                                pane.vision_editor.reset(&text);
+                            }
                         }
                     }
                     cx.notify();

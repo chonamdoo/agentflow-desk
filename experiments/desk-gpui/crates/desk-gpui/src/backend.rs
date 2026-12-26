@@ -760,6 +760,7 @@ pub enum BackendMsg {
     OpenRoutineModal {
         bot_id: String,
         routine: Option<BotRoutineSummary>,
+        workflows: Option<Vec<WorkflowDefinitionRecord>>,
     },
     CloseRoutineModal,
     RoutineSaved(Result<String, String>),
@@ -1153,6 +1154,8 @@ pub enum BackendMsg {
     SettingsDocumentLoaded {
         connection: u64,
         from_patch: bool,
+        factory_request: u64,
+        self_improvement_request: u64,
         result: Result<Box<SettingsDocument>, String>,
     },
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
@@ -1200,8 +1203,14 @@ pub enum BackendMsg {
         result: Result<UsageBreakdownResponse, String>,
     },
     UsageServerLimitsLoaded(u64, u64, Result<UsageLimitsResponse, String>),
-    UsageBudgetsLoaded(Result<UsageBudgetsResponse, String>),
+    UsageBudgetsLoaded {
+        connection: u64,
+        request_gen: u64,
+        result: Result<UsageBudgetsResponse, String>,
+    },
     UsageSettingsLoaded {
+        connection: u64,
+        request_gen: u64,
         saved: bool,
         result: Result<UsageSettingsResponse, String>,
     },
@@ -1213,7 +1222,12 @@ pub enum BackendMsg {
         to: Option<String>,
         result: Result<UsageSessionSummary, String>,
     },
-    UsageProjectLoaded(Result<UsageProjectSummary, String>),
+    UsageProjectLoaded {
+        connection: u64,
+        request_gen: u64,
+        project_id: String,
+        result: Result<UsageProjectSummary, String>,
+    },
     UsageCsvExported(Result<String, String>),
     StatusBarSessionUsageLoaded {
         connection: u64,
@@ -1326,6 +1340,18 @@ impl BackendMsg {
                 ..
             }
             | Self::SettingsDocumentLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::UsageBudgetsLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::UsageSettingsLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::UsageProjectLoaded {
                 connection: generation,
                 ..
             }
@@ -2671,6 +2697,33 @@ impl BackendController {
             .reserve(connection);
         let request = epoch.map_or(0, |epoch| epoch.fetch_add(1, Ordering::AcqRel) + 1);
         Some((client.clone(), request, turn))
+    }
+
+    fn ordered_settings_document_client(
+        &self,
+        connection: u64,
+    ) -> Option<(DeskClient, u64, u64, SettingsTurn)> {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection {
+            return None;
+        }
+        let client = slot.as_ref()?;
+        let (turn, factory_request, self_improvement_request) = {
+            let mut order = self.settings_order.lock().expect("settings order");
+            let turn = order.reserve(connection);
+            let factory_request = self.factory_settings_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let self_improvement_request = self
+                .self_improvement_settings_gen
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            (turn, factory_request, self_improvement_request)
+        };
+        Some((
+            client.clone(),
+            factory_request,
+            self_improvement_request,
+            turn,
+        ))
     }
 
     pub(crate) fn accepts_factory_settings(&self, connection: u64, request: u64) -> bool {
@@ -5847,7 +5900,9 @@ impl BackendController {
 
     pub fn refresh_settings_document(&self) {
         let connection = self.connection_generation();
-        let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
+        let Some((client, factory_request, self_improvement_request, mut turn)) =
+            self.ordered_settings_document_client(connection)
+        else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -5862,6 +5917,8 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: false,
+                    factory_request,
+                    self_improvement_request,
                     result: res,
                 })
                 .await;
@@ -5873,6 +5930,8 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch: true,
+                factory_request: 0,
+                self_improvement_request: 0,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -5900,6 +5959,8 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: true,
+                    factory_request: 0,
+                    self_improvement_request: 0,
                     result: res,
                 })
                 .await;
@@ -8803,11 +8864,14 @@ impl BackendController {
     }
 
     /// Queries `GET /api/usage/budgets` and posts [`BackendMsg::UsageBudgetsLoaded`].
-    pub fn load_usage_budgets(&self, tz_offset_minutes: i32) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageBudgetsLoaded(Err(
-                "Nara 서버에 연결되지 않았습니다.".to_string(),
-            )));
+    pub fn load_usage_budgets(&self, request_gen: u64, tz_offset_minutes: i32) {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageBudgetsLoaded {
+                connection,
+                request_gen,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
@@ -8816,13 +8880,20 @@ impl BackendController {
                 .get_usage_budgets_with_tz(Some(tz_offset_minutes))
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(BackendMsg::UsageBudgetsLoaded(res)).await;
+            let _ = tx
+                .send(BackendMsg::UsageBudgetsLoaded {
+                    connection,
+                    request_gen,
+                    result: res,
+                })
+                .await;
         });
     }
 
     /// Queries `GET /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
-    pub fn load_usage_settings(&self) {
-        let Some(client) = self.current_desk_client() else {
+    pub fn load_usage_settings(&self, request_gen: u64) {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -8833,6 +8904,8 @@ impl BackendController {
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::UsageSettingsLoaded {
+                    connection,
+                    request_gen,
                     saved: false,
                     result: res,
                 })
@@ -8841,9 +8914,12 @@ impl BackendController {
     }
 
     /// Persists usage settings via `PUT /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
-    pub fn save_usage_settings(&self, settings: UsageSettings) {
-        let Some(client) = self.current_desk_client() else {
+    pub fn save_usage_settings(&self, request_gen: u64, settings: UsageSettings) {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageSettingsLoaded {
+                connection,
+                request_gen,
                 saved: true,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
@@ -8857,6 +8933,8 @@ impl BackendController {
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::UsageSettingsLoaded {
+                    connection,
+                    request_gen,
                     saved: true,
                     result: res,
                 })
@@ -8964,8 +9042,9 @@ impl BackendController {
     }
 
     /// Queries `GET /api/usage/projects/{id}` and posts [`BackendMsg::UsageProjectLoaded`].
-    pub fn load_usage_project(&self, project_id: String) {
-        let Some(client) = self.current_desk_client() else {
+    pub fn load_usage_project(&self, request_gen: u64, project_id: String) {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -8974,7 +9053,14 @@ impl BackendController {
                 .get_usage_project(&project_id)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(BackendMsg::UsageProjectLoaded(res)).await;
+            let _ = tx
+                .send(BackendMsg::UsageProjectLoaded {
+                    connection,
+                    request_gen,
+                    project_id,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -9052,34 +9138,23 @@ impl BackendController {
             )));
             return;
         };
-        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            let _ = fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
-            let routine_res = match client.get_bot_detail(&bot_id).await {
-                Ok(detail) => {
-                    if let Some(routine) = detail
-                        .routines
-                        .into_iter()
-                        .find(|r| r.routine_id == routine_id)
-                    {
-                        Ok(Some(routine))
-                    } else {
-                        match client.list_bot_routines(&bot_id).await {
-                            Ok(routines) => {
-                                Ok(routines.into_iter().find(|r| r.routine_id == routine_id))
-                            }
-                            Err(err) => Err(err),
-                        }
-                    }
-                }
-                Err(err) => Err(err),
-            };
-            match routine_res {
+            let (routines_res, workflows_res) = tokio::join!(
+                client.list_bot_routines(&bot_id),
+                client.list_bot_workflows(&bot_id),
+            );
+            if !tx.current() {
+                return;
+            }
+            match routines_res
+                .map(|routines| routines.into_iter().find(|r| r.routine_id == routine_id))
+            {
                 Ok(Some(routine)) => {
                     let _ = tx
                         .send(BackendMsg::OpenRoutineModal {
                             bot_id,
                             routine: Some(routine),
+                            workflows: workflows_res.ok(),
                         })
                         .await;
                 }
@@ -9935,12 +10010,13 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = match client.get_mcp_marketplace_catalog().await {
-                Ok(catalog) => match client.list_mcp_marketplace_installs().await {
-                    Ok(installs) => Ok((catalog, installs.installs)),
-                    Err(err) => Err(err.to_string()),
-                },
-                Err(err) => Err(err.to_string()),
+            let (catalog_res, installs_res) = tokio::join!(
+                client.get_mcp_marketplace_catalog(),
+                client.list_mcp_marketplace_installs(),
+            );
+            let res = match (catalog_res, installs_res) {
+                (Ok(catalog), Ok(installs)) => Ok((catalog, installs.installs)),
+                (Err(err), _) | (_, Err(err)) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::McpMarketplaceLoaded(res)).await;
         });
@@ -11594,15 +11670,17 @@ fn spawn_missing_bot_detail_fetch(
 async fn fetch_network_bundle(
     client: &DeskClient,
 ) -> std::result::Result<NetworkStateBundle, String> {
-    let network = client
-        .get_network_status()
-        .await
-        .map_err(|e| e.to_string())?;
-    let (tailscale, tailscale_error) = match client.get_tailscale_status().await {
+    let (network_res, tailscale_res, vpn_probe_res) = tokio::join!(
+        client.get_network_status(),
+        client.get_tailscale_status(),
+        client.probe_tailscale_vpn(),
+    );
+    let network = network_res.map_err(|e| e.to_string())?;
+    let (tailscale, tailscale_error) = match tailscale_res {
         Ok(ts) => (Some(ts), None),
         Err(err) => (None, Some(err.to_string())),
     };
-    let vpn_probe = client.probe_tailscale_vpn().await.ok();
+    let vpn_probe = vpn_probe_res.ok();
     Ok(NetworkStateBundle {
         network,
         tailscale,
@@ -14098,6 +14176,23 @@ mod tests {
             BackendMsg::ProviderAccountsLoaded(3, 1, Err("server A".into())),
             BackendMsg::UsageLimitsLoaded(3, 1, Err("server A".into())),
             BackendMsg::UsageServerLimitsLoaded(3, 1, Err("server A".into())),
+            BackendMsg::UsageBudgetsLoaded {
+                connection: 3,
+                request_gen: 1,
+                result: Err("server A".into()),
+            },
+            BackendMsg::UsageSettingsLoaded {
+                connection: 3,
+                request_gen: 1,
+                saved: false,
+                result: Err("server A".into()),
+            },
+            BackendMsg::UsageProjectLoaded {
+                connection: 3,
+                request_gen: 1,
+                project_id: "proj-a".into(),
+                result: Err("server A".into()),
+            },
             BackendMsg::UsageRefreshFinished(3, 1, Ok(())),
             BackendMsg::ProviderAccountActionResult(3, 1, Ok(())),
             BackendMsg::AccountLoginCommandLoaded(3, 1, Err("server A".into())),
@@ -14464,6 +14559,57 @@ mod tests {
             body.len()
         );
         socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[test]
+    fn fetch_network_bundle_keeps_network_when_tailscale_and_probe_fail() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let client =
+                    DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+                let server = tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    for _ in 0..3 {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut buf = vec![0u8; 4096];
+                        let n = socket.read(&mut buf).await.unwrap();
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let line = req.lines().next().unwrap_or_default();
+                        if line.starts_with("GET /api/network/tailscale/probe ") {
+                            settings_reply(socket, "503 Unavailable", "{}").await;
+                        } else if line.starts_with("GET /api/network/tailscale ") {
+                            settings_reply(
+                                socket,
+                                "503 Unavailable",
+                                r#"{"error":{"message":"tailscale down"}}"#,
+                            )
+                            .await;
+                        } else if line.starts_with("GET /api/network ") {
+                            settings_reply(socket, "200 OK", r#"{"enabled":true,"port":4880}"#)
+                                .await;
+                        } else {
+                            panic!("unexpected request: {line}");
+                        }
+                    }
+                });
+                let bundle = fetch_network_bundle(&client).await.unwrap();
+                server.await.unwrap();
+                assert!(bundle.network.enabled);
+                assert_eq!(bundle.network.port, 4880);
+                assert!(bundle.tailscale.is_none());
+                assert!(bundle.tailscale_error.is_some());
+                assert!(bundle.vpn_probe.is_none());
+            })
+            .await
+            .unwrap();
+        });
     }
 
     #[test]
@@ -15089,7 +15235,8 @@ mod tests {
                     BackendMsg::SettingsDocumentLoaded {
                         connection: c,
                         from_patch: false,
-                        result: Err(_)
+                        result: Err(_),
+                        ..
                     } if c == connection
                 ));
                 stop(3).await;
@@ -15110,7 +15257,8 @@ mod tests {
                     BackendMsg::SettingsDocumentLoaded {
                         connection: c,
                         from_patch: true,
-                        result: Ok(doc)
+                        result: Ok(doc),
+                        ..
                     } if c == connection && doc.automations.enabled
                 ));
                 settings_reply(discovery, "200 OK", r#"{"ok":true,"killSwitch":false,"revision":0}"#).await;

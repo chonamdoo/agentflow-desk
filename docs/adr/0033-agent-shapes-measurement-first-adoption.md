@@ -459,10 +459,10 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 
 | 확인한 사실 | 근거 |
 |---|---|
-| 바인딩된 1:1 봇은 프로젝트 디렉터리를, 세션 `@봇` 턴은 세션 cwd를 그대로 쓴다 | `bot_chat_runner.rs:1186-1190,4861-4885`, `af-desk-db/src/read_bots.rs:825-846` |
+| 바인딩된 1:1 봇은 프로젝트 디렉터리를, 세션 `@봇` 턴은 세션 cwd를 그대로 쓴다 | `bot_chat_runner.rs:1186-1190,4861-4885`, `server-rs/crates/af-desk-db-bots/src/read_bots.rs:883-912` |
 | 권한 판정 `for_bot_turn`은 cwd를 받지 않는다 | `providers/mod.rs:852-856` |
 | 봇의 저장소 코딩 경로로 `af` 위임이 이미 있다 | `routes_batch3/bots_platform.rs:2814,4620`(룸, 봇) |
-| 격리 worktree 표 `bot_worktrees`(`mirror_repo_path` 포함)와 조회·삭제 경로는 있으나 행을 넣는 코드는 시험에만 있다 | `af-desk-db/src/write_bots.rs:4872-4901`, `tests/gap_closure_integration.rs:606` |
+| 격리 worktree 표 `bot_worktrees`(`mirror_repo_path` 포함)와 조회·삭제 경로는 있으나 행을 넣는 코드는 시험에만 있다 | `server-rs/crates/af-desk-db-bots/src/write_bots.rs:4932-4961`, `tests/gap_closure_integration.rs:606` |
 | failover 후보는 harness+account+model로만 중복을 거른다. (가)였다면 failover가 harness를 바꿀 때 같은 봇의 쓰기 권한이 달라질 수 있었다 `[추정]` | `bot_chat_runner.rs:4244-4259` |
 | (2026-12-08 개정에서 더함) 턴마다 failover 후보를 프로바이더 지원 검사로 한 번 더 거른다. 이 거름은 cwd 없이 `for_bot_turn`으로 권한을 다시 계산한다. 그래서 cwd를 보고 내린 권한은 지금 이 거름에 닿지 않는다 | `bot_chat_runner.rs:3793-3818`(계산은 `:3801-3805`), `providers/mod.rs:141-151,852-856` |
 | 로컬 사용량: 활성 봇 1개(Claude, `workspace_write`), `bot_project_id` 바인딩 0건, `bot_worktrees` 0행 | `sqlite3 -readonly ~/.agentflow-desk/agentflow.db` (2026-12-08). 다른 기기 사용량은 `[미확인]` |

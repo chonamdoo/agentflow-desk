@@ -22,7 +22,7 @@ mod stream_tool_calls;
 pub mod synthetic;
 pub mod tool_calls;
 
-pub use feature_flags::{SkillOverrideStore, SkillSpec};
+pub use feature_flags::{SkillOverrideStore, SkillSpec, SubagentFormat};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::SessionRecord;
+pub use af_protocol::ProviderAccountCapabilities;
 use af_protocol::policy::ConfigWriteRoot;
 pub use af_protocol::providers::UsageMode;
 use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent_instructions::RepoInstructionFiles;
-use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
+use crate::agy_acp::AcpTurnPlan;
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
 use crate::cli_output::{effective_permission_policy, effective_tool_profile_for_policy};
@@ -96,15 +97,46 @@ macro_rules! supported_providers {
                 }
             }
 
-            pub const fn multi_account_capabilities(self) -> MultiAccountCapabilities {
+            pub const fn account_capabilities(self) -> ProviderAccountCapabilities {
                 match self {
-                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::ACCOUNT_CAPABILITIES),+
                 }
             }
 
+            pub const fn multi_account_capabilities(self) -> ProviderAccountCapabilities {
+                self.account_capabilities()
+            }
+
             pub const fn supports_individual_logout(self) -> bool {
-                matches!(self, SupportedProvider::Claude | SupportedProvider::Codex)
-                    || self.multi_account_capabilities().individual_logout
+                self.account_capabilities().supports_individual_logout()
+            }
+
+            pub const fn resets_bound_identity_on_rebind(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::RESET_BOUND_IDENTITY_ON_REBIND),+
+                }
+            }
+
+            pub fn reset_bound_identity_for_rebind(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                auth_generation: i64,
+            ) {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.reset_bound_identity_for_rebind(data_dir, account_id, auth_generation)),+
+                }
+            }
+
+            pub fn login_command_payload(
+                self,
+                account_id: &str,
+                data_dir: &Path,
+                validated_profile_dir: Option<&Path>,
+            ) -> Option<Value> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.build_login_command_payload(account_id, data_dir, validated_profile_dir)),+
+                }
             }
 
             pub const fn min_usage_fetch_interval_secs(self) -> u64 {
@@ -782,6 +814,8 @@ pub struct ProviderDescriptor {
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
+    pub af_worker: AfWorkerSpec,
+    pub isolation_args: IsolationArgs,
     pub unrecorded_worker: bool,
     pub cli_update: CliUpdateSpec,
     pub skills: SkillSpec,
@@ -870,11 +904,13 @@ impl ProviderDescriptor {
         enabled: bool,
         lock: Option<ReadOnlyLockState>,
     ) -> ProviderDescriptorDto {
-        let multi = SupportedProvider::from_id(self.id)
-            .map(SupportedProvider::multi_account_capabilities)
-            .unwrap_or(MultiAccountCapabilities::DEFAULT_DISABLED);
+        let multi = account_capabilities_for_provider_id(self.id);
         ProviderDescriptorDto {
             id: self.id.to_string(),
+            bot_binding_harness: ProviderId::resolve(self.id)
+                .map(|provider| provider.registration().bot_binding_harness)
+                .unwrap_or(self.id)
+                .to_string(),
             display_name: self.display_name.to_string(),
             aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
             enabled,
@@ -917,8 +953,13 @@ impl ProviderDescriptor {
                 history_hide: self.capabilities.history_hide,
                 hooks: self.capabilities.hooks,
                 skill_switches: self.capabilities.skill_switches,
+                mcp_sse: self.capabilities.mcp_sse,
                 visual_decision: self.models.visual_decision,
             },
+            skills_dir: self.skills.user_dir.map(ToString::to_string),
+            project_skills_dir: self.skills.project_dir.map(ToString::to_string),
+            subagent_dir: self.skills.subagent_dir.map(ToString::to_string),
+            subagent_format: self.skills.subagent_format,
             limit_scope: self.limit_scope.as_str().to_string(),
             usage_mode: self.capabilities.usage_mode.as_str().to_string(),
             usage_tokens: UsageTokensDto {
@@ -948,6 +989,7 @@ pub struct SetupSpec {
     pub login_args: &'static [&'static str],
     pub login_verification: LoginVerification,
     pub legacy_account_aliases: &'static [&'static str],
+    pub sdk_required: bool,
 }
 
 impl SetupSpec {
@@ -1293,7 +1335,49 @@ pub struct Capabilities {
     pub history_hide: bool,
     pub hooks: bool,
     pub skill_switches: bool,
+    pub mcp_sse: bool,
+    pub forbids_supervised_mutating_mcp: bool,
     pub cli_memory: CliMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExecArgs {
+    pub workspace_auto: &'static [&'static str],
+    pub full_bypass: &'static [&'static str],
+}
+
+impl WorkerExecArgs {
+    pub const NONE: Self = Self {
+        workspace_auto: &[],
+        full_bypass: &[],
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortArgFormat {
+    None,
+    Flag(&'static str),
+    TomlConfig(&'static str),
+}
+
+pub fn never_non_interactive_exec_args(_exec_args: &[String]) -> bool {
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AfWorkerSpec {
+    pub exec_args: WorkerExecArgs,
+    pub managed_cost_unobserved: bool,
+    pub model_flag: Option<&'static str>,
+    pub effort_arg: EffortArgFormat,
+    pub non_interactive_exec_args: fn(&[String]) -> bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolationArgs {
+    pub session: &'static [&'static str],
+    pub bot_extra: &'static [&'static str],
+    pub af_worker: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1335,6 +1419,7 @@ pub enum BotRouting {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderDescriptorDto {
     pub id: String,
+    pub bot_binding_harness: String,
     pub display_name: String,
     pub aliases: Vec<String>,
     pub enabled: bool,
@@ -1345,6 +1430,10 @@ pub struct ProviderDescriptorDto {
     pub manual_refresh_only: bool,
     pub model_refresh: ModelRefreshDto,
     pub capabilities: ProviderCapabilitiesDto,
+    pub skills_dir: Option<String>,
+    pub project_skills_dir: Option<String>,
+    pub subagent_dir: Option<String>,
+    pub subagent_format: SubagentFormat,
     pub cli_sync_supported: bool,
     pub cli_sync_path: Option<String>,
     pub config_root: Option<String>,
@@ -1370,30 +1459,46 @@ pub enum ModelRefreshDto {
     Manual,
 }
 
-/// Wire capabilities object inside `ProviderDescriptorDto`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MultiAccountCapabilities {
-    pub official_login: bool,
-    pub identity_verification: bool,
-    pub isolated_multi_profile: bool,
-    pub individual_logout: bool,
-    pub concurrent_multi_account: bool,
-    pub per_account_usage_source: bool,
-    pub latest_version_check: bool,
-    pub opt_in_auto_update: bool,
+pub fn account_capabilities_for_provider_id(raw_id: &str) -> ProviderAccountCapabilities {
+    SupportedProvider::from_id(raw_id)
+        .map(SupportedProvider::account_capabilities)
+        .unwrap_or(ProviderAccountCapabilities::DEFAULT_DISABLED)
 }
 
-impl MultiAccountCapabilities {
-    pub const DEFAULT_DISABLED: Self = Self {
-        official_login: false,
-        identity_verification: false,
-        isolated_multi_profile: false,
-        individual_logout: false,
-        concurrent_multi_account: false,
-        per_account_usage_source: false,
-        latest_version_check: false,
-        opt_in_auto_update: false,
+pub fn build_default_login_command_payload(
+    desc: &ProviderDescriptor,
+    account_id: &str,
+    data_dir: &Path,
+    validated_profile_dir: Option<&Path>,
+) -> Option<Value> {
+    let login_command = desc.setup.sign_in_command()?;
+    let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
+    argv.push(desc.binary_name);
+    argv.extend_from_slice(desc.setup.login_args);
+    let env_key = desc.account_env.profile_dir.env_var_name();
+    let mut env = BTreeMap::new();
+    let mut env_keys = Vec::new();
+    let dir = if let Some(pdir) = validated_profile_dir {
+        let s = pdir.display().to_string();
+        if !env_key.is_empty() {
+            env.insert(env_key.to_string(), s.clone());
+            env_keys.push(env_key.to_string());
+        }
+        s
+    } else {
+        crate::agy_account::resolve_user_home_dir(data_dir)
+            .display()
+            .to_string()
     };
+    Some(json!({
+        "accountId": account_id,
+        "command": login_command,
+        "argv": argv,
+        "envKeys": env_keys,
+        "env": env,
+        "cwd": dir,
+        "profileDir": dir,
+    }))
 }
 
 pub struct AccountIdentityProbeContext<'a> {
@@ -1414,6 +1519,7 @@ pub struct AccountIdentityProbeOutcome {
     pub identity_org: Option<String>,
     pub failure_class: Option<crate::account_auth_runtime::AccountFailureClass>,
     pub error_message: Option<String>,
+    pub snapshot: Option<crate::provider_secrets_store::AccountProbeSnapshot>,
 }
 
 pub struct AccountLogoutContext<'a> {
@@ -1466,6 +1572,8 @@ pub struct ProviderCapabilitiesDto {
     pub history_hide: bool,
     pub hooks: bool,
     pub skill_switches: bool,
+    #[serde(default)]
+    pub mcp_sse: bool,
     pub visual_decision: VisualDecisionSupport,
 }
 
@@ -1668,9 +1776,32 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
-    const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
-        MultiAccountCapabilities::DEFAULT_DISABLED;
+    const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
+        ProviderAccountCapabilities::DEFAULT_DISABLED;
+    const RESET_BOUND_IDENTITY_ON_REBIND: bool = false;
     const DESCRIPTOR: ProviderDescriptor;
+
+    fn reset_bound_identity_for_rebind(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _auth_generation: i64,
+    ) {
+    }
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        build_default_login_command_payload(
+            &Self::DESCRIPTOR,
+            account_id,
+            data_dir,
+            validated_profile_dir,
+        )
+    }
 
     fn probe_account_identity(
         &self,
@@ -1686,6 +1817,7 @@ pub trait ProviderAdapter:
                 identity_org: None,
                 failure_class: None,
                 error_message: None,
+                snapshot: None,
             }
         }
     }
@@ -2072,7 +2204,10 @@ impl ResolvedPermission {
         if !self.allows_mutating_external_mcp {
             return false;
         }
-        !(matches!(provider, SupportedProvider::Codex)
+        !(provider
+            .descriptor()
+            .capabilities
+            .forbids_supervised_mutating_mcp
             && matches!(self.policy, TurnPermissionPolicy::Supervised))
     }
 
@@ -2825,28 +2960,15 @@ impl SupportedProvider {
     }
 
     pub fn isolation_binding_args(self, isolation: IsolationScope) -> Vec<&'static str> {
-        match self {
-            Self::Claude => match isolation {
-                IsolationScope::Session => claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec(),
-                IsolationScope::Bot => {
-                    let mut args = claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec();
-                    args.extend_from_slice(claude::CLAUDE_BOT_ISOLATION_ARGS);
-                    args
-                }
-                IsolationScope::AfWorker => claude::CLAUDE_AF_WORKER_ISOLATION_ARGS.to_vec(),
-            },
-            Self::Codex => match isolation {
-                IsolationScope::Session => codex::CODEX_SESSION_ISOLATION_ARGS.to_vec(),
-                IsolationScope::Bot => {
-                    let mut args = codex::CODEX_SESSION_ISOLATION_ARGS.to_vec();
-                    args.extend_from_slice(codex::CODEX_BOT_ISOLATION_ARGS);
-                    args
-                }
-                IsolationScope::AfWorker => codex::CODEX_AF_WORKER_ISOLATION_ARGS.to_vec(),
-            },
-            Self::Agy => AGY_ACP_ARGS.to_vec(),
-            #[cfg(feature = "synthetic-provider")]
-            _ => synthetic::SYNTHETIC_ISOLATION_ARGS.to_vec(),
+        let spec = self.descriptor().isolation_args;
+        match isolation {
+            IsolationScope::Session => spec.session.to_vec(),
+            IsolationScope::Bot => {
+                let mut args = spec.session.to_vec();
+                args.extend_from_slice(spec.bot_extra);
+                args
+            }
+            IsolationScope::AfWorker => spec.af_worker.to_vec(),
         }
     }
 }
@@ -3091,6 +3213,270 @@ pub(crate) mod tests {
                 states[index]
             );
         }
+    }
+
+    #[test]
+    fn account_capabilities_match_fixture_and_synthetic_adapters_fail_closed() {
+        let fixture_raw = include_str!(
+            "../../../../../design/fixtures/provider-login/v1/05-capabilities-n-account.json"
+        );
+        let fixture: Value = serde_json::from_str(fixture_raw).expect("fixture json");
+        let profiles = fixture["profiles"].as_array().expect("profiles");
+        let expected_keys: std::collections::BTreeSet<&str> = profiles[0]["capabilities"]
+            .as_object()
+            .expect("caps obj")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        for provider in SupportedProvider::ALL {
+            let caps = provider.account_capabilities();
+            let encoded = serde_json::to_value(caps).expect("encode caps");
+            let actual_keys: std::collections::BTreeSet<&str> = encoded
+                .as_object()
+                .expect("encoded obj")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(actual_keys, expected_keys, "keys for {}", provider.id());
+            assert_eq!(
+                account_capabilities_for_provider_id(provider.id()),
+                caps,
+                "lookup for {}",
+                provider.id()
+            );
+            assert_eq!(
+                provider.supports_individual_logout(),
+                caps.supports_individual_logout(),
+                "logout for {}",
+                provider.id()
+            );
+        }
+
+        assert_eq!(
+            account_capabilities_for_provider_id("provider-unconfigured"),
+            ProviderAccountCapabilities::DEFAULT_DISABLED
+        );
+        assert_eq!(
+            account_capabilities_for_provider_id("ollama"),
+            ProviderAccountCapabilities::DEFAULT_DISABLED
+        );
+
+        let claude = SupportedProvider::Claude.account_capabilities();
+        assert!(claude.supports_multi_account());
+        assert!(claude.supports_individual_logout());
+        assert!(claude.supports_concurrent_multi_account());
+        assert!(!claude.per_account_usage_source);
+        assert!(claude.latest_version_check);
+        assert!(!claude.opt_in_auto_update);
+
+        let codex = SupportedProvider::Codex.account_capabilities();
+        assert!(codex.supports_multi_account());
+        assert!(codex.supports_individual_logout());
+        assert!(codex.supports_concurrent_multi_account());
+        assert!(codex.per_account_usage_source);
+        assert!(codex.latest_version_check);
+        assert!(!codex.opt_in_auto_update);
+
+        let agy = SupportedProvider::Agy.account_capabilities();
+        assert!(agy.official_login);
+        assert!(!agy.identity_verification);
+        assert!(!agy.isolated_multi_profile);
+        assert!(!agy.supports_multi_account());
+        assert!(!agy.supports_individual_logout());
+        assert!(!agy.supports_concurrent_multi_account());
+        assert!(!agy.per_account_usage_source);
+        assert!(!agy.latest_version_check);
+        assert!(!agy.opt_in_auto_update);
+        assert_eq!(
+            agy.official_login,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.official_login
+        );
+        assert_eq!(
+            agy.identity_verification,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.identity_verification
+        );
+        assert_eq!(
+            agy.isolated_multi_profile,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.isolated_multi_profile
+        );
+
+        struct FourthDisabledAdapter;
+        impl PermissionMapping for FourthDisabledAdapter {
+            type Plan = ();
+            fn permission_plan(&self, _permission: ResolvedPermission) {}
+        }
+        impl TurnLauncher for FourthDisabledAdapter {
+            fn launch(&self, _request: &TurnRequest<'_>) -> TurnTransport {
+                unreachable!("not launched")
+            }
+        }
+        impl SetupProbe for FourthDisabledAdapter {
+            async fn probe(&self, _env: &SetupProbeEnv) -> SetupCheck {
+                unreachable!("not probed")
+            }
+        }
+        impl ModelDiscoverer for FourthDisabledAdapter {
+            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl QuotaProbe for FourthDisabledAdapter {
+            async fn probe_quota(
+                &self,
+                _data_dir: &Path,
+                _home: &Path,
+                _env_path: Option<&str>,
+                _account: Option<&Value>,
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+                None
+            }
+        }
+        impl ProviderAdapter for FourthDisabledAdapter {
+            const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+                id: "provider-next-disabled",
+                aliases: &[],
+                binary_name: "next-cli",
+                display_name: "Next Disabled",
+                setup: SetupSpec {
+                    label: "Next Disabled",
+                    subtitle: "Synthetic",
+                    install: InstallHint {
+                        command: "next-cli install",
+                        docs_url: None,
+                    },
+                    login_command: "next-cli login",
+                    login_args: &["login"],
+                    login_verification: LoginVerification::DeferredToSession,
+                    legacy_account_aliases: &[],
+                    sdk_required: false,
+                },
+                ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+            };
+        }
+
+        struct FourthMultiAdapter;
+        impl PermissionMapping for FourthMultiAdapter {
+            type Plan = ();
+            fn permission_plan(&self, _permission: ResolvedPermission) {}
+        }
+        impl TurnLauncher for FourthMultiAdapter {
+            fn launch(&self, _request: &TurnRequest<'_>) -> TurnTransport {
+                unreachable!("not launched")
+            }
+        }
+        impl SetupProbe for FourthMultiAdapter {
+            async fn probe(&self, _env: &SetupProbeEnv) -> SetupCheck {
+                unreachable!("not probed")
+            }
+        }
+        impl ModelDiscoverer for FourthMultiAdapter {
+            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl QuotaProbe for FourthMultiAdapter {
+            async fn probe_quota(
+                &self,
+                _data_dir: &Path,
+                _home: &Path,
+                _env_path: Option<&str>,
+                _account: Option<&Value>,
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+                None
+            }
+        }
+        impl ProviderAdapter for FourthMultiAdapter {
+            const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities = ProviderAccountCapabilities {
+                official_login: true,
+                identity_verification: true,
+                isolated_multi_profile: true,
+                individual_logout: false,
+                concurrent_multi_account: true,
+                per_account_usage_source: false,
+                latest_version_check: false,
+                opt_in_auto_update: false,
+            };
+            const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+                id: "provider-next",
+                aliases: &[],
+                binary_name: "next-cli",
+                display_name: "Next Multi",
+                setup: SetupSpec {
+                    label: "Next Multi",
+                    subtitle: "Synthetic",
+                    install: InstallHint {
+                        command: "next-cli install",
+                        docs_url: None,
+                    },
+                    login_command: "next-cli login",
+                    login_args: &["login"],
+                    login_verification: LoginVerification::DeferredToSession,
+                    legacy_account_aliases: &[],
+                    sdk_required: false,
+                },
+                account_env: AccountEnvSpec {
+                    profile_dir: ProfileDirEnv::Custom("NEXT_HOME"),
+                    subscription_env_removals: &[],
+                    isolated_only_subscription_removals: &[],
+                    subscription_guard: SubscriptionGuard::Off,
+                    api_key: ApiKeyEnv {
+                        api_key_var: "",
+                        base_url_var: None,
+                        clear_vars_without_endpoint: &[],
+                        always_clear_vars: &[],
+                    },
+                },
+                ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+            };
+        }
+
+        let disabled_caps = <FourthDisabledAdapter as ProviderAdapter>::ACCOUNT_CAPABILITIES;
+        assert_eq!(disabled_caps, ProviderAccountCapabilities::DEFAULT_DISABLED);
+        assert!(!disabled_caps.official_login);
+        assert!(!disabled_caps.supports_multi_account());
+
+        let future_profile = profiles
+            .iter()
+            .find(|p| p["name"] == "future_custom_provider")
+            .expect("future_custom_provider fixture");
+        let fixture_caps: ProviderAccountCapabilities =
+            serde_json::from_value(future_profile["capabilities"].clone()).expect("fixture caps");
+        let multi_caps = <FourthMultiAdapter as ProviderAdapter>::ACCOUNT_CAPABILITIES;
+        assert_eq!(multi_caps, fixture_caps);
+        assert!(multi_caps.supports_multi_account());
+        assert!(multi_caps.supports_concurrent_multi_account());
+        assert!(!multi_caps.supports_individual_logout());
+        assert!(
+            future_profile["sampleAccounts"]
+                .as_array()
+                .expect("sampleAccounts")
+                .len()
+                >= 3
+        );
+
+        let fake_data = std::env::temp_dir().join("af-d20-s2-fourth-login-test");
+        let profile_dir = fake_data.join("profiles/next-03");
+        let payload = FourthMultiAdapter
+            .build_login_command_payload("next-03", &fake_data, Some(&profile_dir))
+            .expect("default login command payload");
+        assert_eq!(payload["accountId"], "next-03");
+        assert_eq!(payload["command"], "next-cli login");
+        assert_eq!(payload["argv"], json!(["next-cli", "login"]));
+        assert_eq!(payload["envKeys"], json!(["NEXT_HOME"]));
+        assert_eq!(
+            payload["env"]["NEXT_HOME"],
+            profile_dir.display().to_string()
+        );
+
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("cli_auth_expired"),
+            Some(crate::account_auth_runtime::AccountFailureClass::CliAuthExpired)
+        );
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("unknown_class"),
+            None
+        );
     }
 
     #[test]

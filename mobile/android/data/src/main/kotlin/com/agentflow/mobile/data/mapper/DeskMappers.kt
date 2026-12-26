@@ -53,6 +53,8 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SessionQuestion
 import com.agentflow.mobile.core.model.SessionQuestionOption
 import com.agentflow.mobile.core.model.SessionUserQuestion
+import com.agentflow.mobile.core.model.SkillScriptApproval
+import com.agentflow.mobile.core.model.SkillScriptFile
 import com.agentflow.mobile.core.model.SubagentControlPolicy
 import com.agentflow.mobile.core.model.SubagentItem
 import com.agentflow.mobile.core.model.FollowupList
@@ -144,6 +146,7 @@ import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.core.network.dto.SessionThreadDto
+import com.agentflow.mobile.core.network.dto.SkillScriptApprovalDto
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
@@ -196,6 +199,9 @@ object DeskMappers {
         val actionClass = ActionClass.fromWire(descriptorDto?.actionClass ?: dto.actionClass)
         val summary = (dto.summary ?: matchingCard?.summary)?.let(::mapSummary)
         val sendPreview = (dto.sendPreview ?: matchingCard?.sendPreview)?.let(::mapOutboundSendPreview)
+        val skillScript = (dto.skillScript ?: matchingCard?.skillScript)
+            ?.takeIf { it.skillId.isNotBlank() || it.files.isNotEmpty() }
+            ?.let(::mapSkillScript)
         return BotApprovalItem(
             approvalId = dto.approvalId,
             botId = dto.botId,
@@ -224,8 +230,23 @@ object DeskMappers {
             cardId = matchingCard?.cardId?.ifBlank { dto.cardId } ?: dto.cardId,
             summary = summary,
             sendPreview = sendPreview,
+            skillScript = skillScript,
         )
     }
+
+    fun mapSkillScript(dto: SkillScriptApprovalDto): SkillScriptApproval = SkillScriptApproval(
+        skillId = dto.skillId,
+        skillName = dto.skillName,
+        treeSha256 = dto.treeSha256,
+        files = dto.files.map { file ->
+            SkillScriptFile(
+                relPath = file.relPath,
+                sha256 = file.sha256,
+                bytes = file.bytes.coerceAtLeast(0L),
+            )
+        }.toImmutableList(),
+        keptUntil = dto.keptUntil,
+    )
 
     fun mapOutboundSendPreview(dto: OutboundSendPreviewDto): OutboundSendPreview = OutboundSendPreview(
         connectorId = dto.connectorId,
@@ -489,13 +510,18 @@ object DeskMappers {
             }
             val ttl = if (item.expiresAtEpochMs > 0) "${remainingMin}분 뒤 만료" else "만료 시각 없음"
             val amount = item.summary?.amount?.display?.let { "$it · " }.orEmpty()
+            val skillScript = item.skillScript
             cards += BoardCard(
                 id = "approval:${item.approvalId}",
-                title = "${item.descriptor.toolName} → ${item.descriptor.target}",
+                title = if (skillScript != null) {
+                    skillScript.skillName.ifBlank { skillScript.skillId.ifBlank { item.descriptor.toolName } }
+                } else {
+                    "${item.descriptor.toolName} → ${item.descriptor.target}"
+                },
                 meta = "$amount$ttl$biometric$waited",
                 cardState = CardState.NEEDS_YOU,
                 waitingKind = WaitingKind.HUMAN,
-                kindTag = item.descriptor.actionClass.kindLabelKo,
+                kindTag = if (skillScript != null) "스크립트 스킬" else item.descriptor.actionClass.kindLabelKo,
                 source = "확인",
                 runId = item.runId.ifBlank { null },
                 approvalId = item.approvalId,
@@ -1067,10 +1093,22 @@ object DeskMappers {
                     { it.turnId },
                 ),
             )
+        val turnStatesById = dto.turns
+            .filter { it.id.isNotBlank() }
+            .associate { turn ->
+                val state = when (turn.status.trim().lowercase()) {
+                    "queued" -> com.agentflow.mobile.core.model.SessionMessageTurnState.QUEUED
+                    "cancelled", "canceled" -> com.agentflow.mobile.core.model.SessionMessageTurnState.CANCELLED
+                    else -> com.agentflow.mobile.core.model.SessionMessageTurnState.SENT
+                }
+                turn.id to state
+            }
         val seenIds = mutableSetOf<String>()
-        val messages = sortedItems
+        val rawMessages = sortedItems
             .mapIndexedNotNull { index, item ->
-                mapSessionItem(item)?.let { mapped ->
+                val turnState = turnStatesById[item.turnId]
+                    ?: com.agentflow.mobile.core.model.SessionMessageTurnState.SENT
+                mapSessionItem(item, turnState)?.let { mapped ->
                     val uniqueId = if (seenIds.add(mapped.messageId)) {
                         mapped.messageId
                     } else {
@@ -1079,7 +1117,10 @@ object DeskMappers {
                     if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
                 }
             }
-            .toImmutableList()
+        val (queuedUserMessages, regularMessages) = rawMessages.partition {
+            it.role == BotChatRole.USER && it.turnState == com.agentflow.mobile.core.model.SessionMessageTurnState.QUEUED
+        }
+        val messages = (regularMessages + queuedUserMessages).toImmutableList()
         val threadsById = dto.threads
             .filter { it.id.isNotBlank() && (it.sessionId.isBlank() || it.sessionId == session.sessionId) }
             .associateBy { it.id }
@@ -1221,7 +1262,10 @@ object DeskMappers {
         }
     }
 
-    private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
+    private fun mapSessionItem(
+        entry: SessionItemDto,
+        turnState: com.agentflow.mobile.core.model.SessionMessageTurnState = com.agentflow.mobile.core.model.SessionMessageTurnState.SENT,
+    ): ProjectSessionMessage? {
         val obj = entry.item as? JsonObject ?: return null
         val kind = obj["kind"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
         val id = obj["id"].primitiveContentOrNull()?.takeIf { it.isNotBlank() }
@@ -1234,15 +1278,26 @@ object DeskMappers {
                     inputObj?.get("text").primitiveContentOrNull(),
                     obj["text"].primitiveContentOrNull(),
                 )
+                val attachmentsElem = inputObj?.get("attachments") ?: obj["attachments"]
+                val hasAttachments = (attachmentsElem as? JsonArray)?.isNotEmpty() == true
                 val content = formatSessionMessageContent(
                     text = text,
-                    attachmentsElement = inputObj?.get("attachments") ?: obj["attachments"],
+                    attachmentsElement = attachmentsElem,
                 ) ?: return null
+                val itemStatus = obj["status"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
+                val resolvedTurnState = when (itemStatus) {
+                    "cancelled", "canceled" -> com.agentflow.mobile.core.model.SessionMessageTurnState.CANCELLED
+                    "queued" -> com.agentflow.mobile.core.model.SessionMessageTurnState.QUEUED
+                    else -> turnState
+                }
                 ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.USER,
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
+                    turnState = resolvedTurnState,
+                    hasAttachments = hasAttachments,
+                    rawUserText = text.takeIf { it.isNotBlank() },
                 )
             }
             "assistant_message", "agent_message" -> {

@@ -742,26 +742,63 @@ async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
         .api(
             Method::POST,
             &format!("/api/sessions/{sid_b}/messages"),
-            Some(json!({ "text": "concurrent acc-m2 must fail" })),
+            Some(json!({ "text": "concurrent acc-m2 must succeed" })),
         )
         .await;
-    assert_eq!(conc_st, StatusCode::CONFLICT, "{conc_body}");
-    assert_eq!(conc_body["error"]["code"], "account_concurrent_unsupported");
+    assert_eq!(conc_st, StatusCode::OK, "{conc_body}");
+
+    let non_concurrent_allow =
+        af_desk_server::providers::account_capabilities_for_provider_id("agy")
+            .supports_concurrent_multi_account();
+    assert!(!non_concurrent_allow);
+    let unknown_allow =
+        af_desk_server::providers::account_capabilities_for_provider_id("provider-unconfigured")
+            .supports_concurrent_multi_account();
+    assert!(!unknown_allow);
+    let guard_state = af_desk_server::routes_batch3::Batch3State::default();
+    let _held = guard_state
+        .try_reserve_active_account_turn("agy", "s-agy-1", "acc-agy-1", non_concurrent_allow)
+        .expect("first turn allowed");
+    assert_eq!(
+        guard_state.try_reserve_active_account_turn(
+            "agy",
+            "s-agy-2",
+            "acc-agy-2",
+            non_concurrent_allow
+        ),
+        Err(af_desk_server::routes_batch3::AccountTurnReserveError::ConcurrentUnsupported)
+    );
+
+    let detail_b = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (_, d) = fx
+                .api(Method::GET, &format!("/api/sessions/{sid_b}"), None)
+                .await;
+            if d["session"]["status"] != "running" {
+                break d;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("m2 completed concurrently while m1 held");
+    assert_eq!(detail_b["turns"][0]["status"], "completed", "{detail_b}");
 
     fs::write(&release_flag, "go").unwrap();
-    tokio::time::timeout(TIMEOUT, async {
+    let detail_a = tokio::time::timeout(TIMEOUT, async {
         loop {
             let (_, d) = fx
                 .api(Method::GET, &format!("/api/sessions/{sid_a}"), None)
                 .await;
             if d["session"]["status"] != "running" {
-                break;
+                break d;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
     .expect("m1 done");
+    assert_eq!(detail_a["turns"][0]["status"], "completed", "{detail_a}");
 
     let (no_new_st, no_new_body) = fx
         .api(
@@ -1751,14 +1788,14 @@ async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
                     .await;
                 assert_eq!(st, StatusCode::OK, "{sent}");
             }
-            let (st, refused) = fx
+            let (st, sent) = fx
                 .api(Method::POST, &to_other, Some(json!({ "text": "other" })))
                 .await;
-            assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
-            assert_eq!(refused["error"]["code"], "account_concurrent_unsupported");
+            assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
         }
         fs::remove_file(fx.sub("hold")).expect("release the bot turn");
         fx.wait_for_turn(chat, 1, "completed").await;
+        fx.wait_for_turn(other, 1, "completed").await;
 
         fs::write(fx.sub("hold"), "").expect("hold the chat turn");
         for message in [json!({ "text": "running question" }), call_bot.clone()] {
@@ -1776,7 +1813,7 @@ async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
         assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
         fs::remove_file(fx.sub("hold")).expect("release the chat turn");
         fx.wait_for_turn(chat, 3, "completed").await;
-        fx.wait_for_turn(other, 0, "completed").await;
+        fx.wait_for_turn(other, 2, "completed").await;
 
         fs::write(fx.sub("hold"), "").expect("hold the bot turn");
         let (st, sent) = fx.api(Method::POST, &to_chat, Some(call_bot)).await;

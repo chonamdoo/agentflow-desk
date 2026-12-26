@@ -597,3 +597,269 @@ async fn fourth_provider_refuses_history_preview_and_uses_registry_label_in_usag
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
 }
+
+#[tokio::test]
+async fn a_fourth_provider_and_agy_save_as_workflow_defaults_and_steps() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "workflow-default");
+    let srv = install.boot().await;
+
+    for provider in SupportedProvider::ALL {
+        let (status, body) = call(
+            srv.port(),
+            Method::PATCH,
+            "/api/settings",
+            json!({
+                "af": {
+                    "workflowDefaults": {
+                        "custom-flow": {
+                            "provider": provider.id(),
+                            "model": "model-1",
+                            "effort": "high",
+                            "steps": {
+                                "plan": { "provider": provider.id(), "model": "model-plan" }
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}: {body}", provider.id());
+        assert_eq!(
+            body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+            json!(provider.id())
+        );
+        assert_eq!(
+            body["af"]["workflowDefaults"]["custom-flow"]["steps"]["plan"]["provider"],
+            json!(provider.id())
+        );
+
+        let (get_st, get_body) = call(srv.port(), Method::GET, "/api/settings", Value::Null).await;
+        assert_eq!(get_st, StatusCode::OK, "{get_body}");
+        assert_eq!(
+            get_body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+            json!(provider.id())
+        );
+        assert_eq!(
+            get_body["af"]["workflowDefaults"]["custom-flow"]["steps"]["plan"]["provider"],
+            json!(provider.id())
+        );
+
+        for alias in provider.provider_id().registration().aliases {
+            let (alias_st, alias_body) = call(
+                srv.port(),
+                Method::PATCH,
+                "/api/settings",
+                json!({
+                    "af": {
+                        "workflowDefaults": {
+                            "custom-flow": {
+                                "provider": alias,
+                                "steps": { "plan": { "provider": alias } }
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(alias_st, StatusCode::OK, "{alias}: {alias_body}");
+            assert_eq!(
+                alias_body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+                json!(provider.id())
+            );
+            assert_eq!(
+                alias_body["af"]["workflowDefaults"]["custom-flow"]["steps"]["plan"]["provider"],
+                json!(provider.id())
+            );
+        }
+    }
+
+    for invalid in ["never-registered", "", " ", "../evil"] {
+        let (bad_st, bad_body) = call(
+            srv.port(),
+            Method::PATCH,
+            "/api/settings",
+            json!({
+                "af": {
+                    "workflowDefaults": {
+                        "custom-flow": { "provider": invalid }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{invalid}: {bad_body}");
+        assert_eq!(bad_body["error"]["code"], "invalid_settings_patch");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[test]
+fn fourth_provider_parity_across_pm_mcp_grade_d_and_pm_swarm_db() {
+    use af_desk_db::{NewPmSwarmSlice, SliceMode, SliceProvenance};
+    use af_desk_server::features::af_cli::grade_d_model_preset::{
+        GradeDExecResolution, GradeDModelSpec, build_grade_d_exec_args_with_passthrough,
+    };
+    use af_desk_server::orchestration::pm_mcp::{PM_TOOL_START_SESSION, pm_tool_definitions};
+
+    let start_tool = pm_tool_definitions()
+        .into_iter()
+        .find(|d| d["name"] == PM_TOOL_START_SESSION)
+        .expect("start_session definition");
+    let enum_values: Vec<&str> = start_tool["inputSchema"]["properties"]["provider"]["enum"]
+        .as_array()
+        .expect("provider enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(enum_values.contains(&NEW.id()), "{enum_values:?}");
+    assert!(
+        !enum_values.contains(&SupportedProvider::SyntheticLocal.id()),
+        "{enum_values:?}"
+    );
+    assert!(
+        !enum_values.contains(&SupportedProvider::Agy.id()),
+        "{enum_values:?}"
+    );
+
+    let spec = GradeDModelSpec {
+        provider: NEW.id().to_string(),
+        model: "synthetic-1".to_string(),
+        effort: None,
+    };
+    let GradeDExecResolution::Pinned(exec) =
+        build_grade_d_exec_args_with_passthrough(&spec, false).expect("pin fourth provider")
+    else {
+        panic!("expected Pinned");
+    };
+    assert_eq!(exec.raw_args, vec!["--model", "synthetic-1"]);
+
+    let db = af_desk_db::DeskDb::open_in_memory(None).expect("open db");
+    for (idx, provider) in ["claude", "codex", "agy", NEW.id(), "acme-coder"]
+        .into_iter()
+        .enumerate()
+    {
+        let created = db
+            .create_pm_swarm_slice(NewPmSwarmSlice {
+                slice_id: format!("fourth-slice-{idx}"),
+                project_id: "proj-fourth".to_string(),
+                mode: SliceMode::Single,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[\"src/\"]".to_string(),
+                plan_id: None,
+                plan_sha: None,
+                authorized_estop_epoch: 0,
+                request_id: format!("fourth-req-{idx}"),
+                pinned_provider: provider.to_string(),
+                pinned_model: "model-1".to_string(),
+                pinned_effort: None,
+            })
+            .unwrap_or_else(|err| panic!("expected {provider} accepted: {err:?}"));
+        assert_eq!(created.pinned_provider, provider);
+    }
+}
+
+#[tokio::test]
+async fn fourth_provider_emits_all_web_unblock_descriptor_fields_with_safe_defaults() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "descriptor-fields");
+    let srv = install.boot().await;
+
+    let (snap_st, snapshot) = call(srv.port(), Method::GET, "/api/snapshot", Value::Null).await;
+    assert_eq!(snap_st, StatusCode::OK);
+    let snap_providers = snapshot["providers"]
+        .as_array()
+        .expect("snapshot providers");
+
+    let (prov_st, prov_body) = call(srv.port(), Method::GET, "/api/providers", Value::Null).await;
+    assert_eq!(prov_st, StatusCode::OK);
+    let api_providers = prov_body["providers"].as_array().expect("api providers");
+
+    let (setup_st, setup_body) =
+        call(srv.port(), Method::GET, "/api/setup/status", Value::Null).await;
+    assert_eq!(setup_st, StatusCode::OK);
+    let checks = setup_body["checks"].as_array().expect("setup checks");
+
+    let (bot_st, bot_body) = call(
+        srv.port(),
+        Method::POST,
+        "/api/bots",
+        json!({ "displayName": "Descriptor Bot", "slug": "descriptor-bot" }),
+    )
+    .await;
+    assert_eq!(bot_st, StatusCode::CREATED, "{bot_body}");
+    let bot_id = bot_body["botId"]
+        .as_str()
+        .or_else(|| bot_body["bot"]["botId"].as_str())
+        .expect("botId");
+    let (models_st, models_body) = call(
+        srv.port(),
+        Method::GET,
+        &format!("/api/bots/{bot_id}/chat-models"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(models_st, StatusCode::OK, "{models_body}");
+    let models = models_body["models"].as_array().expect("chat models");
+    let synthetic_model = models
+        .iter()
+        .find(|m| m["provider"] == NEW.id())
+        .expect("synthetic chat model");
+    assert_eq!(synthetic_model["supportsBoxing"], false);
+    assert_eq!(synthetic_model["supportsHorizontal"], false);
+
+    for provider in SupportedProvider::ALL {
+        let desc = provider.descriptor();
+        let reg = provider.provider_id().registration();
+        let dto = snap_providers
+            .iter()
+            .find(|p| p["id"] == desc.id)
+            .expect("snapshot provider dto");
+        assert_eq!(dto["botBindingHarness"], reg.bot_binding_harness);
+        assert_eq!(dto["skillsDir"], json!(desc.skills.user_dir));
+        assert_eq!(dto["projectSkillsDir"], json!(desc.skills.project_dir));
+        assert_eq!(dto["subagentDir"], json!(desc.skills.subagent_dir));
+        assert_eq!(dto["subagentFormat"], json!(desc.skills.subagent_format));
+        assert_eq!(dto["capabilities"]["mcpSse"], desc.capabilities.mcp_sse);
+
+        let listed = api_providers
+            .iter()
+            .find(|p| p["id"] == desc.id)
+            .expect("api provider entry");
+        assert_eq!(listed["botBindingHarness"], reg.bot_binding_harness);
+        assert_eq!(listed["skillsDir"], json!(desc.skills.user_dir));
+        assert_eq!(listed["projectSkillsDir"], json!(desc.skills.project_dir));
+        assert_eq!(listed["subagentDir"], json!(desc.skills.subagent_dir));
+        assert_eq!(listed["subagentFormat"], json!(desc.skills.subagent_format));
+        assert_eq!(listed["mcpSse"], desc.capabilities.mcp_sse);
+
+        let check = checks
+            .iter()
+            .find(|c| c["id"] == desc.id)
+            .expect("setup check");
+        assert_eq!(check["sdkRequired"], desc.setup.sdk_required);
+    }
+
+    for fourth in [NEW, SupportedProvider::SyntheticLocal] {
+        let dto = snap_providers
+            .iter()
+            .find(|p| p["id"] == fourth.id())
+            .expect("fourth snapshot provider");
+        assert_eq!(dto["botBindingHarness"], fourth.id());
+        assert_eq!(dto["skillsDir"], Value::Null);
+        assert_eq!(dto["projectSkillsDir"], Value::Null);
+        assert_eq!(dto["subagentDir"], Value::Null);
+        assert_eq!(dto["subagentFormat"], "none");
+        assert_eq!(dto["capabilities"]["mcpSse"], false);
+
+        let check = checks
+            .iter()
+            .find(|c| c["id"] == fourth.id())
+            .expect("fourth setup check");
+        assert_eq!(check["sdkRequired"], false);
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}

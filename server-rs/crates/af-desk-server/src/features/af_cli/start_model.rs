@@ -80,15 +80,22 @@ pub(crate) fn select_start_model(
     }))
 }
 
+pub(crate) fn managed_cost_is_unobserved(provider: SupportedProvider) -> bool {
+    provider.descriptor().af_worker.managed_cost_unobserved
+}
+
 pub(crate) fn codex_managed_start_refusal(argv: &[String]) -> Option<StartModelRefusal> {
     let provider = crate::policy_shadow::extract_explicit_flag_value(argv, "--provider")
         .and_then(|raw| SupportedProvider::from_id(raw).ok())?;
     let managed = argv.iter().any(|a| a == "--managed");
-    (provider == SupportedProvider::Codex && managed).then(|| {
+    (managed_cost_is_unobserved(provider) && managed).then(|| {
         (
             MANAGED_COST_UNOBSERVED,
-            "codex 관리 모드 워커는 비용을 관측하지 않아 `af start`를 부르지 않았습니다. 모델과 관리 모드 없이 codex로 시작하세요."
-                .to_string(),
+            format!(
+                "{} 관리 모드 워커는 비용을 관측하지 않아 `af start`를 부르지 않았습니다. 모델과 관리 모드 없이 {}로 시작하세요.",
+                provider.id(),
+                provider.id()
+            ),
         )
     })
 }

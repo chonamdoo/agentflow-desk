@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +21,31 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use super::registry::Registry;
 
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
+const SESSION_LOOKUP_MAX: usize = 100;
+const SESSION_ID_MAX_CHARS: usize = 200;
+
+fn lookup_ids(raw: &str) -> Result<Vec<String>, DbError> {
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut count = 0usize;
+    for part in raw.split(',') {
+        count += 1;
+        if count > SESSION_LOOKUP_MAX
+            || part.is_empty()
+            || part.trim().is_empty()
+            || part.chars().nth(SESSION_ID_MAX_CHARS).is_some()
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_query",
+                message: "Invalid session ids".into(),
+            });
+        }
+        if seen.insert(part) {
+            ids.push(part.to_string());
+        }
+    }
+    Ok(ids)
+}
 
 fn with_limit_resume(
     db: &DeskDb,
@@ -66,7 +92,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let role = q.get("role").cloned();
         let status = q.get("status").cloned();
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
+        let ids = q.get("ids").cloned();
         let res = run_db(ctx.db, move |db| {
+            let ids = ids.as_deref().map(lookup_ids).transpose()?;
             let registry = Registry::aliases(db)?;
             let db_project_filter = if scope.is_restricted() {
                 None
@@ -76,12 +104,20 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     id
                 })
             };
-            let mut sessions = db.list_visible_sessions(
-                db_project_filter.as_deref(),
-                role.as_deref(),
-                status.as_deref(),
-                include_archived,
-            )?;
+            let mut sessions = match &ids {
+                Some(ids) => db.list_visible_sessions_by_ids(
+                    ids,
+                    db_project_filter.as_deref(),
+                    role.as_deref(),
+                    status.as_deref(),
+                )?,
+                None => db.list_visible_sessions(
+                    db_project_filter.as_deref(),
+                    role.as_deref(),
+                    status.as_deref(),
+                    include_archived,
+                )?,
+            };
             if scope.is_restricted() {
                 sessions.retain(|session| {
                     scope.allows_requested(

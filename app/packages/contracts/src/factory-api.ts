@@ -198,6 +198,24 @@ export const ReviewVerdictSubmission = ReviewVerdict.extend({
 export type ReviewVerdictSubmission = z.infer<typeof ReviewVerdictSubmission>;
 
 /** A work item of the factory loop. */
+export const PostMergeRevert = z.object({
+  number: z.int().positive(),
+  url: z.string().min(1),
+  check: z.string().min(1),
+});
+export type PostMergeRevert = z.infer<typeof PostMergeRevert>;
+
+export const PostMergeState = z.object({
+  result: z.string().min(1),
+  source: z.string().nullable().default(null),
+  since: z.string().nullable().default(null),
+  until: z.string().nullable().default(null),
+  humanReason: z.string().nullable().default(null),
+  deploymentRecord: z.string().nullable().default(null),
+  revert: PostMergeRevert.nullable().default(null),
+});
+export type PostMergeState = z.infer<typeof PostMergeState>;
+
 export const FactoryItem = z.object({
   id: Id,
   projectId: Id,
@@ -273,6 +291,7 @@ export const FactoryItem = z.object({
   /** Last thing the loop noted about it (waiting on a conflict, merge budget, ...). */
   note: z.string().nullable(),
   mergeSha: z.string().nullable(),
+  postMerge: PostMergeState.nullable().optional(),
   /**
    * How the merge queue merged it (see `MergePath`); null until the factory merges it, and for
    * a merge a person made on GitHub.
@@ -836,6 +855,7 @@ export const FactoryWorkItem = z.object({
     .default(null),
   /** What it cost so far (all its sessions, all time); null when not computed. */
   cost: FactoryItemCost.nullable().default(null),
+  postMerge: PostMergeState.nullable().optional(),
   updatedAt: Timestamp,
 });
 export type FactoryWorkItem = z.infer<typeof FactoryWorkItem>;

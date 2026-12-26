@@ -62,6 +62,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
@@ -195,13 +196,19 @@ data class ProjectSessionUiState(
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
 ) {
+    val lastSentMessageIndex: Int
+        get() = messages.indexOfLast { it.turnState.isSent }
+
+    val lastSentMessage: ProjectSessionMessage?
+        get() = messages.lastOrNull { it.turnState.isSent }
+
     val canSubmitChoice: Boolean
         get() = !isSending &&
-            messages.lastOrNull()?.messageId != submittedChoiceMessageId &&
+            lastSentMessage?.messageId != submittedChoiceMessageId &&
             session?.isActiveTurn != true &&
             session?.isArchived != true &&
             liveProgressLabel.isNullOrBlank() &&
-            messages.lastOrNull()?.role == BotChatRole.ASSISTANT
+            lastSentMessage?.role == BotChatRole.ASSISTANT
 }
 
 @HiltViewModel
@@ -265,6 +272,8 @@ class ProjectSessionViewModel internal constructor(
         val submittedText: String,
         val submittedAttachmentIds: Set<String>,
         val preservesDraft: Boolean,
+        val submittedQuoteRefs: Set<QuoteRef> = emptySet(),
+        val submittedExcludeMemoryIds: Set<String> = emptySet(),
     )
 
     private data class PendingCreateFingerprint(
@@ -286,6 +295,22 @@ class ProjectSessionViewModel internal constructor(
         val fingerprint: PendingRecallSendFingerprint,
         val clientMessageId: String,
     )
+
+    private data class SessionDraft(
+        val composer: ComposerDraftSnapshot = ComposerDraftSnapshot(),
+        val attachedQuotes: ImmutableList<AttachedQuoteDraft> = persistentListOf(),
+        val excludedMemoryIds: ImmutableSet<String> = persistentSetOf(),
+        val recallHostKey: String? = null,
+    ) {
+        val hasContent: Boolean
+            get() = composer.hasContent || attachedQuotes.isNotEmpty() || excludedMemoryIds.isNotEmpty()
+
+        fun withoutRecall(): SessionDraft = copy(
+            attachedQuotes = persistentListOf(),
+            excludedMemoryIds = persistentSetOf(),
+            recallHostKey = null,
+        )
+    }
 
     private var loadJob: Job? = null
     private var pollJob: Job? = null
@@ -385,7 +410,7 @@ class ProjectSessionViewModel internal constructor(
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
-    private val draftsBySessionId = mutableMapOf<String, ComposerDraftSnapshot>()
+    private val draftsBySessionId = mutableMapOf<String, SessionDraft>()
 
     fun resetConnection() {
         visibleSessionId = null
@@ -451,7 +476,14 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sid = current.sessionId.trim()
         if (sid.isEmpty()) return
-        val snapshot = ComposerDraftSnapshot(text = current.inputText, attachments = current.attachments)
+        val hasRecallDraft = current.recall.attachedQuotes.isNotEmpty() ||
+            current.recall.excludedMemoryIds.isNotEmpty()
+        val snapshot = SessionDraft(
+            composer = ComposerDraftSnapshot(text = current.inputText, attachments = current.attachments),
+            attachedQuotes = current.recall.attachedQuotes,
+            excludedMemoryIds = current.recall.excludedMemoryIds,
+            recallHostKey = currentHostSessionKey(sid).takeIf { hasRecallDraft },
+        )
         if (snapshot.hasContent) {
             draftsBySessionId[sid] = snapshot
         } else {
@@ -517,15 +549,26 @@ class ProjectSessionViewModel internal constructor(
             workItemsSessionEpoch += 1L
             pendingCreateFingerprint = null
             pendingCreateIdempotencyKey = null
-            val restoredDraft = draftsBySessionId[sessionId] ?: ComposerDraftSnapshot()
+            val restoredDraft = draftsBySessionId[sessionId] ?: SessionDraft()
+            val restoredRecall = if (restoredDraft.recallHostKey == currentHostSessionKey(sessionId) &&
+                (restoredDraft.attachedQuotes.isNotEmpty() || restoredDraft.excludedMemoryIds.isNotEmpty())
+            ) {
+                ProjectSessionRecallUiState(
+                    attachedQuotes = restoredDraft.attachedQuotes,
+                    excludedMemoryIds = restoredDraft.excludedMemoryIds,
+                )
+            } else {
+                ProjectSessionRecallUiState()
+            }
             ProjectSessionUiState(
                 sessionId = sessionId,
                 projectName = projectName,
                 session = cachedSession,
-                inputText = restoredDraft.text,
-                attachments = restoredDraft.attachments,
+                inputText = restoredDraft.composer.text,
+                attachments = restoredDraft.composer.attachments,
                 isLoading = true,
                 turnStartedAtEpochMs = cachedSession?.takeIf { it.isActiveTurn }?.let { resolveTurnStartMs(it.updatedAtEpochMs) },
+                recall = restoredRecall,
                 subagents = resetSubagents,
             )
         }
@@ -1623,6 +1666,7 @@ class ProjectSessionViewModel internal constructor(
                         queueNoticeMessage = cancelNotice,
                     )
                     saveCurrentSessionDraft()
+                    refresh()
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
@@ -1862,7 +1906,19 @@ class ProjectSessionViewModel internal constructor(
         val sessionId = snapshot.sessionId
         val attachedQuotes = snapshot.recall.attachedQuotes
         val isFirstTurn = snapshot.messages.isEmpty() && snapshot.session?.isArchived != true
-        val rawExcludedIds = if (isFirstTurn) snapshot.recall.excludedMemoryIds else emptySet()
+        val hasPendingExcludedSend = pendingExcludedSendIds(
+            sessionId = sessionId,
+            text = sentText,
+            attachments = sentAttachments,
+            attachedQuotes = attachedQuotes,
+            excludedMemoryIds = snapshot.recall.excludedMemoryIds,
+            isArchived = snapshot.session?.isArchived == true,
+        ) != null
+        val rawExcludedIds = if (isFirstTurn || hasPendingExcludedSend) {
+            snapshot.recall.excludedMemoryIds
+        } else {
+            emptySet()
+        }
         if (attachedQuotes.isEmpty() && rawExcludedIds.isEmpty()) {
             send(
                 sentText = sentText,
@@ -1945,7 +2001,8 @@ class ProjectSessionViewModel internal constructor(
                     reportRecallSendBlocked(reason)
                     return@launch
                 }
-                val latestForExcludes = mutableState.value.recall
+                val latestBeforeQuotes = mutableState.value
+                val latestForExcludes = latestBeforeQuotes.recall
                 if (latestForExcludes.isLoadingMemories) {
                     reportRecallSendBlocked(ConversationRecallBlockReason.Checking)
                     return@launch
@@ -1954,11 +2011,23 @@ class ProjectSessionViewModel internal constructor(
                     reportRecallSendBlocked(reason)
                     return@launch
                 }
+                val retryExcludedIds = pendingExcludedSendIds(
+                    sessionId = sessionId,
+                    text = latestBeforeQuotes.inputText,
+                    attachments = latestBeforeQuotes.attachments,
+                    attachedQuotes = latestForExcludes.attachedQuotes,
+                    excludedMemoryIds = rawExcludedIds,
+                    isArchived = latestBeforeQuotes.session?.isArchived == true,
+                )
                 val excludeValidation = runCatching {
-                    ConversationRecallPolicy.validatedSendableExcludeMemoryIds(
-                        excluded = rawExcludedIds,
-                        plannedIds = latestForExcludes.nextSessionPlan?.memoryIds.orEmpty(),
-                    )
+                    if (retryExcludedIds != null) {
+                        ConversationRecallPolicy.validateExcludeMemoryIds(retryExcludedIds)
+                    } else {
+                        ConversationRecallPolicy.validatedSendableExcludeMemoryIds(
+                            excluded = rawExcludedIds,
+                            plannedIds = latestForExcludes.nextSessionPlan?.memoryIds.orEmpty(),
+                        )
+                    }
                 }
                 if (excludeValidation.isFailure) {
                     reportRecallSendBlocked(
@@ -2037,12 +2106,25 @@ class ProjectSessionViewModel internal constructor(
                 verified = verifiedRefs,
                 currentAttached = latest.recall.attachedQuotes,
             )
-            val finalExcludes = if (latest.messages.isEmpty() && latest.session?.isArchived != true) {
+            val latestIsFirstTurn = latest.messages.isEmpty() && latest.session?.isArchived != true
+            val latestRetryExcludedIds = pendingExcludedSendIds(
+                sessionId = sessionId,
+                text = latest.inputText,
+                attachments = latest.attachments,
+                attachedQuotes = latest.recall.attachedQuotes,
+                excludedMemoryIds = latest.recall.excludedMemoryIds,
+                isArchived = latest.session?.isArchived == true,
+            )
+            val finalExcludes = if (latestIsFirstTurn || latestRetryExcludedIds != null) {
                 runCatching {
-                    ConversationRecallPolicy.validatedSendableExcludeMemoryIds(
-                        excluded = latest.recall.excludedMemoryIds,
-                        plannedIds = latest.recall.nextSessionPlan?.memoryIds.orEmpty(),
-                    )
+                    if (latestRetryExcludedIds != null) {
+                        ConversationRecallPolicy.validateExcludeMemoryIds(latestRetryExcludedIds)
+                    } else {
+                        ConversationRecallPolicy.validatedSendableExcludeMemoryIds(
+                            excluded = latest.recall.excludedMemoryIds,
+                            plannedIds = latest.recall.nextSessionPlan?.memoryIds.orEmpty(),
+                        )
+                    }
                 }.getOrElse { error ->
                     reportRecallSendBlocked(ConversationRecallPolicy.classifyError(error))
                     return@launch
@@ -2097,6 +2179,26 @@ class ProjectSessionViewModel internal constructor(
         return created
     }
 
+    private fun pendingExcludedSendIds(
+        sessionId: String,
+        text: String,
+        attachments: List<ChatAttachmentDraft>,
+        attachedQuotes: List<AttachedQuoteDraft>,
+        excludedMemoryIds: Set<String>,
+        isArchived: Boolean,
+    ): List<String>? {
+        if (isArchived || excludedMemoryIds.isEmpty()) return null
+        val pending = pendingRecallSends[sessionId] ?: return null
+        val fp = pending.fingerprint
+        if (fp.excludeMemoryIds.isEmpty()) return null
+        val canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(attachedQuotes.map { it.ref })
+        val matches = fp.text == text.trim() &&
+            fp.attachmentIds == attachments.mapTo(HashSet()) { it.id } &&
+            fp.quoteRefs == canonicalQuotes &&
+            fp.excludeMemoryIds == excludedMemoryIds.sorted()
+        return fp.excludeMemoryIds.takeIf { matches }
+    }
+
     private fun forgetClientMessageId(clientMessageId: String) {
         pendingRecallSends.values.removeAll { it.clientMessageId == clientMessageId }
         choiceClientMessageIds.values.remove(clientMessageId)
@@ -2116,6 +2218,14 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         if (current.sessionId != sessionId) return
         pendingRecallSends.remove(sessionId)
+        draftsBySessionId[sessionId]?.let { saved ->
+            val cleared = saved.withoutRecall()
+            if (cleared.hasContent) {
+                draftsBySessionId[sessionId] = cleared
+            } else {
+                draftsBySessionId.remove(sessionId)
+            }
+        }
         mutableState.value = current.copy(
             recall = ProjectSessionRecallUiState(
                 sendBlockReason = ConversationRecallBlockReason.HostContextChanged,
@@ -2925,7 +3035,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         if (!current.canSubmitChoice) return
         val answer = optionText.trim()
-        val questionId = current.messages.last().messageId
+        val questionId = (current.lastSentMessage ?: return).messageId
         send(
             sentText = answer,
             sentAttachments = persistentListOf(),
@@ -2958,6 +3068,8 @@ class ProjectSessionViewModel internal constructor(
             submittedText = sentText,
             submittedAttachmentIds = sentAttachmentIds,
             preservesDraft = preservesDraft,
+            submittedQuoteRefs = quoteRefs.toSet(),
+            submittedExcludeMemoryIds = excludeMemoryIds.toSet(),
         )
         loadGeneration += 1L
         followupsRevision += 1L
@@ -3038,8 +3150,12 @@ class ProjectSessionViewModel internal constructor(
                                     inputText = remainingText,
                                     attachments = remainingAttachments,
                                     recall = latest.recall.copy(
-                                        attachedQuotes = persistentListOf(),
-                                        excludedMemoryIds = persistentSetOf(),
+                                        attachedQuotes = latest.recall.attachedQuotes
+                                            .filterNot { it.ref in pending.submittedQuoteRefs }
+                                            .toImmutableList(),
+                                        excludedMemoryIds = latest.recall.excludedMemoryIds
+                                            .filterNot { it in pending.submittedExcludeMemoryIds }
+                                            .toImmutableSet(),
                                         sendBlockReason = null,
                                     ),
                                 )
@@ -3048,13 +3164,15 @@ class ProjectSessionViewModel internal constructor(
                         } else {
                             val saved = draftsBySessionId[pending.sessionId]
                             if (saved != null) {
-                                val remainingText = if (saved.text.trim() == pending.submittedText) "" else saved.text
-                                val remainingAttachments = saved.attachments
+                                val remainingText = if (saved.composer.text.trim() == pending.submittedText) "" else saved.composer.text
+                                val remainingAttachments = saved.composer.attachments
                                     .filterNot { it.id in pending.submittedAttachmentIds }
                                     .toImmutableList()
-                                val reconciled = ComposerDraftSnapshot(
-                                    text = remainingText,
-                                    attachments = remainingAttachments,
+                                val reconciled = saved.withoutRecall().copy(
+                                    composer = ComposerDraftSnapshot(
+                                        text = remainingText,
+                                        attachments = remainingAttachments,
+                                    ),
                                 )
                                 if (reconciled.hasContent) {
                                     draftsBySessionId[pending.sessionId] = reconciled
@@ -3244,20 +3362,32 @@ class ProjectSessionViewModel internal constructor(
         } else {
             current.starter
         }
+        val targetSessionId = current.sessionId.ifBlank { mergedSession.sessionId }
+        val keepsPendingExcludes = !mergedSession.isArchived && pendingExcludedSendIds(
+            sessionId = targetSessionId,
+            text = current.inputText,
+            attachments = current.attachments,
+            attachedQuotes = current.recall.attachedQuotes,
+            excludedMemoryIds = current.recall.excludedMemoryIds,
+            isArchived = mergedSession.isArchived,
+        ) != null
         val nextRecall = if (shouldClearStarters) {
             recallMemoriesJob?.cancel()
             recallMemoriesJob = null
             current.recall.copy(
                 nextSessionMemories = persistentListOf(),
                 nextSessionPlan = null,
-                excludedMemoryIds = persistentSetOf(),
+                excludedMemoryIds = if (keepsPendingExcludes) {
+                    current.recall.excludedMemoryIds
+                } else {
+                    persistentSetOf()
+                },
                 isLoadingMemories = false,
                 memoriesError = null,
             )
         } else {
             current.recall
         }
-        val targetSessionId = current.sessionId.ifBlank { mergedSession.sessionId }
         val detailSubagents = if (stripSubagentControls) {
             detail.subagents.map { it.withoutControl() }
         } else {

@@ -4,8 +4,8 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{ensure_owner_actor, parse_evidence_links, sanitize_text};
-use crate::migrate::DbError;
-use crate::write::sha256_lower_hex;
+use af_desk_db_core::DbError;
+use af_desk_db_core::sha256_lower_hex;
 
 const MAX_DECISIONS: usize = 64;
 const EMPTY_DECISIONS_JSON: &str = "[]";
