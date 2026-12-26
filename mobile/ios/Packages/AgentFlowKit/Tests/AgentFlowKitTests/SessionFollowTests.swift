@@ -3,6 +3,7 @@
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import AppKit
+import Factory
 import SwiftUI
 import XCTest
 
@@ -406,6 +407,74 @@ final class SessionFollowTests: XCTestCase {
         router.push(.settings)
         router.follow(from: old, to: new)
         XCTAssertEqual(router.projectsPath, [old, .settings])
+    }
+
+    func testRootViewFollowsMovedSessionSoProjectsPathBecomesST() async throws {
+        struct IdleRealtimeClient: RoomRealtimeClient {
+            func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent> { AsyncStream { $0.finish() } }
+            func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> { AsyncStream { $0.finish() } }
+        }
+
+        QaResumeAnchorStore().clear()
+        PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
+        let desk = try await ScreenActionDesk()
+        desk.server.reply("GET /api/sessions/s", detail("s", ["이전 말"]))
+        desk.server.reply("GET /api/sessions/t", detail("t", ["새 말"]))
+        desk.server.reply(
+            "GET /api/snapshot",
+            #"{"projects":[{"id":"p","name":"프로젝트","path":"/tmp/p","sessions":[{"id":"s","projectId":"p","title":"회의","status":"idle","role":"pm"},{"id":"t","projectId":"p","title":"새 회의","status":"idle","role":"pm"}]}],"sessions":[{"id":"s","projectId":"p","title":"회의","status":"idle","role":"pm"},{"id":"t","projectId":"p","title":"새 회의","status":"idle","role":"pm"}]}"#
+        )
+        for route in ["GET /api/health", "GET /api/mobile/devices", "GET /api/bots/status", "GET /api/host/status", "GET /api/bots/rooms", "GET /api/sessions/resumable", "GET /api/inbox"] {
+            desk.server.reply(route, #"{"ok":true,"devices":[],"rooms":[],"sessions":[]}"#)
+        }
+        desk.server.reply("POST /api/mobile/push-token", #"{"ok":true,"registered":true}"#)
+
+        Container.shared.manager.reset()
+        Scope.singleton.reset()
+        defer {
+            Container.shared.manager.reset()
+            Scope.singleton.reset()
+        }
+        Container.shared.apiClient.register { desk.api }
+        Container.shared.remoteProfileStore.register { desk.profiles }
+        Container.shared.biometricSigner.register { ScreenActionSigner() }
+        Container.shared.roomRealtimeClient.register { IdleRealtimeClient() }
+
+        let stores = AppStores(receivesSystemNotifications: false)
+        let router = AppRouter()
+        stores.connection.send(.pairingSucceeded(desk.profile, attemptId: 0))
+        stores.projects.send(.load)
+        router.selectedTab = .projects
+        let old = AppRoute.projectSession(projectId: "p", sessionId: "s", projectName: "프로젝트", initialTitle: "회의")
+
+        let screen = HostedScreen(RootView(router: router, stores: stores), width: 320)
+        defer { screen.close() }
+        await waitForScreen("프로젝트 p 로드 완료") {
+            stores.projects.state.projects.contains { $0.id == "p" }
+        }
+        router.push(old)
+        await waitForScreen("기존 대화 s 열림") {
+            stores.projectSession.state.sessionId == "s" && !stores.projectSession.state.isLoading
+        }
+
+        stores.projectSession.send(.updateComposer("새로 보낼 글"))
+        stores.projectSession.send(.sendMessage)
+        let token = try XCTUnwrap(stores.projectSession.state.activeSendToken)
+        stores.projectSession.send(.delivered(sessionId: "s", sentText: "새로 보낼 글", sendToken: token, movedTo: "t"))
+
+        await waitForScreen("RootView [s, t] 스택 이동") {
+            router.projectsPath.compactMap { route -> String? in
+                if case .projectSession(_, let id, _, _) = route { return id }
+                return nil
+            } == ["s", "t"]
+        }
+        let ids = router.projectsPath.compactMap { route -> String? in
+            if case .projectSession(_, let id, _, _) = route { return id }
+            return nil
+        }
+        XCTAssertEqual(ids, ["s", "t"])
+        router.pop()
+        XCTAssertEqual(router.projectsPath, [old])
     }
 }
 #endif
