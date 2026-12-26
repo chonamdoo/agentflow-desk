@@ -54,6 +54,7 @@ export * from "./host-mode";
 export * from "./images-api";
 export * from "./input";
 export * from "./items";
+export * from "./live-surface";
 export * from "./lsp";
 export * from "./mcp-marketplace";
 export * from "./mcp-status";

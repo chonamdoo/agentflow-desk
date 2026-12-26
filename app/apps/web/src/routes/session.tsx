@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useEffect } from "react";
 import { EmptyState } from "@/components/common/bits";
+import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-mirror";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { useFocusedTranscript, useSession } from "@/lib/queries";
@@ -50,9 +51,8 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
         >
           {source ? (source.title ?? source.purpose) : "another session"}
         </Link>
-        , read-only, in its own worktree with that session's code. Once the worktree is ready,
-        Nara sends the agent a review brief as its first message. The original session is
-        unchanged.
+        , read-only, in its own worktree with that session's code. Once the worktree is ready, Nara
+        sends the agent a review brief as its first message. The original session is unchanged.
       </EmptyState>
     );
   }
@@ -67,8 +67,8 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
         >
           {source ? (source.title ?? source.purpose) : "another session"}
         </Link>{" "}
-        with its code so far, in its own worktree and branch. Once the worktree is ready, Nara
-        sends the agent a brief of the work as its first message. The original session is unchanged.
+        with its code so far, in its own worktree and branch. Once the worktree is ready, Nara sends
+        the agent a brief of the work as its first message. The original session is unchanged.
       </EmptyState>
     );
   }
@@ -128,6 +128,7 @@ export function SessionPage({
       key={sessionId}
       sessionId={sessionId}
       focusItemId={focusItemId}
+      aboveComposer={<LiveSurfaceSessionEntry sessionId={sessionId} />}
       empty={
         forkedFrom ? (
           <ForkedEmpty origin={forkedFrom} />
