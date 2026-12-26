@@ -141,7 +141,7 @@ export const FactoryLimits = z.object({
   intakeBatchLimit: z.int().nonnegative().optional().catch(undefined),
   ciGraceSeconds: z.int().nonnegative().optional().catch(undefined),
   mainCiWatchSeconds: z.int().nonnegative().optional().catch(undefined),
-  postMergeWatch: PostMergeWatch.optional(),
+  postMergeWatch: PostMergeWatch.optional().catch(undefined),
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
 

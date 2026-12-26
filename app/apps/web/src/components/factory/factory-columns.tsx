@@ -21,6 +21,7 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factory";
 import { ago } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -227,6 +228,7 @@ export function RecentColumn({
   projectId: string;
   recent: FactoryWorkItem[];
 }) {
+  const watchAvailable = isCapabilityAvailable(useCapabilities(), "factory.regression_watch");
   return (
     <Column title="Recent merges & reverts" count={recent.length}>
       {recent.map((w) => {
@@ -244,7 +246,7 @@ export function RecentColumn({
             <span
               className={cn("ml-auto flex max-w-[60%] shrink-0 items-center gap-1 text-3xs", s.cls)}
             >
-              {w.postMerge && <PostMergeWatchBadge postMerge={w.postMerge} />}
+              {watchAvailable && w.postMerge && <PostMergeWatchBadge postMerge={w.postMerge} />}
               <span className="truncate" title={why ?? undefined} data-testid="factory-item-why">
                 {why ?? STAGE_LABEL[w.stage].label.toLowerCase()}
               </span>

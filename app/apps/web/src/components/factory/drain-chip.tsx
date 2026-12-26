@@ -25,7 +25,7 @@ export function DrainChip({ f }: { f: FactoryStatus }) {
       <span className="shrink-0">{drainText(f.drain.inFlight)}</span>
       {paused && (
         <span className="truncate font-normal">
-          · {f.pausedReason ? pausedReasonLabel(f.pausedReason, lang === "ko") : "paused"}
+          · {f.pausedReason ? pausedReasonLabel(f.pausedReason, lang === "ko", "paused") : "paused"}
         </span>
       )}
       <InfoHint label="draining">

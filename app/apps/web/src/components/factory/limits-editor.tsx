@@ -83,7 +83,7 @@ const MERGE_POLICY_HELP: Record<MergePolicy, string> = {
 };
 
 const MERGE_POLICY_HINT =
-  "Re-testing every pull request after each merge costs a full CI run per merge, so pull requests wait minutes instead of seconds. Fast skips it: GitHub reports conflicts, CI on the default branch is still watched after every merge, and a merge that breaks it is reverted.";
+  "Re-testing every pull request after each merge costs a full CI run per merge, so pull requests wait minutes instead of seconds. Fast skips it: GitHub reports conflicts, and if post-merge watch is enabled, a confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass.";
 
 function sizeLimit(limit: number): number | null {
   return limit === NO_SIZE_LIMIT ? null : limit;
@@ -369,8 +369,20 @@ export function LimitsEditor({
               <NumberField
                 id={`${id}-watch`}
                 min={1}
-                value={tuning.watchTimeoutMin}
-                onChange={(watchTimeoutMin) => onTuningChange({ ...tuning, watchTimeoutMin })}
+                value={
+                  limits.mainCiWatchSeconds !== undefined
+                    ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
+                    : tuning.watchTimeoutMin
+                }
+                onChange={(minutes) => {
+                  const clamped = Math.max(1, Math.round(minutes));
+                  onChange({
+                    ...limits,
+                    mainCiWatchSeconds: clamped * 60,
+                  });
+                  onTuningChange({ ...tuning, watchTimeoutMin: clamped });
+                }}
+                data-testid="factory-post-merge-duration"
                 className="text-[13px]"
               />
             </Field>

@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
   factoryKeys,
   readyForYouCount,
@@ -109,6 +110,7 @@ function sizeText({ maxReviewableLines, maxReviewableFiles }: FactoryLimits): st
 export function FactoryPanel({ project }: { project: Project }) {
   const { lang, t } = useI18n();
   const isKo = lang === "ko";
+  const watchAvailable = isCapabilityAvailable(useCapabilities(), "factory.regression_watch");
   const projectId = project.id;
   const client = useClient();
   const queryClient = useQueryClient();
@@ -160,7 +162,9 @@ export function FactoryPanel({ project }: { project: Project }) {
   const spendTokens = spendTodayTokens(f.spendToday);
   const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
   const spendUnverified = Boolean(f.startThrottle);
-  const postMergeItems = [...f.inProgress, ...f.recent].filter((w) => w.postMerge != null);
+  const postMergeItems = watchAvailable
+    ? [...f.inProgress, ...f.recent].filter((w) => w.postMerge != null)
+    : [];
 
   return (
     <section

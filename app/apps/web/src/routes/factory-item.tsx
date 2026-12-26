@@ -46,6 +46,7 @@ import { stepTrail } from "@/components/factory-view/step-trail";
 import { NaraFlow, type NaraFlowStep, type NaraFlowStepState, NaraNote } from "@/components/nara";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getFactoryItemServerStep } from "@/lib/api/factory-api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -177,6 +178,7 @@ export function buildItemFlowSteps(
 
 export function FactoryItemPage({ projectId, itemId }: { projectId: string; itemId: string }) {
   useI18n();
+  const watchAvailable = isCapabilityAvailable(useCapabilities(), "factory.regression_watch");
   const project = useProject(projectId);
   const { data, error } = useFactoryItem(projectId, itemId);
   if (!data && error) return <div className="p-8 text-sm text-fg3">{error.message}</div>;
@@ -307,7 +309,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
               </section>
             )}
             <SpecApprovalCard item={item} projectId={projectId} />
-            {item.postMerge && <PostMergeWatchCard postMerge={item.postMerge} />}
+            {watchAvailable && item.postMerge && <PostMergeWatchCard postMerge={item.postMerge} />}
             {item.stage !== "ignored" && (
               <section>
                 <SectionLabel className="mb-2">

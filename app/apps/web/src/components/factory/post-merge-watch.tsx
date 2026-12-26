@@ -8,15 +8,12 @@ import { Link } from "@tanstack/react-router";
 import { ExternalLink, GitPullRequest } from "lucide-react";
 import { type CSSProperties, useId, useState } from "react";
 import { Field } from "@/components/automations/form-bits";
-import { NumberField } from "@/components/common/number-field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
-
-const DEFAULT_WATCH_MINUTES = 120;
 
 const HUMAN_REASON_KO: Record<string, string> = {
   repo_changed: "프로젝트의 GitHub 저장소가 바뀌어 이 병합은 더 확인하지 않습니다.",
@@ -66,13 +63,17 @@ function safeExternalUrl(raw: string): string | null {
   }
 }
 
-export function pausedReasonLabel(reason: string, isKo: boolean): string {
+export function pausedReasonLabel(
+  reason: string,
+  isKo: boolean,
+  prefix: "Paused" | "paused" = "Paused",
+): string {
   if (reason === "regression") {
     return isKo
       ? "병합 뒤 실패가 확인돼 공장을 멈췄어요. 원인과 되돌리기 PR을 확인한 뒤 재개하세요."
       : "Paused after a confirmed post-merge failure. Review the cause and any revert PR before resuming.";
   }
-  return isKo ? `일시 중지됨: ${reason}` : `Paused: ${reason}`;
+  return `${prefix}: ${reason}`;
 }
 
 function postMergeResultInfo(result: string, isKo: boolean): { label: string; tone: string } {
@@ -342,10 +343,7 @@ export function PostMergeWatchEditor({
   const watch = normalizePostMergeWatch(limits.postMergeWatch);
   const [envText, setEnvText] = useState(() => watch.environments.join(", "));
   const [migrationText, setMigrationText] = useState(() => (watch.migrationPaths ?? []).join("\n"));
-  const durationMinutes =
-    limits.mainCiWatchSeconds !== undefined
-      ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
-      : DEFAULT_WATCH_MINUTES;
+  const noMigrations = Array.isArray(watch.migrationPaths) && watch.migrationPaths.length === 0;
 
   const updateWatch = (patch: Partial<PostMergeWatch>) => {
     onChange({
@@ -376,43 +374,23 @@ export function PostMergeWatchEditor({
           </span>
         </span>
       </div>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field
-          label={isKo ? "감시 시간 (분)" : "Watch duration (minutes)"}
-          htmlFor={`${id}-duration`}
-        >
-          <NumberField
-            id={`${id}-duration`}
-            min={1}
-            value={durationMinutes}
-            onChange={(minutes) =>
-              onChange({
-                ...limits,
-                mainCiWatchSeconds: Math.max(1, Math.round(minutes)) * 60,
-              })
-            }
-            data-testid="factory-post-merge-duration"
-            className="text-[length:var(--t-ui)]"
-          />
-        </Field>
-        <Field
-          label={isKo ? "배포 환경" : "Deploy environments"}
-          htmlFor={`${id}-envs`}
-          help={isKo ? "쉼표나 줄바꿈으로 구분합니다." : "Separate names with commas or newlines."}
-        >
-          <Input
-            id={`${id}-envs`}
-            value={envText}
-            placeholder="production, staging"
-            onChange={(e) => {
-              setEnvText(e.target.value);
-              updateWatch({ environments: parseLines(e.target.value) });
-            }}
-            data-testid="factory-post-merge-environments"
-            className="text-[length:var(--t-ui)]"
-          />
-        </Field>
-      </div>
+      <Field
+        label={isKo ? "배포 환경" : "Deploy environments"}
+        htmlFor={`${id}-envs`}
+        help={isKo ? "쉼표나 줄바꿈으로 구분합니다." : "Separate names with commas or newlines."}
+      >
+        <Input
+          id={`${id}-envs`}
+          value={envText}
+          placeholder="production, staging"
+          onChange={(e) => {
+            setEnvText(e.target.value);
+            updateWatch({ environments: parseLines(e.target.value) });
+          }}
+          data-testid="factory-post-merge-environments"
+          className="text-[length:var(--t-ui)]"
+        />
+      </Field>
       <Field
         label={isKo ? "서비스 응답 주소 (선택, https)" : "Health check URL (optional, https)"}
         htmlFor={`${id}-health`}
@@ -432,22 +410,41 @@ export function PostMergeWatchEditor({
         htmlFor={`${id}-migrations`}
         help={
           isKo
-            ? "비워 두면 알 수 없음으로 두고 자동 되돌리기 초안을 만들지 않습니다."
-            : "Leave empty when unknown; no automatic revert draft is created."
+            ? "비워 두면 알 수 없음(null)으로 두고 자동 되돌리기 초안을 만들지 않습니다. DB 마이그레이션이 없으면 위 체크박스를 켜세요([])."
+            : "Leave empty when unknown (null) so no automatic revert draft is created. Check above if this repository has no DB migrations ([])."
         }
       >
-        <Textarea
-          id={`${id}-migrations`}
-          value={migrationText}
-          placeholder={"migrations/**\ndb/migrate/**"}
-          onChange={(e) => {
-            setMigrationText(e.target.value);
-            const parsed = parseLines(e.target.value);
-            updateWatch({ migrationPaths: parsed.length > 0 ? parsed : null });
-          }}
-          data-testid="factory-post-merge-migration-paths"
-          className="min-h-16 font-mono text-[length:var(--t-ui)]"
-        />
+        <div className="space-y-2">
+          <label className="flex items-center gap-2 text-2xs text-fg2">
+            <input
+              type="checkbox"
+              checked={noMigrations}
+              data-testid="factory-post-merge-no-migrations"
+              onChange={(e) => {
+                if (e.target.checked) {
+                  setMigrationText("");
+                  updateWatch({ migrationPaths: [] });
+                } else {
+                  updateWatch({ migrationPaths: null });
+                }
+              }}
+            />
+            {isKo ? "DB 마이그레이션 없음" : "No database migrations"}
+          </label>
+          <Textarea
+            id={`${id}-migrations`}
+            value={migrationText}
+            disabled={noMigrations}
+            placeholder={"migrations/**\ndb/migrate/**"}
+            onChange={(e) => {
+              setMigrationText(e.target.value);
+              const parsed = parseLines(e.target.value);
+              updateWatch({ migrationPaths: parsed.length > 0 ? parsed : null });
+            }}
+            data-testid="factory-post-merge-migration-paths"
+            className="min-h-16 font-mono text-[length:var(--t-ui)]"
+          />
+        </div>
       </Field>
     </div>
   );

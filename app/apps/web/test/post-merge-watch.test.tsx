@@ -17,7 +17,7 @@ import { type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AutonomyDialog } from "@/components/factory/autonomy-dialog";
 import { FactoryPanel } from "@/components/factory/factory-panel";
-import { LimitsEditor } from "@/components/factory/limits-editor";
+import { LimitsEditor, type TuningDraft } from "@/components/factory/limits-editor";
 import { stepHelp } from "@/components/factory/meta";
 import { PostMergeWatchCard, pausedReasonLabel } from "@/components/factory/post-merge-watch";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -86,9 +86,32 @@ function StatefulLimitsEditor({
   onChange: (l: FactoryLimits) => void;
 }) {
   const [draft, setDraft] = useState(initial);
+  const [tuning, setTuning] = useState<TuningDraft>({
+    requireCi: true,
+    auditCommand: null,
+    maxFixAttempts: 2,
+    watchTimeoutMin: 30,
+    learnFromReviews: true,
+    spotCheckPercent: 0,
+    minBacklog: 0,
+    discoveryIntervalMin: 360,
+    discoveryPerRound: 3,
+    maxIssuesPerRound: 3,
+    scoutProvider: "auto" as const,
+    scoutModel: null,
+    builderProvider: "auto" as const,
+    builderModel: null,
+    docsBuilderProvider: "auto" as const,
+    docsBuilderModel: null,
+    reviewerProvider: "auto" as const,
+    reviewerModel: null,
+    reviewerFallback: "builder" as const,
+  });
   return (
     <LimitsEditor
       limits={draft}
+      tuning={tuning}
+      onTuningChange={setTuning}
       onChange={(next) => {
         setDraft(next);
         onChange(next);
@@ -208,6 +231,16 @@ describe("post-merge watch contracts and copy", () => {
       "turned off",
     );
     expect(pausedReasonLabel("regression", true)).not.toContain("Paused: regression");
+    expect(pausedReasonLabel("daily_budget", true)).toBe("Paused: daily_budget");
+    expect(pausedReasonLabel("daily budget reached", true, "paused")).toBe(
+      "paused: daily budget reached",
+    );
+    expect(
+      FactoryLimits.parse({
+        dailyBudget: { usd: 10 },
+        postMergeWatch: { unexpected: 123 },
+      }).postMergeWatch,
+    ).toBeUndefined();
   });
 });
 
@@ -245,11 +278,17 @@ describe("post-merge watch UI", () => {
     fireEvent.change(screen.getByTestId("factory-post-merge-health-url"), {
       target: { value: "https://example.com/health" },
     });
+    fireEvent.change(screen.getByTestId("factory-post-merge-duration"), {
+      target: { value: "45" },
+    });
+    fireEvent.click(screen.getByTestId("factory-post-merge-no-migrations"));
     expect(onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({
+        mainCiWatchSeconds: 2700,
         postMergeWatch: expect.objectContaining({
           environments: ["production", "staging"],
           healthUrl: "https://example.com/health",
+          migrationPaths: [],
         }),
       }),
     );
@@ -279,8 +318,21 @@ describe("post-merge watch UI", () => {
         setMode,
       },
     };
+    const projectWithEnabledWatch = {
+      ...makeProject(),
+      factoryLimits: FactoryLimits.parse({
+        dailyBudget: { usd: 20 },
+        mainCiWatchSeconds: 3600,
+        postMergeWatch: {
+          enabled: true,
+          environments: ["production"],
+          healthUrl: null,
+          migrationPaths: [],
+        },
+      }),
+    };
     const { unmount } = renderWithApp(
-      <AutonomyDialog project={makeProject()} open onOpenChange={() => undefined} />,
+      <AutonomyDialog project={projectWithEnabledWatch} open onOpenChange={() => undefined} />,
       client,
       capabilitiesWithWatch(false),
     );
@@ -291,6 +343,21 @@ describe("post-merge watch UI", () => {
     const disabledPayload = setMode.mock.calls[0]?.[1] as { limits?: Record<string, unknown> };
     expect(disabledPayload.limits).not.toHaveProperty("postMergeWatch");
     unmount();
+
+    setMode.mockClear();
+    const unchanged = renderWithApp(
+      <AutonomyDialog project={projectWithEnabledWatch} open onOpenChange={() => undefined} />,
+      client,
+      capabilitiesWithWatch(true),
+    );
+    await screen.findByTestId("factory-post-merge-settings");
+    const unchangedSave = screen.getByRole("button", { name: /저장|Save/ });
+    await waitFor(() => expect((unchangedSave as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(unchangedSave);
+    await waitFor(() => expect(setMode).toHaveBeenCalledTimes(1));
+    const unchangedPayload = setMode.mock.calls[0]?.[1] as { limits?: Record<string, unknown> };
+    expect(unchangedPayload.limits).not.toHaveProperty("postMergeWatch");
+    unchanged.unmount();
 
     setMode.mockClear();
     renderWithApp(
@@ -407,7 +474,18 @@ describe("post-merge watch UI", () => {
           }),
       },
     };
-    renderWithApp(<FactoryPanel project={makeProject()} />, client, capabilitiesWithWatch(false));
+    const disabledView = renderWithApp(
+      <FactoryPanel project={makeProject()} />,
+      client,
+      capabilitiesWithWatch(false),
+    );
+    const disabledBanner = await screen.findByTestId("factory-paused-banner");
+    expect(disabledBanner.textContent).toContain("병합 뒤 실패가 확인돼 공장을 멈췄어요");
+    expect(screen.getByRole("button", { name: /Resume/ })).toBeTruthy();
+    expect(screen.queryByTestId("factory-post-merge-section")).toBeNull();
+    disabledView.unmount();
+
+    renderWithApp(<FactoryPanel project={makeProject()} />, client, capabilitiesWithWatch(true));
     const banner = await screen.findByTestId("factory-paused-banner");
     expect(banner.textContent).toContain("병합 뒤 실패가 확인돼 공장을 멈췄어요");
     expect(banner.textContent).not.toContain("Paused: regression");
