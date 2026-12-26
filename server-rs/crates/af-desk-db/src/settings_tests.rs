@@ -922,6 +922,24 @@ fn workflow_defaults_provider_and_steps_follow_provider_registry() {
         );
     }
 
+    let cleared = db
+        .patch_settings_json(
+            &dir,
+            &json!({
+                "af": {
+                    "workflowDefaults": {
+                        "wf-reg": { "steps": null }
+                    }
+                }
+            }),
+        )
+        .expect("steps: null must clear steps map on PATCH");
+    assert!(
+        cleared["af"]["workflowDefaults"]["wf-reg"]
+            .get("steps")
+            .is_none()
+    );
+
     let mut seeded = serde_json::Map::new();
     for provider in af_protocol::providers::ProviderId::ALL {
         seeded.insert(
@@ -963,24 +981,6 @@ fn workflow_defaults_provider_and_steps_follow_provider_registry() {
     assert_eq!(
         view["af"]["workflowDefaults"]["wf-unknown"]["steps"]["build"]["provider"],
         Value::Null
-    );
-
-    let cleared = db
-        .patch_settings_json(
-            &dir,
-            &json!({
-                "af": {
-                    "workflowDefaults": {
-                        "wf-claude": { "steps": null }
-                    }
-                }
-            }),
-        )
-        .expect("steps: null must clear steps map on PATCH");
-    assert!(
-        cleared["af"]["workflowDefaults"]["wf-claude"]
-            .get("steps")
-            .is_none()
     );
 
     let _ = fs::remove_dir_all(&dir);
