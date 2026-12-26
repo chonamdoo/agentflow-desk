@@ -3493,15 +3493,6 @@ class IncidentsViewModel @Inject constructor(
     val state: StateFlow<Loadable<IncidentOverview>> = mutableState.asStateFlow()
     private var loadJob: Job? = null
     private var loadGeneration: Long = 0L
-    private data class MaterialCacheKey(
-        val hostId: String,
-        val baseUrl: String,
-        val pairedAt: Long,
-        val scope: String,
-        val projectId: String,
-    )
-    private val materialCache = mutableMapOf<MaterialCacheKey, RecentProjectMaterial>()
-    private var materialCacheEpoch: Long = 0L
 
     fun load() {
         val generation = ++loadGeneration

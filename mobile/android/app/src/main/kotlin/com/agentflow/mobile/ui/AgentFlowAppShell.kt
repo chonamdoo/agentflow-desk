@@ -26,6 +26,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
@@ -140,6 +141,24 @@ internal fun HomeUiState.actionScope(reported: String): String = when {
     activeHost == null || authExpired || connectionLost || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
     MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
     else -> reported
+}
+
+internal fun navigateToQaDetail(
+    backStack: MutableList<NavKey>,
+    target: AppDestination.QaDetail,
+    clearToHomeList: Boolean,
+    onRefreshSameTop: (AppDestination.QaDetail) -> Unit,
+) {
+    val sameTop = backStack.lastOrNull() == target
+    if (clearToHomeList) {
+        backStack.clear()
+        backStack.add(AppDestination.Home)
+        backStack.add(AppDestination.QaList)
+        backStack.add(target)
+    }
+    if (sameTop) {
+        onRefreshSameTop(target)
+    }
 }
 
 @Composable
@@ -298,24 +317,44 @@ fun AgentFlowAppShell(
 
     LaunchedEffect(incomingQaAnchor) {
         val anchor = incomingQaAnchor ?: return@LaunchedEffect
-        backStack.clear()
-        backStack.add(AppDestination.Home)
-        backStack.add(AppDestination.QaList)
-        backStack.add(
-            AppDestination.QaDetail(
-                afRun = anchor.afRun,
-                requestId = anchor.requestId,
-                attempt = anchor.attempt,
-                platform = anchor.platform?.wire,
-            ),
+        val target = AppDestination.QaDetail(
+            afRun = anchor.afRun,
+            requestId = anchor.requestId,
+            attempt = anchor.attempt,
+            platform = anchor.platform?.wire,
         )
+        navigateToQaDetail(backStack, target, clearToHomeList = true) { detail ->
+            qaViewModel.openDetail(
+                afRun = detail.afRun,
+                requestId = detail.requestId,
+                attempt = detail.attempt,
+                platform = QaPlatform.fromWire(detail.platform),
+            )
+        }
         onQaAnchorConsumed()
     }
 
     LaunchedEffect(incomingNotificationRoute) {
         val route = incomingNotificationRoute ?: return@LaunchedEffect
         val target = route.request.target
+        val qaTarget = (target as? com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail)?.anchor?.let { anchor ->
+            AppDestination.QaDetail(
+                afRun = anchor.afRun,
+                requestId = anchor.requestId,
+                attempt = anchor.attempt,
+                platform = anchor.platform?.wire,
+            )
+        }
+        val sameQaTop = qaTarget != null && backStack.lastOrNull() == qaTarget
         dispatch(ShellAction.Notification(target))
+        if (sameQaTop) {
+            qaViewModel.openDetail(
+                afRun = qaTarget.afRun,
+                requestId = qaTarget.requestId,
+                attempt = qaTarget.attempt,
+                platform = QaPlatform.fromWire(qaTarget.platform),
+            )
+        }
         onNotificationTargetConsumed()
         if (route.requiresOnlineVerification) {
             snackbarHostState.showAgentFlowSnackbar(

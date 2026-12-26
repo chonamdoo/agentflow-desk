@@ -1173,7 +1173,7 @@ private fun HomeIdleCanvas(
             val recent = remember(activeHost, projectId, canLoad) {
                 mutableStateOf(initialMaterial)
             }
-            var awaitingMaterial by remember(recent, snapshotTime) {
+            var awaitingMaterial by remember(recent) {
                 mutableStateOf(canLoad && initialMaterial == null)
             }
             val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
@@ -1187,7 +1187,9 @@ private fun HomeIdleCanvas(
                     }
                     val material = latestOnReadMaterial(activeHost, projectId)
                     ensureActive()
-                    recent.value = material
+                    if (material != null || recent.value == null) {
+                        recent.value = material
+                    }
                     awaitingMaterial = false
                 }
             }
