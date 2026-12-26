@@ -33,7 +33,7 @@ struct ToolApprovalConfirmationPanel: View {
         GeometryReader { geometry in
             let bottomPadding = max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom)
             ZStack(alignment: .bottom) {
-                Color.black.opacity(0.56)
+                Color.black.opacity(AgentFlowOpacity.scrim)
                     .ignoresSafeArea()
                     .onTapGesture(perform: onCancel)
                     .accessibilityHidden(true)
@@ -46,9 +46,9 @@ struct ToolApprovalConfirmationPanel: View {
                         .padding(.bottom, bottomPadding)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxWidth: 480)
+                .frame(maxWidth: 480, maxHeight: geometry.size.height * 0.92)
                 .background(palette.s1)
-                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26))
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2))
                 .padding(.top, AgentFlowSpace.u3)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
