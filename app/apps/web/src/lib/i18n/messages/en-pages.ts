@@ -147,13 +147,15 @@ export const enPages = {
   "role.swarmWorkflowReport": "Ends with a report",
   "role.swarmWorkflowPr": "Ends with a PR",
   "role.swarmWorkflowChanged":
-    "The workflow was changed or removed after this plan was made, so nothing was started. Ask the PM for a new plan.",
+    "The workflow was changed or removed after this plan was made, so nothing was started. Restore the workflow file and approve again, or ask the PM for a new plan.",
+  "role.swarmWorkflowChangedAfterApproval":
+    "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM again to start a single change with start_session, or ask the PM for a new plan to approve for two or more changes.",
   "role.swarmWorkflowNotShown":
     "This app did not show the workflow in this plan, so it was not approved. Reload or update the app, then approve again.",
   "role.swarmWorkflowNotFound":
-    "The workflow in this plan could not be found. Ask the PM for a new plan.",
+    "The workflow in this plan could not be found. Restore the workflow file and try again, or ask the PM for a new plan.",
   "role.swarmWorkflowInvalid":
-    "The workflow in this plan cannot be used right now. Check the details, then ask the PM for a new plan.",
+    "The workflow in this plan cannot be used right now. Restore the workflow file and try again, or ask the PM for a new plan.",
   "role.swarmWorkflowNeedsManaged":
     "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",
   "role.swarmApprove": "Approve and start",
