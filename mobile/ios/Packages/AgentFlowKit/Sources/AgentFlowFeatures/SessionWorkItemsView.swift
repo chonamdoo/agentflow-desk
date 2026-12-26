@@ -437,6 +437,23 @@ public struct SessionWorkItemsSectionView: View {
         self.repository = repository
     }
 
+    internal init(
+        sessionId: String,
+        hostId: String?,
+        canMutate: Bool,
+        initialExpanded: Bool,
+        initialViewModel: SessionWorkItemsViewModel
+    ) {
+        self.sessionId = sessionId
+        self.hostId = hostId
+        self.authContextKey = nil
+        self.canMutate = canMutate
+        self.refreshTrigger = 0
+        self.repository = nil
+        _isExpanded = State(initialValue: initialExpanded)
+        _viewModel = State(initialValue: initialViewModel)
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let openCount = viewModel.items.filter { !$0.status.isTerminal }.count

@@ -1107,4 +1107,105 @@ final class SessionWorkItemsTests: XCTestCase {
         XCTAssertNil(vm.evidenceDraftsByItemId["wi-done"])
         XCTAssertEqual(vm.items.first(where: { $0.id == "wi-done" })?.evidenceRef, "커밋 abc 로그 확인")
     }
+
+    @MainActor
+    func testRenderWorkItemsSectionExpandedAtNarrowWidths() async throws {
+        #if canImport(AppKit)
+        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_WORK_ITEMS_DIR"],
+              !outputDir.isEmpty else {
+            return
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let repo = FakeSessionWorkItemsRepository()
+        await repo.seed(sessionId: "sess-1", items: [
+            SessionWorkItem(
+                id: "wi-open",
+                sessionId: "sess-1",
+                projectId: "proj-1",
+                originTurnSeq: 1,
+                title: "남은 할 일 확인하기",
+                assignee: "담당자",
+                dependsOn: [],
+                verbatimConstraint: "기존 테스트 통과 유지",
+                status: .inProgress,
+                evidenceRef: nil,
+                revision: 2,
+                createdAt: "2026-12-15T00:00:00Z",
+                updatedAt: "2026-12-15T00:02:00Z"
+            ),
+            SessionWorkItem(
+                id: "wi-done",
+                sessionId: "sess-1",
+                projectId: "proj-1",
+                originTurnSeq: 1,
+                title: "끝낸 할 일 다시 열기 버튼 확인",
+                assignee: nil,
+                dependsOn: [],
+                verbatimConstraint: nil,
+                status: .verifiedDone,
+                evidenceRef: "commit-abc-log",
+                revision: 4,
+                createdAt: "2026-12-15T00:00:00Z",
+                updatedAt: "2026-12-15T00:04:00Z"
+            ),
+            SessionWorkItem(
+                id: "wi-drop",
+                sessionId: "sess-1",
+                projectId: "proj-1",
+                originTurnSeq: 2,
+                title: "제외된 항목도 다시 열기 가능",
+                assignee: nil,
+                dependsOn: [],
+                verbatimConstraint: nil,
+                status: .droppedByUser,
+                evidenceRef: nil,
+                revision: 3,
+                createdAt: "2026-12-15T00:00:00Z",
+                updatedAt: "2026-12-15T00:03:00Z"
+            )
+        ])
+        let vm = SessionWorkItemsViewModel()
+        await vm.load(sessionId: "sess-1", hostId: "host-a", authContextKey: "host-a:rw", repository: repo)
+        XCTAssertEqual(vm.items.count, 3)
+
+        let configs: [(String, ColorScheme, CGFloat)] = [
+            ("work-items-light-320.png", .light, 320),
+            ("work-items-dark-320.png", .dark, 320),
+            ("work-items-light-375.png", .light, 375),
+            ("work-items-dark-375.png", .dark, 375)
+        ]
+
+        for (name, scheme, width) in configs {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            let view = SessionWorkItemsSectionView(
+                sessionId: "sess-1",
+                hostId: "host-a",
+                canMutate: true,
+                initialExpanded: true,
+                initialViewModel: vm
+            )
+            .padding(AgentFlowSpace.u3)
+            .frame(width: width)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(palette.bg)
+            .environment(\.colorScheme, scheme)
+
+            let renderer = ImageRenderer(content: view)
+            renderer.proposedSize = .init(width: width, height: nil)
+            renderer.scale = 2
+            guard let cgImage = renderer.cgImage else {
+                XCTFail("Failed to render \(name)")
+                continue
+            }
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                XCTFail("Failed to encode \(name)")
+                continue
+            }
+            try png.write(to: URL(fileURLWithPath: "\(outputDir)/\(name)"))
+        }
+        #endif
+    }
 }
