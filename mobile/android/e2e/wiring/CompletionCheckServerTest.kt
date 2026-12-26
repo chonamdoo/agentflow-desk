@@ -87,14 +87,14 @@ class CompletionCheckServerTest : WiringServerCase() {
         assertFalse(snapshot.completionChecksAvailable)
 
         val rawHttp = OkHttpClient()
-        listOf(standardToken, readonlyToken).forEach { token ->
+        listOf(standardToken to 503, readonlyToken to 403).forEach { (token, expected) ->
             val request = Request.Builder()
                 .url("${desks.first().baseUrl.trimEnd('/')}/api/projects/$projectId/completion-checks")
                 .header("Authorization", "Bearer $token")
                 .put("""{"enabled":true,"commands":["echo ok"]}""".toRequestBody("application/json".toMediaType()))
                 .build()
             rawHttp.newCall(request).execute().use { response ->
-                assertEquals(403, response.code)
+                assertEquals(expected, response.code)
             }
         }
 
