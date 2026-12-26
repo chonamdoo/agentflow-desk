@@ -5,6 +5,7 @@ export { NaraFlow, type NaraFlowStep, type NaraFlowStepState } from "./nara-flow
 export { NaraForm, type NaraFormField } from "./nara-form";
 export { NaraHead, type NaraHeadAction } from "./nara-head";
 export { NaraHist, type NaraHistEntry } from "./nara-hist";
+export { NaraInlineReportGroup } from "./nara-inline-report";
 export { NaraInput, type NaraInputQueueMode } from "./nara-input";
 export {
   type NaraEvidenceKind,

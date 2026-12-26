@@ -8739,6 +8739,10 @@ impl BotsPane {
         })
     }
 
+    pub fn is_any_composer_composing(&self) -> bool {
+        is_any_buffer_composing(&self.composer, &self.search_composer)
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.page_viewer.is_some()
             && self.memory_panel.active_field.is_some()
@@ -8817,6 +8821,7 @@ impl BotsPane {
             match ks.key.as_str() {
                 "escape" => {
                     if self.search_composer.is_composing() {
+                        cx.stop_propagation();
                         return;
                     }
                     self.close_search(cx);
@@ -8825,6 +8830,7 @@ impl BotsPane {
                 }
                 "enter" => {
                     if self.search_composer.is_composing() {
+                        cx.stop_propagation();
                         return;
                     }
                     cx.stop_propagation();
@@ -8896,7 +8902,8 @@ impl BotsPane {
             }
         }
         if ks.key.as_str() == "escape" {
-            if self.composer.is_composing() {
+            if self.composer.is_composing() || self.search_composer.is_composing() {
+                cx.stop_propagation();
                 return;
             }
             if self.context_panel_for.take().is_some() {
@@ -9011,6 +9018,14 @@ impl BotsPane {
             }
         }
         if ks.key == "tab" && !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform) {
+            if crate::ime::should_guard_ime_key(
+                self.is_any_composer_composing(),
+                ks.key.as_str(),
+                None,
+            ) {
+                cx.stop_propagation();
+                return;
+            }
             if ks.modifiers.shift {
                 window.focus_prev();
             } else {
@@ -22499,6 +22514,10 @@ fn resolved_binding_owner_only_chat(bound: Option<&BotChannelBinding>) -> bool {
     bound.is_none_or(|b| b.owner_only_chat)
 }
 
+fn is_any_buffer_composing(composer: &ComposerBuffer, search_composer: &ComposerBuffer) -> bool {
+    composer.is_composing() || search_composer.is_composing()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -27626,5 +27645,34 @@ mod bot_tone_picker_tests {
             failed_after_parking.draft.as_ref().map(|d| d.0.as_str()),
             Some("아직 보내지 않은 초안")
         );
+    }
+
+    #[test]
+    fn bots_ime_guard_covers_search_and_main_composers_for_tab_enter_escape() {
+        let mut main_buf = ComposerBuffer::new();
+        let mut search_buf = ComposerBuffer::new();
+        assert!(!is_any_buffer_composing(&main_buf, &search_buf));
+
+        search_buf.replace_and_mark_text_in_range(None, "한", Some(1..1));
+        assert!(is_any_buffer_composing(&main_buf, &search_buf));
+        for key in ["escape", "enter", "tab"] {
+            assert!(crate::ime::should_guard_ime_key(
+                is_any_buffer_composing(&main_buf, &search_buf),
+                key,
+                None
+            ));
+        }
+
+        search_buf.unmark_text();
+        assert!(!is_any_buffer_composing(&main_buf, &search_buf));
+
+        main_buf.replace_and_mark_text_in_range(None, "가", Some(1..1));
+        assert!(is_any_buffer_composing(&main_buf, &search_buf));
+        assert!(crate::ime::should_guard_ime_key(
+            is_any_buffer_composing(&main_buf, &search_buf),
+            "tab",
+            None
+        ));
+        assert!(!crate::ime::should_guard_ime_key(false, "tab", None));
     }
 }

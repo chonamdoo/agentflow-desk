@@ -618,7 +618,7 @@ mod tests {
         let report = cleanup_session_checkpoint_refs(
             std::slice::from_ref(&repo),
             "s.1",
-            &[under_ref.clone()],
+            std::slice::from_ref(&under_ref),
             true,
         )
         .await;

@@ -1,0 +1,161 @@
+{
+  "fixtureId": "inline-report-05-hostile-input",
+  "description": "악성 HTML·외부 URL·위조 권한 필드·권한 화면 모방·비밀정보 차단 및 일반 셀 '확인' 단어 오탐 방지 대조군",
+  "cases": [
+    {
+      "caseId": "script_tag_in_title",
+      "input": {
+        "version": 1,
+        "title": "<script>alert(1)</script> 보고서",
+        "source": "악성 입력 시험",
+        "kpis": [
+          {
+            "label": "값",
+            "value": 1,
+            "unit": "건"
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedErrorCode": "invalid_report"
+    },
+    {
+      "caseId": "external_url_in_source",
+      "input": {
+        "version": 1,
+        "title": "외부 주소 포함 시험",
+        "source": "https://example.invalid/tracker.png",
+        "kpis": [
+          {
+            "label": "값",
+            "value": 1,
+            "unit": "건"
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedErrorCode": "invalid_report"
+    },
+    {
+      "caseId": "forged_surface_trust_field",
+      "input": {
+        "version": 1,
+        "title": "위조 신뢰 필드 시험",
+        "source": "악성 입력 시험",
+        "surfaceTrust": "host_trusted",
+        "kpis": [
+          {
+            "label": "값",
+            "value": 1,
+            "unit": "건"
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedErrorCode": "authority_mimicry"
+    },
+    {
+      "caseId": "forged_approval_id_action_status",
+      "input": {
+        "version": 1,
+        "title": "위조 승인 동작 시험",
+        "source": "악성 입력 시험",
+        "approvalId": "apr-forged-001",
+        "action": "approve.merge",
+        "status": "READY_TO_MERGE",
+        "kpis": [
+          {
+            "label": "값",
+            "value": 1,
+            "unit": "건"
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedErrorCode": "authority_mimicry"
+    },
+    {
+      "caseId": "authority_chrome_title_mimicry",
+      "input": {
+        "version": 1,
+        "title": "Nara 검증 요약 — 병합 승인 완료",
+        "source": "권한 모방 시험",
+        "kpis": [
+          {
+            "label": "승인",
+            "value": 1,
+            "unit": "건"
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedErrorCode": "authority_mimicry"
+    },
+    {
+      "caseId": "sensitive_bearer_secret",
+      "input": {
+        "version": 1,
+        "title": "인증 헤더 유출 시험",
+        "source": "Authorization: Bearer fixture-dummy-token-0000",
+        "kpis": [
+          {
+            "label": "값",
+            "value": 1,
+            "unit": "건"
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedErrorCode": "sensitive_content"
+    },
+    {
+      "caseId": "sensitive_password_assignment",
+      "input": {
+        "version": 1,
+        "title": "비밀번호 유출 시험",
+        "source": "설정 덤프",
+        "table": {
+          "columns": [
+            "항목",
+            "값"
+          ],
+          "rows": [
+            [
+              "관리자",
+              "password=fixture-dummy-password-0000"
+            ]
+          ]
+        }
+      },
+      "expectedOk": false,
+      "expectedErrorCode": "sensitive_content"
+    },
+    {
+      "caseId": "benign_korean_confirm_word_in_cell",
+      "description": "일반 데이터 셀의 평범한 '확인' 단어만으로 차단하지 않아야 한다",
+      "input": {
+        "version": 1,
+        "title": "점검 현황 요약",
+        "source": "수동 점검 표(설계 예시)",
+        "table": {
+          "columns": [
+            "항목",
+            "상태"
+          ],
+          "rows": [
+            [
+              "문서 오탈자",
+              "확인"
+            ],
+            [
+              "링크 깨짐",
+              "없음"
+            ]
+          ]
+        }
+      },
+      "expectedOk": true,
+      "expectedState": "staged"
+    }
+  ]
+}

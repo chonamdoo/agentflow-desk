@@ -1,3 +1,5 @@
+pub use desk_ui_kit::nara;
+
 #[path = "ui_components/choice_menu.rs"]
 pub(crate) mod choice_menu;
 #[path = "ui_components/decision.rs"]

@@ -39,6 +39,7 @@ import { SPOT_CHECKS_ANCHOR } from "./spot-checks";
 import { SpotChecksCard } from "./spot-checks-card";
 import { SPEND_UNVERIFIED, StartThrottleNotice } from "./start-throttle-notice";
 import { WipChip } from "./wip-chip";
+import { WorkerRefusalNotice } from "./worker-refusal-notice";
 
 function Meter(props: {
   label: string;
@@ -141,7 +142,13 @@ export function FactoryPanel({ project }: { project: Project }) {
   });
 
   if (statusError instanceof FactoryNotConnectedError)
-    return <FactoryNotConnectedNotice startThrottle={statusError.startThrottle} />;
+    return (
+      <FactoryNotConnectedNotice
+        projectId={projectId}
+        startThrottle={statusError.startThrottle}
+        workerRefusal={statusError.workerRefusal}
+      />
+    );
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
@@ -155,11 +162,11 @@ export function FactoryPanel({ project }: { project: Project }) {
 
   return (
     <section
-      className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1)]"
       data-testid="factory-panel"
     >
       <div className="flex flex-wrap items-center gap-3 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/50 px-4 py-3">
-        <span className="flex size-8 items-center justify-center rounded-lg border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--ember,var(--primary))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+        <span className="flex size-8 items-center justify-center rounded-lg border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--ember,var(--primary))] shadow-[inset_0_1px_0_var(--hl)]">
           <Factory className="size-4" />
         </span>
         <div>
@@ -233,6 +240,13 @@ export function FactoryPanel({ project }: { project: Project }) {
         )}
         {f.startThrottle && (
           <StartThrottleNotice throttle={f.startThrottle} testId="factory-start-throttle" />
+        )}
+        {f.workerRefusal && (
+          <WorkerRefusalNotice
+            refusal={f.workerRefusal}
+            projectId={projectId}
+            testId="factory-worker-refusal"
+          />
         )}
         <div>
           <div className="mb-1 flex items-center gap-2">

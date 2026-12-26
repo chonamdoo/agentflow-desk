@@ -68,6 +68,10 @@ JOBS=(prepare plain server_build server_warm other_build other_warm feature_buil
 for job in "${JOBS[@]}"; do
   printf -v "STATE_$job" '%s' pending
   printf -v "GROUP_$job" '%s' ""
+  printf -v "DUR_$job" '%s' 0
+  printf -v "PASS_$job" '%s' 0
+  printf -v "FAIL_$job" '%s' 0
+  printf -v "IGN_$job" '%s' 0
 done
 
 any_group_alive() {
@@ -224,6 +228,8 @@ use_direct_git() {
   fi
 }
 
+SERVER_BIN_META_SCHEMA=1
+GIVEN_SERVER_BIN=""
 MEMORY_DISK=""
 MEMORY_POINT=""
 MEMORY_ROOT=""
@@ -697,11 +703,156 @@ export_test_bins() {
   done
 }
 
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    sha256sum "$1" | awk '{print $1}'
+  fi
+}
+
+canonical_path_if_exists() {
+  local raw="$1" target dir base hops=0
+  [ -e "$raw" ] || return 1
+  while [ -L "$raw" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] || return 1
+    target="$(readlink "$raw")" || return 1
+    case "$target" in
+      /*) raw="$target" ;;
+      *) raw="$(dirname -- "$raw")/$target" ;;
+    esac
+  done
+  dir="$(dirname -- "$raw")"
+  base="$(basename -- "$raw")"
+  dir="$(CDPATH= cd -P -- "$dir" && pwd -P)" || return 1
+  printf '%s/%s\n' "$dir" "$base"
+}
+
+server_bin_paths_match() {
+  local a="$1" b="$2" ca cb
+  [ "$a" = "$b" ] && return 0
+  ca="$(canonical_path_if_exists "$a")" && cb="$(canonical_path_if_exists "$b")" && [ "$ca" = "$cb" ]
+}
+
+trim_env_value() {
+  local val="$1"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  printf '%s' "$val"
+}
+
+resolve_server_bin_env() {
+  local primary alias
+  primary="$(trim_env_value "${AFDESK_SERVER_BIN:-}")"
+  alias="$(trim_env_value "${AF_DESK_SERVER_BIN:-}")"
+  GIVEN_SERVER_BIN=""
+  if [ -n "$primary" ] && [ -n "$alias" ]; then
+    server_bin_paths_match "$primary" "$alias" \
+      || die "AFDESK_SERVER_BIN ($primary) and AF_DESK_SERVER_BIN ($alias) mismatch"
+    GIVEN_SERVER_BIN="$primary"
+  elif [ -n "$primary" ]; then
+    GIVEN_SERVER_BIN="$primary"
+  elif [ -n "$alias" ]; then
+    GIVEN_SERVER_BIN="$alias"
+  fi
+}
+
+current_cargo_lock_sha256() {
+  if [ -f "$REPO_ROOT/server-rs/Cargo.lock" ]; then
+    sha256_file "$REPO_ROOT/server-rs/Cargo.lock"
+  else
+    printf ''
+  fi
+}
+
+current_rustc_version() {
+  local rustc_bin="${RUSTC:-rustc}"
+  "$rustc_bin" --version 2>/dev/null | sed -n '1p' || printf ''
+}
+
+features_to_json() {
+  if [ "$#" -eq 0 ]; then
+    printf '[]'
+  else
+    printf '%s\n' "$@" | jq -R . | jq -sc 'map(select(length > 0)) | sort | unique'
+  fi
+}
+
+write_server_bin_meta() {
+  local bin="$1" profile="$2" lock_sha rustc_ver features_json tmp
+  shift 2
+  lock_sha="$(current_cargo_lock_sha256)"
+  rustc_ver="$(current_rustc_version)"
+  features_json="$(features_to_json "$@")"
+  tmp="$(mktemp "$bin.meta.json.tmp.XXXXXX")" || return 1
+  if ! jq -cn \
+    --argjson schemaVersion "$SERVER_BIN_META_SCHEMA" \
+    --arg worktreeTree "$TREE_HASH" \
+    --arg cargoLockSha256 "$lock_sha" \
+    --arg rustcVersion "$rustc_ver" \
+    --arg profile "$profile" \
+    --argjson features "$features_json" \
+    '{
+      schemaVersion: $schemaVersion,
+      worktreeTree: $worktreeTree,
+      cargoLockSha256: $cargoLockSha256,
+      rustcVersion: $rustcVersion,
+      profile: $profile,
+      features: $features
+    }' > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$bin.meta.json"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+resolve_server_bin_meta_path() {
+  local bin="$1" real
+  if [ -f "$bin.meta.json" ]; then
+    printf '%s\n' "$bin.meta.json"
+    return 0
+  fi
+  if real="$(canonical_path_if_exists "$bin")" && [ -f "$real.meta.json" ]; then
+    printf '%s\n' "$real.meta.json"
+    return 0
+  fi
+  return 1
+}
+
+validate_server_bin_meta() {
+  local bin="$1" want_profile="$2" meta lock_sha rustc_ver features_json
+  shift 2
+  meta="$(resolve_server_bin_meta_path "$bin")" || return 0
+  lock_sha="$(current_cargo_lock_sha256)"
+  rustc_ver="$(current_rustc_version)"
+  features_json="$(features_to_json "$@")"
+  jq -e \
+    --argjson wantSchema "$SERVER_BIN_META_SCHEMA" \
+    --arg wantTree "$TREE_HASH" \
+    --arg wantLock "$lock_sha" \
+    --arg wantRustc "$rustc_ver" \
+    --arg wantProfile "$want_profile" \
+    --argjson wantFeatures "$features_json" \
+    '
+      .schemaVersion == $wantSchema
+      and .worktreeTree == $wantTree
+      and ($wantLock == "" or .cargoLockSha256 == $wantLock)
+      and ($wantRustc == "" or .rustcVersion == $wantRustc)
+      and .profile == $wantProfile
+      and ((.features // null) | type == "array")
+      and (.features | all(type == "string"))
+      and ((.features | map(select(length > 0)) | sort | unique) == $wantFeatures)
+    ' "$meta" > /dev/null 2>&1
+}
+
 use_plain_server_bin() {
-  local given="${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}"
-  if [ -n "$given" ]; then
-    export AFDESK_SERVER_BIN="${AFDESK_SERVER_BIN:-$given}"
-    export AF_DESK_SERVER_BIN="${AF_DESK_SERVER_BIN:-$given}"
+  if [ "$STATE_plain" = given ] && [ -n "$GIVEN_SERVER_BIN" ]; then
+    export AFDESK_SERVER_BIN="$GIVEN_SERVER_BIN"
+    export AF_DESK_SERVER_BIN="$GIVEN_SERVER_BIN"
   elif [ "$STATE_plain" = ok ]; then
     export AFDESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
     export AF_DESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
@@ -758,6 +909,8 @@ job_prepare() {
 job_plain() {
   build_bin "$SERVER_PKG" "$SERVER_PKG" --target-dir "$PLAIN_TARGET_DIR" \
     || { echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2; return 1; }
+  write_server_bin_meta "$WORK_DIR/$SERVER_PKG" debug \
+    || { echo "FAIL: 기능 없는 $SERVER_PKG 메타데이터를 쓰지 못했습니다." >&2; return 1; }
   run_once "$WORK_DIR/$SERVER_PKG"
 }
 
@@ -774,6 +927,7 @@ job_server_warm() {
 }
 
 job_server() {
+  unset AFDESK_SERVER_BIN AF_DESK_SERVER_BIN
   test_group server server "$SERVER_THREADS"
 }
 
@@ -805,6 +959,7 @@ job_other() {
 run_feature_line() {
   local index="$1" pkg="${FEATURE_PKGS[$1]}" out="$WORK_DIR/feature.out" rc=0 ran
   local -a args=() filters=()
+  unset AFDESK_SERVER_BIN AF_DESK_SERVER_BIN
   read -r -a args <<< "${FEATURE_FLAGS[$index]}"
   if [ -n "${FEATURE_FILTERS[$index]}" ]; then
     read -r -a filters <<< "${FEATURE_FILTERS[$index]}"
@@ -816,6 +971,7 @@ run_feature_line() {
     cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
     > "$out" 2>&1 || rc=$?
   cat "$out"
+  cat "$out" >> "$WORK_DIR/feature.log"
   ran="$(awk '
     /^test result: / { for (i = 2; i <= NF; i++) if ($i == "passed;" || $i == "failed;") total += $(i - 1) }
     END { print total + 0 }
@@ -844,6 +1000,7 @@ job_nested() {
   )
   rc=$?
   set -e
+  : > "$WORK_DIR/feature.log"
   while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
     run_feature_line "$index" || rc=1
     index=$((index + 1))
@@ -924,16 +1081,149 @@ start_job() {
 }
 
 finish_job() {
-  local job="$1" group="GROUP_$1" began="BEGAN_$1" rc state=ok
+  local job="$1" group="GROUP_$1" began="BEGAN_$1" rc state=ok dur
   [ -f "$WORK_DIR/$job.rc" ] || ! kill -0 "${!group}" 2>/dev/null || return 0
   wait "${!group}" 2>/dev/null || true
   rc="$(cat "$WORK_DIR/$job.rc" 2>/dev/null || echo 1)"
   [ "$rc" = 0 ] || state=fail
+  dur=$((SECONDS - ${!began}))
   printf -v "STATE_$job" '%s' "$state"
-  echo "==> [+${SECONDS}s] $job 끝: 종료값 $rc, $((SECONDS - ${!began}))초"
+  printf -v "DUR_$job" '%s' "$dur"
+  echo "==> [+${SECONDS}s] $job 끝: 종료값 $rc, ${dur}초"
   cat "$WORK_DIR/$job.log"
   echo "<== $job 출력 끝"
   kill -0 -- "-${!group}" 2>/dev/null || printf -v "$group" '%s' ""
+}
+
+junit_counts() {
+  local file="$1"
+  [ -f "$file" ] || { printf '0 0 0\n'; return 0; }
+  awk '
+    function attr(line, name,    val) {
+      if (match(line, name "=\"[0-9]+\"")) {
+        val = substr(line, RSTART + length(name) + 2, RLENGTH - length(name) - 3)
+        return val + 0
+      }
+      return -1
+    }
+    /<testsuites[ \t>]/ {
+      v = attr($0, "tests"); if (v >= 0) { has_root = 1; root_tests = v }
+      v = attr($0, "failures"); if (v >= 0) root_failures = v
+      v = attr($0, "errors"); if (v >= 0) root_errors = v
+      v = attr($0, "skipped"); if (v >= 0) root_skipped = v
+    }
+    /<testsuite[ \t>]/ {
+      v = attr($0, "tests"); if (v >= 0) suite_tests += v
+      v = attr($0, "failures"); if (v >= 0) suite_failures += v
+      v = attr($0, "errors"); if (v >= 0) suite_errors += v
+      v = attr($0, "disabled"); if (v >= 0) suite_disabled += v
+      v = attr($0, "skipped"); if (v >= 0) suite_skipped += v
+    }
+    /<skipped([ \t>\/]|$)/ { tag_skipped++ }
+    END {
+      tests = has_root ? root_tests : suite_tests
+      failed = (has_root ? root_failures : suite_failures) + (has_root ? root_errors : suite_errors)
+      ignored = root_skipped
+      if (ignored == 0) ignored = suite_skipped + suite_disabled
+      if (ignored == 0) ignored = tag_skipped
+      passed = tests - failed - ignored
+      if (passed < 0) passed = 0
+      printf "%d %d %d\n", passed, failed, ignored
+    }
+  ' "$file"
+}
+
+cargo_log_counts() {
+  local file="$1"
+  [ -f "$file" ] || { printf '0 0 0\n'; return 0; }
+  awk '
+    /^test result: / {
+      for (i = 2; i <= NF; i++) {
+        if ($i == "passed;") passed += $(i - 1)
+        else if ($i == "failed;") failed += $(i - 1)
+        else if ($i == "ignored;") ignored += $(i - 1)
+      }
+    }
+    END { printf "%d %d %d\n", passed + 0, failed + 0, ignored + 0 }
+  ' "$file"
+}
+
+record_group_counts() {
+  local group="$1" p=0 f=0 i=0 cp=0 cf=0 ci=0
+  read -r p f i <<< "$(junit_counts "$TARGET_DIR/nextest/$group/junit.xml")"
+  if [ "$group" = nested ]; then
+    read -r cp cf ci <<< "$(cargo_log_counts "$WORK_DIR/feature.log")"
+    p=$((p + cp))
+    f=$((f + cf))
+    i=$((i + ci))
+  fi
+  printf -v "PASS_$group" '%s' "$p"
+  printf -v "FAIL_$group" '%s' "$f"
+  printf -v "IGN_$group" '%s' "$i"
+}
+
+write_timing_report() {
+  local status="$1" init_dur="$2" report_start="$3" run_start="$4"
+  local report_dir="$TARGET_DIR/nextest/default"
+  local tsv="$report_dir/timings.tsv"
+  local json="$report_dir/timings.json"
+  local total_passed=0 total_failed=0 total_ignored=0
+  local total_state="ok" report_dur total_dur job
+  local state_var dur_var pass_var fail_var ign_var
+  local -a rows=()
+  [ "$status" -eq 0 ] || total_state="fail"
+  for job in server other nested; do
+    pass_var="PASS_$job"
+    fail_var="FAIL_$job"
+    ign_var="IGN_$job"
+    total_passed=$((total_passed + ${!pass_var}))
+    total_failed=$((total_failed + ${!fail_var}))
+    total_ignored=$((total_ignored + ${!ign_var}))
+  done
+  report_dur=$((SECONDS - report_start))
+  total_dur=$((SECONDS - run_start))
+  rows+=("init	ok	$init_dur	0	0	0")
+  for job in "${JOBS[@]}"; do
+    state_var="STATE_$job"
+    dur_var="DUR_$job"
+    pass_var="PASS_$job"
+    fail_var="FAIL_$job"
+    ign_var="IGN_$job"
+    rows+=("$job	${!state_var}	${!dur_var}	${!pass_var}	${!fail_var}	${!ign_var}")
+  done
+  rows+=("report	ok	$report_dur	0	0	0")
+  rows+=("total	$total_state	$total_dur	$total_passed	$total_failed	$total_ignored")
+
+  mkdir -p "$report_dir" || { echo "경고: 시간 요약 폴더를 만들지 못했습니다: $report_dir" >&2; return 0; }
+  {
+    printf 'phase\tstate\tseconds\tpassed\tfailed\tignored\n'
+    printf '%s\n' "${rows[@]}"
+  } > "$tsv" || { echo "경고: 시간 요약 TSV를 쓰지 못했습니다: $tsv" >&2; return 0; }
+  jq -Rn \
+    --argjson exitCode "$status" \
+    --argjson server "$SERVER_THREADS" \
+    --argjson other "$OTHER_THREADS" \
+    --argjson nested "$NESTED_THREADS" '
+      [inputs | select(length > 0) | split("\t") | {
+        phase: .[0],
+        state: .[1],
+        seconds: (.[2] | tonumber),
+        passed: (.[3] | tonumber),
+        failed: (.[4] | tonumber),
+        ignored: (.[5] | tonumber)
+      }] | {
+        schemaVersion: 1,
+        exitCode: $exitCode,
+        threads: { server: $server, other: $other, nested: $nested },
+        phases: .
+      }
+    ' < <(printf '%s\n' "${rows[@]}") > "$json" \
+    || { echo "경고: 시간 요약 JSON을 쓰지 못했습니다: $json" >&2; return 0; }
+
+  echo "==> 단계별 시간 요약 (초 / 통과 / 실패 / 무시):"
+  printf '%-14s %-8s %7s %7s %7s %7s\n' phase state seconds passed failed ignored
+  printf '%s\n' "${rows[@]}" | awk -F '\t' '{ printf "%-14s %-8s %7s %7s %7s %7s\n", $1, $2, $3, $4, $5, $6 }'
+  echo "==> 시간 요약 파일: $tsv, $json"
 }
 
 resolve_threads() {
@@ -947,11 +1237,26 @@ resolve_threads() {
     echo "CPU 수를 알 수 없어 $cpus 로 계산합니다: $reason" >&2
   fi
   WARM_JOBS="$cpus"
-  SERVER_THREADS=$((cpus * 2 / 3))
-  OTHER_THREADS=$((cpus / 3))
+  if [ "$cpus" -ge 16 ]; then
+    SERVER_THREADS=$((cpus * 8 / 9))
+    OTHER_THREADS=$((cpus * 4 / 9))
+  else
+    SERVER_THREADS=$((cpus * 2 / 3))
+    OTHER_THREADS=$((cpus / 3))
+  fi
   NESTED_THREADS=1
+  if [ "$cpus" -ge 12 ]; then
+    NESTED_THREADS=2
+  fi
   [ "$SERVER_THREADS" -ge 1 ] || SERVER_THREADS=1
   [ "$OTHER_THREADS" -ge 1 ] || OTHER_THREADS=1
+  [ "$SERVER_THREADS" -le "$cpus" ] || SERVER_THREADS="$cpus"
+  [ "$OTHER_THREADS" -le "$cpus" ] || OTHER_THREADS="$cpus"
+  if [ -n "${AF_SERVER_TESTS_NESTED_JOBS+x}" ]; then
+    value="$AF_SERVER_TESTS_NESTED_JOBS"
+    [[ "$value" =~ $COUNT_PATTERN ]] || die "AF_SERVER_TESTS_NESTED_JOBS 는 1 이상의 정수여야 합니다: '$value'"
+    NESTED_THREADS="$value"
+  fi
   for name in SERVER OTHER NESTED; do
     variable="SERVER_TEST_THREADS_$name"
     [ -n "${!variable+x}" ] || continue
@@ -1015,22 +1320,50 @@ prune_old_objects() {
   echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((matched - failed))개"
 }
 
+prune_nested_fixture_artifacts() (
+  trap - EXIT INT TERM HUP
+  dir="$NESTED_TARGET_DIR/debug"
+  [ ! -L "$NESTED_TARGET_DIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  for sub in deps .fingerprint incremental; do
+    [ -d "$dir/$sub" ] && [ ! -L "$dir/$sub" ] || continue
+    find "$dir/$sub" -maxdepth 1 -cmin +60 \( \
+      -name 'af-journey-fixture-*' -o -name 'af_journey_fixture_*' -o -name 'libaf_journey_fixture_*' -o \
+      -name 'journey_*' -o \
+      -name 'sample-crate-*' -o -name 'sample_crate_*' -o -name 'libsample_crate_*' -o \
+      -name 'sample_e2e_*' \
+    \) -exec rm -rf -- {} + 2>/dev/null || true
+  done
+)
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
+  local run_start="$SECONDS" init_dur report_start
+  resolve_server_bin_env
   resolve_threads
   unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
     || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."
   echo "==> [+${SECONDS}s] 작업 폴더 tree: $TREE_HASH"
   prune_old_objects
+  prune_nested_fixture_artifacts
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done
+  rm -f "$report/default/timings.tsv" "$report/default/timings.json"
+  if [ -n "$GIVEN_SERVER_BIN" ]; then
+    if validate_server_bin_meta "$GIVEN_SERVER_BIN" debug; then
+      STATE_plain=given
+    else
+      echo "경고: 미리 빌드한 $SERVER_PKG 메타데이터가 맞지 않아 다시 빌드합니다: $GIVEN_SERVER_BIN" >&2
+      GIVEN_SERVER_BIN=""
+      unset AFDESK_SERVER_BIN AF_DESK_SERVER_BIN
+    fi
+  fi
   use_memory_disk
   mkdir -m 700 "${TEST_TMP_DIR:-$WORK_DIR}/db-template"
   export AFDESK_TEST_DB_TEMPLATE_DIR="${TEST_TMP_DIR:-$WORK_DIR}/db-template"
   use_direct_git
-  [ -z "${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}" ] || STATE_plain=given
+  init_dur=$((SECONDS - run_start))
 
   while :; do
     busy=0
@@ -1059,6 +1392,10 @@ run_all() {
     sleep 0.2
   done
 
+  report_start="$SECONDS"
+  for group in server other nested; do
+    record_group_counts "$group"
+  done
   for job in "${JOBS[@]}"; do
     state="STATE_$job"
     case "${!state}" in
@@ -1072,6 +1409,7 @@ run_all() {
     echo "FAIL: 기능 줄을 돌리지 못했습니다: -p ${FEATURE_PKGS[$index]} ${FEATURE_FLAGS[$index]}" >&2
     index=$((index + 1))
   done
+  write_timing_report "$status" "$init_dur" "$report_start" "$run_start"
   echo "==> [+${SECONDS}s] 모두 끝: 종료값 $status"
   return "$status"
 }

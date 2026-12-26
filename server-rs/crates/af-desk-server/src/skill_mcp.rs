@@ -535,18 +535,241 @@ pub(crate) fn reviewed_session_skill(
     (!release.raw_skill_md.is_empty() && release.release.tree.sha256 == tree).then_some(release)
 }
 
-pub fn behavior_qa_procedure(skill: &ResolvedAutoSkill) -> Option<String> {
+pub const BEHAVIOR_QA_REFERENCE_PATH: &str = "references/behavior-verification.md";
+
+pub const BEHAVIOR_QA_INLINE_RESERVE_BYTES: usize = 4_608;
+
+pub const BEHAVIOR_QA_GUIDANCE: &str = "Use attached QA and behavior reference only for this request; do not re-read. Use project acceptance and existing evidence first; risk-based extras only. Report requested before/after from actual exit codes (expected non-zero fails); never invent missing results; no canned answers.";
+
+fn reviewed_behavior_qa_parts(skill: &ResolvedAutoSkill) -> Option<(&'static str, &'static str)> {
     if skill.id != "qa" {
         return None;
     }
     let release = reviewed_session_skill(skill)?;
-    let path = "references/behavior-verification.md";
-    let (_, reference) = release.files.iter().find(|(rel, _)| *rel == path)?;
+    let (_, reference) = release
+        .files
+        .iter()
+        .find(|(rel, _)| *rel == BEHAVIOR_QA_REFERENCE_PATH)?;
     let body = std::str::from_utf8(release.raw_skill_md).ok()?;
     let guide = std::str::from_utf8(reference).ok()?;
+    Some((body, guide))
+}
+
+pub fn behavior_qa_procedure(skill: &ResolvedAutoSkill) -> Option<String> {
+    let (body, guide) = reviewed_behavior_qa_parts(skill)?;
     Some(format!(
-        "\n\nApply the attached qa procedure and behavior checks to this request only. Use the project's acceptance criteria. Report observed evidence separately from any verification you could not perform.\n\nqa/SKILL.md\n{body}\n\nqa/{path}\n{guide}"
+        "\n\n{BEHAVIOR_QA_GUIDANCE}\n\nqa/SKILL.md\n{body}\n\nqa/{BEHAVIOR_QA_REFERENCE_PATH}\n{guide}"
     ))
+}
+
+fn trim_redundant_qa_index_lines(section: &str, skill: &ResolvedAutoSkill) -> String {
+    let pinned = skill.pinned_ref();
+    let staged_prefix = format!("- qa ({pinned}): ");
+    let behavior_file_prefix = format!("file {BEHAVIOR_QA_REFERENCE_PATH} ");
+    let mut out = String::with_capacity(section.len());
+    let mut in_qa_mcp = false;
+    let mut first = true;
+    for line in section.lines() {
+        if line.starts_with("<<<skill-mcp ") {
+            in_qa_mcp = line.starts_with("<<<skill-mcp qa ");
+        } else if in_qa_mcp {
+            if line.is_empty() || line.starts_with("### ") {
+                in_qa_mcp = false;
+            } else if line.starts_with("description: ") || line.starts_with(&behavior_file_prefix) {
+                continue;
+            }
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        if line.starts_with(&staged_prefix)
+            && let Some((_, path)) = line.rsplit_once(" -> ")
+        {
+            out.push_str("- qa (");
+            out.push_str(&pinned);
+            out.push_str(") -> ");
+            out.push_str(path);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn strip_inline_skill_block(section: &str, inline_header: &str) -> String {
+    let Some(header_pos) = section.find(inline_header) else {
+        return section.to_string();
+    };
+    let start = section[..header_pos]
+        .strip_suffix("\n\n")
+        .map(str::len)
+        .or_else(|| section[..header_pos].strip_suffix('\n').map(str::len))
+        .unwrap_or(header_pos);
+    let after_header = header_pos + inline_header.len();
+    let tail = &section[after_header..];
+    let end = tail
+        .find("\n\n### Skill: ")
+        .into_iter()
+        .chain(tail.find("\n\n<<<skill-mcp "))
+        .min()
+        .map_or(section.len(), |rel| after_header + rel);
+    let mut out = String::with_capacity(section.len().saturating_sub(end - start));
+    out.push_str(&section[..start]);
+    out.push_str(&section[end..]);
+    out
+}
+
+fn behavior_qa_attachment(section: &str, skill: &ResolvedAutoSkill) -> Option<String> {
+    let (body, guide) = reviewed_behavior_qa_parts(skill)?;
+    let qa_ref_marker = format!("qa/{BEHAVIOR_QA_REFERENCE_PATH}\n");
+    if section.contains(guide) || section.contains(&qa_ref_marker) {
+        return Some(section.to_string());
+    }
+    let trimmed = trim_redundant_qa_index_lines(section, skill);
+    let inline_header = format!("### Skill: {}\n", skill.pinned_ref());
+    let has_full_inline_qa = trimmed.contains(body)
+        || (!skill.instructions_md.is_empty() && trimmed.contains(&skill.instructions_md));
+    let cleaned = if !has_full_inline_qa && trimmed.contains(&inline_header) {
+        strip_inline_skill_block(&trimmed, &inline_header)
+    } else {
+        trimmed
+    };
+    let base = cleaned.trim_end_matches('\n');
+    let addon = if has_full_inline_qa {
+        format!("\n\n{BEHAVIOR_QA_GUIDANCE}\n\nqa/{BEHAVIOR_QA_REFERENCE_PATH}\n{guide}")
+    } else {
+        format!(
+            "\n\n{BEHAVIOR_QA_GUIDANCE}\n\nqa/SKILL.md\n{body}\n\nqa/{BEHAVIOR_QA_REFERENCE_PATH}\n{guide}"
+        )
+    };
+    Some(format!("{base}{addon}"))
+}
+
+fn inline_skill_body_slice<'a>(section: &'a str, pinned_ref: &str) -> Option<&'a str> {
+    let header = format!("### Skill: {pinned_ref}\n");
+    let start = section.find(&header)? + header.len();
+    let tail = &section[start..];
+    let end = tail.find("\n\n### Skill: ").unwrap_or(tail.len());
+    Some(&tail[..end])
+}
+
+pub fn inline_section_preserves_mandatory(
+    before: &AutoSkillResolution,
+    before_section: &str,
+    after: &AutoSkillResolution,
+    after_section: &str,
+) -> bool {
+    for skill in &before.skills {
+        if !is_mandatory_skill_for_task(&skill.id, before.task_kind) {
+            continue;
+        }
+        let Some(before_body) = inline_skill_body_slice(before_section, &skill.pinned_ref()) else {
+            continue;
+        };
+        let Some(after_body) = inline_skill_body_slice(after_section, &skill.pinned_ref()) else {
+            return false;
+        };
+        if after_body.len() < before_body.len()
+            || !after
+                .skills
+                .iter()
+                .any(|s| s.id == skill.id && s.sha256 == skill.sha256)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn behavior_qa_inline_budgets(
+    resolution: &AutoSkillResolution,
+    section: &str,
+    max_skills: usize,
+    policy_budget: usize,
+) -> Vec<usize> {
+    let Some(qa_skill) = resolution.skills.iter().find(|skill| skill.id == "qa") else {
+        return Vec::new();
+    };
+    let Some((body, guide)) = reviewed_behavior_qa_parts(qa_skill) else {
+        return Vec::new();
+    };
+    if behavior_qa_attachment(section, qa_skill)
+        .is_some_and(|attached| attached.len() <= policy_budget)
+    {
+        return Vec::new();
+    }
+    let mandatory_bodies: usize = resolution
+        .skills
+        .iter()
+        .filter(|skill| is_mandatory_skill_for_task(&skill.id, resolution.task_kind))
+        .map(|skill| {
+            "\n\n### Skill: ".len()
+                + skill.pinned_ref().len()
+                + 1
+                + skill.instructions_md.len().min(6_144)
+        })
+        .sum();
+    let mandatory_floor = if mandatory_bodies == 0 {
+        0
+    } else {
+        let framing = section.find("\n\n### Skill: ").unwrap_or(section.len());
+        let extra_receipt_slots = max_skills.saturating_sub(resolution.skills.len());
+        framing
+            .saturating_add(mandatory_bodies)
+            .saturating_add(extra_receipt_slots.saturating_mul(160))
+    };
+    let remaining_after_mandatory = policy_budget.saturating_sub(mandatory_floor);
+    if remaining_after_mandatory == 0 {
+        return Vec::new();
+    }
+    let guide_addon_len = "\n\n".len()
+        + BEHAVIOR_QA_GUIDANCE.len()
+        + "\n\nqa/".len()
+        + BEHAVIOR_QA_REFERENCE_PATH.len()
+        + 1
+        + guide.len();
+    let full_addon_len = "\n\n".len()
+        + BEHAVIOR_QA_GUIDANCE.len()
+        + "\n\nqa/SKILL.md\n".len()
+        + body.len()
+        + "\n\nqa/".len()
+        + BEHAVIOR_QA_REFERENCE_PATH.len()
+        + 1
+        + guide.len();
+    let reserve_guide = BEHAVIOR_QA_INLINE_RESERVE_BYTES
+        .max(guide_addon_len)
+        .min(remaining_after_mandatory);
+    let reserve_full = full_addon_len.min(remaining_after_mandatory);
+    let mut budgets = Vec::with_capacity(2);
+    if reserve_guide > 0 {
+        let budget = policy_budget.saturating_sub(reserve_guide);
+        if budget > 0 {
+            budgets.push(budget);
+        }
+    }
+    if reserve_full > reserve_guide {
+        let budget = policy_budget.saturating_sub(reserve_full);
+        if budget > 0 && !budgets.contains(&budget) {
+            budgets.push(budget);
+        }
+    }
+    budgets
+}
+
+pub fn attach_behavior_qa_procedure(
+    section: &mut String,
+    skill: &ResolvedAutoSkill,
+    max_bytes: usize,
+) -> bool {
+    let Some(attached) = behavior_qa_attachment(section, skill) else {
+        return false;
+    };
+    if attached.len() > max_bytes {
+        return false;
+    }
+    *section = attached;
+    true
 }
 
 pub fn maybe_prepare_session_skill_mcp_with_af_bin(
@@ -810,5 +1033,240 @@ mod tests {
             assert!(!keys.contains(&secret), "{secret} reached the probe child");
         }
         assert!(!dump.contains("canary-secret"));
+    }
+}
+
+#[cfg(test)]
+mod behavior_qa_tests {
+    use super::*;
+
+    fn reviewed_qa_skill() -> (ResolvedAutoSkill, &'static str, &'static str) {
+        let release = find_reviewed_release("qa", "1.1.0")
+            .expect("registry")
+            .expect("qa@1.1.0");
+        let body = std::str::from_utf8(release.raw_skill_md).expect("qa skill utf8");
+        let (_, reference) = release
+            .files
+            .iter()
+            .find(|(rel, _)| *rel == BEHAVIOR_QA_REFERENCE_PATH)
+            .expect("behavior verification reference");
+        let guide = std::str::from_utf8(reference).expect("reference utf8");
+        let skill = ResolvedAutoSkill {
+            id: release.id.clone(),
+            version: release.release.version.clone(),
+            name: release.parsed.name.clone(),
+            description: release.parsed.description.clone(),
+            sha256: release.release.tree.sha256.clone(),
+            score: 100,
+            reasons: vec!["query:qa".to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: release.parsed.body_bytes,
+            instructions_md: release.parsed.instructions_md.clone(),
+        };
+        (skill, body, guide)
+    }
+
+    #[test]
+    fn attach_behavior_qa_procedure_trims_redundant_index_and_avoids_double_injection() {
+        let (qa_skill, body, guide) = reviewed_qa_skill();
+        let mut mcp_section = format!(
+            "[Auto-Loaded Stack Skills]\nLoaded receipt:\n- {} (host_pre_turn_injection)\n\n<<<skill-mcp qa abcdef123456 3000>>>\ndescription: {}\nfile {BEHAVIOR_QA_REFERENCE_PATH} 2912\nfile references/web.md 1200\n\n<<<skill-mcp rust-best-practices 112233445566 2000>>>\ndescription: Rust idioms\n",
+            qa_skill.pinned_ref(),
+            qa_skill.description,
+        );
+        assert!(attach_behavior_qa_procedure(
+            &mut mcp_section,
+            &qa_skill,
+            24_576,
+        ));
+        assert_eq!(mcp_section.matches(body).count(), 1);
+        assert_eq!(mcp_section.matches(guide).count(), 1);
+        assert_eq!(mcp_section.matches(BEHAVIOR_QA_GUIDANCE).count(), 1);
+        assert!(mcp_section.contains("<<<skill-mcp qa abcdef123456 3000>>>"));
+        assert!(mcp_section.contains("file references/web.md 1200"));
+        assert!(!mcp_section.contains(&format!("file {BEHAVIOR_QA_REFERENCE_PATH} 2912")));
+        assert!(!mcp_section.contains(&format!("description: {}", qa_skill.description)));
+        assert!(mcp_section.contains("<<<skill-mcp rust-best-practices 112233445566 2000>>>"));
+        assert!(mcp_section.contains("description: Rust idioms"));
+
+        let after_first = mcp_section.clone();
+        assert!(attach_behavior_qa_procedure(
+            &mut mcp_section,
+            &qa_skill,
+            24_576,
+        ));
+        assert_eq!(mcp_section, after_first);
+
+        let mut inline_section = format!(
+            "[Auto-Loaded Stack Skills]\n\n### Skill: {}\n{}\n",
+            qa_skill.pinned_ref(),
+            qa_skill.instructions_md,
+        );
+        assert!(attach_behavior_qa_procedure(
+            &mut inline_section,
+            &qa_skill,
+            24_576,
+        ));
+        assert!(!inline_section.contains("qa/SKILL.md\n"));
+        assert_eq!(inline_section.matches(&qa_skill.instructions_md).count(), 1);
+        assert_eq!(inline_section.matches(guide).count(), 1);
+        assert_eq!(inline_section.matches(BEHAVIOR_QA_GUIDANCE).count(), 1);
+
+        let mut staged_section = format!(
+            "[Auto-Loaded Stack Skills]\n- qa ({}): {} -> /tmp/skills-readonly/qa@1.1.0/SKILL.md\n",
+            qa_skill.pinned_ref(),
+            qa_skill.description,
+        );
+        assert!(attach_behavior_qa_procedure(
+            &mut staged_section,
+            &qa_skill,
+            24_576,
+        ));
+        assert!(staged_section.contains(&format!(
+            "- qa ({}) -> /tmp/skills-readonly/qa@1.1.0/SKILL.md",
+            qa_skill.pinned_ref()
+        )));
+        assert_eq!(staged_section.matches(body).count(), 1);
+        assert_eq!(staged_section.matches(guide).count(), 1);
+
+        let mandatory_pin = "coding-and-review-principles@sha256:111111111111";
+        let mut truncated_inline = format!(
+            "[Auto-Loaded Stack Skills]\nLoaded receipt:\n- {mandatory_pin} (owner_pin)\n- {} (owner_pin)\n\n### Skill: {mandatory_pin}\nMandatory principles\n\n### Skill: {}\n# QA\n[truncated to prompt budget]\n",
+            qa_skill.pinned_ref(),
+            qa_skill.pinned_ref(),
+        );
+        let short_budget = body.len() + guide.len() + BEHAVIOR_QA_GUIDANCE.len() + 360;
+        assert!(attach_behavior_qa_procedure(
+            &mut truncated_inline,
+            &qa_skill,
+            short_budget,
+        ));
+        assert!(truncated_inline.contains(&format!("- {mandatory_pin} (owner_pin)")));
+        assert!(
+            truncated_inline.contains(&format!("### Skill: {mandatory_pin}\nMandatory principles"))
+        );
+        assert!(truncated_inline.contains(&format!("- {} (owner_pin)", qa_skill.pinned_ref())));
+        assert!(!truncated_inline.contains("[truncated to prompt budget]"));
+        assert_eq!(truncated_inline.matches(body).count(), 1);
+        assert_eq!(truncated_inline.matches(guide).count(), 1);
+        assert_eq!(truncated_inline.matches(BEHAVIOR_QA_GUIDANCE).count(), 1);
+    }
+
+    #[test]
+    fn attach_behavior_qa_procedure_rejects_tampered_non_qa_and_over_budget_sections() {
+        let (mut qa_skill, _, _) = reviewed_qa_skill();
+        let original = String::from("[Auto-Loaded Stack Skills]\n- qa");
+        let mut tight = original.clone();
+        assert!(!attach_behavior_qa_procedure(&mut tight, &qa_skill, 64));
+        assert_eq!(tight, original);
+
+        qa_skill.sha256 = "0".repeat(64);
+        let mut tampered = original.clone();
+        assert!(!attach_behavior_qa_procedure(
+            &mut tampered,
+            &qa_skill,
+            24_576,
+        ));
+        assert_eq!(tampered, original);
+
+        qa_skill.id = "other".to_string();
+        assert!(behavior_qa_procedure(&qa_skill).is_none());
+    }
+
+    #[test]
+    fn behavior_qa_inline_budgets_preserves_mandatory_and_skips_when_qa_not_selected() {
+        use af_skill_bundle::auto_resolve::AutoSkillTaskKind;
+        use af_skill_bundle::registry::reviewed_releases;
+
+        let (qa_skill, _, _) = reviewed_qa_skill();
+        let mandatory_release = reviewed_releases()
+            .expect("releases")
+            .iter()
+            .rev()
+            .find(|r| r.id == "coding-and-review-principles")
+            .expect("coding-and-review-principles release");
+        let mandatory_skill = ResolvedAutoSkill {
+            id: mandatory_release.id.clone(),
+            version: mandatory_release.release.version.clone(),
+            name: mandatory_release.parsed.name.clone(),
+            description: mandatory_release.parsed.description.clone(),
+            sha256: mandatory_release.release.tree.sha256.clone(),
+            score: u32::MAX,
+            reasons: vec!["owner_pin".to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: mandatory_release.parsed.body_bytes,
+            instructions_md: mandatory_release.parsed.instructions_md.clone(),
+        };
+
+        let mandatory_only_resolution = AutoSkillResolution {
+            task_kind: AutoSkillTaskKind::Coding,
+            detected_stacks: Vec::new(),
+            skills: vec![mandatory_skill.clone()],
+            total_body_bytes: mandatory_skill.body_bytes,
+            byte_budget: 24_576,
+            truncated_by_budget: false,
+        };
+        let mandatory_section = format!(
+            "[Auto-Loaded Stack Skills]\nLoaded receipt:\n- {} (owner_pin)\n\n### Skill: {}\n{}",
+            mandatory_skill.pinned_ref(),
+            mandatory_skill.pinned_ref(),
+            mandatory_skill.instructions_md,
+        );
+        assert!(
+            behavior_qa_inline_budgets(&mandatory_only_resolution, &mandatory_section, 6, 24_576)
+                .is_empty()
+        );
+
+        let with_qa_resolution = AutoSkillResolution {
+            task_kind: AutoSkillTaskKind::Coding,
+            detected_stacks: Vec::new(),
+            skills: vec![mandatory_skill.clone(), qa_skill.clone()],
+            total_body_bytes: mandatory_skill.body_bytes + qa_skill.body_bytes,
+            byte_budget: 5_000,
+            truncated_by_budget: true,
+        };
+        assert!(
+            behavior_qa_inline_budgets(&with_qa_resolution, &mandatory_section, 6, 5_000)
+                .is_empty()
+        );
+
+        let room_section = format!(
+            "{mandatory_section}\n\n### Skill: {}\n{}",
+            qa_skill.pinned_ref(),
+            qa_skill.instructions_md,
+        );
+        assert!(
+            behavior_qa_inline_budgets(&with_qa_resolution, &room_section, 6, 24_576).is_empty()
+        );
+
+        let crowded_section = format!(
+            "{room_section}\n\n### Skill: extra@sha256:222222222222\n{}",
+            "x".repeat(13_000),
+        );
+        let budgets = behavior_qa_inline_budgets(&with_qa_resolution, &crowded_section, 6, 24_576);
+        assert!(!budgets.is_empty());
+        assert!(
+            budgets
+                .iter()
+                .all(|&b| b > mandatory_section.len() && b < 24_576)
+        );
+
+        let truncated_mandatory_section = format!(
+            "[Auto-Loaded Stack Skills]\nLoaded receipt:\n- {} (owner_pin)\n\n### Skill: {}\nshort",
+            mandatory_skill.pinned_ref(),
+            mandatory_skill.pinned_ref(),
+        );
+        assert!(inline_section_preserves_mandatory(
+            &with_qa_resolution,
+            &room_section,
+            &with_qa_resolution,
+            &mandatory_section,
+        ));
+        assert!(!inline_section_preserves_mandatory(
+            &with_qa_resolution,
+            &room_section,
+            &with_qa_resolution,
+            &truncated_mandatory_section,
+        ));
     }
 }

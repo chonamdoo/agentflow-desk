@@ -14,7 +14,7 @@ struct RegisteredHostsSection: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 SectionHeading(text: "등록된 컴퓨터")
                 if let error = state.profileActionError {
-                    RefusalNoticeBanner(title: "컴퓨터 목록을 바꾸지 못했습니다", detail: error)
+                    NaraNote(message: "컴퓨터 목록을 바꾸지 못했습니다", reason: error, tone: .failed)
                 }
                 VStack(spacing: 0) {
                     ForEach(state.profiles) { profile in
@@ -35,16 +35,26 @@ struct RegisteredHostsSection: View {
             .onChange(of: Self.canStillDelete(pendingDeletion, in: state)) { _, canDelete in
                 if !canDelete { pendingDeletion = nil }
             }
-            .alert(
-                "이 컴퓨터를 삭제할까요?",
-                isPresented: Binding(get: { Self.canStillDelete(pendingDeletion, in: state) }, set: { if !$0 { pendingDeletion = nil } }),
-                presenting: pendingDeletion
-            ) { profile in
-                Button("삭제", role: .destructive) { connection.send(.deleteProfile(profile.id)) }
-                Button("취소", role: .cancel) {}
-            } message: { profile in
-                Text("'\(profile.label)'에 다시 연결하려면 새 QR 코드가 필요합니다.")
-            }
+            .naraManagedAlert(
+                model: Self.canStillDelete(pendingDeletion, in: state) ? pendingDeletion.map { profile in
+                    NaraAlertModel(
+                        id: "registered-host-delete-\(profile.id)",
+                        title: "이 컴퓨터를 삭제할까요?",
+                        message: "'\(profile.label)'에 다시 연결하려면 새 QR 코드가 필요합니다.",
+                        primaryLabel: "삭제",
+                        secondaryLabel: "취소",
+                        isDestructive: true
+                    )
+                } : nil,
+                onPrimary: {
+                    guard let profile = pendingDeletion else { return }
+                    pendingDeletion = nil
+                    connection.send(.deleteProfile(profile.id))
+                },
+                onSecondary: {
+                    pendingDeletion = nil
+                }
+            )
         }
     }
 

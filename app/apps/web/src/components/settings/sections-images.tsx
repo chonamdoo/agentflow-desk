@@ -16,7 +16,7 @@ import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { EngineSelect, TestResult } from "./image-controls";
-import { SecretField } from "./secret-field";
+import { SecretField, useSecrets, withSecretStorage } from "./secret-field";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 const TEST_ERRORS: ErrorMessages = {
@@ -30,6 +30,7 @@ export function ImageSettings() {
   const queryClient = useQueryClient();
   const { settings, update } = useSettings();
   const { t } = useI18n();
+  const secrets = useSecrets();
   const ig = settings.imageGeneration;
   const projects = useSnapshotData((s) => s.projects, []);
   const [projectId, setProjectId] = useState<string>("");
@@ -78,7 +79,7 @@ export function ImageSettings() {
           {(engines.data?.engines ?? []).map((e) => (
             <div
               key={e.id}
-              className="rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+              className="rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]"
             >
               <div className="flex items-center gap-2 text-[13px] font-medium">
                 <StatusDot tone={e.available ? "done" : "idle"} /> {e.label}
@@ -172,13 +173,13 @@ export function ImageSettings() {
         </SettingRow>
         <SettingRow
           label={t("settings.images.geminiKey")}
-          help={t("settings.images.geminiKeyHelp")}
+          help={withSecretStorage(t("settings.images.geminiKeyHelp"), secrets.data?.backend, t)}
         >
           <SecretField secret="gemini.apiKey" label="Gemini key" onChange={recheck} />
         </SettingRow>
         <SettingRow
           label={t("settings.images.openaiKey")}
-          help={t("settings.images.openaiKeyHelp")}
+          help={withSecretStorage(t("settings.images.openaiKeyHelp"), secrets.data?.backend, t)}
         >
           <SecretField secret="openai.apiKey" label="OpenAI key" onChange={recheck} />
         </SettingRow>

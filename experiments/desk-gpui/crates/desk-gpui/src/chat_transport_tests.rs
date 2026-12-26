@@ -1186,3 +1186,72 @@ fn recall_reconnect_or_capability_change_cancels_selection_dispatch_and_retry() 
         x.no_more();
     });
 }
+
+#[test]
+fn an_answer_from_another_chat_is_reported_for_a_provider_never_seen_before() {
+    run(async |h| {
+        let x = Server::new().await;
+        h.install(&x, existing("A"));
+        for (answer, moved) in [
+            (r#"{"status":"running","sessionId":"B"}"#, Some("B")),
+            (r#"{"status":"queued","sessionId":" B "}"#, Some("B")),
+            (r#"{"status":"steered","sessionId":"B"}"#, Some("B")),
+            (r#"{"status":"running","sessionId":"A"}"#, None),
+            (r#"{"status":"running","sessionId":"  "}"#, None),
+            (r#"{"status":"running","sessionId":null}"#, None),
+            (r#"{"status":"running"}"#, None),
+        ] {
+            let intent = h
+                .outbox
+                .capture(Arc::new(SendContent {
+                    text: "이어서 해 줘".into(),
+                    files: vec![],
+                    start: None,
+                    model_selection: Some(desk_protocol::SendMessageModelSelection {
+                        provider: Some("unheard-of".into()),
+                        model: "unheard-of-1".into(),
+                        effort: None,
+                        account_id: "unheard-of-account".into(),
+                    }),
+                }))
+                .unwrap();
+            h.backend.send_chat(intent.clone());
+            let (socket, body) = x.post("/api/sessions/A/messages").await;
+            assert_eq!(body["modelSelection"]["accountId"], "unheard-of-account");
+            respond(socket, "200 OK", answer).await;
+            assert_eq!(
+                h.receipt(intent.id).await.unwrap().as_deref(),
+                moved,
+                "{answer}"
+            );
+            h.outbox.finish(intent.id, None);
+            if moved.is_some() {
+                let (socket, _) = x.request("GET", "/api/snapshot").await;
+                respond(socket, "503 Service Unavailable", "{}").await;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_refused_message_never_moves_even_when_the_answer_names_another_chat() {
+    run(async |h| {
+        let x = Server::new().await;
+        h.install(&x, existing("A"));
+        for (status, answer) in [
+            ("409 Conflict", r#"{"sessionId":"B"}"#),
+            ("200 OK", r#"{"status":"something-new","sessionId":"B"}"#),
+        ] {
+            let intent = h
+                .outbox
+                .capture(h.input("이어서 해 줘", false, None))
+                .unwrap();
+            h.backend.send_chat(intent.clone());
+            let (socket, _) = x.post("/api/sessions/A/messages").await;
+            respond(socket, status, answer).await;
+            assert!(h.receipt(intent.id).await.is_err(), "{answer}");
+            h.outbox.finish(intent.id, None);
+        }
+        x.no_more();
+    });
+}

@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { cn } from "@/lib/utils";
 
 const openDialogStack: string[] = [];
@@ -88,7 +89,7 @@ function useDialogBehavior(
       );
       (firstFocusable ?? node).focus();
       const onKeyDown = (event: KeyboardEvent) => {
-        if (event.isComposing) return;
+        if (isImeComposingEvent(event)) return;
         if (event.key === "Escape" && openDialogStack.at(-1) === id) {
           event.stopPropagation();
           onCloseRef.current();

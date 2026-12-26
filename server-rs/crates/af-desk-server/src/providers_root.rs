@@ -47,6 +47,7 @@ pub use af_desk_core::host_resources;
 pub use af_desk_core::http_primitives;
 pub use af_desk_core::http1;
 pub use af_desk_core::incident_store;
+pub use af_desk_core::inline_report_mcp;
 pub use af_desk_core::isolated_git;
 pub use af_desk_core::lock;
 pub mod lsp_manager;

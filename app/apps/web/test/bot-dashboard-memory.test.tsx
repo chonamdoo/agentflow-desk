@@ -1221,4 +1221,43 @@ describe("BotMemoryPanel and memory API", () => {
     );
     expect(title.value).toBe("Draft stays on repeated conflict");
   });
+
+  it("renders other decisions when one item has an unknown status and badges only that item as unknown", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionsVersion: "v-unknown",
+        decisionItems: [
+          {
+            itemId: "dec-known",
+            title: "Known resolved item",
+            reason: "",
+            status: "resolved",
+            evidenceLinks: [],
+            updatedAt: 1700000000000,
+          },
+          {
+            itemId: "dec-future",
+            title: "Future server status item",
+            reason: "Added by newer server",
+            status: "deferred",
+            evidenceLinks: [],
+            updatedAt: 1700000001000,
+          },
+        ],
+      }),
+    );
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+
+    await screen.findByText("Known resolved item");
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-known").textContent).toBe(
+      "Confirmed",
+    );
+    expect(screen.getByText("Future server status item")).toBeTruthy();
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-future").textContent).toBe(
+      "Unknown status",
+    );
+    expect(screen.queryByTestId("bot-dashboard-decision-confirm-dec-future")).toBeNull();
+  });
 });

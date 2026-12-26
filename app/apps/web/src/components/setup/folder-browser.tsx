@@ -40,7 +40,7 @@ export function FolderBrowser({
     : [];
 
   return (
-    <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+    <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1)]">
       <div className="flex items-center gap-1 border-b border-border px-2 py-1.5">
         <Button
           variant="ghost"

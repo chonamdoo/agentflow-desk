@@ -1,4 +1,6 @@
 use crate::bots_pane;
+#[path = "support/moved_chat_layout.rs"]
+mod moved_chat_layout;
 #[path = "support/send_recovery_layout.rs"]
 mod send_recovery_layout;
 #[path = "support/workflow_progress_layout.rs"]
@@ -2644,6 +2646,7 @@ fn measure_task_pane(
                 .to_string(),
             status: "running".to_string(),
             project_id: Some("p-1".to_string()),
+            updated_at: String::new(),
         }];
         pane.filter_composer.replace_text_in_range(None, "아주");
         pane
@@ -6453,6 +6456,7 @@ fn measure_all_secondary_screens(
                     last_seen_at: "2026-12-04T00:00:00Z".to_string(),
                 }],
                 start_throttle: None,
+                worker_refusal: None,
                 worker: None,
             }),
             Some(FactoryScorecard {
@@ -6965,6 +6969,10 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     if std::env::args().skip(1).any(|arg| arg == "w7c_memory_soak") {
         measure_w7c_thread_memory_soak(window, cx, &mut failures);
+        return failures;
+    }
+    moved_chat_layout::measure(window, cx);
+    if std::env::args().skip(1).any(|arg| arg == "moved_chat") {
         return failures;
     }
     if std::env::args().skip(1).any(|arg| arg == "send_recovery") {

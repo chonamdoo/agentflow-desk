@@ -284,6 +284,7 @@ function InboxInspector({
       data-testid="inbox-inspector"
       aria-label={t("inbox.inspectorTitle")}
       onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === "Escape" && mobileDetailOpen && e.target === e.currentTarget) {
           onCloseMobileDetail();
         }

@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "endpoint": "POST /api/provider-accounts/:id/login-command",
+  "cases": [
+    {
+      "name": "empty_body_legacy_copy_minimal",
+      "request": {},
+      "response": {
+        "accountId": "acc-01",
+        "command": "provider-cli auth login",
+        "argv": ["provider-cli", "auth", "login"],
+        "envKeys": ["PROVIDER_PROFILE_DIR"],
+        "env": {
+          "PROVIDER_PROFILE_DIR": "/home/owner/.agentflow-desk/profiles/acc-01"
+        },
+        "cwd": "/home/owner/.agentflow-desk/profiles/acc-01",
+        "profileDir": "/home/owner/.agentflow-desk/profiles/acc-01"
+      }
+    },
+    {
+      "name": "rebind_copy_with_shell_command_and_env_remove",
+      "request": {
+        "rebind": true
+      },
+      "response": {
+        "accountId": "acc-02",
+        "command": "provider-cli auth login",
+        "shellCommand": "env -u PROVIDER_API_KEY PROVIDER_PROFILE_DIR='/home/owner/.agentflow-desk/profiles/acc-02' provider-cli auth login",
+        "argv": ["provider-cli", "auth", "login"],
+        "envKeys": ["PROVIDER_PROFILE_DIR"],
+        "env": {
+          "PROVIDER_PROFILE_DIR": "/home/owner/.agentflow-desk/profiles/acc-02"
+        },
+        "envRemove": ["PROVIDER_API_KEY"],
+        "cwd": "/home/owner/.agentflow-desk/profiles/acc-02",
+        "profileDir": "/home/owner/.agentflow-desk/profiles/acc-02"
+      }
+    }
+  ]
+}

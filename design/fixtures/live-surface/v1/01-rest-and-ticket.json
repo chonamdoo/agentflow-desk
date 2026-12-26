@@ -1,0 +1,177 @@
+{
+  "schema": 1,
+  "wsPath": "/ws/live-surface",
+  "legacyBrowserWsPath": "/ws/browser",
+  "legacyBrowserWsPreserved": true,
+  "otherProjectServerPolicy": "open_default_system_browser",
+  "endpoints": {
+    "list": "GET /api/sessions/:sid/live-surfaces",
+    "create": "POST /api/sessions/:sid/live-surfaces",
+    "get": "GET /api/live-surfaces/:id",
+    "delete": "DELETE /api/live-surfaces/:id",
+    "ticket": "POST /api/live-surfaces/:id/ticket",
+    "ws": "GET /ws/live-surface?surfaceId=:id&ticket=<ticket>"
+  },
+  "createValid": [
+    {
+      "name": "create_android_pip",
+      "request": {
+        "kind": "android",
+        "targetId": "avd-pixel-10",
+        "viewerMode": "pip",
+        "maxFps": 15
+      }
+    },
+    {
+      "name": "create_ios_mobile_single",
+      "request": {
+        "kind": "ios",
+        "targetId": "sim-iphone-17",
+        "viewerMode": "mobile_single",
+        "maxFps": 15
+      }
+    },
+    {
+      "name": "create_chrome_minimal",
+      "request": {
+        "kind": "chrome"
+      }
+    },
+    {
+      "name": "create_chrome_project_url",
+      "request": {
+        "kind": "chrome",
+        "viewerMode": "docked",
+        "url": "http://localhost:5173"
+      }
+    }
+  ],
+  "createInvalid": [
+    {
+      "name": "reject_unknown_kind",
+      "request": {
+        "kind": "desktop"
+      }
+    },
+    {
+      "name": "reject_zero_fps",
+      "request": {
+        "kind": "android",
+        "maxFps": 0
+      }
+    },
+    {
+      "name": "reject_excess_fps",
+      "request": {
+        "kind": "ios",
+        "maxFps": 60
+      }
+    },
+    {
+      "name": "reject_unknown_field",
+      "request": {
+        "kind": "android",
+        "attachPersonalDevice": true
+      }
+    }
+  ],
+  "listResponse": {
+    "surfaces": [
+      {
+        "surfaceId": "surf-and-001",
+        "sessionId": "sess-001",
+        "kind": "android",
+        "state": "live",
+        "displayName": "Pixel 10",
+        "subtitle": "Android emulator",
+        "actions": {
+          "tap": true,
+          "swipe": true,
+          "unicodeText": false,
+          "home": true,
+          "back": true,
+          "enter": true
+        },
+        "controlEpoch": 2,
+        "controlOwner": "agent",
+        "controlOwnerLabel": "Agent",
+        "canControl": true,
+        "geometry": {
+          "width": 1080,
+          "height": 2400,
+          "rotationDeg": 0
+        },
+        "lastFrameAt": "2026-12-26T14:52:00Z",
+        "activeViewers": 1,
+        "generation": 1
+      },
+      {
+        "surfaceId": "surf-ios-001",
+        "sessionId": "sess-001",
+        "kind": "ios",
+        "state": "live",
+        "displayName": "iPhone 17",
+        "subtitle": "iOS simulator",
+        "actions": {
+          "tap": true,
+          "swipe": true,
+          "unicodeText": false,
+          "home": true,
+          "back": false,
+          "enter": true
+        },
+        "controlEpoch": 1,
+        "controlOwner": "none",
+        "canControl": true,
+        "geometry": {
+          "width": 1206,
+          "height": 2622,
+          "rotationDeg": 0
+        },
+        "lastFrameAt": "2026-12-26T14:52:00Z",
+        "activeViewers": 1,
+        "generation": 1
+      },
+      {
+        "surfaceId": "surf-web-001",
+        "sessionId": "sess-001",
+        "kind": "chrome",
+        "state": "reconnecting",
+        "displayName": "Chrome",
+        "subtitle": "localhost:5173",
+        "actions": {
+          "tap": true,
+          "swipe": true,
+          "unicodeText": true,
+          "home": true,
+          "back": true,
+          "enter": true
+        },
+        "controlEpoch": 4,
+        "controlOwner": "user",
+        "controlOwnerLabel": "You",
+        "canControl": true,
+        "geometry": {
+          "width": 1280,
+          "height": 720,
+          "rotationDeg": 0
+        },
+        "lastFrameAt": "2026-12-26T14:52:00Z",
+        "activeViewers": 1,
+        "generation": 3,
+        "reasonCode": "stream_interrupted",
+        "message": "Reconnecting to live surface."
+      }
+    ],
+    "mobileSingleSurfaceEnforced": true
+  },
+  "ticketResponse": {
+    "surfaceId": "surf-and-001",
+    "ticket": "lst_example_short_lived_001",
+    "wsPath": "/ws/live-surface?surfaceId=surf-and-001",
+    "expiresAt": "2026-12-26T14:52:30Z",
+    "ttlSecs": 30,
+    "ticketScope": "live_surface",
+    "canControl": true
+  }
+}

@@ -155,6 +155,7 @@ pub struct AcpTurnPlan {
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
     pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
+    pub inline_report_mcp: Option<Box<crate::inline_report_mcp::InlineReportMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
@@ -177,6 +178,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) clear_inherited_env: bool,
     pub(crate) auth_records: &'a AgyProvenanceUsageCache,
     pub(crate) chat_id: Option<String>,
+    pub(crate) cli_process_tracker: Option<crate::providers::drivers::CliProcessTracker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2016,6 +2018,7 @@ struct TurnState<F> {
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
+    inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
     skill_mcp: Option<SkillMcpAttachment>,
@@ -2078,6 +2081,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             tool_approval: None,
             last_permission_denied_by_user: false,
             skill_mcp: None,
@@ -2294,6 +2298,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_inline_report_mcp_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+        {
+            return false;
+        }
+        self.inline_report_mcp.as_ref().is_some_and(|ir| {
+            self.matches_allowed_mcp_tool(params, &ir.server_name, &ir.allowed_tool_names)
+        })
+    }
+
     fn is_skill_mcp_permission(&self, params: &Value) -> bool {
         if self.tool_profile == ToolProfile::NoTools
             || self.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -2436,6 +2451,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(lsp.acp_server_entry());
             eager.push(Value::String(lsp.server_name.clone()));
         }
+        if let Some(ir) = &self.inline_report_mcp
+            && http_supported
+            && self.tool_profile != ToolProfile::NoTools
+            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
+        {
+            servers.push(ir.acp_server_entry());
+            eager.push(Value::String(ir.server_name.clone()));
+        }
         if let Some(sm) = &self.skill_mcp
             && self.tool_profile != ToolProfile::NoTools
             && self.permission_policy != TurnPermissionPolicy::UnattendedReject
@@ -2555,6 +2578,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
             && !self.is_lsp_bridge_mcp_permission(params)
+            && !self.is_inline_report_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
             && !self.is_readable_dir_read_permission(params)
         {
@@ -2636,6 +2660,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     || self.is_role_or_brief_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
                     || self.is_lsp_bridge_mcp_permission(params)
+                    || self.is_inline_report_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
                     || self.is_external_readonly_bot_mcp_permission(params)
                     || self.is_readable_dir_read_permission(params)
@@ -4204,6 +4229,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             clear_inherited_env: false,
             auth_records: &AgyProvenanceUsageCache::default(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         None,
         support,
@@ -4242,6 +4268,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             clear_inherited_env: false,
             auth_records: crate::providers::agy::process_agy_auth_records(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         Some(config),
         support,
@@ -4280,6 +4307,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             clear_inherited_env,
             auth_records: crate::providers::agy::process_agy_auth_records(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         None,
         support,
@@ -4567,6 +4595,24 @@ fn filter_sandbox_lsp_bridge_mcp(
     }
 }
 
+fn filter_sandbox_inline_report_mcp(
+    inline_report: Option<&crate::inline_report_mcp::InlineReportMcpAttachment>,
+    sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
+) -> Option<crate::inline_report_mcp::InlineReportMcpAttachment> {
+    let attachment = inline_report?;
+    let Some(session) = sandbox_session else {
+        return Some(attachment.clone());
+    };
+    let port_allowed =
+        crate::providers::agy_sandbox_profile::extract_loopback_http_port(&attachment.url)
+            .is_some_and(|port| session.allows_loopback_port(port));
+    if port_allowed {
+        Some(attachment.clone())
+    } else {
+        None
+    }
+}
+
 async fn run_agy_acp_turn_with_sandbox<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
@@ -4781,6 +4827,14 @@ where
         {
             allowed_loopback_ports.push(port);
         }
+        if let Some(ir) = request.plan.inline_report_mcp.as_deref()
+            && request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&ir.url)
+        {
+            allowed_loopback_ports.push(port);
+        }
         let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
             attachment_paths: request
                 .plan
@@ -4887,6 +4941,24 @@ where
             "agy acp 표준 입출력을 열 수 없습니다",
         ));
     };
+    let tracked_process = match crate::providers::drivers::record_spawned_cli_process(
+        request.cli_process_tracker.as_ref(),
+        child_pgid,
+    )
+    .await
+    {
+        Ok(tracked) => tracked,
+        Err(err) => {
+            drop(stdin);
+            drop(stdout);
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
+            pgid_guard.disarm();
+            return Err(err);
+        }
+    };
     let stderr_task = child
         .stderr
         .take()
@@ -4945,6 +5017,10 @@ where
         request.plan.lsp_bridge_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
+    state.inline_report_mcp = filter_sandbox_inline_report_mcp(
+        request.plan.inline_report_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
     state.tool_approval = request.tool_approval.clone();
     if let Some(context) = &mut state.tool_approval {
         context.execution_cwd = Some(abs_cwd.clone());
@@ -4987,6 +5063,7 @@ where
         Ok(stop_reason) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let routing_call = state
                 .routing
                 .as_mut()
@@ -5007,6 +5084,7 @@ where
         Err(TurnInterrupt::Failure(AcpFailure::SessionNotFound { detail })) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let _ = collect_stderr(stderr_task).await;
             let provider_err = ProviderError::SessionNotFound {
                 provider: ACP_PROVIDER,
@@ -5029,6 +5107,7 @@ where
             }
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let _ = collect_stderr(stderr_task).await;
             Err(state.attach_usage(CliTurnError::new(
                 reason.error_code(),
@@ -5038,6 +5117,7 @@ where
         Err(TurnInterrupt::Failure(failure)) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let stderr = collect_stderr(stderr_task).await;
             let raw_desc = failure.describe(&stderr);
             let attributed = state
@@ -5060,16 +5140,24 @@ where
             Err(state.attach_usage(classified))
         }
         Err(TurnInterrupt::Cancelled) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             Err(state.attach_usage(CliTurnError::new(
                 "turn_cancelled",
                 "Antigravity 응답이 취소되었습니다.",
             )))
         }
         Err(TurnInterrupt::TimedOut) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             Err(state.attach_usage(CliTurnError::new(
                 "cli_timeout",
                 format!(
@@ -5114,6 +5202,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments,
@@ -5144,6 +5233,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -5841,6 +5931,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -6722,6 +6813,7 @@ done
                 sandbox_host: None,
                 clear_inherited_env: true,
                 auth_records: &AgyProvenanceUsageCache::default(),
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -6823,6 +6915,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -6911,6 +7004,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -8732,6 +8826,7 @@ done
                 clear_inherited_env: false,
                 auth_records,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -8901,6 +8996,7 @@ done
                 live_progress: None,
                 subagent_control: None,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             auth_records,
             |_| {},
@@ -8990,6 +9086,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -11479,6 +11576,7 @@ done
                     clear_inherited_env: false,
                     auth_records: &AgyProvenanceUsageCache::default(),
                     chat_id: None,
+                    cli_process_tracker: None,
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),

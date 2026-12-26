@@ -4,6 +4,7 @@ import { cn } from "cn";
 import { XIcon } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import type * as React from "react";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 
@@ -44,6 +45,7 @@ function DialogContent({
   children,
   showCloseButton = true,
   overlayStyle,
+  onEscapeKeyDown,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   overlayStyle?: React.CSSProperties;
@@ -55,6 +57,13 @@ function DialogContent({
       <DialogOverlay style={overlayStyle} />
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        onEscapeKeyDown={(event) => {
+          if (isImeComposingEvent(event)) {
+            event.preventDefault();
+            return;
+          }
+          onEscapeKeyDown?.(event);
+        }}
         className={cn(
           "fixed top-1/2 left-1/2 z-50 grid grid-cols-1 max-h-[90dvh] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-4 pb-5 text-sm text-fg shadow-[var(--lift-3)] ring-1 ring-line-2 duration-[var(--dur-2)] outline-none scroll-pb-6 scroll-thin sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className,

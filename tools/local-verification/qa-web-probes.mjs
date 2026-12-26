@@ -421,18 +421,22 @@ async function runDesignChild(root, scratch, mode, query, signal) {
   return JSON.parse(stdout)
 }
 
-export function designProbes({ root, scratch }) {
+export function designProbes({ root, scratch, scratchFor }) {
+  const focusedScratch = scratchFor ? scratchFor('design-focused') : scratch
+  const pairScratch = scratchFor ? scratchFor('design-pair') : scratch
   return {
     focused: {
+      execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
       rules: ['render', 'search_input', 'search_negative', 'offline_negative', 'reconnect_send'],
       timeoutMs: 120_000,
-      run: signal => runDesignChild(root, scratch, 'focused', '', signal)
+      run: signal => runDesignChild(root, focusedScratch, 'focused', '', signal)
     },
     pair: {
+      execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
       rule: 'design_search',
       timeoutMs: 90_000,
       subjects: {
-        browser: ({ query }, signal) => runDesignChild(root, scratch, 'pair', query, signal)
+        browser: ({ query }, signal) => runDesignChild(root, pairScratch, 'pair', query, signal)
       },
       positive: {
         input: { query: '예약' },
@@ -446,23 +450,26 @@ export function designProbes({ root, scratch }) {
   }
 }
 
-export function pmComposerProbes({ root, scratch }) {
+export function pmComposerProbes({ root, scratch, scratchFor }) {
+  const focusedScratch = scratchFor ? scratchFor('pm-focused') : scratch
+  const pairScratch = scratchFor ? scratchFor('pm-pair') : scratch
   return {
     focused: {
+      execution: { mode: 'read-only', isolation: 'per-scratch', locks: ['web-vitest', 'web-playwright'], cancellable: true, dedup: false },
       rules: ['pm_unit', 'pm_denial_draft', 'pm_e2e'],
       timeoutMs: 300_000,
       run: async signal => {
         const webRoot = resolveWebRoot(root)
         const pmRequestFile = resolveExpectedWebFile(webRoot, pmRequestUnitTest, 'pm_unit_file_missing')
         const roleChatFile = resolveExpectedWebFile(webRoot, roleChatUnitTest, 'pm_unit_file_missing')
-        const unit = await runVitest(root, scratch, pmUnitTests, signal, 'pm_unit')
+        const unit = await runVitest(root, focusedScratch, pmUnitTests, signal, 'pm_unit')
         const pmRequestRows = unit.rows.filter(row => row.file === pmRequestFile)
         const roleChatRows = unit.rows.filter(row => row.file === roleChatFile)
         const deniedRows = pmDeniedFragments.map(fragment => findAssertion(pmRequestRows, fragment, 'missing_pm_assertion'))
         for (const fragment of roleChatRequiredFragments) {
           findAssertion(roleChatRows, fragment, 'missing_role_chat_assertion')
         }
-        const e2e = await runPlaywrightSpec(root, scratch, pmE2eSpec, signal, 'pm_e2e', {
+        const e2e = await runPlaywrightSpec(root, focusedScratch, pmE2eSpec, signal, 'pm_e2e', {
           requiredFragments: pmE2eRequiredFragments
         })
         const failures = []
@@ -480,13 +487,14 @@ export function pmComposerProbes({ root, scratch }) {
       }
     },
     pair: {
+      execution: { mode: 'read-only', isolation: 'per-scratch', locks: ['web-vitest'], cancellable: true, dedup: false },
       rule: 'pm_denial_and_draft',
       timeoutMs: 120_000,
       subjects: {
         pmComposer: async (kind, signal) => {
           check(kind === 'allowed' || kind === 'denied', 'invalid_pm_pair_kind')
           const fragments = kind === 'allowed' ? pmAllowedFragments : pmDeniedFragments
-          const unit = await runVitest(root, scratch, [pmRequestUnitTest], signal, 'pm_pair', {
+          const unit = await runVitest(root, pairScratch, [pmRequestUnitTest], signal, 'pm_pair', {
             testNamePattern: buildTestNamePattern(fragments),
             requiredFragments: fragments
           })
@@ -504,13 +512,16 @@ export function pmComposerProbes({ root, scratch }) {
   }
 }
 
-export function conflictProbes({ root, scratch }) {
+export function conflictProbes({ root, scratch, scratchFor }) {
+  const focusedScratch = scratchFor ? scratchFor('conflict-focused') : scratch
+  const pairScratch = scratchFor ? scratchFor('conflict-pair') : scratch
   return {
     focused: {
+      execution: { mode: 'read-only', isolation: 'per-scratch', locks: ['web-vitest'], cancellable: true, dedup: false },
       rules: ['conflict_unit'],
       timeoutMs: 120_000,
       run: async signal => {
-        const unit = await runVitest(root, scratch, [conflictUnitTest], signal, 'conflict_unit')
+        const unit = await runVitest(root, focusedScratch, [conflictUnitTest], signal, 'conflict_unit')
         for (const fragment of [...conflictValidFragments, ...conflictInvalidFragments]) {
           findAssertion(unit.rows, fragment, 'missing_conflict_assertion')
         }
@@ -521,13 +532,14 @@ export function conflictProbes({ root, scratch }) {
       }
     },
     pair: {
+      execution: { mode: 'read-only', isolation: 'per-scratch', locks: ['web-vitest'], cancellable: true, dedup: false },
       rule: 'work_key_conflict',
       timeoutMs: 120_000,
       subjects: {
         conflictCard: async (kind, signal) => {
           check(kind === 'valid_draft' || kind === 'invalid_draft', 'invalid_conflict_pair_kind')
           const fragments = kind === 'valid_draft' ? conflictValidFragments : conflictInvalidFragments
-          const unit = await runVitest(root, scratch, [conflictUnitTest], signal, 'conflict_pair', {
+          const unit = await runVitest(root, pairScratch, [conflictUnitTest], signal, 'conflict_pair', {
             testNamePattern: buildTestNamePattern(fragments),
             requiredFragments: fragments
           })

@@ -119,8 +119,15 @@ class UnauthorizedSessionException(
     message: String = "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
 ) : IllegalStateException(message)
 
+data class InboxDismissResult(
+    val updated: Int,
+    val skippedAfIds: List<String> = emptyList(),
+)
+
 interface DeskSnapshotRepository {
     suspend fun fetchSnapshot(): Result<DeskSnapshot>
+    suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> =
+        Result.failure(UnsupportedOperationException("알림 정리가 지원되지 않습니다"))
 }
 
 interface ApprovalRepository {
@@ -324,6 +331,10 @@ interface ProjectSessionRepository {
         clientMessageId: String?,
     ): Result<String>
     suspend fun interruptSession(sessionId: String): Result<String>
+    suspend fun sendQueuedMessageNow(sessionId: String, messageId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("대기 말 즉시 전송이 지원되지 않습니다"))
+    suspend fun cancelQueuedMessage(sessionId: String, messageId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("대기 말 취소가 지원되지 않습니다"))
     suspend fun stopSubagent(
         sessionId: String,
         itemId: String,

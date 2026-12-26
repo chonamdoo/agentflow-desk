@@ -308,8 +308,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "update.available": "Nara {version}을(를) 사용할 수 있습니다.",
   "update.fromSource": "소스 코드에서 실행 중입니다. 업데이트하려면 pull 후 다시 빌드하세요.",
   "update.currentVersion": "현재 버전은 {current}입니다.",
-  "update.onVersion":
-    "현재 버전은 {current}입니다. 업데이트는 잠시 걸리며 Nara가 재시작됩니다.",
+  "update.onVersion": "현재 버전은 {current}입니다. 업데이트는 잠시 걸리며 Nara가 재시작됩니다.",
   "approval.needed": "승인 필요",
   "approval.approve": "승인",
   "approval.approveOnceConfirm": "이번 한 번 승인",
@@ -362,4 +361,11 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "common.delete": "삭제",
   "common.edit": "수정",
   "common.save": "저장",
+  "nav.filterGroup": "대화 거르기",
+  "nav.filterAll": "전체",
+  "nav.filterRunning": "진행 중",
+  "nav.filterWaiting": "답 기다림",
+  "nav.filterUnread": "안 읽음",
+  "nav.filterEmpty": "맞는 대화가 없어요.",
+  "nav.filterReset": "전체 보기",
 };

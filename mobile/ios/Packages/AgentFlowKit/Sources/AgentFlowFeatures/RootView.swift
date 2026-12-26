@@ -518,6 +518,32 @@ public struct RootView: View {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
         }
+        .task(id: stores.connection.state.activeProfile?.id) {
+            guard let hostId = stores.connection.state.activeProfile?.id else {
+                stores.hostResources.send(.syncActiveHost(hostId: nil))
+                return
+            }
+            stores.hostResources.send(.syncActiveHost(hostId: hostId))
+            for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
+                switch event {
+                case .changed(let payload):
+                    stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
+                case .reconnected:
+                    stores.hostResources.send(.reconnected)
+                case .disconnected:
+                    stores.hostResources.send(.setOffline(true))
+                }
+            }
+        }
+        .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
+            let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
+            stores.hostResources.send(.setOffline(offline))
+        }
+        .onChange(of: stores.connection.state.requiresRepair) { _, requiresRepair in
+            if requiresRepair {
+                stores.hostResources.send(.setOffline(true))
+            }
+        }
         .background(
             AccountFailoverLimitSheetHost(store: stores.accountFailover) {
                 router.push(.settings)
@@ -610,6 +636,21 @@ public struct RootView: View {
         AccountFailoverToastHost(store: stores.accountFailover) {
             router.push(.settings)
         }
+        HostResourcesSheetHostView(
+            store: stores.hostResources,
+            currentProjectId: currentHostProjectId
+        )
+    }
+
+    private var currentHostProjectId: String? {
+        HostResourcesScopeResolver.currentProjectId(
+            selectedTab: router.selectedTab,
+            homePath: router.homePath,
+            confirmationsPath: router.confirmationsPath,
+            projectsPath: router.projectsPath,
+            botsPath: router.botsPath,
+            projectDetailId: router.projectDetailId
+        )
     }
 
     private var hasTopShellBanner: Bool {
@@ -681,7 +722,8 @@ public struct RootView: View {
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
-                recallClient: stores.connection.state.workspace?.conversationRecallClient()
+                recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                hostResourcesStore: stores.hostResources
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(

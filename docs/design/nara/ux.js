@@ -24,7 +24,6 @@ const runT=()=>(stpH(logH())+sdS()).match(/class="run (?:run|team going)[^>]*>[\
 const dkL=()=>{const L=[],h=hostR(),k=hkind(h),j=jj();if(S.cd=='off')return L
 if(k){const[t,,n]=HTX[k](h);L.push(['note','자원 부족 한 줄',i('warn',20),t,(k=='disk'?n.slice(0,1):n).filter(Boolean).join(' · '),'sheet:pan'])}
 if(S.cd||nd())return L
-if(DRV()&&!S.pan)L.push(['view','화면 한 줄',i('globe',20),`${lvD()[1]} 화면을 다루는 중`,lvD()[2],'go:x_live'])
 const r=runT();if(r&&j.flow.length)L.push(['run','진행 카드',SPN,r[1],`${j.flow[j.cur[S.mo]][0]} ${j.cur[S.mo]+1}/${j.flow.length} · ${r[2]}`,'pan:flow'])
 if(L.length&&on('todo'))L.push(['todo','할 일 카드',i('todo',20),`할 일 ${j.rows.todo[0]}`,`다음: ${TDX[S.job]}`,'pan:todo'])
 return L}
@@ -33,4 +32,4 @@ const dkV=(L,op)=>!L.length?'':L.length<2?`<div class="dks">${dkC(L[0])}</div>`:
 const dks=()=>dkV(dkL(),!!S.open.dk)
 
 const land=()=>ph()&&(innerHeight<480||!!S.ls&&innerWidth>700)
-const uxk=()=>{const x=S.sx!=null&&S.sx!==''?SIT[S.sx]:null;if(x?.nav&&ph())S.sheet='nav'}
+const uxk=()=>{const x=S.sx!=null&&S.sx!==''?SIT[S.sx]:null;if(x?.nav&&ph())S.sheet='nav';if(S.mir&&!ph()&&S.at=='chat')S.pan='live'}

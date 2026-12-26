@@ -24,7 +24,11 @@ members = [
     "crates/af-desk-bots",
     "crates/af-desk-routes",
     "crates/af-desk-db-core",
+    "crates/af-desk-db-base",
+    "crates/af-desk-db-sessions",
     "crates/af-desk-db-usage",
+    "crates/af-desk-db-access",
+    "crates/af-desk-db-delivery",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",
@@ -105,7 +109,23 @@ strip = "symbols"
 opt-level = "z"
 strip = "symbols"
 
+[profile.dist.package.af-desk-db-base]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-sessions]
+opt-level = "z"
+strip = "symbols"
+
 [profile.dist.package.af-desk-db-usage]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-access]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-delivery]
 opt-level = "z"
 strip = "symbols"
 

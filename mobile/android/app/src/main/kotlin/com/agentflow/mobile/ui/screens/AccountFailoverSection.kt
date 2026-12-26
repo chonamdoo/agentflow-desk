@@ -8,8 +8,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.*
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -24,13 +27,84 @@ fun AccountFailoverSectionPanel(
     hostName: String? = null,
     canSwitchConversationAccount: Boolean = false,
     onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
+    canStartCliLogin: Boolean = ProviderLoginMobileBoundary.CAN_START_CLI_LOGIN,
     modifier: Modifier = Modifier,
 ) {
     val state = stateProvider()
     val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
     var selectedAccount by remember { mutableStateOf<ProviderAccountItem?>(null) }
     var showTroubleshoot by remember { mutableStateOf(false) }
     val effectiveSwitchEnabled = canSwitchConversationAccount && onSelectConversationAccount != null
+
+    fun accountAlertSpec(account: ProviderAccountItem): NaraAlertSpec {
+        val recovery = AccountRecoveryClassifier.classify(account)
+        val displayHost = hostName?.takeIf { it.isNotBlank() } ?: "연결된 컴퓨터"
+        val allowPick = effectiveSwitchEnabled && account.isVerified
+        val isPicked = state.selectedNewChatAccounts[account.provider] == account.id
+        val bodyText = buildList {
+            if (account.isApiKeyBilling) {
+                add("API 키 과금 방식 · 구독 사용량 한도와 분리되어 집계됩니다.")
+            } else if (account.quotaWindows.isNotEmpty()) {
+                account.quotaWindows.forEach { win ->
+                    add("${win.label}: ${FailoverNoticeCopy.quotaBadgeLabel(win.remainingPercent, win.isLimited)}")
+                    win.resetsAt?.takeIf { it.isNotBlank() }?.let { reset -> add("초기화 예정: $reset") }
+                }
+            } else {
+                add(FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited))
+                account.resetsAt?.takeIf { it.isNotBlank() }?.let { reset -> add("초기화 예정: $reset") }
+            }
+            account.usageCheckedAt?.takeIf { it.isNotBlank() }?.let { add("사용량 마지막 확인: $it") }
+            account.lastCheckedAt?.takeIf { it.isNotBlank() }?.let { add("인증 상태 확인: $it") }
+            if (recovery != null) {
+                add("${recovery.title}: ${recovery.detail}")
+            }
+            add("${displayHost}의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다.")
+        }.joinToString("\n")
+        return NaraAlertSpec(
+            title = "${account.providerName} · ${account.displayLabel}",
+            body = bodyText,
+            confirmLabel = if (allowPick) {
+                if (isPicked) "새 대화 계정 선택됨" else "이번 새 대화에 선택"
+            } else {
+                "다시 확인"
+            },
+            cancelLabel = FailoverNoticeCopy.DISMISS_LABEL,
+            onConfirm = {
+                if (allowPick) {
+                    onSelectConversationAccount?.invoke(account)
+                } else {
+                    onRetryLoad()
+                }
+                selectedAccount = null
+            },
+            onDismiss = { selectedAccount = null },
+        )
+    }
+
+    fun troubleshootAlertSpec(): NaraAlertSpec {
+        val issues = state.slices.flatMap { it.allAccounts }.mapNotNull { acct ->
+            AccountRecoveryClassifier.classify(acct)?.let { acct to it }
+        }
+        val bodyText = if (issues.isEmpty()) {
+            "현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며 자동 재전송하지 않습니다."
+        } else {
+            issues.joinToString("\n") { (acct, guide) ->
+                "${acct.providerName} · ${acct.displayLabel}: ${guide.title} — ${guide.detail}"
+            }
+        }
+        return NaraAlertSpec(
+            title = "연결 문제 확인",
+            body = bodyText,
+            confirmLabel = "상태 다시 확인",
+            cancelLabel = FailoverNoticeCopy.DISMISS_LABEL,
+            onConfirm = {
+                onRetryLoad()
+                showTroubleshoot = false
+            },
+            onDismiss = { showTroubleshoot = false },
+        )
+    }
 
     Column(
         modifier = modifier.fillMaxWidth().testTag("mobile-connected-accounts-panel"),
@@ -39,7 +113,14 @@ fun AccountFailoverSectionPanel(
         AccountFailoverHeader(
             hostName = hostName,
             canSwitchConversationAccount = effectiveSwitchEnabled,
-            onOpenTroubleshoot = { showTroubleshoot = true },
+            canStartCliLogin = canStartCliLogin,
+            onOpenTroubleshoot = {
+                if (sheetController != null) {
+                    sheetController.openAlert(troubleshootAlertSpec())
+                } else {
+                    showTroubleshoot = true
+                }
+            },
         )
         if (state.isLoading && state.slices.all { it.allAccounts.isEmpty() }) {
             Text("연결된 컴퓨터의 계정 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -53,113 +134,36 @@ fun AccountFailoverSectionPanel(
                 ProviderConnectedAccountsCard(
                     slice = slice,
                     selectedAccountId = state.selectedNewChatAccounts[slice.provider],
-                    onSelectAccount = { selectedAccount = it },
+                    onSelectAccount = { account ->
+                        if (sheetController != null) {
+                            sheetController.openAlert(accountAlertSpec(account))
+                        } else {
+                            selectedAccount = account
+                        }
+                    },
                 )
             }
         }
     }
 
-    selectedAccount?.let { account ->
-        val recovery = AccountRecoveryClassifier.classify(account)
-        val displayHost = hostName?.takeIf { it.isNotBlank() } ?: "연결된 컴퓨터"
-        val allowPick = effectiveSwitchEnabled && account.isVerified
-        val isPicked = state.selectedNewChatAccounts[account.provider] == account.id
-        AlertDialog(
-            onDismissRequest = { selectedAccount = null },
-            title = { Text("${account.providerName} · ${account.displayLabel}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    if (account.isApiKeyBilling) {
-                        Text(
-                            "API 키 과금 방식 · 구독 사용량 한도와 분리되어 집계됩니다.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg2,
-                        )
-                    } else if (account.quotaWindows.isNotEmpty()) {
-                        account.quotaWindows.forEach { win ->
-                            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
-                                Text(
-                                    "${win.label}: ${FailoverNoticeCopy.quotaBadgeLabel(win.remainingPercent, win.isLimited)}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (win.isLimited) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg2,
-                                )
-                                win.resetsAt?.takeIf { it.isNotBlank() }?.let { reset ->
-                                    Text("초기화 예정: $reset", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
-                                }
-                            }
-                        }
-                    } else {
-                        Text(
-                            FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (account.isLimited) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg2,
-                        )
-                        account.resetsAt?.takeIf { it.isNotBlank() }?.let { reset ->
-                            Text("초기화 예정: $reset", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
-                        }
-                    }
-                    account.usageCheckedAt?.takeIf { it.isNotBlank() }?.let { usageChecked ->
-                        Text("사용량 마지막 확인: $usageChecked", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
-                    }
-                    account.lastCheckedAt?.takeIf { it.isNotBlank() }?.let { checked ->
-                        Text("인증 상태 확인: $checked", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
-                    }
-                    if (recovery != null) {
-                        NoticeBox(title = recovery.title, body = recovery.detail, tone = NoticeTone.WARN)
-                    }
-                    Text(
-                        "${displayHost}의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.fg3,
-                    )
-                }
-            },
-            confirmButton = {
-                if (allowPick) {
-                    TextButton(
-                        onClick = {
-                            onSelectConversationAccount?.invoke(account)
-                            selectedAccount = null
-                        },
-                        modifier = Modifier.testTag("mobile-pick-conversation-account"),
-                    ) { Text(if (isPicked) "새 대화 계정 선택됨" else "이번 새 대화에 선택") }
-                } else {
-                    TextButton(onClick = { onRetryLoad(); selectedAccount = null }) { Text("다시 확인") }
-                }
-            },
-            dismissButton = { TextButton(onClick = { selectedAccount = null }) { Text(FailoverNoticeCopy.DISMISS_LABEL) } },
-        )
-    }
-
-    if (showTroubleshoot) {
-        val issues = state.slices.flatMap { it.allAccounts }.mapNotNull { acct ->
-            AccountRecoveryClassifier.classify(acct)?.let { acct to it }
+    if (sheetController == null) {
+        selectedAccount?.let { account ->
+            val spec = accountAlertSpec(account)
+            NaraAlert(
+                spec = spec,
+                onConfirm = spec.onConfirm,
+                onDismiss = spec.onDismiss,
+            )
         }
-        AlertDialog(
-            onDismissRequest = { showTroubleshoot = false },
-            title = { Text("연결 문제 확인") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    if (issues.isEmpty()) {
-                        Text(
-                            "현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며 자동 재전송하지 않습니다.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg2,
-                        )
-                    } else {
-                        issues.forEach { (acct, guide) ->
-                            NoticeBox(
-                                title = "${acct.providerName} · ${acct.displayLabel}: ${guide.title}",
-                                body = guide.detail,
-                                tone = NoticeTone.WARN,
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { onRetryLoad(); showTroubleshoot = false }) { Text("상태 다시 확인") } },
-            dismissButton = { TextButton(onClick = { showTroubleshoot = false }) { Text(FailoverNoticeCopy.DISMISS_LABEL) } },
-        )
+
+        if (showTroubleshoot) {
+            val spec = troubleshootAlertSpec()
+            NaraAlert(
+                spec = spec,
+                onConfirm = spec.onConfirm,
+                onDismiss = spec.onDismiss,
+            )
+        }
     }
 }
 
@@ -167,6 +171,7 @@ fun AccountFailoverSectionPanel(
 fun AccountFailoverHeader(
     hostName: String? = null,
     canSwitchConversationAccount: Boolean = false,
+    canStartCliLogin: Boolean = ProviderLoginMobileBoundary.CAN_START_CLI_LOGIN,
     onOpenTroubleshoot: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -184,11 +189,18 @@ fun AccountFailoverHeader(
                 Text("연결 문제 확인")
             }
         }
+        val noticeTitle = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "조회 전용"}"
+        val noticeBody = if (!canStartCliLogin) {
+            "${FailoverNoticeCopy.HOST_MANAGED_BODY}\n${ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE} — ${ProviderLoginContract.MOBILE_LOGIN_NOTICE_BODY}"
+        } else {
+            FailoverNoticeCopy.HOST_MANAGED_BODY
+        }
         NoticeBox(
-            title = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "조회 전용"}",
-            body = FailoverNoticeCopy.HOST_MANAGED_BODY,
+            title = noticeTitle,
+            body = noticeBody,
             icon = DsIcons.Info,
             emphasized = false,
+            modifier = if (!canStartCliLogin) Modifier.testTag("mobile-login-boundary-notice") else Modifier,
         )
     }
 }
@@ -205,9 +217,14 @@ private fun ProviderConnectedAccountsCard(
     val tokens = AgentFlowTokens.colors
     val accounts = slice.allAccounts
     DsCard(modifier = modifier.testTag("connected-accounts-card-${slice.provider.wire}")) {
+        val capabilitySubtitle = when {
+            slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 · 호스트에서 로그인·등록"
+            slice.accountCapabilities.officialLogin -> "단일 로그인 · 호스트에서 로그인·등록"
+            else -> "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가"
+        }
         SettingsRow(
             title = "${slice.providerName} (${accounts.size})",
-            subtitle = "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가",
+            subtitle = capabilitySubtitle,
         )
         slice.errorMessage?.let { Text(text = it, style = MaterialTheme.typography.bodyMedium, color = tokens.failed) }
         HorizontalDivider(color = tokens.line)
@@ -226,7 +243,7 @@ private fun ProviderConnectedAccountsCard(
                     }
                     val subtitle = recovery?.title ?: quotaLine
                     Row(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("connected-account-${account.provider.wire}-${account.id}"),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = NaraTouchMetrics.touchTarget).testTag("connected-account-${account.provider.wire}-${account.id}"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
@@ -287,21 +304,51 @@ fun LimitNoticeDialog(
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
+    val currentOnOpenSettings by rememberUpdatedState(onOpenSettings)
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     val providerDisplay = providers.nameOf(notice.provider)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("$providerDisplay 구독 한도에 도달했습니다") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
-                Text(
-                    FailoverNoticeCopy.limitReachedBody(providerDisplay, notice.resetsAt),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg2,
-                )
+    val releaseGuard = remember(sheetController, notice, providerDisplay) { booleanArrayOf(false) }
+    val spec = remember(sheetController, notice, providerDisplay) {
+        NaraAlertSpec(
+            title = "$providerDisplay 구독 한도에 도달했습니다",
+            body = FailoverNoticeCopy.limitReachedBody(providerDisplay, notice.resetsAt),
+            confirmLabel = FailoverNoticeCopy.OPEN_SETTINGS_LABEL,
+            cancelLabel = FailoverNoticeCopy.DISMISS_LABEL,
+            onConfirm = {
+                if (!releaseGuard[0]) {
+                    currentOnOpenSettings()
+                }
+            },
+            onDismiss = {
+                if (!releaseGuard[0]) {
+                    currentOnDismiss()
+                }
+            },
+        )
+    }
+    if (sheetController != null) {
+        var opened by remember(sheetController, spec) { mutableStateOf(false) }
+        val activeAlert = sheetController.activeAlert
+        LaunchedEffect(sheetController, spec, activeAlert) {
+            if (!opened && activeAlert == null) {
+                opened = sheetController.openAlert(spec)
             }
-        },
-        confirmButton = { TextButton(onClick = onOpenSettings) { Text(FailoverNoticeCopy.OPEN_SETTINGS_LABEL) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(FailoverNoticeCopy.DISMISS_LABEL) } },
-    )
+        }
+        DisposableEffect(sheetController, spec) {
+            releaseGuard[0] = false
+            onDispose {
+                if (sheetController.activeAlert === spec) {
+                    releaseGuard[0] = true
+                    sheetController.dismissAlert()
+                }
+            }
+        }
+    } else {
+        NaraAlert(
+            spec = spec,
+            onConfirm = spec.onConfirm,
+            onDismiss = spec.onDismiss,
+        )
+    }
 }

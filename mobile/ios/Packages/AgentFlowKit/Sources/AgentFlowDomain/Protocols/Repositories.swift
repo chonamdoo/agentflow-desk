@@ -611,6 +611,7 @@ public protocol RoomRealtimeClient: Sendable {
     func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent>
     func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent>
     func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent>
+    func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent>
 }
 
 public extension RoomRealtimeClient {
@@ -621,6 +622,12 @@ public extension RoomRealtimeClient {
     }
 
     func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+
+    func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent> {
         AsyncStream { continuation in
             continuation.finish()
         }

@@ -9,9 +9,12 @@ pub mod factory;
 pub mod feature_discovery;
 pub mod file_guard;
 pub mod host_mode;
+pub mod inline_report;
+pub mod live_surface;
 pub mod lsp_document;
 pub mod policy;
 pub mod provider_cli_update;
+pub mod provider_login;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
@@ -55,7 +58,7 @@ pub use capabilities::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
-pub use factory::{FactoryStartThrottle, FactoryThrottleReason};
+pub use factory::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 pub use feature_discovery::{
     DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
     FEATURE_STATUS_SCHEMA, FeatureSettingReason, FeatureSettingSource, FeatureSettingStatus,
@@ -66,6 +69,47 @@ pub use host_mode::{
     HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
     HostStatusResponse, ParseHostModeError,
+};
+pub use inline_report::{
+    CompiledInlineReport, CompiledInlineReportBlock, ExactDec, INLINE_REPORT_MAX_AS_OF_CHARS,
+    INLINE_REPORT_MAX_CELL_CHARS, INLINE_REPORT_MAX_COLUMN_CHARS,
+    INLINE_REPORT_MAX_COMPARISON_ITEMS, INLINE_REPORT_MAX_COMPILED_BYTES,
+    INLINE_REPORT_MAX_COMPONENTS, INLINE_REPORT_MAX_INPUT_BYTES, INLINE_REPORT_MAX_KPIS,
+    INLINE_REPORT_MAX_LABEL_CHARS, INLINE_REPORT_MAX_NUMBER, INLINE_REPORT_MAX_PROGRESS_ITEMS,
+    INLINE_REPORT_MAX_PROGRESS_VALUE, INLINE_REPORT_MAX_SOURCE_CHARS,
+    INLINE_REPORT_MAX_TABLE_COLUMNS, INLINE_REPORT_MAX_TABLE_ROWS, INLINE_REPORT_MAX_TITLE_CHARS,
+    INLINE_REPORT_MAX_UNIT_CHARS, INLINE_REPORT_MIN_COMPARISON_ITEMS, INLINE_REPORT_PRESENTATION,
+    INLINE_REPORT_PRESENTATION_PREFIX, INLINE_REPORT_SCHEMA, INLINE_REPORT_VERSION,
+    InlineReportComparisonInput, InlineReportComparisonItem, InlineReportComparisonItemInput,
+    InlineReportError, InlineReportErrorCode, InlineReportInput, InlineReportKpiInput,
+    InlineReportKpiItem, InlineReportProgressInput, InlineReportProgressItem, InlineReportRole,
+    InlineReportTableInput, compile_inline_report_json,
+    compile_inline_report_json_with_secret_check, compile_inline_report_value,
+    compile_inline_report_value_with_secret_check, has_inline_report_secret,
+    inline_report_compact_json_bytes, is_inline_report_family, is_inline_report_presentation,
+};
+pub use live_surface::{
+    CAP_LIVE_ANDROID, CAP_LIVE_CHROME, CAP_LIVE_IOS, CAP_LIVE_REMOTE_CONTROL, CAP_LIVE_SURFACE,
+    ControlAcquire, ControlEpochEvent, ControlInput, ControlRelease, CreateLiveSurfaceRequest,
+    ErrorEvent, FrameAck, FramePacer, LEGACY_BROWSER_WS_PATH, LIVE_SURFACE_CAPABILITY_KEYS,
+    LIVE_SURFACE_CONTRACT_SCHEMA, LIVE_SURFACE_DEFAULT_TICKET_TTL_SECS,
+    LIVE_SURFACE_ERROR_CONTROL_NOT_HELD, LIVE_SURFACE_ERROR_DEVICE_LOCKED,
+    LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_INVALID_INPUT,
+    LIVE_SURFACE_ERROR_SENSITIVE_SCREEN, LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH,
+    LIVE_SURFACE_ERROR_TICKET_INVALID, LIVE_SURFACE_ERROR_VIEWER_LIMIT,
+    LIVE_SURFACE_FRAME_HEADER_LEN, LIVE_SURFACE_FRAME_MAGIC, LIVE_SURFACE_FRAME_VERSION,
+    LIVE_SURFACE_IDLE_CAPTURE_STOP_MS, LIVE_SURFACE_MAX_FPS, LIVE_SURFACE_MAX_FRAME_BYTES,
+    LIVE_SURFACE_MAX_ID_LEN, LIVE_SURFACE_MAX_IN_FLIGHT_FRAMES_PER_VIEWER,
+    LIVE_SURFACE_MAX_TEXT_BYTES, LIVE_SURFACE_MAX_URL_LEN, LIVE_SURFACE_MIN_FPS,
+    LIVE_SURFACE_MOBILE_MAX_OPEN_DEVICES, LIVE_SURFACE_TICKET_SCOPE, LIVE_SURFACE_WS_PATH,
+    LiveSurfaceActionCapabilities, LiveSurfaceClientMessage, LiveSurfaceClose,
+    LiveSurfaceConfigure, LiveSurfaceControlOwnerKind, LiveSurfaceEndedEvent,
+    LiveSurfaceFrameCodec, LiveSurfaceFrameHeader, LiveSurfaceGeometry, LiveSurfaceGeometryEvent,
+    LiveSurfaceHello, LiveSurfaceInputAckEvent, LiveSurfaceInputAction, LiveSurfaceKey,
+    LiveSurfaceKind, LiveSurfaceListResponse, LiveSurfaceNormalizedPoint, LiveSurfacePause,
+    LiveSurfacePauseReason, LiveSurfaceReadyEvent, LiveSurfaceResume, LiveSurfaceServerMessage,
+    LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse, LiveSurfaceViewerMode,
+    LiveSurfaceWatch, SurfaceStateEvent, decode_live_surface_frame,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
@@ -80,6 +124,15 @@ pub use provider_cli_update::{
     ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
     ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
     ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger,
+};
+pub use provider_login::{
+    PROVIDER_ACCOUNT_ERROR_AUTO_SWITCH_FORBIDDEN, PROVIDER_ACCOUNT_ERROR_NEW_SESSION_REQUIRED,
+    PROVIDER_ACCOUNT_ERROR_RETRY_TRANSFER_FORBIDDEN, PROVIDER_LOGIN_CONTRACT_SCHEMA,
+    PROVIDER_LOGIN_DEFAULT_TTL_SECS, PROVIDER_LOGIN_MAX_ID_LEN,
+    PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS, PROVIDER_LOGIN_POLL_INTERVAL_MIN_MS,
+    ProviderAccountCapabilities, ProviderAccountIsolationStatus, ProviderLoginAttemptState,
+    ProviderLoginCommandRequest, ProviderLoginCopyCommandResponse, ProviderLoginInteraction,
+    ProviderLoginSessionResponse, ProviderLoginVerificationState,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,

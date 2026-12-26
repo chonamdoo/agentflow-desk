@@ -464,10 +464,10 @@
 | 이슈 시작 창 모델·권한 | `testid:issue-start-model`, `testid:issue-start-permission` | 모델 목록은 쓸 수 있는 프로바이더가 있을 때만, 없으면 "No provider ready" 글자. 고른 프로바이더가 읽기 전용을 지원하지 않으면 권한 목록에서 읽기 전용 제외 | 모델과 권한을 고른다. 고른 값이 목록에 보인다. |
 | 이슈 시작 창 시작 | `testid:issue-start-confirm` | 충돌 카드 표시, 프로바이더 없음, 요청 중이면 비활성 | "Start session"을 누른다. 요청 중 "Starting…"으로 바뀐다. 세션 번호를 받으면 창이 닫히고 세션 화면으로 이동, 건너뜀이면 창만 닫힘, 충돌이면 충돌 카드, 실패면 "Couldn't start the session" 토스트가 보인다. |
 | 설정 권한 상한 | `testid:owner-cap-cards`, `testid:owner-cap-warning`, `testid:settings-open-sessions`, `testid:autonomy-cards` | `/settings/autonomy` 로컬 소유자 세션. `testid:settings-open-sessions`는 상한과 권한이 다른 열린 대화가 있을 때만 표시. `testid:owner-cap-warning`은 상한이 "전체 허용"일 때만 표시 | 상한을 "승인 후 실행"으로 바꾼다. 기본 권한 카드 네 개가 그대로 보이고, 상한보다 높은 카드에 "실행할 때 승인 후 실행으로 낮춰요"가 보인다. 다음 답변의 프로바이더 실행 인자가 낮아진다. "모두 바꾸기"를 누르면 바뀔 개수와 권한이 높아지는 개수가 뜨고, "N개 모두 바꾸기"를 눌러야 바뀐다. 코딩 작업도 상한을 넘겨 시작하지 않는다는 안내와, 읽기 전용이 코딩 작업에서 승인 후 실행과 같다는 안내가 보인다. |
-| 사이드바 대화 보관 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 보관함 아이콘으로 "대화 보관" 창 열림. 보관 처리 중 "보관하기"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "보관하기"를 누른다. "대화를 보관했어요" 토스트가 뜨고 창이 닫힌다. 토스트의 "보관함 열기"를 누르면 프로젝트의 보관됨 목록이 열리고 `Unarchive`로 되돌릴 수 있다. 실패하면 "대화를 보관하지 못했어요" 토스트가 뜬다. |
+| 사이드바 대화 보관 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 보관함 아이콘으로 "대화 보관" 창 열림. 보관 처리 중 "보관하기"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "보관하기"를 누른다. "대화를 보관했어요" 토스트가 뜨고 창이 닫힌다. 토스트의 "보관함 열기"를 누르면 프로젝트의 보관됨 목록이 열리고 `보관 해제`로 되돌릴 수 있다. 실패하면 "대화를 보관하지 못했어요" 토스트가 뜬다. |
 | 대화 영구 삭제 | `testid:thread-delete-session`, `testid:confirm-permanent-delete-btn` | 서버가 `sessions.delete`를 줄 때만 대화 줄 오른쪽 클릭 메뉴와 대화 머리말 더 보기 메뉴에 "영구 삭제"가 보인다. 끝나지 않은 작업이 있으면 까닭을 보이고 누를 수 없다 | "영구 삭제"를 누르고 창에서 대화 제목을 확인한 뒤 확인 버튼을 누른다. "대화를 삭제했어요"가 뜨고 목록에서 사라진다. 같은 대화를 열어 둔 다른 화면에는 "다른 기기에서 이 대화가 삭제됐어요"가 뜨고 그 대화에서 나간다. 실패하면 창이 닫히지 않고 까닭이 보인다. |
 | 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
-| 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
+| 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 서버 `#2581` (`GET /api/bots/board?view=snapshot` · `nextCursor`) 대기 중. `routes/bots.tsx:2809` (`bots-board-dialog`)는 `WorkBoardPanel`을 렌더하지만 `onLoadMore`를 넘기지 않아 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
 | 설정 AgentFlow 상태 뿌리 | `testid:af-state-root` | 읽기 전용 표시 칸 | 입력하지 않고 값만 확인한다. 상태 뿌리나 호스트 상태 뿌리 경로가 보이고, 둘 다 없으면 "설정되지 않음"이 보인다. |
 | 설정 내비게이션 작업 공간 | `testid:settings-nav-dev-config` | 설정 왼쪽 내비게이션 표시 | "프로바이더별 개발 설정"을 누른다. `/agents` 화면으로 이동한다. |
 
@@ -511,6 +511,7 @@
 | --- | --- | --- | --- |
 | 연결 추가 | `testid:channels-open-wizard-btn` | 채널 화면. 넓은 화면의 외부 수신 탭에서는 탭 줄 오른쪽 | "연결 추가"를 누른다. Slack이 선택된 "외부 채널 연결 (1/3)" 마법사가 열린다. |
 | 채널 새로고침 | `testid:channels-refresh-btn` | 채널 화면 | "새로고침"을 누른다. 불러오는 동안 버튼이 비활성화되고 아이콘이 돈다. 실패하면 위쪽에 오류 띠가 보인다. |
+| 텔레그램 메시지 받기 | `testid:telegram-receive-switch-*` | 채널 화면의 연결 관리 탭. 서버가 `autoReceive`를 보내는 폴링 방식 Telegram 연결 | "메시지 받기"를 끄면 "보내기만"과 "꺼져 있어요. 봇이 보내는 글만 올라가요."가 보인다. 켠 연결은 서버가 지금 받는다고 알리면 "받는 중", 아니라고 알리거나 연결이 오류·차단 상태면 "지금은 받지 않아요"가 보인다. 차단(`gate.blocked`) 중에는 스위치를 끌 수 없다. 서버가 알리지 않는 연결에는 상태 표시가 없다. 서버에 최근 오류가 있으면 "최근 오류"와 까닭이 보인다. 연결된 봇이 없으면 안내 문구가 보인다. 서버가 거절하면 까닭이 보이고 스위치는 그대로다. 연결이 둘 이상이면 연결 이름마다 한 줄이다. |
 | 마법사 1단계 비밀 칸 | `testid:wizard-slack-app-token`, `testid:wizard-slack-bot-token`, `testid:wizard-bot-token`, `testid:wizard-imap-password` | 마법사 1단계, 가짜 값 | 종류를 바꿔 본다. Slack은 토큰 두 칸, Telegram과 Discord는 Bot Token 칸, IMAP / SMTP는 앱 비밀번호 칸만 보이고 글자가 가려진다. |
 | 마법사 이름·계정 칸 | `testid:wizard-label-input`, `testid:wizard-account-label` | 마법사 종류 선택 | 1단계에는 표시 이름 칸이 늘 보이고, IMAP / SMTP는 이메일 주소 칸도 보인다. 브라우저 인증 종류는 두 칸이 고급 패널에 "(선택)" 항목으로 나온다. |
 | 마법사 단계 이동 | `testid:wizard-next-btn`, `testid:wizard-confirm-policy-checkbox` | 브라우저 인증이 아닌 종류의 1단계 | "다음"을 누른다. 입력 검사 없이 2단계로 간다. 2단계는 정책 확인을 체크해야 "다음"이 활성화된다. |
@@ -777,4 +778,43 @@
 | 상단 호스트 자원 알림 띠 (`host-resources.tsx`, `app-shell.tsx`) | `testid:host-resource-bar-view` | 연결이 유지되고 `hostResources`에 CPU·메모리·디스크 압박이 있으며 우측 개요 카드가 보이지 않을 때(오른쪽 옆 칸 열림, 창 폭 1180px 이하, 또는 모바일 폭 768px 미만) 상단 한 줄 알림(`host-resource-alert`) 안에 보인다. | `"보기"` 버튼을 누르면 1181px 이상에서 인라인 옆 칸이 열려 있으면 옆 칸을 닫아 우측 스택 개요를 보여 주고, 1180px 이하·모바일에서는 `host-resources-sheet`를 연다. |
 | 모바일 프로젝트 서버 시트 버튼 (`host-resources.tsx`, `app-shell.tsx`) | `testid:host-resources-sheet-trigger` | 모바일 폭(768px 미만)이고 연결이 유지되며 과부하 알림은 없지만 `source === "project"` 서버가 1개 이상 로드됐을 때 보인다. | 누르면 `host-resources-sheet`가 열리고 허용된 프로젝트 서버 목록만 표시한다(복사 버튼 없음). |
 | 실행 중인 서버 머리줄 (`host-resources.tsx`, `right-panel.tsx`) | `testid:host-servers-toggle` | 우측 스택 개요나 `host-resources-sheet` 안에서 표시할 서버가 1개 이상일 때 보인다(0개일 때는 `"없음"`만 표시하고 비활성). | 누르면 서버 목록을 펼치거나 접는다. 현재 프로젝트 서버가 있으면 기본 펼침 상태다. |
-| 실행 중인 서버 줄 (`host-resources.tsx`) | `testid:host-server-row`, `testid:host-server-copy`, `testid:host-servers-more` | `host-servers-toggle`이 펼쳐져 있을 때 보인다. `host-server-copy`는 데스크톱 폭(768px 이상)에서만 보이고, `host-servers-more`는 4개 이상일 때만 보인다. | `host-server-row`는 `source === "project"`(세션 워크벤치 활성)면 앱 안 브라우저 패널을 열고, `agent`/`host`면 새 브라우저 창(`noopener,noreferrer`)을 연다. `host-server-copy`는 `server.url`을 클립보드에 복사한다. `host-servers-more`는 앞의 3개 이후 목록을 펼치거나 접는다. |
+| 실행 중인 서버 줄 (`host-resources.tsx`) | `testid:host-server-row`, `testid:host-server-copy`, `testid:host-servers-more` | `host-servers-toggle`이 펼쳐져 있을 때 보인다. `host-server-copy`는 데스크톱 폭(768px 이상)에서만 보이고, `host-servers-more`는 4개 이상일 때만 보인다. | `host-server-row`는 현재 대화 프로젝트만 앱 안 패널, 타 프로젝트는 PC 새 창·모바일 비클릭으로 동작한다. `host-server-copy`는 `server.url`을 클립보드에 복사한다. `host-servers-more`는 앞의 3개 이후 목록을 펼치거나 접는다. |
+
+### 13.12 Nara UX 6종 후속 (`#3558`, `#3642`, `#3650`)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 사이드바 상태 필터 캡슐 (`status-filter.tsx`, `sidebar.tsx`) | `testid:sidebar-status-filter`, `testid:sidebar-filter-all`, `testid:sidebar-filter-running`, `testid:sidebar-filter-waiting`, `testid:sidebar-filter-unread`, `testid:sidebar-filter-reset` | 사이드바(PC 2×2, 모바일 서랍 1×4)가 열려 있다. | 각 캡슐을 누르면 진행 중·답 기다림·안 읽음 기준으로 목록만 거르고 모바일 서랍은 닫히지 않는다. 빈 결과에서는 `sidebar-filter-empty`와 `sidebar-filter-reset`("전체 보기")으로 전체 목록을 복구한다. |
+| 입력창 대기 말 3버튼 (`queued-messages.tsx`) | `testid:queued-waiting-toggle`, `testid:queued-send-now-btn`, `testid:queued-after-turn-btn`, `testid:queued-cancel-btn` | 세션에 대기 중인 말이 1건 이상 있다. `queued-waiting-toggle`은 2건 이상일 때만 보인다. | `queued-send-now-btn`은 도는 턴을 멈추고 즉시 보낸다(`POST /api/sessions/:id/queue/:messageId/send-now`). `queued-after-turn-btn`은 기본 활성 토글이다. `queued-cancel-btn`은 대기열에서 지우고(`DELETE`) 입력창 초안을 복원한다. `queued-waiting-toggle`은 이전 대기 말을 접고 펼친다. |
+| 턴 요약 줄과 파일 묶음 (`timeline-row.tsx`) | `testid:turn-summary-row`, `testid:turn-bundle-file` | 도구 호출이나 파일 변경이 있는 완료된 턴이 대화에 표시된다. | `turn-summary-row`를 누르면 단계별 걸린 시간을 펼치고 접는다. `turn-bundle-file`은 일반 파일이면 파일 패널을 열고, 서버 `isExecutable` 또는 확장자 가드에 걸리는 실행 파일이면 안전 안내 알럿을 띄운다. |
+| 공유 아티팩트 실행 가드 (`shared-artifact-card.tsx`) | `testid:shared-artifact` | `shared_artifact` 알림이 대화에 있고 `isExecutable` 또는 실행 확장자로 판별된다. | 바로 내려받거나 실행하지 않고 안전 안내 알럿을 열어 `내용 보기`로 열기를 안내한다. |
+| 빈 입력창 추천 문구 (`followup-suggestion.tsx`, `composer.tsx`, `thread-view.tsx`) | `testid:composer-followup-suggestion`, `testid:composer-followup-cycle`, `testid:composer-followup-apply` | 답이 끝나고 `settings.followups.enabled`가 켜져 있으며 서버 `followups`가 1개 이상 있고 입력창·첨부가 비어 있으며 정할 카드·연결 끊김·보기 전용이 아니다. | `Tab`이나 `넣기`는 입력창에 넣기만 한다(`sendOnClick`이 켜진 경우에만 버튼 클릭이 즉시 전송). 위아래 화살표나 `1/N`(`composer-followup-cycle`)으로 전환하고 `Esc`나 글자 입력으로 치운다. 한글 조합 중이나 `@`/`/` 목록 열림 중에는 `Tab`이 추천을 넣지 않는다. |
+
+## 13.13 봇 통합 머리줄·개요·재시도 컨트롤
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 봇 통합 머리줄 모바일 새 그룹 메뉴 (`bots-unified-header.tsx`) | `testid:ambient-create-room-item` | `/bots` 목록 화면(`view === "list"`)이고 모바일 폭(`md:hidden`, 768px 미만)에서 `ambient-actions` 메뉴를 열었다. `viewOnly \|\| status?.estop === true \|\| botsCount < 2`이면 비활성이다. | 누르면 새 그룹 대화 만들기 창을 연다(`onOpenCreateRoom`). 봇이 2개 미만이면 `"봇이 2개 이상 있어야 그룹 대화를 만들 수 있어요"` 안내를 함께 표시한다. |
+| 봇 통합 머리줄 목록 복귀 버튼 (`bots-unified-header.tsx`) | `testid:bot-back-to-list-btn` | `/bots`에서 목록이 아닌 화면(`view !== "list"`, 즉 `bot` 또는 `room`)이다. | 라우터가 있으면 `/bots` 링크로 이동하고, 없으면 `onBackToList`를 호출해 봇 목록 화면으로 돌아간다. |
+| 봇 머리줄 더 보기 버튼 (`bot-workspace.tsx`) | `testid:bot-header-more-btn` | 일반 봇 화면(`/bots/$botId`)에는 없고, 같은 메뉴는 `ambient-actions`에 있다. `/bots?room=<id>`에서 `/api/bots/rooms` 조회가 실패해 그룹을 찾지 못하고 `orderedBots[0]`으로 폴백될 때만 첫 봇 화면과 함께 보인다(성공 시 없는 방은 `/bots`로 리다이렉트, `!renderBotChrome`, `bots.tsx:791-798,2468-2476,2615`). | 누르면 봇 메뉴(`botMenuItemsNode`) 드롭다운이 열린다. |
+| 봇 개요 작업판 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-board-row` | `/bots` 목록 화면(`activeView === "list"`, `bots.tsx:2569-2612`)의 `bots-overview-summary`("한눈에") 안에서 `boardSnapshot`이 있을 때 보인다. | `하는 중 N · 확인 필요 N` 요약을 표시하며 누르면 `onOpenBoard`로 봇 작업판을 연다. |
+| 봇 개요 자료 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-library-row` | `/bots` 목록 화면(`activeView === "list"`, `bots.tsx:2569-2612`)의 `bots-overview-summary`("한눈에") 안에서 `libraryCount > 0 && onScrollToLibrary`일 때 보인다. | 자료 개수를 표시하며 누르면 `onScrollToLibrary`로 자료 목록으로 이동한다. |
+| 봇 목록 다시 시도 버튼 (`bot-list-overview.tsx`, `bot-workspace.tsx`) | `testid:bots-retry-btn` | 봇 목록 조회 실패(`loadError`) 알림(`bots-load-error`)이 표시된다. `bot-workspace.tsx` 쪽 버튼은 봇이 0개인 빈 화면 분기(`selectedView === "empty"`)에서 `onRetryLoad`가 있을 때만 보인다. `retrying` 중에는 비활성·대기 상태다. | 누르면 알림과 버튼이 사라지고 목록을 다시 불러온다(`bots.tsx:1036-1041`). 봇이 0개면 `bots-loading-state`가 보인다. 다시 실패하면 알림과 버튼이 돌아온다. |
+
+### 13.14 인라인 시각 보고서 (`report.v1`, D17 W1–W3)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 어시스턴트 메시지 인라인 보고서 묶음 (`nara-inline-report.tsx`, `messages.tsx`) | `testid:nara-inline-report-group` | `assistant_message.genuiBlocks[]`에 `presentation: "report.*"` 블록이 1개 이상 있고 유효한 보고서 또는 표 대체 표시가 가능하다. | 본문(`Markdown`) 위에 배치되며, 중복 `blockId`는 1회만 렌더된다. 결정 카드(`session-inline-decision`)와는 섞이지 않고 읽기 전용으로 표시된다. |
+| 보고서 핵심 수치 카드 (`nara-inline-report.tsx`) | `testid:nara-report-kpi` | `presentation: "report.v1"`이고 `a2ui.dataModel.report.role === "kpi"`이다. | 좁은 폭(320~390px) 2열, 넓은 폭(1440px) 최대 4열 그리드로 수치·단위·기준값·차이·증감률(`baseline <= 0` 또는 누락 시 생략)을 표시한다. |
+| 보고서 비교 막대 카드 (`nara-inline-report.tsx`) | `testid:nara-report-comparison` | `presentation: "report.v1"`이고 `role === "comparison"`이다. | 서버 `barBps`(0~10000)로 막대 폭을 그리며 기준선·최대값 기준선 마커·범례를 함께 표시한다. `barBps === 10000`이어도 완료 배지를 붙이지 않는다. |
+| 보고서 진행률 카드 (`nara-inline-report.tsx`) | `testid:nara-report-progress` | `presentation: "report.v1"`이고 `role === "progress"`이다. | 항목별로 `role="progressbar"`, 서버 `barBps` 막대, 서버 `display` 문구를 그대로 표시한다. 임의 합계나 스택 막대를 만들지 않으며 `current < total`일 때 `100%`로 반올림하지 않는다. |
+| 보고서 표 카드 (`nara-inline-report.tsx`) | `testid:nara-report-table` | `presentation: "report.v1"`이고 `role === "table"`이며 `block`이 유효한 1~6열·1~12행 표다. | 가로 스크롤 안전 래퍼(`overflow-x-auto`) 안에서 표를 그려 320px/390px 본문 가로 넘침을 0px로 유지한다. |
+| 보고서 미지원·오류 대체 표 (`nara-inline-report.tsx`) | `testid:nara-report-fallback-table` | `presentation`이 미지원 버전(예: `report.v2`)이거나 `role`이 미지이거나 `dataModel.report` 검증에 실패했지만 `block.kind === "table"`이 유효하다. | 크래시·메시지 유실·빈 박스 없이 본문 위에 일반 표(`"기본 표로 표시"`)와 본문을 안전하게 표시한다. |
+
+### 13.16 고객 프로젝트 완료 검사 (`#2547`, `CONTRACTS.md` §51.4·§51.5)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 프로젝트 설정 완료 검사 섹션 (`completion-checks-settings.tsx`, `project-settings.tsx`) | `testid:completion-checks-settings`, `testid:completion-checks-approval-state`, `testid:completion-checks-duplicate-notice`, `testid:completion-checks-confirm-checkbox`, `testid:completion-checks-enable-btn`, `testid:completion-checks-disable-btn`, `testid:completion-checks-owner-notice`, `testid:completion-checks-error` | `sessions.completion_checks === "available"`일 때만 보인다(`disabled`이면 0건). | 소유자는 명령 확인 체크박스를 켠 뒤 `completion-checks-enable-btn`으로 승인·켜기(`PUT`)를 실행한다. `duplicateHookNotice`가 참이면 `"검사가 두 번 돌 수 있어요."` 안내를 보인다. 명령 변경(`409 completion_checks_changed`)·빈 명령(`409 completion_checks_empty`)·설정 오류(`409 project_config_invalid`) 시 재조회를 수행하고 사유를 안내한다. 비소유자(`403 owner_required`)나 `viewOnly`에서는 `completion-checks-owner-notice`와 비활성 버튼을 보여 준다. |
+| 세션 기록 완료 검사 결과 카드 (`completion-check-card.tsx`, `timeline-row.tsx`) | `testid:completion-check-card`, `testid:completion-check-status`, `testid:completion-check-reason`, `testid:completion-check-returns`, `testid:completion-check-usage` | `sessions.completion_checks === "available"`이고 세션 기록에 `kind: "completion_check"` 항목이 있다(`disabled`이면 빈 줄 포함 0건). | 같은 `chainId` 갱신은 한 카드로 교체된다. `검사 통과`/`검사 실패`/`실행하지 못함`(모르는 `state`·`status`·`reason`·`stoppedBy` 안전 폴백)과 자동 반환·자동 턴 횟수·실패 명령·전체 대화 자동 턴 사용량(캐시 토큰 포함, `unknown`이면 `"모름"`, `0` 금지)을 표시한다. |

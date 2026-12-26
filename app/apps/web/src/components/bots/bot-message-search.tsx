@@ -103,7 +103,7 @@ export function BotMessageSearch({
     setCurrent({ id: match.messageId, row });
   };
   const navigate = (event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.isComposing) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key !== "Enter" && event.key !== "Escape") return;
     event.preventDefault();

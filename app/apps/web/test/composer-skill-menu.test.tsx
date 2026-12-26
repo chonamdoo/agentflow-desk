@@ -1,8 +1,12 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BotPinnedSkillsState } from "@/components/agents/skill-sync-api";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
 import { Composer } from "@/components/composer/composer";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -540,5 +544,102 @@ describe("composer skill & command menu", () => {
     const orphanBtn = within(emptySection).getByTestId("workflow-unpinned-skill-Release Gate");
     fireEvent.click(orphanBtn);
     expect(screen.queryByTestId("workflow-skills-section")).toBeNull();
+  });
+
+  it("shows loading and error states instead of unpinned badges when pinned skills are not ready", async () => {
+    const legacyDef = {
+      workflowId: "wf-status",
+      botId: "bot-status",
+      name: "Status workflow",
+      description: "",
+      enabled: false,
+      version: 1,
+      trigger: { type: "manual" },
+      skillIds: ["release-gate"],
+      definition: {
+        steps: [
+          {
+            kind: "check",
+            stepName: "check_1",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "check_1",
+          },
+        ],
+      },
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const client = createMockClient();
+    const origSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await origSnapshot();
+      return {
+        ...snap,
+        capabilities: {
+          schema: 1,
+          items: {
+            ...(snap.capabilities?.items ?? {}),
+            "bots.workflow_triggers_skills": { state: "available" },
+          },
+        },
+      };
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/bots/bot-status/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [legacyDef] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderBuilder = (skillsState: BotPinnedSkillsState) => (
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <WorkflowBuilder botId="bot-status" availableSkills={[]} skillsState={skillsState} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>
+    );
+
+    const view = render(renderBuilder({ kind: "loading", botId: "bot-status" }));
+    const card = await screen.findByTestId("workflow-card-wf-status");
+    fireEvent.click(within(card).getByRole("button", { name: "편집" }));
+    const loadingSection = await screen.findByTestId("workflow-skills-section");
+    expect(within(loadingSection).getByTestId("workflow-skills-loading")).toBeTruthy();
+    expect(within(loadingSection).queryByTestId("workflow-unpinned-skills-note")).toBeNull();
+    expect(within(loadingSection).queryByTestId("workflow-unpinned-skill-release-gate")).toBeNull();
+
+    view.rerender(
+      renderBuilder({
+        kind: "error",
+        botId: "bot-status",
+        status: 503,
+        code: "unavailable",
+        message: "skills down",
+      }),
+    );
+    const errorSection = await screen.findByTestId("workflow-skills-section");
+    expect(within(errorSection).getByTestId("workflow-skills-error").textContent).toContain(
+      "HTTP 503 · unavailable",
+    );
+    expect(within(errorSection).queryByTestId("workflow-unpinned-skills-note")).toBeNull();
+    expect(within(errorSection).queryByTestId("workflow-unpinned-skill-release-gate")).toBeNull();
+
+    view.rerender(renderBuilder({ kind: "ready", botId: "bot-status", skills: [] }));
+    const readySection = await screen.findByTestId("workflow-skills-section");
+    expect(within(readySection).getByTestId("workflow-unpinned-skills-note")).toBeTruthy();
+    expect(within(readySection).getByTestId("workflow-unpinned-skill-release-gate")).toBeTruthy();
   });
 });

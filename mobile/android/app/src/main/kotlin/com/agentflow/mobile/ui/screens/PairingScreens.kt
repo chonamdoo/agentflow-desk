@@ -49,7 +49,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -66,8 +65,10 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
@@ -166,7 +167,7 @@ fun PairingScreen(
             ScreenList(
                 modifier = Modifier.weight(1f),
                 spacing = AgentFlowSpacing.s2_5u,
-                bottomPadding = 12.dp,
+                bottomPadding = AgentFlowSpacing.s3u,
             ) {
                 item { BackHeader(onBack = actions.onClose, label = "뒤로") }
                 item { StepHeader(state.pairingStep, "호스트 확인") }
@@ -203,10 +204,9 @@ fun PairingScreen(
             PairingStep.REGISTERING -> {
                 item { StepHeader(state.pairingStep, "연결하는 중") }
                 item {
-                    NoticeBox(
-                        "호스트에 기기를 등록합니다",
-                        PairingExpiryLabel.of(state.inFlightPayload?.expiresAtEpochMs, clockMs),
-                        icon = DsIcons.Hourglass,
+                    NaraNote(
+                        title = "호스트에 기기를 등록합니다",
+                        reason = PairingExpiryLabel.of(state.inFlightPayload?.expiresAtEpochMs, clockMs),
                     )
                 }
             }
@@ -583,7 +583,7 @@ private fun HostConfirmActionFooter(
             .background(tokens.bg)
             .navigationBarsPadding(),
     ) {
-        HorizontalDivider(thickness = 1.dp, color = tokens.line)
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -654,7 +654,7 @@ fun ScopeBlockedList() {
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Icon(DsIcons.Lock, null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+                    Icon(DsIcons.Lock, null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowLegacySpacing.dp18))
                     Text(item, style = MaterialTheme.typography.bodyLarge, color = tokens.fg2, modifier = Modifier.weight(1f))
                     Text(status, style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
                 }
@@ -688,7 +688,7 @@ private fun PermissionsStep(
     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         DsCard(contentPadding = 16) {
             Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.CenterVertically) {
-                Icon(DsIcons.Fingerprint, null, tint = tokens.fg, modifier = Modifier.size(28.dp))
+                Icon(DsIcons.Fingerprint, null, tint = tokens.fg, modifier = Modifier.size(AgentFlowSpacing.s7u - AgentFlowSpacing.s1u))
                 Column {
                     Text("지문 인증", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Text("필수", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -725,7 +725,7 @@ private fun PermissionsStep(
         }
         DsCard(contentPadding = 16) {
             Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.CenterVertically) {
-                Icon(DsIcons.Bell, null, tint = tokens.fg2, modifier = Modifier.size(28.dp))
+                Icon(DsIcons.Bell, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowSpacing.s7u - AgentFlowSpacing.s1u))
                 Column {
                     Text("알림", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Text("권장", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -744,7 +744,7 @@ private fun PermissionsStep(
         }
         DsCard(contentPadding = 16) {
             Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.Top) {
-                Icon(DsIcons.Lock, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                Icon(DsIcons.Lock, null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
                 Column {
                     Text("기기 키", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Text(
@@ -756,7 +756,7 @@ private fun PermissionsStep(
             }
             HorizontalDivider(color = tokens.line)
             Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.Top) {
-                Icon(DsIcons.CheckCircle, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                Icon(DsIcons.CheckCircle, null, tint = tokens.fg3, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
                 Column {
                     Text("권한", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Text(
@@ -795,7 +795,7 @@ private fun PairedHeader(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(DsIcons.CheckCircle, contentDescription = null, tint = tokens.done, modifier = Modifier.size(24.dp))
+            Icon(DsIcons.CheckCircle, contentDescription = null, tint = tokens.done, modifier = Modifier.size(AgentFlowComponentSize.avatarSm))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3)) {
                 Text(
                     host?.let { "${hostLabel(it)}에 연결됐습니다" } ?: "연결됐습니다",
@@ -825,5 +825,5 @@ private fun hostLabel(host: HostProfile): String = UiFormat.hostLabel(host.baseU
 @Composable
 private fun PairingFailureCard(failure: PairingFailure) {
     val copy = PairingFailureCopy.of(failure)
-    NoticeBox(title = copy.title, body = copy.body, tone = NoticeTone.DANGER, emphasized = true)
+    NaraNote(title = copy.title, reason = copy.body, isError = true)
 }

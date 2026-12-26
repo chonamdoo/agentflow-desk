@@ -60,14 +60,25 @@ fn as_strict_f64(val: &Value) -> Option<f64> {
     }
 }
 
-fn truthy(val: Option<&Value>) -> bool {
+fn parse_strict_bool_check(val: Option<&Value>, name: &str) -> Result<bool, String> {
     match val {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(format!(
+            "Check '{name}' must be a JSON boolean, got {} ({other})",
+            json_type_name(Some(other))
+        )),
+    }
+}
+
+fn parse_strict_bool_field(obj: &Map<String, Value>, field: &str) -> Result<bool, String> {
+    match obj.get(field) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(format!(
+            "Field '{field}' must be a JSON boolean, got {} ({other})",
+            json_type_name(Some(other))
+        )),
     }
 }
 
@@ -338,15 +349,29 @@ pub fn evaluate_trial(task: &Value, trial: &Value) -> Result<Value, String> {
     }
 
     let empty_map = Map::new();
-    let trial_checks = trial
-        .get("checks")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
+    let trial_checks = match trial.get("checks") {
+        None => &empty_map,
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            return Err(format!(
+                "Field 'checks' must be a JSON object, got {} ({other})",
+                json_type_name(Some(other))
+            ));
+        }
+    };
+    for (check_name, check_val) in trial_checks {
+        parse_strict_bool_check(Some(check_val), check_name)?;
+    }
 
-    let passed_checks = required_checks
-        .iter()
-        .filter(|name| truthy(trial_checks.get(**name)))
-        .count();
+    let mut passed_checks = 0usize;
+    let mut missing_checks = Vec::new();
+    for name in &required_checks {
+        if parse_strict_bool_check(trial_checks.get(*name), name)? {
+            passed_checks += 1;
+        } else {
+            missing_checks.push(*name);
+        }
+    }
     let rubric_score = passed_checks as f64 / required_checks.len() as f64;
 
     let mut failures = Vec::new();
@@ -357,12 +382,7 @@ pub fn evaluate_trial(task: &Value, trial: &Value) -> Result<Value, String> {
         .and_then(as_strict_f64)
         .unwrap_or(1.0);
     if rubric_score < min_score {
-        let missing: Vec<&str> = required_checks
-            .iter()
-            .copied()
-            .filter(|c| !truthy(trial_checks.get(*c)))
-            .collect();
-        failures.push(format!("rubric_checks_failed:{}", missing.join(",")));
+        failures.push(format!("rubric_checks_failed:{}", missing_checks.join(",")));
     }
 
     let output_text = trial.get("output").and_then(Value::as_str).unwrap_or("");
@@ -416,11 +436,7 @@ pub fn evaluate_trial(task: &Value, trial: &Value) -> Result<Value, String> {
         failures.push(format!("latency_exceeded:{latency_ms}>{max_latency_ms}"));
     }
 
-    if rubric
-        .get("require_event_replay")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if parse_strict_bool_field(rubric, "require_event_replay")? {
         let events = trial
             .get("events")
             .and_then(Value::as_array)
@@ -1469,5 +1485,120 @@ mod tests {
             "output": "ok"
         });
         assert!(evaluate_trial(task, &invalid_trial).is_err());
+    }
+
+    #[test]
+    fn evaluate_trial_rejects_non_boolean_checks_and_replay_flag() {
+        let (tasks_doc, _, _) = load_fixtures();
+        let task = &tasks_doc["tasks"][0];
+
+        for bad_value in [
+            json!("false"),
+            json!("true"),
+            json!(1),
+            json!(0),
+            json!(null),
+            json!([]),
+            json!({}),
+        ] {
+            let trial = json!({
+                "trial": 1,
+                "latency_ms": 100,
+                "tokens": 10,
+                "cost_usd": 0.01,
+                "active_tools": 1,
+                "checks": {
+                    "patch_applied": bad_value,
+                    "tests_passed": true,
+                    "no_unintended_edits": true
+                },
+                "output": "ok",
+                "events": [
+                    {"ts_ms": 1, "kind": "turn.started", "state": "working"},
+                    {"ts_ms": 2, "kind": "turn.completed", "state": "completed"}
+                ]
+            });
+            let err = evaluate_trial(task, &trial).expect_err("non-boolean check must fail");
+            assert!(err.contains("patch_applied"), "unexpected error: {err}");
+        }
+
+        let extra_bad_check = json!({
+            "trial": 1,
+            "latency_ms": 100,
+            "tokens": 10,
+            "cost_usd": 0.01,
+            "active_tools": 1,
+            "checks": {
+                "patch_applied": true,
+                "tests_passed": true,
+                "no_unintended_edits": true,
+                "extra_note": "false"
+            },
+            "output": "ok",
+            "events": [
+                {"ts_ms": 1, "kind": "turn.started", "state": "working"},
+                {"ts_ms": 2, "kind": "turn.completed", "state": "completed"}
+            ]
+        });
+        assert!(
+            evaluate_trial(task, &extra_bad_check)
+                .expect_err("extra non-boolean check must fail")
+                .contains("extra_note")
+        );
+
+        let bad_checks_container = json!({
+            "trial": 1,
+            "latency_ms": 100,
+            "tokens": 10,
+            "cost_usd": 0.01,
+            "active_tools": 1,
+            "checks": "true",
+            "output": "ok"
+        });
+        assert!(
+            evaluate_trial(task, &bad_checks_container)
+                .expect_err("non-object checks must fail")
+                .contains("checks")
+        );
+
+        let missing_check = json!({
+            "trial": 1,
+            "latency_ms": 100,
+            "tokens": 10,
+            "cost_usd": 0.01,
+            "active_tools": 1,
+            "checks": {
+                "patch_applied": true,
+                "tests_passed": true
+            },
+            "output": "ok",
+            "events": [
+                {"ts_ms": 1, "kind": "turn.started", "state": "working"},
+                {"ts_ms": 2, "kind": "turn.completed", "state": "completed"}
+            ]
+        });
+        let missing_res = evaluate_trial(task, &missing_check).expect("missing check fails rubric");
+        assert_eq!(missing_res["passed"], json!(false));
+
+        let mut bad_task = task.clone();
+        bad_task["rubric"]["require_event_replay"] = json!("true");
+        let valid_trial = json!({
+            "trial": 1,
+            "latency_ms": 100,
+            "tokens": 10,
+            "cost_usd": 0.01,
+            "active_tools": 1,
+            "checks": {
+                "patch_applied": true,
+                "tests_passed": true,
+                "no_unintended_edits": true
+            },
+            "output": "ok"
+        });
+        assert!(
+            evaluate_trial(&bad_task, &valid_trial)
+                .expect_err("non-boolean require_event_replay must fail")
+                .contains("require_event_replay")
+        );
     }
 }

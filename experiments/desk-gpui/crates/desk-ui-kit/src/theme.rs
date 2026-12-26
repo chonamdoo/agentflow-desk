@@ -455,6 +455,185 @@ pub mod dim {
     }
 }
 
+pub mod nara_layout {
+    use super::{border, component_size, dim, space};
+
+    pub const ZERO_PX: f32 = 0.0;
+    pub const ONE_PX: f32 = border::HAIRLINE;
+    pub const FOCUS_RING_WIDTH_PX: f32 = border::FOCUS;
+    pub const SIDEBAR_WIDE_PX: f32 = dim::legacy::D248;
+    pub const SIDEBAR_NARROW_PX: f32 = 216.0;
+    pub const SIDEBAR_TOP_INSET_PX: f32 = space::S1_5U;
+    pub const SIDEBAR_HEADER_HEIGHT_PX: f32 = space::legacy::PX40;
+    pub const HEADER_HEIGHT_PX: f32 = space::legacy::PX52;
+    pub const HEADER_CENTER_Y_PX: f32 = space::legacy::PX26;
+    pub const TRAFFIC_LIGHT_DIAMETER_PX: f32 = space::S3U;
+    pub const TRAFFIC_LIGHT_X_PX: f32 = dim::TRAFFIC_LIGHT_X;
+    pub const TRAFFIC_LIGHT_Y_PX: f32 = dim::TRAFFIC_LIGHT_Y;
+    pub const BRAND_ICON_PX: f32 = component_size::AVATAR_SM;
+    pub const DOCK_WIDTH_PX: f32 = dim::legacy::D400;
+    pub const RSTACK_GAP_PX: f32 = space::S3U;
+    pub const PIP_COLLAPSED_HEIGHT_PX: f32 = space::S8U;
+    pub const PIP_DEFAULT_HEIGHT_PX: f32 = dim::legacy::D220;
+    pub const PIP_MIN_STACK_HEIGHT_PX: f32 = 480.0;
+    pub const LANDSCAPE_COMPACT_MAX_HEIGHT_PX: f32 = 480.0;
+    pub const BREAKPOINT_PHONE_MAX_PX: f32 = 700.0;
+    pub const BREAKPOINT_NARROW_MAX_PX: f32 = 1023.0;
+    pub const BREAKPOINT_OVERLAY_MAX_PX: f32 = 1180.0;
+    pub const OVERFLOW_FADE_THRESHOLD_PX: f32 = border::HAIRLINE;
+    pub const TOP_FADE_HEIGHT_PX: f32 = space::S6U;
+    pub const BOTTOM_FADE_HEIGHT_PX: f32 = space::legacy::PX56;
+    pub const HOST_ALERT_WIDTH_PX: f32 = dim::legacy::D240;
+    pub const HOST_BAR_HEIGHT_PX: f32 = space::legacy::PX44;
+    pub const HOST_BAR_MAX_WIDTH_PX: f32 = dim::legacy::D680;
+    pub const HOST_SERVER_HEADER_HEIGHT_PX: f32 = space::legacy::PX36;
+    pub const HOST_SERVER_ROW_HEIGHT_PX: f32 = space::legacy::PX44;
+    pub const HOST_COPY_BUTTON_PX: f32 = space::S7U;
+    pub const FILTER_CAPSULE_HEIGHT_PX: f32 = component_size::CONTROL_SM;
+    pub const PREVIEW_VISIBLE_ROWS: usize = 3;
+    pub const MAX_HEAD_ACTIONS: usize = 3;
+    pub const MAX_ALERT_BUTTONS: usize = 2;
+    pub const IME_COMPOSING_KEY_CODE: u32 = 229;
+    pub const FLOW_DOT_SIZE_PX: f32 = space::S2_5U;
+    pub const FLOW_LINE_HEIGHT_PX: f32 = border::THICK;
+    pub const PROGRESS_BAR_HEIGHT_PX: f32 = space::S1_5U;
+    pub const STATUS_DOT_PX: f32 = space::S2U;
+    pub const AVATAR_THUMB_PX: f32 = component_size::AVATAR_MD;
+    pub const MEDIA_THUMB_PX: f32 = space::S8U;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ShellBreakpoint {
+        Phone,
+        Narrow,
+        OverlayDock,
+        Wide,
+    }
+
+    pub fn resolve_shell_breakpoint(width: f32, height: f32) -> ShellBreakpoint {
+        if height < LANDSCAPE_COMPACT_MAX_HEIGHT_PX || width <= BREAKPOINT_PHONE_MAX_PX {
+            ShellBreakpoint::Phone
+        } else if width <= BREAKPOINT_NARROW_MAX_PX {
+            ShellBreakpoint::Narrow
+        } else if width <= BREAKPOINT_OVERLAY_MAX_PX {
+            ShellBreakpoint::OverlayDock
+        } else {
+            ShellBreakpoint::Wide
+        }
+    }
+
+    pub fn sidebar_width_for_viewport(width: f32, height: f32) -> f32 {
+        match resolve_shell_breakpoint(width, height) {
+            ShellBreakpoint::Phone => ZERO_PX,
+            ShellBreakpoint::Narrow => SIDEBAR_NARROW_PX,
+            ShellBreakpoint::OverlayDock | ShellBreakpoint::Wide => SIDEBAR_WIDE_PX,
+        }
+    }
+
+    pub fn sidebar_header_total_height() -> f32 {
+        SIDEBAR_TOP_INSET_PX + SIDEBAR_HEADER_HEIGHT_PX
+    }
+
+    pub fn sidebar_header_center_y() -> f32 {
+        SIDEBAR_TOP_INSET_PX + SIDEBAR_HEADER_HEIGHT_PX * 0.5
+    }
+
+    pub fn header_center_y() -> f32 {
+        HEADER_HEIGHT_PX * 0.5
+    }
+
+    pub fn traffic_light_center_y() -> f32 {
+        TRAFFIC_LIGHT_Y_PX + TRAFFIC_LIGHT_DIAMETER_PX * 0.5
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ScrollFadeEdges {
+        pub top: bool,
+        pub bottom: bool,
+    }
+
+    pub fn scroll_fade_edges(
+        offset_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+    ) -> ScrollFadeEdges {
+        if !offset_y.is_finite()
+            || !content_height.is_finite()
+            || !viewport_height.is_finite()
+            || viewport_height <= ZERO_PX
+        {
+            return ScrollFadeEdges {
+                top: false,
+                bottom: false,
+            };
+        }
+        let max_scroll = (content_height - viewport_height).max(ZERO_PX);
+        let clamped_offset = offset_y.clamp(ZERO_PX, max_scroll);
+        ScrollFadeEdges {
+            top: clamped_offset > OVERFLOW_FADE_THRESHOLD_PX,
+            bottom: (max_scroll - clamped_offset) > OVERFLOW_FADE_THRESHOLD_PX,
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct RstackLayout {
+        pub overview_max_height: f32,
+        pub pip_height: f32,
+        pub pip_collapsed: bool,
+        pub gap: f32,
+    }
+
+    pub fn resolve_rstack_layout(
+        stack_height: f32,
+        pip_present: bool,
+        pip_expanded_height: f32,
+        user_collapsed: bool,
+    ) -> RstackLayout {
+        let total = stack_height.max(ZERO_PX);
+        if !pip_present {
+            return RstackLayout {
+                overview_max_height: total,
+                pip_height: ZERO_PX,
+                pip_collapsed: false,
+                gap: ZERO_PX,
+            };
+        }
+        let pip_collapsed = user_collapsed || total <= PIP_MIN_STACK_HEIGHT_PX;
+        let desired_pip = if pip_collapsed {
+            PIP_COLLAPSED_HEIGHT_PX
+        } else {
+            pip_expanded_height
+                .max(PIP_COLLAPSED_HEIGHT_PX)
+                .min((total - RSTACK_GAP_PX).max(PIP_COLLAPSED_HEIGHT_PX))
+        };
+        let pip_height = desired_pip.min(total);
+        let remaining = (total - pip_height).max(ZERO_PX);
+        let gap = if remaining > ZERO_PX {
+            remaining.min(RSTACK_GAP_PX)
+        } else {
+            ZERO_PX
+        };
+        let overview_max_height = (remaining - gap).max(ZERO_PX);
+        RstackLayout {
+            overview_max_height,
+            pip_height,
+            pip_collapsed,
+            gap,
+        }
+    }
+
+    pub fn should_guard_ime_shortcut(is_composing: bool, key_code: Option<u32>) -> bool {
+        is_composing || key_code == Some(IME_COMPOSING_KEY_CODE)
+    }
+
+    pub fn mac_traffic_light_inset(is_macos: bool) -> f32 {
+        if is_macos {
+            super::TRAFFIC_LIGHT_INSET_PX
+        } else {
+            ZERO_PX
+        }
+    }
+}
+
 pub mod component_size {
     pub use super::generated_tokens::component_size::*;
     pub const INLINE_ACTION_HEIGHT: f32 = super::space::S7U;

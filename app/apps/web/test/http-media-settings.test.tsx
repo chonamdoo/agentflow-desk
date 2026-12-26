@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotRoutingPanel } from "@/components/bots/bot-routing-panel";
 import { SecretField } from "@/components/settings/secret-field";
@@ -108,6 +109,40 @@ describe("HTTP Endpoint Allowed Hosts settings", () => {
       expect(within(section).queryByTestId("http-endpoint-host-b.venice.ai")).toBeNull(),
     );
   });
+
+  it("clears the previous inline error when a host removal retry succeeds", async () => {
+    const client = createMockClient();
+    await client.updateSettings({
+      providers: { httpEndpointHosts: ["a.venice.ai"] },
+    });
+    const originalUpdateSettings = client.updateSettings.bind(client);
+    let attempts = 0;
+    vi.spyOn(client, "updateSettings").mockImplementation(async (patch) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("Save failed once");
+      return originalUpdateSettings(patch);
+    });
+
+    renderWithClient(<ProviderSettings />, client, { withRouter: true });
+
+    const section = await screen.findByTestId("http-endpoint-hosts-section");
+    const chipA = await within(section).findByTestId("http-endpoint-host-a.venice.ai");
+    const input = within(section).getByTestId("http-endpoint-host-input");
+    const removeA = within(chipA).getByRole("button", { name: "Remove a.venice.ai" });
+
+    fireEvent.click(removeA);
+    await waitFor(() => {
+      expect(within(section).getByRole("alert").textContent).toContain("Save failed once");
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+    });
+
+    fireEvent.click(removeA);
+    await waitFor(() => {
+      expect(within(section).queryByTestId("http-endpoint-host-a.venice.ai")).toBeNull();
+      expect(within(section).queryByRole("alert")).toBeNull();
+      expect(input.getAttribute("aria-invalid")).toBeNull();
+    });
+  });
 });
 
 describe("Dynamic Provider API Keys settings & SecretField", () => {
@@ -178,6 +213,75 @@ describe("Dynamic Provider API Keys settings & SecretField", () => {
       expect(screen.getByRole("button", { name: "Remove OpenRouter API key" })).toBeTruthy(),
     );
     expect(document.body.textContent).not.toContain(secretVal);
+  });
+
+  it("matches SecretField copy to backend and omits unknown locations", async () => {
+    const toastSuccess = vi.spyOn(toast, "success").mockReturnValue("t");
+    try {
+      let backend = "file";
+      let isSet = true;
+      const baseClient = createMockClient();
+      const client = {
+        ...baseClient,
+        secrets: {
+          status: vi.fn(async () => ({
+            backend,
+            keys: [{ key: "openai.apiKey" as const, set: isSet }],
+          })),
+          set: vi.fn(async () => {
+            isSet = true;
+          }),
+          remove: vi.fn(async () => {
+            isSet = false;
+          }),
+        },
+      };
+
+      const { unmount } = renderWithClient(
+        <SecretField secret="openai.apiKey" label="OpenAI key" />,
+        client,
+      );
+
+      const fileInput = (await screen.findByLabelText("OpenAI key")) as HTMLInputElement;
+      await waitFor(() => {
+        expect(fileInput.placeholder).toBe("•••••••• stored");
+        expect(fileInput.placeholder.toLowerCase()).not.toContain("keychain");
+        expect(fileInput.placeholder.toLowerCase()).not.toContain("data folder");
+      });
+
+      fireEvent.change(fileInput, { target: { value: "sk-file-test-123" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      await waitFor(() =>
+        expect(toastSuccess).toHaveBeenCalledWith("OpenAI key saved", {
+          description: "Stored in this server's data folder.",
+        }),
+      );
+      const fileToastDesc = String(toastSuccess.mock.calls[0]?.[1]?.description ?? "");
+      expect(fileToastDesc.toLowerCase()).not.toContain("keychain");
+
+      unmount();
+      toastSuccess.mockClear();
+      backend = "future-vault";
+      isSet = true;
+
+      renderWithClient(<SecretField secret="openai.apiKey" label="OpenAI key" />, client);
+
+      const unknownInput = (await screen.findByLabelText("OpenAI key")) as HTMLInputElement;
+      await waitFor(() => {
+        expect(unknownInput.placeholder).toBe("•••••••• stored");
+        expect(unknownInput.placeholder.toLowerCase()).not.toContain("keychain");
+        expect(unknownInput.placeholder.toLowerCase()).not.toContain("data folder");
+      });
+
+      fireEvent.change(unknownInput, { target: { value: "sk-unknown-test-456" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("OpenAI key saved"));
+      expect(toastSuccess.mock.calls[0]?.[1]?.description).toBeUndefined();
+    } finally {
+      toastSuccess.mockRestore();
+    }
   });
 });
 

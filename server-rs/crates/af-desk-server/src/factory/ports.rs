@@ -256,6 +256,8 @@ pub struct BoardRunEntry {
     pub waiting: WaitingKind,
     pub card_state: String,
     pub done_sha: DoneSha,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 impl BoardRunEntry {
@@ -505,7 +507,7 @@ pub struct StartRequest {
     pub origin: String,
     pub title: String,
     pub issue_body: Option<String>,
-    pub provider: Option<String>,
+    pub provider: String,
     pub composition: Option<String>,
     #[serde(default)]
     pub protected_paths: Vec<String>,

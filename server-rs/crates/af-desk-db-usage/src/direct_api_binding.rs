@@ -25,14 +25,7 @@ type DirectBindingRow = (
 
 const DIRECT_BINDING_FIELDS: [&str; 5] = ["bindingId", "harness", "model", "authMode", "accountId"];
 
-pub fn direct_api_fixed_host(harness: &str) -> Option<&'static str> {
-    match harness {
-        "anthropic-messages" => Some("api.anthropic.com"),
-        "openai-responses" => Some("api.openai.com"),
-        "google-generate-content" => Some("generativelanguage.googleapis.com"),
-        _ => None,
-    }
-}
+pub use af_desk_db_core::direct_api_fixed_host;
 
 pub fn canonical_direct_api_harness(raw: &str) -> Option<&'static str> {
     const IDS: [&str; 3] = [

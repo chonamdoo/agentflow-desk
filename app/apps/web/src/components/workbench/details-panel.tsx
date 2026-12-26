@@ -200,7 +200,7 @@ export function DetailsPanel({ session }: { session: Session }) {
 
       <section
         aria-label={t("details.stable.aria")}
-        className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+        className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-1 shadow-[var(--lift-1)]"
       >
         <div className="flex items-center justify-between py-2">
           <span className="text-3xs font-semibold tracking-wider text-[var(--fg3,var(--muted-foreground))] uppercase">

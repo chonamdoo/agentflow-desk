@@ -59,6 +59,7 @@ pub use af_desk_providers::host_resources;
 pub use af_desk_providers::http_primitives;
 pub use af_desk_providers::http1;
 pub use af_desk_providers::incident_store;
+pub use af_desk_providers::inline_report_mcp;
 pub use af_desk_providers::isolated_git;
 pub use af_desk_providers::lock;
 pub use af_desk_providers::lsp_manager;
@@ -107,6 +108,7 @@ pub mod runtime_state {
 }
 pub use af_desk_providers::self_improvement_learnings;
 pub use af_desk_providers::server_deployment;
+pub mod session_cli_process;
 pub mod session_extensions;
 pub use af_desk_providers::session_genui;
 pub use af_desk_providers::session_genui_blocks;

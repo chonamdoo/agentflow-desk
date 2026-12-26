@@ -968,6 +968,14 @@ export const FactoryStartThrottle = z.object({
 });
 export type FactoryStartThrottle = z.infer<typeof FactoryStartThrottle>;
 
+export const FactoryWorkerRefusal = z.object({
+  provider: z.string().nullable(),
+  code: z.string().min(1),
+  missing: z.string().nullable(),
+  message: z.string().min(1),
+});
+export type FactoryWorkerRefusal = z.infer<typeof FactoryWorkerRefusal>;
+
 /** `GET /api/projects/:id/factory`: everything the factory panel shows. */
 export const FactoryStatus = z.object({
   projectId: Id,
@@ -987,6 +995,7 @@ export const FactoryStatus = z.object({
   tuning: FactoryTuning,
   spendToday: FactorySpendToday,
   startThrottle: FactoryStartThrottle.nullable().optional(),
+  workerRefusal: FactoryWorkerRefusal.nullable().optional(),
   mergesToday: z.int().nonnegative(),
   /** Today's merges, failures and reverts and the 7-day median time to merge. */
   stats: FactoryStats.prefault({}),

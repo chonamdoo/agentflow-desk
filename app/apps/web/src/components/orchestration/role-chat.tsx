@@ -67,7 +67,7 @@ import {
   wasHomeProjectErrorShownInline,
 } from "./home-project-request-controller";
 import { RoleBadge } from "./role-badge";
-import { SwarmApproval } from "./swarm-approval";
+import { SwarmApproval, useHasProposedSwarmBatch } from "./swarm-approval";
 
 export const roleDraftKey = (role: OrchestrationRole, projectId: string | null) =>
   role === "orchestrator" ? "role:orchestrator" : `role:pm:${projectId}`;
@@ -798,6 +798,10 @@ export function RoleChat({
     <Fragment key={`${epoch}:${activeDraftKey}`}>{empty(activeDraftKey, composing)}</Fragment>
   );
   const isHome = role === "orchestrator";
+  const hasProposedSwarm = useHasProposedSwarmBatch(
+    !isHome && projectId ? projectId : undefined,
+    session?.updatedAt,
+  );
   const homeTargetBar = isHome
     ? renderHomeTargetSelector(homeController, homeController.isBusy)
     : undefined;
@@ -814,6 +818,7 @@ export function RoleChat({
           hideProjectMenu={hideHeader}
           empty={starters}
           pinnedBanner={pinnedBanner}
+          suppressFollowups={isHome ? homeController.state.phase === "ambiguous" : hasProposedSwarm}
           beforeSend={beforeSend}
           onSendSuccess={onSendSuccess}
           aboveComposer={

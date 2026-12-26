@@ -44,7 +44,7 @@ import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries, withSnapshotProjectId } from "./archived-sessions";
-import { invalidateAutomations, isAutomationEvent } from "./automations";
+import { invalidateAutomations, isAutomationEvent, isScheduleCalendarEvent } from "./automations";
 import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
@@ -616,9 +616,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
-    if (typeof raw.type === "string" && CHANNEL_EVENTS.has(raw.type)) {
+    if (
+      typeof raw.type === "string" &&
+      (CHANNEL_EVENTS.has(raw.type) || raw.type.startsWith("bot.channel_binding."))
+    ) {
       if (typeof raw.seq === "number" && raw.seq > conn().seq) {
         conn().setSeq(raw.seq);
+      }
+      if (raw.type.startsWith("bot.channel_binding.") || raw.type.startsWith("connector.")) {
+        void queryClient.invalidateQueries({ queryKey: ["bot-channel-bindings"] });
       }
       const payload =
         raw.payload && typeof raw.payload === "object"
@@ -648,7 +654,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
     if (!parsed.success) {
-      if (isAutomationEvent(raw.type)) {
+      if (isAutomationEvent(raw.type) || isScheduleCalendarEvent(raw.type)) {
         invalidateAutomations(queryClient, raw);
         if (raw.seq > conn().seq) conn().setSeq(raw.seq);
       }

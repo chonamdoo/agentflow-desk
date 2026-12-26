@@ -1,24 +1,31 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.BackHeader
-import com.agentflow.mobile.core.designsystem.components.CardStateBadge
-import com.agentflow.mobile.core.designsystem.components.DsCard
+import androidx.compose.ui.draw.clip
 import com.agentflow.mobile.core.designsystem.components.FilterPill
-import com.agentflow.mobile.core.designsystem.components.MonoTag
-import com.agentflow.mobile.core.designsystem.components.NoticeBox
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.TextAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSift
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.NotificationEntry
@@ -41,24 +48,51 @@ fun NotificationsScreen(
     onOpenRoute: (NotificationEntryRoute) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    dismissedIds: Set<String> = emptySet(),
+    dismissNotice: String? = null,
+    canDismiss: Boolean = false,
+    onDismissEntry: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val view = NotificationProjection.project(entries, filter, lastReadEpochMs)
+    val visibleEntries = entries.filterNot { it.id in dismissedIds }
+    val view = NotificationProjection.project(visibleEntries, filter, lastReadEpochMs)
+    val siftPartition = NaraInboxSiftPolicy.partition(view.entries)
+    val siftEnabled = canDismiss && onDismissEntry != null && siftPartition.siftable.isNotEmpty()
+    var sifting by remember { mutableStateOf(false) }
+    var siftKeptIds by remember { mutableStateOf(emptySet<String>()) }
+    val pendingSift = siftPartition.siftable.filter { it.id !in siftKeptIds }
     ScreenList(modifier = modifier) {
         item {
-            BackHeader(
+            NaraHead(
+                title = "알림함",
                 onBack = onBack,
-                label = "뒤로",
-                trailing = if (view.unreadCount > 0) {
-                    { TextAction("모두 읽음", onMarkAllRead) }
-                } else {
-                    null
-                },
             )
+            if (view.unreadCount > 0 || siftEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
+                ) {
+                    if (siftEnabled) {
+                        TextAction(if (sifting) "정리 닫기" else "한 장씩 정리", onClick = { sifting = !sifting })
+                    }
+                    if (view.unreadCount > 0) {
+                        TextAction("모두 읽음", onMarkAllRead)
+                    }
+                }
+            }
         }
-        item { ScreenTitle("알림함") }
+        if (!dismissNotice.isNullOrBlank()) {
+            item(key = "nara-sift-notice") {
+                NaraNote(title = dismissNotice, isError = false)
+            }
+        }
         if (!connected) {
-            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 알림이 나타납니다.") }
+            item {
+                NaraNote(
+                    title = "데스크톱에 연결돼 있지 않습니다",
+                    reason = "연결하면 알림이 나타납니다.",
+                )
+            }
             return@ScreenList
         }
         item {
@@ -72,31 +106,59 @@ fun NotificationsScreen(
                 }
             }
         }
+        if (sifting && siftEnabled && pendingSift.isNotEmpty()) {
+            val head = pendingSift.first()
+            item(key = "nara-sift-card") {
+                NaraSift(
+                    title = head.title,
+                    reason = "${head.kindTag} · ${head.cardState.labelKo}",
+                    remainingCount = pendingSift.size,
+                    onKeep = { siftKeptIds = siftKeptIds + head.id },
+                    onSkip = { onDismissEntry?.invoke(head.id) },
+                )
+            }
+        }
+        if (siftPartition.protected.isNotEmpty() && siftPartition.siftable.isNotEmpty()) {
+            item(key = "nara-sift-protected-note") {
+                NaraInboxSiftGuardNote(partition = siftPartition)
+            }
+        }
         if (view.entries.isEmpty()) {
-            item { NoticeBox("알림이 없습니다", "", emphasized = false) }
+            item {
+                NaraNote(
+                    title = "알림이 없습니다",
+                    isError = false,
+                )
+            }
         }
         items(view.entries.size, key = { view.entries[it].id }) { index ->
             val entry = view.entries[index]
             val unread = NotificationProjection.isUnread(entry, lastReadEpochMs)
             val route = routeFor(entry)
-            DsCard(onClick = route?.let { { onOpenRoute(it) } }) {
-                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    Text(
-                        entry.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (unread) tokens.fg else tokens.fg2,
-                        modifier = Modifier.weight(1f),
+            val isProtected = NaraInboxSiftPolicy.isProtectedKind(entry.rawKind)
+            val subtitle = buildList {
+                add(entry.kindTag)
+                add(entry.cardState.labelKo)
+                if (isProtected) add("보호")
+            }.joinToString(" · ")
+            NaraRow(
+                title = entry.title,
+                subtitle = subtitle,
+                trailing = UiFormat.relativeAgo(nowMs, entry.createdAtEpochMs),
+                selected = unread,
+                state = if (unread) NaraLoadState.READY else NaraLoadState.DONE,
+                leading = {
+                    Box(
+                        modifier = Modifier
+                            .size(AgentFlowSpacing.s2u)
+                            .clip(CircleShape)
+                            .background(if (unread) tokens.needs else tokens.s3, CircleShape),
                     )
-                    Text(
-                        UiFormat.relativeAgo(nowMs, entry.createdAtEpochMs),
-                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.fg3,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    CardStateBadge(entry.cardState)
-                    MonoTag(entry.kindTag)
-                }
+                },
+                onClick = route?.let { { onOpenRoute(it) } },
+            )
+            if (index < view.entries.lastIndex) {
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
             }
         }
     }

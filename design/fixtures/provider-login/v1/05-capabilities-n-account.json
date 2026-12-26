@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "policy": "descriptor_driven_n_accounts_no_hardcoded_caps",
+  "profiles": [
+    {
+      "name": "all_disabled_default",
+      "providerId": "provider-unconfigured",
+      "expectedMultiAccountUnlocked": false,
+      "capabilities": {
+        "officialLogin": false,
+        "identityVerification": false,
+        "isolatedMultiProfile": false,
+        "individualLogout": false,
+        "concurrentMultiAccount": false,
+        "perAccountUsageSource": false,
+        "latestVersionCheck": false,
+        "optInAutoUpdate": false
+      },
+      "sampleAccounts": []
+    },
+    {
+      "name": "unverified_single_account",
+      "providerId": "provider-single",
+      "expectedMultiAccountUnlocked": false,
+      "capabilities": {
+        "officialLogin": true,
+        "identityVerification": false,
+        "isolatedMultiProfile": false,
+        "individualLogout": false,
+        "concurrentMultiAccount": false,
+        "perAccountUsageSource": false,
+        "latestVersionCheck": false,
+        "optInAutoUpdate": false
+      },
+      "sampleAccounts": [
+        {
+          "accountId": "default:provider-single",
+          "isolationStatus": "host_shared",
+          "verificationState": "unverified"
+        }
+      ]
+    },
+    {
+      "name": "verified_n_account",
+      "providerId": "provider-alpha",
+      "expectedMultiAccountUnlocked": true,
+      "capabilities": {
+        "officialLogin": true,
+        "identityVerification": true,
+        "isolatedMultiProfile": true,
+        "individualLogout": true,
+        "concurrentMultiAccount": true,
+        "perAccountUsageSource": true,
+        "latestVersionCheck": true,
+        "optInAutoUpdate": false
+      },
+      "sampleAccounts": [
+        {
+          "accountId": "provider-alpha-01",
+          "isolationStatus": "isolated_verified",
+          "verificationState": "verified"
+        },
+        {
+          "accountId": "provider-alpha-02",
+          "isolationStatus": "isolated_verified",
+          "verificationState": "verified"
+        },
+        {
+          "accountId": "provider-alpha-03",
+          "isolationStatus": "isolated_verified",
+          "verificationState": "verified"
+        }
+      ]
+    },
+    {
+      "name": "future_custom_provider",
+      "providerId": "provider-next",
+      "expectedMultiAccountUnlocked": true,
+      "capabilities": {
+        "officialLogin": true,
+        "identityVerification": true,
+        "isolatedMultiProfile": true,
+        "individualLogout": false,
+        "concurrentMultiAccount": true,
+        "perAccountUsageSource": false,
+        "latestVersionCheck": false,
+        "optInAutoUpdate": false
+      },
+      "sampleAccounts": [
+        {
+          "accountId": "provider-next-01",
+          "isolationStatus": "isolated_verified",
+          "verificationState": "verified"
+        },
+        {
+          "accountId": "provider-next-02",
+          "isolationStatus": "isolated_verified",
+          "verificationState": "verified"
+        },
+        {
+          "accountId": "provider-next-03",
+          "isolationStatus": "isolated_verified",
+          "verificationState": "verified"
+        }
+      ]
+    }
+  ]
+}

@@ -9,6 +9,7 @@ pub mod web_extract;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub use cap_guards::{
     CapabilityGuardAudit, CapabilityGuardBinding, ClientGuardInventory, EntryPointCall,
@@ -18,6 +19,75 @@ pub use cap_guards::{
 };
 pub use rust_extract::extract_rust_calls;
 pub use web_extract::extract_web_calls;
+
+pub(crate) fn map_parallel_bounded<T, R, E>(
+    items: &[T],
+    f: &(dyn Fn(&T) -> Result<R, E> + Sync),
+) -> Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 4)
+        .min(items.len());
+    if workers == 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let (mut results, mut errors) = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local_ok = Vec::new();
+                    let mut local_err = None;
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        match f(&items[idx]) {
+                            Ok(val) => local_ok.push((idx, val)),
+                            Err(err) => {
+                                failed.store(true, Ordering::Relaxed);
+                                local_err = Some((idx, err));
+                                break;
+                            }
+                        }
+                    }
+                    (local_ok, local_err)
+                })
+            })
+            .collect();
+        let mut merged_ok: Vec<(usize, R)> = Vec::with_capacity(items.len());
+        let mut merged_err: Vec<(usize, E)> = Vec::new();
+        for handle in handles {
+            let (chunk_ok, chunk_err) = handle
+                .join()
+                .unwrap_or_else(|_| panic!("parallel analysis worker panicked"));
+            merged_ok.extend(chunk_ok);
+            if let Some(err) = chunk_err {
+                merged_err.push(err);
+            }
+        }
+        (merged_ok, merged_err)
+    });
+    if !errors.is_empty() {
+        errors.sort_by_key(|(idx, _)| *idx);
+        return Err(errors.remove(0).1);
+    }
+    results.sort_by_key(|(idx, _)| *idx);
+    Ok(results.into_iter().map(|(_, val)| val).collect())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClientHttpCall {
@@ -71,10 +141,14 @@ pub(crate) fn collect_gpui_src_roots(repo_root: &Path) -> Result<Vec<String>, St
 pub fn collect_rust_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
     let roots = collect_gpui_src_roots(repo_root)?;
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    let files = collect_repo_sources(repo_root, &root_refs, &["rs"], is_skipped_rust_path)?;
+    let entries = collect_repo_paths(repo_root, &root_refs, &["rs"], is_skipped_rust_path)?;
+    let per_file = map_parallel_bounded(&entries, &|(rel, abs)| {
+        let src = fs::read_to_string(abs).map_err(|err| format!("failed to read {rel}: {err}"))?;
+        extract_rust_calls(&src, rel)
+    })?;
     let mut calls = Vec::new();
-    for (rel, src) in files {
-        calls.extend(extract_rust_calls(&src, &rel)?);
+    for file_calls in per_file {
+        calls.extend(file_calls);
     }
     Ok(dedup_calls(calls))
 }
@@ -100,25 +174,29 @@ pub fn is_skipped_web_path(rel: &str) -> bool {
 }
 
 pub fn collect_web_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
-    let files = collect_repo_sources(
+    let entries = collect_repo_paths(
         repo_root,
         &["app/apps/web/src"],
         &["ts", "tsx"],
         is_skipped_web_path,
     )?;
+    let per_file = map_parallel_bounded(&entries, &|(rel, abs)| {
+        let src = fs::read_to_string(abs).map_err(|err| format!("failed to read {rel}: {err}"))?;
+        extract_web_calls(&src, rel)
+    })?;
     let mut calls = Vec::new();
-    for (rel, src) in files {
-        calls.extend(extract_web_calls(&src, &rel)?);
+    for file_calls in per_file {
+        calls.extend(file_calls);
     }
     Ok(dedup_calls(calls))
 }
 
-pub(crate) fn collect_repo_sources(
+pub(crate) fn collect_repo_paths(
     repo_root: &Path,
     roots: &[&str],
     exts: &[&str],
     skip: fn(&str) -> bool,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<Vec<(String, PathBuf)>, String> {
     let mut files = BTreeMap::new();
     for rel_root in roots {
         let dir = repo_root.join(rel_root);
@@ -132,19 +210,80 @@ pub(crate) fn collect_repo_sources(
         for abs in paths {
             let rel = repo_relative(repo_root, &abs);
             if !skip(&rel) {
-                let text = fs::read_to_string(&abs)
-                    .map_err(|err| format!("failed to read {rel}: {err}"))?;
-                files.insert(rel, text);
+                files.insert(rel, abs);
             }
         }
     }
-    Ok(files)
+    Ok(files.into_iter().collect())
+}
+
+pub(crate) fn collect_repo_sources(
+    repo_root: &Path,
+    roots: &[&str],
+    exts: &[&str],
+    skip: fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let entries = collect_repo_paths(repo_root, roots, exts, skip)?;
+    let read = map_parallel_bounded(&entries, &|(rel, abs)| {
+        let text = fs::read_to_string(abs).map_err(|err| format!("failed to read {rel}: {err}"))?;
+        Ok::<_, String>((rel.clone(), text))
+    })?;
+    Ok(read.into_iter().collect())
 }
 
 pub fn collect_all_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
     let mut calls = collect_rust_repo_calls(repo_root)?;
     calls.extend(collect_web_repo_calls(repo_root)?);
     Ok(dedup_calls(calls))
+}
+
+pub fn collect_repo_calls_and_guard_inventory(
+    repo_root: &Path,
+) -> Result<(Vec<ClientHttpCall>, ClientGuardInventory), String> {
+    let rust_roots = collect_gpui_src_roots(repo_root)?;
+    let rust_root_refs: Vec<&str> = rust_roots.iter().map(String::as_str).collect();
+    let rust_entries =
+        collect_repo_paths(repo_root, &rust_root_refs, &["rs"], is_skipped_rust_path)?;
+    let web_entries = collect_repo_paths(
+        repo_root,
+        &["app/apps/web/src"],
+        &["ts", "tsx"],
+        is_skipped_web_path,
+    )?;
+
+    let rust_parts = map_parallel_bounded(&rust_entries, &|(rel, abs)| {
+        let src = fs::read_to_string(abs).map_err(|err| format!("failed to read {rel}: {err}"))?;
+        let ast = syn::parse_file(&src)
+            .map_err(|err| format!("failed to parse rust file {rel}: {err}"))?;
+        let consts = rust_extract::collect_rust_consts(&ast.items);
+        let calls = rust_extract::extract_rust_calls_from_ast(&ast, &consts, rel);
+        let (rust_fns, rust_terminals) = cap_guards::analyze_rust_ast_local(&ast, &consts, rel);
+        Ok::<_, String>((calls, rust_fns, rust_terminals))
+    })?;
+
+    let web_parts = map_parallel_bounded(&web_entries, &|(rel, abs)| {
+        let src = fs::read_to_string(abs).map_err(|err| format!("failed to read {rel}: {err}"))?;
+        let extracted = web_extract::extract_web_calls_with_offsets(&src, rel)?;
+        Ok::<_, String>((rel.clone(), src, extracted))
+    })?;
+
+    let mut calls = Vec::new();
+    let mut inv = ClientGuardInventory::default();
+    for (file_calls, rust_fns, rust_terminals) in rust_parts {
+        calls.extend(file_calls);
+        cap_guards::merge_rust_guard_part(&mut inv, rust_fns, rust_terminals);
+    }
+
+    let mut web_files = BTreeMap::new();
+    let mut web_parsed = BTreeMap::new();
+    for (rel, src, extracted) in web_parts {
+        calls.extend(extracted.calls.iter().map(|(call, _)| call.clone()));
+        web_files.insert(rel.clone(), src);
+        web_parsed.insert(rel, extracted);
+    }
+    web_cap_guards::analyze_extracted_web_sources(&web_files, web_parsed, &mut inv.web_fns)?;
+
+    Ok((dedup_calls(calls), inv))
 }
 
 fn repo_relative(repo_root: &Path, abs: &Path) -> String {

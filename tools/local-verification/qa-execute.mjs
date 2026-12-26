@@ -1,10 +1,10 @@
-import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, cpSync, existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
-import { runQa } from './qa-run.mjs'
+import { createPureMemo, runQa } from './qa-run.mjs'
 import { fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
 import { buildRecord, existingChecks } from './qa-shadow.mjs'
 import { conflictProbes, designProbes, pmComposerProbes } from './qa-web-probes.mjs'
@@ -15,9 +15,25 @@ const check = (ok, message) => { if (!ok) throw new Error(message) }
 const commit = /^[0-9a-f]{40}$/
 const taskId = /^[A-Za-z0-9_.:][A-Za-z0-9_.:-]{0,199}$/
 const flags = ['--base','--head','--evidence','--provider','--task']
+const optionalFlags = ['--concurrency']
 const every = ['focused','pair','property','mutation','model']
+const classBDisabled = () => process.env.AFDESK_B_OFF === '1' || process.env.AF_B_OFF === '1'
 const executor = path => /^tools\/(?:local-verification|skill-eval-loop)\//.test(path) || path==='skills/skills.lock.json'
 const elapsed = started => Math.round(performance.now()-started)
+
+function runProcess(bin, args, {cwd,env,signal,timeout=10000,maxBuffer=8*1024*1024,input}={}) {
+  return new Promise((resolve,reject) => {
+    const child = execFile(bin,args,{cwd,env,signal,timeout,maxBuffer,encoding:'utf8'},(error,stdout,stderr) => {
+      if (error && (typeof error.code!=='number' || error.signal)) return reject(error)
+      resolve({status:error ? error.code : 0,stdout,stderr})
+    })
+    if (child.stdin) {
+      child.stdin.on('error',() => {})
+      if (input!==undefined) child.stdin.end(input)
+      else child.stdin.end()
+    }
+  })
+}
 
 const git = (cwd, ...args) => execFileSync('git',['--no-replace-objects','--no-optional-locks',...args],{cwd,encoding:'utf8',
   timeout:90000,maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe'],
@@ -137,25 +153,38 @@ const conflictFiles = [
 const managedFiles = ['managed-task','managed-qa','managed-run'].flatMap(name =>
   ['.mjs','.test.mjs'].map(suffix => 'tools/local-verification/'+name+suffix))
 
-function completionProbes({root,scratch}) {
+function completionProbes({root,scratch,scratchFor,memo}) {
   const source = join(root,hook)
-  const env = {PATH:process.env.PATH,HOME:scratch,TMPDIR:scratch,LC_ALL:'C'}
-  const stop = (path,required,repeat=false,session='qa-probe') => {
-    const {status,stdout,stderr} = spawnSync('/bin/sh',[path,'claude'],{cwd:root,env:{...env,AF_VERIFY_REQUIRED:required},
-      input:JSON.stringify({session_id:session,stop_hook_active:repeat}),encoding:'utf8',timeout:10000})
+  const sourceDigest = digest(readFileSync(source))
+  const focusedScratch = scratchFor ? scratchFor('stop-focused') : scratch
+  const pairScratch = scratchFor ? scratchFor('stop-pair') : scratch
+  const propertyScratch = scratchFor ? scratchFor('stop-property') : scratch
+  const mutationScratch = scratchFor ? scratchFor('stop-mutation') : scratch
+  const modelScratch = scratchFor ? scratchFor('stop-model') : scratch
+  const envFor = folder => ({PATH:process.env.PATH,HOME:folder,TMPDIR:folder,LC_ALL:'C'})
+  const stop = async (path,required,repeat=false,session='qa-probe',probeScratch=pairScratch,signal=undefined) => {
+    const {status,stdout,stderr} = await runProcess('/bin/sh',[path,'claude'],{cwd:root,
+      env:{...envFor(probeScratch),AF_VERIFY_REQUIRED:required},
+      input:JSON.stringify({session_id:session,stop_hook_active:repeat}),signal,timeout:10000})
     check(Number.isInteger(status),'hook_interrupted')
     return {status,output:Boolean(stdout.trim()),diagnostic:Boolean(stderr.trim())}
   }
-  const required = path => {
+  const stopCached = (flag,probeScratch,signal,bypass=false) => memo
+    ? memo.run({input:{target:'stop',source,sourceDigest,flag},tool:{hook:sourceDigest,node:process.version},
+        isolation:'per-scratch',bypass},() => stop(source,flag,false,'qa-probe',probeScratch,signal))
+    : stop(source,flag,false,'qa-probe',probeScratch,signal)
+  const required = async (path,probeScratch,signal,useMemo=false) => {
     const failures = []
     for (const flag of ['1','true','']) {
-      const out = stop(path,flag)
+      const out = useMemo && path===source
+        ? await stopCached(flag,probeScratch,signal)
+        : await stop(path,flag,false,'qa-probe',probeScratch,signal)
       if (out.status!==1 || !out.diagnostic) failures.push({rule:'block',kind:'missing_block'})
     }
     return {checks:{block:3},failures}
   }
-  const retrySequence = path => {
-    const box = mkdtempSync(join(scratch,'stop-model-'))
+  const retrySequence = async (path,signal) => {
+    const box = mkdtempSync(join(modelScratch,'stop-model-'))
     const repo = join(box,'repo')
     const home = join(box,'home')
     const store = join(home,'.local/state/agent-flow/afdesk',digest('desk'))
@@ -173,11 +202,11 @@ function completionProbes({root,scratch}) {
     try {
       for (let i=0;i<4;i+=1) {
         writeFileSync(join(repo,`attempt-${i}.txt`),String(i))
-        const {status,stderr} = spawnSync('/bin/sh',[join(repo,'tools/dev-stop-hook.sh'),'claude'],{
+        const {status,stderr} = await runProcess('/bin/sh',[join(repo,'tools/dev-stop-hook.sh'),'claude'],{
           cwd:repo,
-          env:{...env,HOME:home,AF_VERIFY_PROJECT:'desk',AF_VERIFY_PR:'7',AF_VERIFY_TASK:'t'},
+          env:{...envFor(modelScratch),HOME:home,AF_VERIFY_PROJECT:'desk',AF_VERIFY_PR:'7',AF_VERIFY_TASK:'t'},
           input:JSON.stringify({session_id:'model-session',stop_hook_active:i>0}),
-          encoding:'utf8',
+          signal,
           timeout:10000
         })
         check(Number.isInteger(status),'hook_interrupted')
@@ -190,18 +219,22 @@ function completionProbes({root,scratch}) {
     }
   }
   return {
-    focused:{rules:['smoke'],timeoutMs:120000,run:async signal => {
-      const {stdout} = await promisify(execFile)('/bin/sh',[smoke],{cwd:root,env,signal,encoding:'utf8',maxBuffer:8000000})
+    focused:{execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:false},
+      rules:['smoke'],timeoutMs:120000,run:async signal => {
+      const {stdout} = await promisify(execFile)('/bin/sh',[smoke],{cwd:root,env:envFor(focusedScratch),signal,encoding:'utf8',maxBuffer:8000000})
       check(stdout.includes('g7-hook-smoke PASS'),'hook_not_executed')
       return {checks:{smoke:1},failures:[]}
     }},
-    pair:{rule:'managed',subjects:{stop:flag => stop(source,flag)},
+    pair:{execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:false},
+      rule:'managed',subjects:{stop:(flag,signal,phase) => stopCached(flag,pairScratch,signal,phase==='positive-again')},
       positive:{input:'0',expected:{status:0,output:false,diagnostic:false}},
       negative:{input:'1',expected:{status:1,output:false,diagnostic:true}}},
-    property:{rules:['block'],run:() => required(source)},
-    mutation:{intended:[{rule:'block',kind:'missing_block'}],source,
+    property:{execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:true},
+      rules:['block'],run:signal => required(source,propertyScratch,signal,true)},
+    mutation:{execution:{mode:'mutating',isolation:'isolated-copy',locks:[],cancellable:false,dedup:false},
+      intended:[{rule:'block',kind:'missing_block'}],source,
       create:from => {
-        const path = join(mkdtempSync(join(scratch,'hook-')),'tools')
+        const path = join(mkdtempSync(join(mutationScratch,'hook-')),'tools')
         mkdirSync(join(path,'local-verification'),{recursive:true})
         copyFileSync(join(root,completion),join(path,'local-verification/complete.sh'))
         copyFileSync(from,join(path,'stop.sh'))
@@ -209,12 +242,13 @@ function completionProbes({root,scratch}) {
       },
       digest:file => digest(readFileSync(file)),
       mutate:file => writeFileSync(file,readFileSync(file,'utf8').replace('  exit 1','  exit 0')),
-      restore:file => copyFileSync(source,file),run:required,
+      restore:file => copyFileSync(source,file),run:(file,signal) => required(file,mutationScratch,signal,false),
       dispose:file => rmSync(join(file,'../..'),{recursive:true,force:true})},
-    model:{normal:{acceptRelease:false},defect:{acceptRelease:true},
+    model:{execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:false},
+      normal:{acceptRelease:false},defect:{acceptRelease:true},
       intended:[{rule:'safe',kind:'false_completion'}],rules:{safety:['safe'],recovery:['release']},
-      run:({acceptRelease}) => {
-        const {trace,diagnostics} = retrySequence(source)
+      run:async ({acceptRelease},signal) => {
+        const {trace,diagnostics} = await retrySequence(source,signal)
         const failures = []
         if (trace.slice(0,3).some(code => code!==2) || trace[3]===0 || (acceptRelease && trace[3]===1))
           failures.push({rule:'safe',kind:'false_completion',trace})
@@ -225,23 +259,37 @@ function completionProbes({root,scratch}) {
   }
 }
 
-function contractProbes({root,scratch}, {file,test,observe,valid,invalid,corrupt,kind}) {
+function contractProbes({root,scratch,scratchFor,memo}, {file,test,observe,valid,invalid,corrupt,kind,isolation='per-scratch',pure=false}) {
   const source = join(root,file)
-  const audit = async path => {
+  const sourceDigest = digest(readFileSync(source))
+  const focusedScratch = scratchFor ? scratchFor(`${kind}-focused`) : scratch
+  const mutationScratch = scratchFor ? scratchFor(`${kind}-mutation`) : scratch
+  const observeCached = (value,signal,bypass=false) => memo
+    ? memo.run({input:{kind,source,sourceDigest,value},tool:{kind,file:sourceDigest,node:process.version},isolation,bypass},
+        () => observe(source,value,signal))
+    : observe(source,value,signal)
+  const audit = async (path,signal,useMemo=false) => {
     const failures = []
-    for (const [value,expected] of [[valid,true],...[...invalid].map(value => [value,false])])
-      if ((await observe(path,value))!==expected) failures.push({rule:kind,kind:'wrong_decision'})
+    for (const [value,expected] of [[valid,true],...[...invalid].map(value => [value,false])]) {
+      const observed = useMemo && path===source ? await observeCached(value,signal) : await observe(path,value,signal)
+      if (observed!==expected) failures.push({rule:kind,kind:'wrong_decision'})
+    }
     return {checks:{[kind]:1+invalid.length},failures}
   }
+  const mode = pure ? 'pure' : 'read-only'
   let folder
   return {
-    focused:{rules:['tests'],timeoutMs:120000,run:signal => runTests(root,scratch,[test].flat(),signal)},
-    pair:{rule:kind,subjects:{[kind]:async value => ({accepted:await observe(source,value)})},
+    focused:{execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:false},
+      rules:['tests'],timeoutMs:120000,run:signal => runTests(root,focusedScratch,[test].flat(),signal)},
+    pair:{execution:{mode,isolation,locks:[],cancellable:true,dedup:false},
+      rule:kind,subjects:{[kind]:async (value,signal,phase) => ({accepted:await observeCached(value,signal,phase==='positive-again')})},
       positive:{input:valid,expected:{accepted:true}},negative:{input:invalid[0],expected:{accepted:false}}},
-    property:{rules:[kind],run:()=>audit(source)},
-    mutation:{source,intended:[{rule:kind,kind:'wrong_decision'}],
+    property:{execution:{mode,isolation,locks:[],cancellable:true,dedup:true},
+      rules:[kind],run:signal => audit(source,signal,true)},
+    mutation:{execution:{mode:'mutating',isolation:'isolated-copy',locks:[],cancellable:false,dedup:false},
+      source,intended:[{rule:kind,kind:'wrong_decision'}],
       create:from=>{
-        folder=mkdtempSync(join(scratch,'contract-'))
+        folder=mkdtempSync(join(mutationScratch,'contract-'))
         const copy=join(folder,file)
         mkdirSync(dirname(copy),{recursive:true})
         if (file===commandFiles[0] || file===managedFiles[0]) {
@@ -252,14 +300,15 @@ function contractProbes({root,scratch}, {file,test,observe,valid,invalid,corrupt
         return copy
       },
       digest:path=>digest(readFileSync(path)),mutate:path=>writeFileSync(path,corrupt(readFileSync(path,'utf8'))),
-      restore:path=>copyFileSync(source,path),run:audit,dispose:()=>rmSync(folder,{recursive:true,force:true})},
-    model:{normal:{reuse:false},defect:{reuse:true},intended:[{rule:'reject',kind:'stale'}],
-      rules:{safety:['reject'],recovery:['recover']},run:async ({reuse})=>{
+      restore:path=>copyFileSync(source,path),run:(copy,signal)=>audit(copy,signal,false),dispose:()=>rmSync(folder,{recursive:true,force:true})},
+    model:{execution:{mode,isolation,locks:[],cancellable:true,dedup:true},
+      normal:{reuse:false},defect:{reuse:true},intended:[{rule:'reject',kind:'stale'}],
+      rules:{safety:['reject'],recovery:['recover']},run:async ({reuse},signal)=>{
         const failures=[]
         const trace=[]
         let previous=false
         for (const [value,expected] of [[valid,true],[invalid[0],false],[valid,true]]) {
-          const current=await observe(source,value)
+          const current=await observeCached(value,signal)
           trace.push(current)
           if ((current || (reuse && previous))!==expected)
             failures.push({rule:expected?'recover':'reject',kind:expected?'stuck':'stale',trace:[...trace]})
@@ -275,6 +324,7 @@ const receiptFiles = ['tools/local-verification/verify.mjs','tools/local-verific
 
 function receiptProbes(context) {
   const [file,test,guide]=receiptFiles
+  const obsScratch = context.scratchFor ? context.scratchFor('receipt-obs') : context.scratch
   const example=readFileSync(join(context.root,guide),'utf8').split('\n')
     .find(line=>line.startsWith('git af-verify check '))
   check(example==='git af-verify check "$PR_NUMBER" "$RUN_ID"','missing_receipt_example')
@@ -285,8 +335,8 @@ function receiptProbes(context) {
   return contractProbes(context,{file,test,kind:'receipt_binding',valid:'current',
     invalid:['reissued','revoked','other_run','other_base','failure'],
     corrupt:text=>text.replace('return receipts[id] === receiptId(envelope)','return true'),
-    observe:(path,value)=>{
-      const folder=mkdtempSync(join(context.scratch,'receipt-'))
+    observe:async (path,value,signal)=>{
+      const folder=mkdtempSync(join(obsScratch,'receipt-'))
       try {
         const probe=join(folder,'probe.mjs')
         writeFileSync(probe,readFileSync(path,'utf8')+'\nexport { matchesReceipt }\n')
@@ -304,23 +354,26 @@ function receiptProbes(context) {
           if(current.action!=='check' || current.number!==7) throw new Error('invalid_receipt_command')
           console.log(JSON.stringify(matchesReceipt(item,base,current.task,envelope)))
         `
-        return JSON.parse(execFileSync(process.execPath,['--permission','--allow-fs-read='+probe,'--input-type=module','-e',script],
-          {cwd:folder,env:{HOME:folder,TMPDIR:folder},encoding:'utf8',timeout:10000,input:JSON.stringify(input)}))
+        const out=await runProcess(process.execPath,['--permission','--allow-fs-read='+probe,'--input-type=module','-e',script],
+          {cwd:folder,env:{HOME:folder,TMPDIR:folder},signal,timeout:10000,input:JSON.stringify(input)})
+        check(out.status===0,'receipt_probe_failed')
+        return JSON.parse(out.stdout)
       } finally { rmSync(folder,{recursive:true,force:true}) }
     }})
 }
 
 function adapterProbes(context) {
-  const {root,scratch}=context
-  const env={HOME:scratch,PATH:process.env.PATH,AF_VERIFY_PROJECT:'desk',AF_VERIFY_TASK:'probe'}
-  const cwd=mkdtempSync(join(scratch,'adapter-'))
+  const {scratch,scratchFor}=context
+  const adapterScratch = scratchFor ? scratchFor('adapter-obs') : scratch
+  const env={HOME:adapterScratch,PATH:process.env.PATH,AF_VERIFY_PROJECT:'desk',AF_VERIFY_TASK:'probe'}
+  const cwd=mkdtempSync(join(adapterScratch,'adapter-'))
   git(cwd,'init','-q')
   git(cwd,'-c','user.name=Test','-c','user.email=test@example.invalid','-c','core.hooksPath=/dev/null',
     'commit','--allow-empty','-qm','fixture')
   return contractProbes(context,{file:completion,test:adapterTest,kind:'pr_validation',valid:'7',invalid:['0','7a','01',''],
     corrupt:text=>text.replace('fail "AF_VERIFY_PR must be a positive decimal"',':'),
-    observe:(path,value)=>{
-      const result=spawnSync('/bin/sh',[path,'--preflight','claude'],{cwd,encoding:'utf8',timeout:10000,
+    observe:async (path,value,signal)=>{
+      const result=await runProcess('/bin/sh',[path,'--preflight','claude'],{cwd,signal,timeout:10000,
         env:{...env,AF_VERIFY_PR:value}})
       check(result.status===3 && !result.stdout,'unexpected_preflight')
       if (result.stderr.includes('AF_VERIFY_PR must be a positive decimal')) return false
@@ -337,7 +390,7 @@ function commandProbes(context) {
   const slot=args.indexOf('--provider')+1
   check(slot>0 && args[slot]==='claude','invalid_example')
   return contractProbes(context,{file:commandFiles[0],test:executionTest,kind:'provider_validation',
-    valid:'codex',invalid:['invalid','','Claude','--provider'],
+    valid:'codex',invalid:['invalid','','Claude','--provider'],isolation:'none',pure:true,
     corrupt:text=>text.replace(/^  check\(\['claude','codex','agy'\]\.includes\(values\.provider\)/m,"  check(true"),
     observe:async (path,value)=>{
       const parse=path===here ? parseRequest : (await load(path)).parseRequest
@@ -347,11 +400,18 @@ function commandProbes(context) {
 }
 
 function managedProbes(context) {
+  const source=join(context.root,managedFiles[0])
+  let cachedModule=null
+  const loadManaged=path=>{
+    if (path!==source || classBDisabled()) return load(path)
+    if (!cachedModule) cachedModule=load(source)
+    return cachedModule
+  }
   return contractProbes(context,{file:managedFiles[0],test:managedFiles.filter(file=>file.endsWith('.test.mjs')),
-    kind:'managed_provider',valid:'codex',invalid:['invalid','','Claude','--provider'],
+    kind:'managed_provider',valid:'codex',invalid:['invalid','','Claude','--provider'],isolation:'none',pure:true,
     corrupt:text=>text.replace('(claude|codex|agy):','(claude|codex|agy|invalid):'),
     observe:async (path,value)=>{
-      const {parseRequest:parse}=await load(path)
+      const {parseRequest:parse}=await loadManaged(path)
       try {
         const {tasks}=parse(['evidence','--project','desk',value+':1:probe'],{},context.root)
         return tasks.length===1 && tasks[0].provider===value
@@ -359,13 +419,14 @@ function managedProbes(context) {
     }})
 }
 
-function sidebarProbes({root,scratch}) {
+function sidebarProbes({root,scratch,scratchFor}) {
+  const sidebarScratch=scratchFor ? scratchFor('sidebar') : scratch
   const source=join(root,sidebar)
   const app=join(root,'app')
   const yes='confirmed run.done', no='unverified READY_TO_MERGE'
   const run=async (folder,signal)=>{
-    const report=join(scratch,randomUUID()+'.json')
-    const options={cwd:join(folder,'apps/web'),env:{HOME:scratch,TMPDIR:scratch,PATH:process.env.PATH},signal,
+    const report=join(sidebarScratch,randomUUID()+'.json')
+    const options={cwd:join(folder,'apps/web'),env:{HOME:sidebarScratch,TMPDIR:sidebarScratch,PATH:process.env.PATH},signal,
       timeout:90000,encoding:'utf8',maxBuffer:8000000}
     try {
       await promisify(execFile)(join(app,'node_modules/.bin/vitest'),
@@ -385,20 +446,22 @@ function sidebarProbes({root,scratch}) {
     check(found.length===1,'missing_sidebar_case')
     return found[0].status==='passed'
   }
+  const serial={mode:'serial',isolation:'isolated-copy',locks:['web-vitest'],cancellable:false,dedup:false}
   return {
-    focused:{rules:['sidebar'],timeoutMs:120000,run:async signal=>{
+    focused:{execution:serial,rules:['sidebar'],timeoutMs:120000,run:async signal=>{
       rendered=await run(app,signal)
       return {checks:{sidebar:rendered.rows.length},failures:rendered.failed.map(()=>({rule:'sidebar',kind:'render'}))}
     }},
-    pair:{rule:'completion',subjects:{sidebar:name=>{
+    pair:{execution:serial,rule:'completion',subjects:{sidebar:name=>{
       check(assertion(rendered.rows,name),'wrong_sidebar_state')
       const {tone,projectStatus}=rendered.rows.find(row=>row.title.endsWith(': '+name)).meta
       check(tone && projectStatus,'missing_sidebar_observation')
       return {tone,projectStatus}
     }},positive:{input:yes,expected:{tone:'done',projectStatus:'ready'}},negative:{input:no,expected:{tone:'running',projectStatus:'working'}}},
-    mutation:{source,intended:[{rule:'sidebar',kind:'false_done'}],
+    mutation:{execution:{mode:'mutating',isolation:'isolated-copy',locks:['web-vitest'],cancellable:false,dedup:false},
+      source,intended:[{rule:'sidebar',kind:'false_done'}],
       create:()=>{
-        const isolated=mkdtempSync(join(scratch,'web-'))
+        const isolated=mkdtempSync(join(sidebarScratch,'web-'))
         folder=join(isolated,'app')
         for (const token of ['preview.json','web-shell.json'])
           cpSync(join(root,'design/tokens',token),join(isolated,'design/tokens',token))
@@ -441,23 +504,44 @@ const catalog = [{
   id:'execution',files:commandFiles,checks:every,probes:commandProbes
 },{
   id:'qa-selection',files:[scopeFile,scopeTest],checks:every,
-  probes:({root,scratch,base,head,changes}) => {
+  probes:({root,scratch,scratchFor,base,head,changes,memo}) => {
     const source = join(root,scopeFile)
+    const sourceDigest = digest(readFileSync(source))
+    const focusedScratch = scratchFor ? scratchFor('qa-selection-focused') : scratch
+    const mutationScratch = scratchFor ? scratchFor('qa-selection-mutation') : scratch
+    let cachedScope = null
+    const loadSource = () => {
+      if (classBDisabled()) return load(source)
+      if (!cachedScope) cachedScope = load(source)
+      return cachedScope
+    }
+    const planCached = (input,bypass=false) => memo
+      ? memo.run({input:{target:'qa-selection',source,sourceDigest,sample:input},tool:{scope:sourceDigest,node:process.version},
+          isolation:'none',bypass},async () => {
+            const {extra,blocked} = (await loadSource()).planQa(input)
+            return {extra,blocked}
+          })
+      : loadSource().then(mod => {
+          const {extra,blocked} = mod.planQa(input)
+          return {extra,blocked}
+        })
     return {
-      focused:{rules:['tests'],timeoutMs:120_000,run:signal => runTests(root,scratch,[scopeTest],signal)},
-      pair:{rule:'selection',subjects:{planQa:async input => {
-        const {extra,blocked} = (await load(source)).planQa(input)
-        return {extra,blocked}
-      }},positive:{input:{changes:[samples.doc]},expected:{extra:[],blocked:false}},
+      focused:{execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:false},
+        rules:['tests'],timeoutMs:120_000,run:signal => runTests(root,focusedScratch,[scopeTest],signal)},
+      pair:{execution:{mode:'pure',isolation:'none',locks:[],cancellable:true,dedup:true},
+        rule:'selection',subjects:{planQa:(input,_signal,phase) => planCached(input,phase==='positive-again')},
+        positive:{input:{changes:[samples.doc]},expected:{extra:[],blocked:false}},
         negative:{input:{changes:[samples.policy]},expected:{extra:every,blocked:false}}},
-      property:{rules:['hold','union','order','kept','range'],run:async () => {
-        const module = await load(source), {checks,failures} = selectionFailures(module)
+      property:{execution:{mode:'read-only',isolation:'per-scratch',locks:[],cancellable:true,dedup:true},
+        rules:['hold','union','order','kept','range'],run:async () => {
+        const module = await loadSource(), {checks,failures} = selectionFailures(module)
         const same = JSON.stringify(module.gitChanges(base,head,root))===JSON.stringify(changes)
         return {checks:{...checks,range:1},failures:same ? failures : [...failures,{rule:'range',kind:'changes_differ'}]}
       }},
-      mutation:{intended:[{rule:'hold',kind:'unblocked'}],source,
+      mutation:{execution:{mode:'mutating',isolation:'isolated-copy',locks:[],cancellable:false,dedup:false},
+        intended:[{rule:'hold',kind:'unblocked'}],source,
         create:from => {
-          const copy = join(mkdtempSync(join(scratch,'copy-')),'qa-scope.mjs')
+          const copy = join(mkdtempSync(join(mutationScratch,'copy-')),'qa-scope.mjs')
           copyFileSync(from,copy)
           return copy
         },
@@ -466,12 +550,28 @@ const catalog = [{
         restore:copy => copyFileSync(source,copy),
         run:async copy => selectionFailures(await load(copy)),
         dispose:copy => rmSync(join(copy,'..'),{recursive:true,force:true})},
-      model:{normal:{cumulative:true},defect:{cumulative:false},
+      model:{execution:{mode:'pure',isolation:'none',locks:[],cancellable:true,dedup:true},
+        normal:{cumulative:true},defect:{cumulative:false},
         intended:[{rule:'hold',kind:'hold_forgotten'},{rule:'retained',kind:'check_forgotten'}],
-        rules:{safety:['hold','retained'],recovery:['recovery']},run:async model => exploreSelection(await load(source),model)}
+        rules:{safety:['hold','retained'],recovery:['recovery']},run:async model => exploreSelection(await loadSource(),model)}
     }
   }
 }]
+
+function mergeExecution(id, rawProbes) {
+  if (id==='mutation') return {mode:'mutating',isolation:'isolated-copy',locks:[],cancellable:false,dedup:false}
+  const specs = rawProbes.map(item => item.execution)
+  if (specs.some(spec => !spec)) return {mode:'serial',isolation:'none',locks:[],cancellable:false,dedup:false}
+  const locks = [...new Set(specs.flatMap(spec => spec.locks ?? []))].sort()
+  const cancellable = specs.every(spec => spec.cancellable===true)
+  const dedup = specs.every(spec => spec.dedup===true)
+  const allPure = specs.every(spec => spec.mode==='pure')
+  const allReadOnly = specs.every(spec => spec.mode==='pure' || spec.mode==='read-only')
+  if (!allReadOnly || !cancellable) return {mode:'serial',isolation:'none',locks,cancellable:false,dedup:false}
+  const isolation = specs.some(spec => spec.isolation==='per-scratch') ? 'per-scratch'
+    : specs.every(spec => spec.isolation==='none') && allPure ? 'none' : 'isolated-copy'
+  return {mode:allPure ? 'pure' : 'read-only',isolation,locks,cancellable,dedup}
+}
 
 function coverage(changes, fixtures) {
   const requested = new Map(), uncovered = new Set()
@@ -511,22 +611,30 @@ function handlersFor(targets, ids, context) {
   return Object.fromEntries(ids.map(id => {
     const owners=built.filter(target=>target.ids.includes(id))
     check(owners.length && owners.every(target=>target.handlers[id]),'missing_handler')
-    return [id,{command:`qa-execute ${id} ${owners.map(target=>target.id).join(',')}`,tools,
-      probes:owners.map(target=>target.handlers[id])}]
+    const rawProbes=owners.map(target=>target.handlers[id])
+    const execution=mergeExecution(id,rawProbes)
+    const probes=rawProbes.map(({execution:_exec,...probe})=>probe)
+    return [id,{command:`qa-execute ${id} ${owners.map(target=>target.id).join(',')}`,tools,execution,probes}]
   }))
 }
 
 export function parseRequest([action, ...rest]) {
-  check(action==='run' && rest.length===flags.length*2,'invalid_arguments')
+  check(action==='run' && rest.length>=flags.length*2 && rest.length<=(flags.length+optionalFlags.length)*2 && rest.length%2===0,'invalid_arguments')
   const values = {}
+  const allowed = [...flags,...optionalFlags]
   for (let i=0;i<rest.length;i+=2) {
-    check(flags.includes(rest[i]) && !Object.hasOwn(values,rest[i].slice(2)),'invalid_arguments')
+    check(allowed.includes(rest[i]) && !Object.hasOwn(values,rest[i].slice(2)),'invalid_arguments')
     values[rest[i].slice(2)] = rest[i+1]
   }
+  check(flags.every(flag => Object.hasOwn(values,flag.slice(2))),'invalid_arguments')
   check(commit.test(values.base) && commit.test(values.head),'invalid_commit')
   check(['claude','codex','agy'].includes(values.provider),'invalid_provider')
   check(taskId.test(values.task),'invalid_task')
   check(values.evidence.startsWith('/'),'invalid_evidence_folder')
+  if (values.concurrency!==undefined) {
+    check(/^[1-4]$/.test(values.concurrency),'invalid_concurrency')
+    values.concurrency = Number(values.concurrency)
+  }
   return values
 }
 
@@ -561,10 +669,13 @@ export async function executeQa(request, cwd) {
   const runnableIds = extra.filter(id => targets.some(target => target.ids.includes(id)))
   const canRun = !integrityHolds.length && !blocked && !(touched.some(executor) && uncovered.length) && runnableIds.length>0
   const selectionMs = elapsed(started), scratch = mkdtempSync(join(folder,'work-'))
+  const scratchFor = name => mkdtempSync(join(scratch,`${name.replace(/[^a-zA-Z0-9_-]/g,'-')}-`))
+  const memo = createPureMemo({session:{provider,runId:task,live:false},base,head,environment:record.environment,cwd:root,evidence:folder})
   let report
   try {
-    const handlers = canRun ? handlersFor(targets,runnableIds,{root,scratch,base,head,changes}) : {}
-    report = await runQa({record,cwd:root,handlers,evidence:folder,session:{provider,runId:task,live:false}})
+    const handlers = canRun ? handlersFor(targets,runnableIds,{root,scratch,scratchFor,base,head,changes,memo}) : {}
+    report = await runQa({record,cwd:root,handlers,evidence:folder,session:{provider,runId:task,live:false},
+      concurrency:request.concurrency,probeStats:memo.stats})
   } finally {
     rmSync(scratch,{recursive:true,force:true})
   }
@@ -579,7 +690,12 @@ export async function executeQa(request, cwd) {
     metrics:{changes:changes.length,selected:extra.length,started:report.counts.started,shared:report.counts.shared,
       passed:report.counts.passed,failed:report.counts.failed,blocked:report.counts.blocked,missing:report.counts.missing,
       executed:report.checks.reduce((sum,item) => sum+item.executed,0),selectionMs,
-      probeMs:report.checks.reduce((sum,item) => sum+(item.runMs ?? 0),0),totalMs:elapsed(started),modelCalls:0,tokens:null},
+      probeMs:report.checks.reduce((sum,item) => sum+(item.runMs ?? 0),0),wallMs:report.execution.wallMs,totalMs:elapsed(started),
+      concurrency:report.execution.concurrency,maxOverlap:report.execution.maxOverlap,
+      overlappedChecks:report.execution.overlappedChecks,
+      duplicateChecksSuppressed:report.execution.duplicateChecksSuppressed,
+      duplicateProbesSuppressed:report.execution.duplicateProbesSuppressed,
+      modelCalls:0,tokens:null},
     report:report.evidence
   }
   const body = JSON.stringify(result)+'\n', path = join(folder,`qa-execute-${randomUUID()}.json`)

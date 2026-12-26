@@ -62,12 +62,14 @@ function SortableProject({
   waitingCount,
   position,
   fixedOrder,
+  forceExpand,
 }: {
   project: Project;
   sessions: Session[];
   waitingCount: number;
   position: GroupPosition;
   fixedOrder: boolean;
+  forceExpand?: boolean;
 }) {
   const sortable = useSortable({ id: project.id, disabled: fixedOrder });
   const drag = {
@@ -88,6 +90,7 @@ function SortableProject({
       waitingCount={waitingCount}
       drag={fixedOrder ? undefined : drag}
       position={position}
+      forceExpand={forceExpand}
     />
   );
 }
@@ -103,6 +106,7 @@ export function SortableProjectGroup({
   label,
   fixedOrder = false,
   visible,
+  forceExpand = false,
 }: {
   projects: Project[];
   visible?: (project: Project, index: number) => boolean;
@@ -110,6 +114,7 @@ export function SortableProjectGroup({
   /** Group name for screen reader announcements. */
   label: string;
   fixedOrder?: boolean;
+  forceExpand?: boolean;
 }) {
   const actions = useProjectActions();
   const inbox = useSnapshotData((s) => s.inbox, NO_INBOX);
@@ -176,6 +181,7 @@ export function SortableProjectGroup({
               waitingCount={waitingCountByProject.get(project.id) ?? 0}
               position={{ index, count: projects.length }}
               fixedOrder={fixedOrder}
+              forceExpand={forceExpand}
             />
           );
         })}

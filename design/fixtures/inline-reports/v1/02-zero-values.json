@@ -1,0 +1,395 @@
+{
+  "fixtureId": "inline-report-02-zero-values",
+  "description": "실제 0과 결측값 구분, 전부 0인 비교 막대의 barBps [0, 0], 기준값 0·누락 시 증감률 생략",
+  "input": {
+    "version": 1,
+    "title": "초기 구간 영값 확인",
+    "source": "빈 대기열 기준 측정(설계 예시)",
+    "kpis": [
+      {
+        "label": "오류 건수",
+        "value": 0,
+        "unit": "건",
+        "baseline": 0
+      },
+      {
+        "label": "신규 대기",
+        "value": 0,
+        "unit": "건"
+      }
+    ],
+    "comparison": {
+      "title": "재시도 횟수 비교",
+      "unit": "회",
+      "items": [
+        {
+          "label": "오전",
+          "value": 0
+        },
+        {
+          "label": "오후",
+          "value": 0
+        }
+      ]
+    }
+  },
+  "mcpResponse": {
+    "schema": "afdesk.inline-report/1",
+    "ok": true,
+    "error": null,
+    "data": {
+      "state": "staged",
+      "sectionCount": 2
+    }
+  },
+  "wire": {
+    "id": "item-rep-002",
+    "kind": "assistant_message",
+    "status": "completed",
+    "text": "모든 비교 값이 실제 0이며 기준값이 0이거나 없는 항목의 증감률은 계산하지 않았습니다.",
+    "genuiBlocks": [
+      {
+        "blockId": "item-rep-002:0",
+        "fenceIndex": 0,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "초기 구간 영값 확인 — 핵심 수치",
+          "columns": [
+            "지표",
+            "값",
+            "기준값",
+            "차이",
+            "증감률"
+          ],
+          "rows": [
+            [
+              "오류 건수",
+              "0 건",
+              "0 건",
+              "0 건",
+              "—"
+            ],
+            [
+              "신규 대기",
+              "0 건",
+              "—",
+              "—",
+              "—"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-002:0",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "지표"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "값"
+            },
+            {
+              "id": "af_hdr_2",
+              "component": "Text",
+              "text": "기준값"
+            },
+            {
+              "id": "af_hdr_3",
+              "component": "Text",
+              "text": "차이"
+            },
+            {
+              "id": "af_hdr_4",
+              "component": "Text",
+              "text": "증감률"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1",
+                "af_hdr_2",
+                "af_hdr_3",
+                "af_hdr_4"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "오류 건수"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "0 건"
+            },
+            {
+              "id": "af_cell_0_2",
+              "component": "Text",
+              "text": "0 건"
+            },
+            {
+              "id": "af_cell_0_3",
+              "component": "Text",
+              "text": "0 건"
+            },
+            {
+              "id": "af_cell_0_4",
+              "component": "Text",
+              "text": "—"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1",
+                "af_cell_0_2",
+                "af_cell_0_3",
+                "af_cell_0_4"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "신규 대기"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "0 건"
+            },
+            {
+              "id": "af_cell_1_2",
+              "component": "Text",
+              "text": "—"
+            },
+            {
+              "id": "af_cell_1_3",
+              "component": "Text",
+              "text": "—"
+            },
+            {
+              "id": "af_cell_1_4",
+              "component": "Text",
+              "text": "—"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1",
+                "af_cell_1_2",
+                "af_cell_1_3",
+                "af_cell_1_4"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "초기 구간 영값 확인 — 핵심 수치",
+            "report": {
+              "role": "kpi",
+              "source": "빈 대기열 기준 측정(설계 예시)",
+              "items": [
+                {
+                  "label": "오류 건수",
+                  "value": 0,
+                  "unit": "건",
+                  "baseline": 0,
+                  "delta": 0
+                },
+                {
+                  "label": "신규 대기",
+                  "value": 0,
+                  "unit": "건"
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "blockId": "item-rep-002:1",
+        "fenceIndex": 1,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "재시도 횟수 비교",
+          "columns": [
+            "항목",
+            "값"
+          ],
+          "rows": [
+            [
+              "오전",
+              "0 회"
+            ],
+            [
+              "오후",
+              "0 회"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-002:1",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "항목"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "값"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "오전"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "0 회"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "오후"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "0 회"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "재시도 횟수 비교",
+            "report": {
+              "role": "comparison",
+              "source": "빈 대기열 기준 측정(설계 예시)",
+              "unit": "회",
+              "barBps": [
+                0,
+                0
+              ],
+              "items": [
+                {
+                  "label": "오전",
+                  "value": 0,
+                  "barBps": 0
+                },
+                {
+                  "label": "오후",
+                  "value": 0,
+                  "barBps": 0
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "comparisonBarBps": [
+      0,
+      0
+    ],
+    "omitDeltaPctWhenBaselineZero": true,
+    "omitDeltaWhenBaselineMissing": true,
+    "omitAsOfWhenMissing": true,
+    "treatMissingAsZero": false
+  }
+}

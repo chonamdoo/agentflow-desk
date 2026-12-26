@@ -373,8 +373,17 @@ pub async fn handle(
                     };
                     let set_kill_switch_true =
                         body.get("killSwitch").and_then(Value::as_bool) == Some(true);
+                    let data_dir = ctx.data_dir.to_path_buf();
                     let res = run_db(ctx.db, move |db| {
+                        let before_settings =
+                            crate::skill_evaluation::snapshot_project_settings(&data_dir, db, &id);
                         let proj = db.update_project_as(&id, &body, limits_writer)?;
+                        crate::skill_evaluation::notify_project_settings_changed(
+                            &data_dir,
+                            db,
+                            &proj.id,
+                            before_settings,
+                        );
                         if let Some(Value::Object(ref map)) = audit_default_accounts {
                             for (provider, acc) in map {
                                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
@@ -650,6 +659,8 @@ pub async fn handle(
                     usage,
                 );
             }
+            let tracked_before =
+                crate::skill_evaluation::snapshot_tracked_settings(&data_dir_for_write, db);
             let settings = crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
@@ -657,6 +668,11 @@ pub async fn handle(
                 &body,
                 writer,
             )?;
+            crate::skill_evaluation::notify_settings_changed(
+                &data_dir_for_write,
+                db,
+                &tracked_before,
+            );
             if saves_budgets {
                 crate::budget_store::follow_settings_budgets(
                     &data_dir_for_write,

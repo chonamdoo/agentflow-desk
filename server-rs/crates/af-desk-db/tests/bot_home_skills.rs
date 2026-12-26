@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_home_skills::{
-    SkillActivation, compute_script_execution_binding_sha256, compute_skill_promote_binding_sha256,
-    compute_skill_tree_sha256,
+    ActivateBotSkillForSessionInput, SkillActivation, compute_script_execution_binding_sha256,
+    compute_skill_promote_binding_sha256, compute_skill_tree_sha256,
 };
 use af_desk_db::bot_policy::{ActionClass, ToolRoute};
 use af_desk_db::write::sha256_lower_hex;
@@ -749,7 +749,7 @@ fn detect_preserves_multi_turn_created_at_turn_key_slot_order() {
 #[test]
 fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_conflict() {
     let dir = unique_temp_dir("activate");
-    let skill_dir = dir.join("skill-src");
+    let skill_dir = dir.join("bots/bot-act/skills/sk-safe");
     let outside_dir = dir.join("outside");
     fs::create_dir_all(skill_dir.join("references")).expect("create skill refs");
     fs::create_dir_all(&outside_dir).expect("create outside");
@@ -803,14 +803,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
 
     fs::write(skill_dir.join("references/guide.md"), "Guide v2\n").expect("1-byte tamper");
     let tamper_err = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .expect_err("1-byte tamper must fail");
     assert!(matches!(
         tamper_err,
@@ -823,14 +823,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
 
     fs::write(skill_dir.join("extra.txt"), "rogue").expect("add extra file");
     let extra_err = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .expect_err("extra file must fail");
     assert!(matches!(
         extra_err,
@@ -847,14 +847,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
         std::os::unix::fs::symlink(outside_dir.join("secret.txt"), &sym_path)
             .expect("create symlink");
         let sym_err = db
-            .activate_bot_skill_for_run(
-                "bot-act",
-                &json!({
-                    "runId": run_id,
-                    "skillId": "sk-safe",
-                    "skillDir": skill_dir.to_string_lossy()
-                }),
-            )
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &dir,
+                bot_id: "bot-act",
+                skill_id: "sk-safe",
+                run_id: Some(&run_id),
+                script_approval_id: None,
+                scripts_in_scope: true,
+            })
             .expect_err("symlink escape must fail");
         assert!(matches!(
             sym_err,
@@ -876,14 +876,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     })
     .expect("inject pin/catalog conflict");
     let conflict_err = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .expect_err("bot_skills/bot_skill_catalog conflict must fail");
     assert!(matches!(
         conflict_err,
@@ -902,21 +902,42 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     .expect("restore catalog pin");
 
     let activated = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-safe",
-                "skillDir": skill_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-safe",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .map(active_payload)
         .expect("valid skill activates");
     assert_eq!(activated["ok"], true);
     assert_eq!(activated["alreadyActive"], false);
     assert_eq!(activated["seq"], 1);
 
-    let script_dir = dir.join("skill-script");
+    #[cfg(unix)]
+    {
+        let link_parent = unique_temp_dir("activate-link");
+        let data_link = link_parent.join("data");
+        std::os::unix::fs::symlink(&dir, &data_link).expect("create data_dir symlink");
+        let via_link = db
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &data_link,
+                bot_id: "bot-act",
+                skill_id: "sk-safe",
+                run_id: Some(&run_id),
+                script_approval_id: None,
+                scripts_in_scope: true,
+            })
+            .map(active_payload)
+            .expect("symlinked data_dir activates");
+        assert_eq!(via_link["ok"], true);
+        assert_eq!(via_link["alreadyActive"], true);
+        let _ = fs::remove_dir_all(&link_parent);
+    }
+
+    let script_dir = dir.join("bots/bot-act/skills/sk-script");
     fs::create_dir_all(script_dir.join("scripts")).expect("create scripts dir");
     fs::write(
         script_dir.join("SKILL.md"),
@@ -945,14 +966,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     .expect("pin script skill");
 
     let request = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-script",
-                "skillDir": script_dir.to_string_lossy()
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-script",
+            run_id: Some(&run_id),
+            script_approval_id: None,
+            scripts_in_scope: true,
+        })
         .map(approval_required)
         .expect("unapproved script/mjs asks for approval");
     let script_pairs: Vec<(String, String)> = script_files
@@ -974,15 +995,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
         .expect("owner approves the scripts");
 
     let script_ok = db
-        .activate_bot_skill_for_run(
-            "bot-act",
-            &json!({
-                "runId": run_id,
-                "skillId": "sk-script",
-                "skillDir": script_dir.to_string_lossy(),
-                "scriptApprovalId": script_apr_id
-            }),
-        )
+        .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+            data_dir: &dir,
+            bot_id: "bot-act",
+            skill_id: "sk-script",
+            run_id: Some(&run_id),
+            script_approval_id: Some(script_apr_id),
+            scripts_in_scope: true,
+        })
         .map(active_payload)
         .expect("approved script skill activates");
     assert_eq!(script_ok["scriptsApproved"], true);
@@ -1003,7 +1023,7 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let exec_bit_dir = dir.join("skill-exec-bit");
+        let exec_bit_dir = dir.join("bots/bot-act/skills/sk-exec-bit");
         fs::create_dir_all(&exec_bit_dir).expect("create exec bit dir");
         fs::write(
             exec_bit_dir.join("SKILL.md"),
@@ -1025,14 +1045,14 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
         })
         .expect("pin exec bit skill");
         let exec_request = db
-            .activate_bot_skill_for_run(
-                "bot-act",
-                &json!({
-                    "runId": run_id,
-                    "skillId": "sk-exec-bit",
-                    "skillDir": exec_bit_dir.to_string_lossy()
-                }),
-            )
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &dir,
+                bot_id: "bot-act",
+                skill_id: "sk-exec-bit",
+                run_id: Some(&run_id),
+                script_approval_id: None,
+                scripts_in_scope: true,
+            })
             .map(approval_required)
             .expect("executable bit on non-script extension asks for approval");
         assert_eq!(
@@ -1046,17 +1066,20 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
 
 struct ScriptSkill {
     db: DeskDb,
+    data_dir: PathBuf,
     dir: PathBuf,
 }
 
 impl ScriptSkill {
     fn new(label: &str, bots: &[&str]) -> Self {
-        let dir = unique_temp_dir(label);
+        let data_dir = unique_temp_dir(label);
+        let dir = data_dir.join("bots").join(bots[0]).join("skills/sk-script");
         fs::create_dir_all(dir.join("scripts")).expect("create scripts dir");
         fs::write(dir.join("SKILL.md"), "# Script Skill\n\nRuns helper.\n").expect("SKILL.md");
         fs::write(dir.join("scripts/run.sh"), "echo 1\n").expect("run.sh");
         let skill = Self {
             db: DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"),
+            data_dir,
             dir,
         };
         for bot in bots {
@@ -1072,6 +1095,17 @@ impl ScriptSkill {
     }
 
     fn pin(&self, bot: &str) {
+        let dest = self
+            .data_dir
+            .join("bots")
+            .join(bot)
+            .join("skills/sk-script");
+        if dest != self.dir {
+            fs::create_dir_all(dest.join("scripts")).expect("create bot scripts dir");
+            fs::copy(self.dir.join("SKILL.md"), dest.join("SKILL.md")).expect("copy SKILL.md");
+            fs::copy(self.dir.join("scripts/run.sh"), dest.join("scripts/run.sh"))
+                .expect("copy run.sh");
+        }
         let (tree_sha256, files) = compute_skill_tree_sha256(&self.dir).expect("tree sha");
         self.db
             .pin_bot_skill(PinBotSkillInput {
@@ -1109,16 +1143,15 @@ impl ScriptSkill {
         run: &str,
         approval: Option<&str>,
     ) -> Result<SkillActivation, DbError> {
-        self.db.activate_bot_skill_for_run(
-            bot,
-            &json!({
-                "runId": run,
-                "skillId": "sk-script",
-                "skillDir": self.dir.to_string_lossy(),
-                "scriptApprovalId": approval,
-                "actor": "owner"
-            }),
-        )
+        self.db
+            .activate_bot_skill_for_session(&ActivateBotSkillForSessionInput {
+                data_dir: &self.data_dir,
+                bot_id: bot,
+                skill_id: "sk-script",
+                run_id: Some(run),
+                script_approval_id: approval,
+                scripts_in_scope: true,
+            })
     }
 
     fn request(&self, bot: &str, run: &str) -> String {
@@ -1170,7 +1203,7 @@ impl ScriptSkill {
 
 impl Drop for ScriptSkill {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir_all(&self.data_dir);
     }
 }
 

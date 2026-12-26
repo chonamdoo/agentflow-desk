@@ -124,7 +124,7 @@ export function StudioVaultTab({
 
   return (
     <section data-testid="studio-vault-tab" className="flex flex-col gap-4">
-      <div className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+      <div className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1)]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <FileArchive className="size-4 text-muted-foreground" />
@@ -211,7 +211,7 @@ export function StudioVaultTab({
                     setSignOffError(null);
                   }}
                   className={cn(
-                    "flex items-center justify-between gap-3 rounded-[var(--r-lg,12px)] border bg-card px-3.5 py-3 text-left shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))] transition-colors",
+                    "flex items-center justify-between gap-3 rounded-[var(--r-lg,12px)] border bg-card px-3.5 py-3 text-left shadow-[var(--lift-1)] transition-colors",
                     active
                       ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))]"
                       : "border-border hover:bg-[var(--s2,var(--accent))]",
@@ -248,7 +248,7 @@ export function StudioVaultTab({
 
         <aside
           data-testid="vault-metadata-inspector"
-          className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-xs shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+          className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-xs shadow-[var(--lift-1)]"
         >
           {selectedEntry ? (
             <>

@@ -23,6 +23,7 @@ public struct ProjectSessionView: View {
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
+    private let hostResourcesStore: HostResourcesStore?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -42,7 +43,8 @@ public struct ProjectSessionView: View {
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
-        recallClient: (any ConversationRecallClientProtocol)? = nil
+        recallClient: (any ConversationRecallClientProtocol)? = nil,
+        hostResourcesStore: HostResourcesStore? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -61,6 +63,7 @@ public struct ProjectSessionView: View {
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
+        self.hostResourcesStore = hostResourcesStore
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
@@ -522,6 +525,13 @@ public struct ProjectSessionView: View {
                     ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
                     : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
             VStack(spacing: 0) {
+                if let hostResourcesStore {
+                    HostResourcesComposerCardSlot(
+                        store: hostResourcesStore,
+                        currentProjectId: sessionProjectId
+                    )
+                    .padding(.bottom, AgentFlowSpace.u1_5)
+                }
                 Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
@@ -536,6 +546,12 @@ public struct ProjectSessionView: View {
             let isTurnInFlight = state.isTurnInFlight
                 || (state.session == nil && cachedSession?.isActiveTurn == true)
             VStack(spacing: AgentFlowSpace.u1) {
+                if let hostResourcesStore {
+                    HostResourcesComposerCardSlot(
+                        store: hostResourcesStore,
+                        currentProjectId: sessionProjectId
+                    )
+                }
                 if let attachedMaterial = state.attachedMaterial {
                     AttachedMaterialBar(
                         material: attachedMaterial,

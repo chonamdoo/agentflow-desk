@@ -293,6 +293,31 @@ pub async fn try_handle_batch2(
         realtime: ctx.server_state.as_ref().map(|s| &s.batch4_state),
     };
     if let Some(resp) = crate::completion_checks::handle(method, trimmed, &cc_ctx).await {
+        if matches!(*method, Method::PUT | Method::DELETE)
+            && resp.status().is_success()
+            && let Some(raw_pid) = trimmed
+                .strip_prefix("/projects/")
+                .and_then(|rest| rest.strip_suffix("/completion-checks"))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+        {
+            let data_dir = ctx.data_dir.to_path_buf();
+            let decoded_pid = crate::auth::percent_decode(raw_pid);
+            if let Err(err) = crate::http_primitives::run_db(ctx.db, move |db| {
+                let mut storage_id = decoded_pid;
+                match crate::features::read_api::registry::Registry::aliases(db) {
+                    Ok(aliases) => aliases.storage_id(&mut storage_id),
+                    Err(err) => {
+                        eprintln!("skill evaluation settings invalidation failed (aliases): {err}");
+                    }
+                }
+                crate::skill_evaluation::retire_cli_after_tracked_write(&data_dir, db, &storage_id);
+                Ok(())
+            })
+            .await
+            {
+                eprintln!("skill evaluation settings invalidation failed ({err})");
+            }
+        }
         return Some(resp);
     }
     if trimmed == "/projects"
