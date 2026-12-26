@@ -33,7 +33,11 @@ import {
 export { snapshotKey };
 
 export function useCachedProviders() {
-  return useQuery<Snapshot>({ queryKey: snapshotKey, queryFn: skipToken }).data?.providers;
+  return useQuery({
+    queryKey: snapshotKey,
+    queryFn: skipToken,
+    select: (s: Snapshot) => s.providers,
+  }).data;
 }
 
 /** The app snapshot (projects, sessions, inbox, automations, settings), kept live by realtime. */

@@ -177,6 +177,7 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
     seedUsageDatabases(server.home, project.id, project.path);
 
     await page.goto(server.launchUrl);
+    await page.waitForURL((url) => !url.searchParams.has("token"));
     await page.goto(`${server.url}/reports`);
 
     const card = page.getByTestId("af-run-breakdown-card");
@@ -226,10 +227,23 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
     const evidenceDir = process.env.AF_EVIDENCE_DIR;
     const neutrals = new Set(["rgb(163, 162, 156)", "rgb(107, 106, 101)"]);
     for (const theme of ["light", "dark"] as const) {
+      await page.request.fetch(`${server.url}/api/settings`, {
+        method: "PATCH",
+        headers: authHeaders,
+        data: { appearance: { theme } },
+      });
       await page.evaluate((mode) => {
+        localStorage.setItem(
+          "codeden.theme",
+          JSON.stringify({ state: { preference: mode }, version: 0 }),
+        );
         document.documentElement.classList.toggle("dark", mode === "dark");
+        document.documentElement.style.colorScheme = mode;
         document.documentElement.dataset.theme = mode;
       }, theme);
+      await page.waitForTimeout(250);
+      const isDark = await page.evaluate(() => document.documentElement.classList.contains("dark"));
+      expect(isDark, `${theme} root dark class`).toBe(theme === "dark");
       const colors = await Promise.all([
         claudeBar.evaluate((el) => getComputedStyle(el).backgroundColor),
         codexBar.evaluate((el) => getComputedStyle(el).backgroundColor),

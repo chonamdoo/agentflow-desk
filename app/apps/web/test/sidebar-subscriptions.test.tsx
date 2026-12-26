@@ -97,6 +97,9 @@ describe("Sidebar subscription limits", () => {
       warnPercent: 80,
       billing: { claude: "subscription" },
     });
+    const baseSnap = await client.getSnapshot();
+    const seededSnap = { ...baseSnap, providers: [{ id: "claude", displayName: "Claude" }] };
+    client.getSnapshot = async () => seededSnap;
     const rendered = renderWithClient(
       <>
         <SubscriptionStrip />
@@ -105,10 +108,7 @@ describe("Sidebar subscription limits", () => {
       client,
       { withRouter: true },
     );
-    rendered.queryClient.setQueryData(snapshotKey, {
-      ...(await client.getSnapshot()),
-      providers: [{ id: "claude", displayName: "Claude" }],
-    });
+    rendered.queryClient.setQueryData(snapshotKey, seededSnap);
     const footer = await screen.findByTestId("statusbar-quota-claude");
     expect(footer.textContent).toContain("주간");
     expect(footer.textContent).toContain("31%");
@@ -132,11 +132,11 @@ describe("Sidebar subscription limits", () => {
     const expired = account("expired", [reading("5h", 15)]);
     expired.status.authState = "needs_login";
     rows.push(expired);
+    const baseSnap = await client.getSnapshot();
+    const seededSnap = { ...baseSnap, providers: [{ id: "claude", displayName: "Claude" }] };
+    client.getSnapshot = async () => seededSnap;
     const rendered = renderWithClient(<SubscriptionStrip />, client, { withRouter: true });
-    rendered.queryClient.setQueryData(snapshotKey, {
-      ...(await client.getSnapshot()),
-      providers: [{ id: "claude", displayName: "Claude" }],
-    });
+    rendered.queryClient.setQueryData(snapshotKey, seededSnap);
     fireEvent.click(
       await screen.findByRole("button", { name: /Claude · primary · Limit unavailable/ }),
     );
