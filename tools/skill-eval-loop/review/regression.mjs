@@ -45,8 +45,8 @@ export const checks = [
   {
     id: "skills", title: "도구 권한과 스킬 선택",
     expect: "소유자가 지정한 스킬만 한 번 불러옵니다. 도구가 금지되면 MCP를 제공하지 않습니다.",
-    target: "room_skill_mcp_e2e",
-    tests: ["second_bot_loads_only_the_owners_requested_skill_once", "room_bot_turn_omits_skill_mcp_when_afdesk_b_off_or_no_tools"],
+    target: "s8_bundle_4",
+    tests: ["room_skill_mcp_e2e::second_bot_loads_only_the_owners_requested_skill_once", "room_skill_mcp_e2e::room_bot_turn_omits_skill_mcp_when_afdesk_b_off_or_no_tools"],
   },
   {
     id: "workflow", title: "워크플로우 단계별 모델 선택",
