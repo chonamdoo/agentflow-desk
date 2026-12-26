@@ -1782,6 +1782,7 @@ pub(crate) struct SessionModelMeta {
     pub(crate) branch: Option<String>,
     pub(crate) worktree_path: Option<String>,
     pub(crate) status: String,
+    pub(crate) archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6018,6 +6019,9 @@ impl DeskApp {
         self.pending_target_suggestion = None;
         self.checkpoint_thread_draft(cx);
         self.hide_new_session_modal(cx);
+        self.pending_startup_restore_session_id = None;
+        self.startup_restore_applied = true;
+        self.preserved_session_id = None;
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
         self.sync_swarm_active_project(target_pid.clone());
@@ -8236,8 +8240,8 @@ impl DeskApp {
         self.center_mode = CenterMode::Home;
         self.last_workspace_mode = CenterMode::Home;
         self.activate_home_session(session_slot, cx);
-        if let Some(sid) = self.orchestrator_session_id.clone() {
-            self.persist_last_active_session(&sid);
+        if self.orchestrator_session_id.is_none() {
+            self.clear_persisted_last_active_session();
         }
         self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot(cx);
@@ -8257,6 +8261,7 @@ impl DeskApp {
             self.active_session_id = Some(sid.clone());
             *session_slot.lock().expect("sid") = Some(sid.clone());
             self.initial_session_loaded = true;
+            self.persist_last_active_session(&sid);
             self.load_session_surfaces(&sid, cx);
         } else {
             self.clear_active_session_surfaces(session_slot, cx);
@@ -10447,6 +10452,9 @@ impl DeskApp {
                         .find(|p| p.id == project_id)
                         .map(|p| p.name.clone());
                     self.new_task_draft_mode = true;
+                    self.pending_startup_restore_session_id = None;
+                    self.startup_restore_applied = true;
+                    self.preserved_session_id = None;
                     self.active_session_id = None;
                     *session_slot.lock().expect("sid") = None;
                     *self.draft_project_slot.lock().expect("draft_project") =
@@ -10495,6 +10503,8 @@ impl DeskApp {
                         }
                         ProjectSelectionTarget::OpenNewTaskDraft { project_name } => {
                             self.new_task_draft_mode = true;
+                            self.pending_startup_restore_session_id = None;
+                            self.startup_restore_applied = true;
                             self.preserved_session_id = None;
                             self.active_session_id = None;
                             *session_slot.lock().expect("sid") = None;
@@ -10516,6 +10526,8 @@ impl DeskApp {
                             self.clear_thread_questions();
                         }
                         ProjectSelectionTarget::ShowTasksPrTab => {
+                            self.pending_startup_restore_session_id = None;
+                            self.startup_restore_applied = true;
                             self.project_tab = ProjectTab::TasksPr;
                         }
                     }
@@ -11864,6 +11876,7 @@ impl DeskApp {
                                     branch: None,
                                     worktree_path: None,
                                     status: "starting".to_string(),
+                                    archived: false,
                                 },
                             );
                         }
@@ -15360,6 +15373,12 @@ impl DeskApp {
                             pane.sessions
                                 .retain(|s| s.project_id.as_deref() != Some(project_id.as_str()));
                         });
+                        if matched_active_project || active_session_in_project {
+                            self.clear_persisted_last_active_session();
+                        }
+                        if active_session_in_project {
+                            self.preserved_session_id = None;
+                        }
                         if enter_empty {
                             self.enter_workspace_empty(session_slot, cx);
                         } else {
@@ -16026,6 +16045,10 @@ impl DeskApp {
                         branch: s.branch.clone(),
                         worktree_path: s.worktree_path.clone(),
                         status: format!("{:?}", s.status).to_lowercase(),
+                        archived: s
+                            .archived_at
+                            .as_deref()
+                            .is_some_and(|v| !v.trim().is_empty()),
                     },
                 );
                 if is_session_hidden_from_workspace(
@@ -16743,6 +16766,9 @@ impl DeskApp {
                 *session_slot.lock().expect("sid") = Some(sid.clone());
                 if self.preserved_session_id.as_deref() == Some(active_sid.as_str()) {
                     self.preserved_session_id = None;
+                }
+                if state.snapshot.is_some() {
+                    self.persist_last_active_session(&sid);
                 }
                 self.load_session_surfaces(&sid, cx);
             } else if resolve_empty_project_session_fallback(
@@ -19804,16 +19830,7 @@ impl DeskApp {
             return true;
         }
         if let Some(meta) = self.sessions_meta.get(sid) {
-            if meta.status.eq_ignore_ascii_case("archived") {
-                return true;
-            }
-            if meta
-                .project_id
-                .as_deref()
-                .is_some_and(|pid| self.archived_project_ids.contains(pid))
-            {
-                return true;
-            }
+            return session_meta_blocks_persist(meta, &self.archived_project_ids);
         }
         false
     }
@@ -19860,6 +19877,7 @@ impl DeskApp {
             let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
             self.backend.request_thread(sid.clone(), t_gen);
         }
+        let should_persist = persist && !self.is_session_or_project_archived_for_persist(&sid);
         let session_project_id = self
             .task_pane
             .read(cx)
@@ -19884,7 +19902,7 @@ impl DeskApp {
                 pane.collapsed_projects.remove(&proj_id);
             });
         } else {
-            self.preserved_session_id = persist.then(|| sid.clone());
+            self.preserved_session_id = should_persist.then(|| sid.clone());
             if matches!(
                 self.center_mode,
                 CenterMode::Setup
@@ -19902,7 +19920,7 @@ impl DeskApp {
                 self.last_workspace_mode = CenterMode::Home;
             }
         }
-        if persist {
+        if should_persist {
             self.persist_last_active_session(&sid);
         }
         self.sync_swarm_submit_guard();
@@ -26122,17 +26140,30 @@ fn non_empty_trimmed_os_path(raw: Option<&std::ffi::OsStr>) -> Option<std::path:
     Some(std::path::PathBuf::from(value))
 }
 
+static LAST_SESSION_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn session_meta_blocks_persist(
+    meta: &SessionModelMeta,
+    archived_project_ids: &HashSet<String>,
+) -> bool {
+    meta.archived
+        || meta
+            .project_id
+            .as_deref()
+            .is_some_and(|pid| archived_project_ids.contains(pid))
+}
+
 fn resolve_last_session_path_from(
     state_dir_env: Option<&std::ffi::OsStr>,
     explicit_home: Option<&std::path::Path>,
     home_env: Option<&std::ffi::OsStr>,
     allow_default_home: bool,
 ) -> Option<std::path::PathBuf> {
-    if let Some(state_dir) = non_empty_trimmed_os_path(state_dir_env) {
-        return Some(state_dir.join(LAST_ACTIVE_SESSION_FILE));
-    }
     if let Some(home) = explicit_home.filter(|p| !p.as_os_str().is_empty()) {
         return Some(home.join(LAST_ACTIVE_SESSION_FILE));
+    }
+    if let Some(state_dir) = non_empty_trimmed_os_path(state_dir_env) {
+        return Some(state_dir.join(LAST_ACTIVE_SESSION_FILE));
     }
     if !allow_default_home {
         return None;
@@ -26190,25 +26221,26 @@ fn save_last_active_session_atomic(
     let payload = serde_json::to_vec_pretty(&LastActiveSessionRecord {
         session_id: sid.to_string(),
     })?;
+    let seq = LAST_SESSION_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".last-active-session.{}.{}.tmp",
+        ".last-active-session.{}.{}.{}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        seq,
     );
     let tmp_path = parent.join(tmp_name);
     let write_res = (|| -> anyhow::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(&payload)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -26770,6 +26802,7 @@ mod tests {
                 branch: None,
                 worktree_path: None,
                 status: "idle".to_string(),
+                archived: false,
             },
         );
         sessions_meta.insert(
@@ -26785,6 +26818,7 @@ mod tests {
                 branch: None,
                 worktree_path: None,
                 status: "idle".to_string(),
+                archived: false,
             },
         );
         let preserved_from_thread =
@@ -28101,6 +28135,7 @@ mod tests {
             branch: None,
             worktree_path: None,
             status: "idle".to_string(),
+            archived: false,
         };
         let claude_resolved = resolve_active_session_selection_with_source(
             &registry,
@@ -30298,6 +30333,7 @@ mod tests {
             branch: None,
             worktree_path: None,
             status: "idle".to_string(),
+            archived: false,
         }
     }
 
@@ -31469,6 +31505,15 @@ mod tests {
                 Some(OsStr::new("/tmp/user-home")),
                 true,
             ),
+            Some(PathBuf::from("/tmp/explicit-home/last-active-session.json"))
+        );
+        assert_eq!(
+            resolve_last_session_path_from(
+                Some(OsStr::new("/tmp/state-override")),
+                Some(Path::new("")),
+                Some(OsStr::new("/tmp/user-home")),
+                true,
+            ),
             Some(PathBuf::from(
                 "/tmp/state-override/last-active-session.json"
             ))
@@ -31476,11 +31521,13 @@ mod tests {
         assert_eq!(
             resolve_last_session_path_from(
                 Some(OsStr::new("   ")),
-                Some(Path::new("/tmp/explicit-home")),
+                None,
                 Some(OsStr::new("/tmp/user-home")),
                 true,
             ),
-            Some(PathBuf::from("/tmp/explicit-home/last-active-session.json"))
+            Some(PathBuf::from(
+                "/tmp/user-home/.agentflow-desk/last-active-session.json"
+            ))
         );
         assert_eq!(
             resolve_last_session_path_from(None, None, Some(OsStr::new("/tmp/user-home")), true),
@@ -31492,6 +31539,22 @@ mod tests {
             resolve_last_session_path_from(None, None, Some(OsStr::new("/tmp/user-home")), false),
             None
         );
+    }
+
+    #[test]
+    fn session_meta_blocks_persist_for_archived_session_or_archived_project() {
+        let mut archived_projects = HashSet::new();
+        archived_projects.insert("p-arch".to_string());
+        let mut meta = pending_test_session_meta("claude");
+        meta.project_id = Some("p-active".to_string());
+        assert!(!session_meta_blocks_persist(&meta, &archived_projects));
+
+        meta.archived = true;
+        assert!(session_meta_blocks_persist(&meta, &archived_projects));
+
+        meta.archived = false;
+        meta.project_id = Some("p-arch".to_string());
+        assert!(session_meta_blocks_persist(&meta, &archived_projects));
     }
 
     #[test]
@@ -31507,6 +31570,12 @@ mod tests {
         let path = dir.join(LAST_ACTIVE_SESSION_FILE);
         save_last_active_session_atomic(&path, Some("sess-123")).expect("save");
         assert_eq!(load_last_active_session(&path).as_deref(), Some("sess-123"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         save_last_active_session_atomic(&path, None).expect("clear");
         assert_eq!(load_last_active_session(&path), None);
         assert!(!path.exists());

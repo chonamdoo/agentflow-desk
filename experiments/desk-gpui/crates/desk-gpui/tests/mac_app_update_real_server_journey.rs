@@ -783,6 +783,30 @@ fn verify_last_session_restart_journey(
         }
     }
 
+    let mut archived_in_snap = base_snap.clone();
+    for s in &mut archived_in_snap.sessions {
+        if s.id == sid_active {
+            s.archived_at = Some("2026-12-26T09:30:00Z".to_string());
+        }
+    }
+    crate::save_last_active_session_atomic(&persisted_file, Some(&sid_standalone))
+        .map_err(|e| format!("seed valid session before archived select: {e}"))?;
+    let (app6, slot6) = build_journey_app(window, cx, rt, base_url, token, &state_home);
+    app6.update(cx, |a, cx| {
+        a.apply_desk_state(make_desk_state(archived_in_snap, 1), &slot6, cx);
+        a.select_session(sid_active.clone(), cx);
+    });
+    if crate::load_last_active_session(&persisted_file).as_deref() != Some(sid_standalone.as_str())
+    {
+        return Err(format!(
+            "selecting archived session overwrote persisted session: got {:?}",
+            crate::load_last_active_session(&persisted_file)
+        ));
+    }
+    if app6.read(cx).preserved_session_id.is_some() {
+        return Err("selecting archived session must not set preserved_session_id".to_string());
+    }
+
     Ok(())
 }
 
