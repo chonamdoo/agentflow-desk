@@ -213,7 +213,7 @@ public struct ProjectSessionView: View {
                     )
                     .accessibilityIdentifier("session-unavailable-banner")
                 }
-                if let focus { SearchHitNotice(focus: focus) }
+                if focus?.hasEarlierTurns == true { SearchHitWindowLine() }
 
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
@@ -342,6 +342,9 @@ public struct ProjectSessionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let focus { SearchHitNotice(focus: focus) }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)

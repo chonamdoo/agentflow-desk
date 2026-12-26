@@ -70,6 +70,7 @@ final class TranscriptFocus {
     private(set) var resumesAtMessageId: String?
     private(set) var hasEarlierTurns = false
     @ObservationIgnored var hasScrolled = false
+    @ObservationIgnored var openedSendToken = 0
 
     init(itemId: String) {
         self.itemId = itemId
@@ -86,7 +87,7 @@ final class TranscriptFocus {
     }
 
     func followsLatest(sendToken: Int) -> Bool {
-        anchor == .missing || sendToken > 0
+        anchor == .missing || sendToken > openedSendToken
     }
 
     func detailFetch(_ workspace: WorkspaceClient?) -> SessionDetailFetch {
@@ -94,6 +95,7 @@ final class TranscriptFocus {
         return { sessionId in
             guard let workspace else { throw DomainError.noActiveProfile }
             let window = try await workspace.sessionWindow(sessionId: sessionId, itemId: itemId)
+            try Task.checkCancellation()
             await self.record(window)
             return window.detail
         }
@@ -129,7 +131,10 @@ struct SearchHitConversationScreen: View {
             }
         }
         .task {
-            if store == nil { store = host.makeStore(focus.detailFetch(workspace)) }
+            guard store == nil else { return }
+            let made = host.makeStore(focus.detailFetch(workspace))
+            focus.openedSendToken = made.state.nextSendToken
+            store = made
         }
     }
 }
@@ -139,17 +144,25 @@ struct SearchHitNotice: View {
     let focus: TranscriptFocus
 
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
         if let notice = focus.notice {
             RefusalNoticeBanner(title: notice.title, detail: notice.detail)
                 .accessibilityIdentifier("session-search-notice")
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity)
+                .background(AgentFlowPalette.resolved(for: colorScheme).s2)
         }
-        if focus.hasEarlierTurns {
-            Text("찾은 메시지와 최근 대화만 불러왔어요.")
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg3)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+    }
+}
+
+struct SearchHitWindowLine: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Text("찾은 메시지와 최근 대화만 불러왔어요.")
+            .font(AgentFlowFont.xxs)
+            .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg3)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
