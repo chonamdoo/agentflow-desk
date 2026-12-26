@@ -1519,21 +1519,17 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     func fetchPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
-        let dto: ApprovalsListResponseDTO = try await apiClient.get(
+        let answer = try await apiClient.getData(
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
             queryItems: [URLQueryItem(name: "status", value: "pending")],
             bearerToken: context.token,
+            accept: "application/json",
             classifyApprovalRead: true
         )
+        let dto = try apiClient.decode(ApprovalsListResponseDTO.self, from: answer.data)
         try await profileStore.verifyContextActive(context)
-        let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
-            (dto.cards ?? []).reduce(into: [:]) { acc, card in
-                acc[card.approvalId] = card
-            }
-        var results = dto.approvals.map { item in
-            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
-        }
+        var results = OutboundSendMapper.approvals(dto, body: answer.data)
         let openInbox: [InboxItemDTO]?
         do {
             openInbox = try await apiClient.get(
@@ -1579,6 +1575,15 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             guard decision != .approve || biometricAttested else { throw DomainError.biometricRequired }
             return try await submitToolDecision(approval, decision: decision, reason: Self.cleanedReason(denialReason))
         case .decisionInbox:
+            if let target = approval.runAction {
+                guard decision == .approve else {
+                    throw DomainError.serverRefused(code: "af_reject_unsupported", message: UserFacingCopy.runApprovalHasNoReject)
+                }
+                return try await approveRun(target, approvalId: approval.id)
+            }
+            guard !approval.needsRunScreen else {
+                throw DomainError.serverRefused(code: "af_action_missing", message: UserFacingCopy.runApprovalNeedsRunScreen)
+            }
             let encodedId = try encodedSegment(approval.id, field: "approvalId")
             let mappedDecision: String
             switch decision {
@@ -1906,6 +1911,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
                 queuedMessages: detail.queuedMessages,
@@ -1925,6 +1931,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: true,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
                 queuedMessages: detail.queuedMessages,
@@ -1939,6 +1946,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
                 queuedMessages: detail.queuedMessages,

@@ -1,4 +1,5 @@
 import { type ForkOrigin, isEverydaySession, type Session } from "@codeden/contracts";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
@@ -51,9 +52,17 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SessionCostChip } from "@/components/usage/session-cost";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { copyWithFeedback } from "@/lib/copy";
 import { forkOriginLabel, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { useI18n } from "@/lib/i18n";
+import {
+  fetchPmWorkTasks,
+  isWorkTaskSession,
+  pmWorkTasksKeys,
+  readPmAnswerCountSeen,
+  recordPmAnswerCountSeen,
+} from "@/lib/pm-work-tasks";
 import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
@@ -68,6 +77,40 @@ import { useUiStore } from "@/stores/ui";
 import { DeleteSessionDialog } from "./delete-session-dialog";
 import { EverydayPromoteMenu } from "./promote-everyday";
 import { SessionGithubBadges } from "./session-github-badges";
+
+function WorkTaskBackLink({ parentSessionId }: { parentSessionId: string }) {
+  const enabled = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const listQuery = useQuery({
+    queryKey: pmWorkTasksKeys.list(parentSessionId),
+    queryFn: ({ signal }) => fetchPmWorkTasks(parentSessionId, signal),
+    enabled,
+    retry: false,
+  });
+  const answerCount = listQuery.data?.pm.answerCount;
+  const seenCount = readPmAnswerCountSeen(parentSessionId);
+  const delta = answerCount !== undefined && seenCount !== null ? answerCount - seenCount : 0;
+  return (
+    <Link
+      to="/sessions/$sessionId"
+      params={{ sessionId: parentSessionId }}
+      data-testid="work-task-back-to-pm"
+      onClick={() => {
+        if (answerCount !== undefined) recordPmAnswerCountSeen(parentSessionId, answerCount);
+      }}
+      className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-[var(--r-pill)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg,var(--foreground))] transition-colors hover:border-[var(--line-2,var(--border))] pointer-coarse:min-h-[var(--sz-control-lg)]"
+    >
+      <span>PM 대화</span>
+      {delta > 0 ? (
+        <span
+          data-testid="work-task-back-to-pm-count"
+          className="tabular-nums text-[var(--needs,var(--status-waiting))]"
+        >
+          +{delta}
+        </span>
+      ) : null}
+    </Link>
+  );
+}
 
 function Chip({
   icon,
@@ -291,6 +334,9 @@ export function ThreadHeader({
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-[var(--s1u)]">
+        {isWorkTaskSession(session) && session.parentSessionId && (
+          <WorkTaskBackLink parentSessionId={session.parentSessionId} />
+        )}
         {!estopActive && (
           <SessionCostChip
             sessionId={session.id}
