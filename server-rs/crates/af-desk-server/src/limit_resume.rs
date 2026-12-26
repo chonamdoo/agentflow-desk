@@ -25,7 +25,7 @@ use crate::session_runner::{
 use crate::session_state::SessionRuntimeState;
 use crate::turn_wake::TurnWake;
 
-const RESUME_PROMPT: &str =
+pub const RESUME_PROMPT: &str =
     "Previous turn stopped (usage limit reached); continue where you left off.";
 const START_GAP: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(60);

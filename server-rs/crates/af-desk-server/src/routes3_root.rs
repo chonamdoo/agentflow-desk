@@ -111,6 +111,7 @@ pub use af_desk_bots::quota_summary;
 pub use af_desk_bots::readonly_brief_mcp;
 pub use af_desk_bots::recall_scope;
 pub use af_desk_bots::registered_repo;
+pub mod restart_resume;
 pub use af_desk_bots::role_turn_types;
 pub use af_desk_bots::room_runner;
 pub use af_desk_bots::root_instruction_fallback;
