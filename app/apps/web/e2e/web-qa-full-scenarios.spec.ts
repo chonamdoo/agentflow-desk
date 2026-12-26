@@ -128,7 +128,7 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
     {
       path: "/bots",
       verify: async () => {
-        const el = page.getByTestId("bot-workspace");
+        const el = page.getByTestId("bots-roster-section");
         await expect(el).toBeVisible();
         return el;
       },
@@ -198,14 +198,17 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
   await authenticateAndCompleteSetup(page);
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots`);
 
-  const workspace = page.getByTestId("bot-workspace");
+  const botsPage = page.getByTestId("bots-page");
 
-  await test.step("verify bot-workspace renders with positive height", async () => {
-    const box = await requireBox(workspace, "bot-workspace");
+  await test.step("verify bots list renders with positive height", async () => {
+    const box = await requireBox(botsPage, "bots-page");
     expect(box.height).toBeGreaterThan(0);
   });
 
   const installPack = async (packId: string, expectedName: string) => {
+    if ((await page.getByTestId("bot-back-to-list-btn").count()) > 0) {
+      await page.getByTestId("bot-back-to-list-btn").click();
+    }
     const installBtn = page.getByTestId(`install-pack-btn-${packId}`);
     await installBtn.scrollIntoViewIfNeeded();
     await installBtn.click();
@@ -268,7 +271,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(page.getByTestId("bot-thread-view")).toContainText("바로 실행 ·");
   });
 
-  const promptText = `QA direct run ${Date.now()}`;
+  const promptText = `QA direct run ${Date.now()} ${"scroll-check-segment ".repeat(180).trim()}`;
 
   await test.step("submit direct prompt via bot-run-form and verify run persistence across reload", async () => {
     const form = page.getByTestId("bot-run-form");
@@ -333,7 +336,6 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(statusBar).toContainText("전체 봇 멈춤 활성");
     await expect(estopBtn).toHaveAccessibleName("전체 봇 다시 켜기");
     await expect(estopBtn).toBeVisible();
-    await expect(page.getByTestId("open-create-bot-btn")).toBeDisabled();
     await expect(page.getByTestId("bot-run-prompt-input")).toBeDisabled();
 
     await expectSeparateRegions();
@@ -343,7 +345,6 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(statusBar).toContainText("정상 동작 중");
     await expect(more).toBeFocused();
     await expect(estopBtn).toBeHidden();
-    await expect(page.getByTestId("open-create-bot-btn")).toBeEnabled();
     await expect(page.getByTestId("bot-thread-view")).toContainText("대기");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
   });

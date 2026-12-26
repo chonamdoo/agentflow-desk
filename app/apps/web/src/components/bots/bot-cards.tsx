@@ -7,7 +7,7 @@ import { useState } from "react";
 import { useI18n } from "@/lib/i18n";
 import { useConnectionStore } from "@/stores/connection";
 import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
-import { BotCharacter, type BotCharacterState } from "./bot-character";
+import { BotAvatar, type BotCharacterState } from "./bot-character";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -246,8 +246,8 @@ export function BotCardView({
         className="ds-card-enter ds-amber-rim flex flex-col gap-[var(--s3u)] rounded-[var(--r-xl)] bg-[var(--s1,var(--card))] p-[var(--s4u)]"
       >
         <header className="flex flex-wrap items-start gap-[var(--s2_5u)]">
-          <BotCharacter
-            seed={`${card.botId}:${card.botName}`}
+          <BotAvatar
+            bot={{ botId: card.botId, name: card.botName }}
             state={meta.characterState}
             size={30}
             ground="var(--s1, var(--card))"
@@ -380,8 +380,8 @@ export function BotCardView({
       }
     >
       <header className="flex flex-wrap items-center gap-2.5">
-        <BotCharacter
-          seed={`${card.botId}:${card.botName}`}
+        <BotAvatar
+          bot={{ botId: card.botId, name: card.botName }}
           state={meta.characterState}
           size={30}
           ground="var(--s1, var(--card))"

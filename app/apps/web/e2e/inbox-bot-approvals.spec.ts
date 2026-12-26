@@ -41,7 +41,7 @@ async function botWithRun(server: E2eServer, api: ReturnType<typeof apiFor>) {
       )
       .run(bot.botId, Date.now(), Date.now()),
   );
-  return async (stepId: string): Promise<string> => {
+  const ask = async (stepId: string): Promise<string> => {
     const created = await api("POST", `/bots/${encodeURIComponent(bot.botId)}/approvals`, {
       runId: "run-ask",
       stepId,
@@ -51,6 +51,7 @@ async function botWithRun(server: E2eServer, api: ReturnType<typeof apiFor>) {
     });
     return created.approvalId;
   };
+  return Object.assign(ask, { botId: bot.botId as string });
 }
 
 test("the confirm list shows every waiting bot approval its count includes", async ({
@@ -318,11 +319,11 @@ test("cancelling a stopped run on /bots clears the sidebar confirm badge without
     const api = apiFor(page, server);
     await api("POST", "/setup/complete", {});
     await api("PATCH", "/settings", { appearance: { language: "ko" } });
-    await botWithRun(server, api);
+    const ask = await botWithRun(server, api);
     writeDb(server, (db) => db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU'"));
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/bots`);
+    await page.goto(`${server.url}/bots/${encodeURIComponent(ask.botId)}`);
     const badge = page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge");
     await expect(badge).toHaveText("1");
     const cards = page.getByTestId("bot-inline-approvals").getByRole("article");
