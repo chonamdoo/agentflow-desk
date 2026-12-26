@@ -1200,6 +1200,13 @@ fn is_claude_orchestration_alias(raw: &str) -> bool {
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
+    const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
+        af_protocol::session_todos::TodoTrackingCapability {
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Available,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::Delta,
+            can_disable_native: false,
+            scoped_mcp: true,
+        };
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
         af_protocol::ProviderAccountCapabilities {
             official_login: true,

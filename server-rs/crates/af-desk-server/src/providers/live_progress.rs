@@ -2,7 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use af_desk_db::truncate_utf8_chars;
-use af_redact::{redact_sensitive_text_untruncated, strip_untrusted_control_and_bidi_chars};
+use af_protocol::session_todos::{
+    SESSION_TODO_MAX_CURSOR_CHARS, SESSION_TODO_MAX_ENTRIES, SESSION_TODO_MAX_ENTRY_ID_CHARS,
+    SESSION_TODO_MAX_TEXT_CHARS,
+};
+use af_redact::{
+    contains_known_plaintext_secret_prefix, inspect_plain_text_clean,
+    redact_sensitive_text_untruncated, sha256_short_hex, strip_untrusted_control_and_bidi_chars,
+};
 use serde_json::{Map, Value, json};
 
 use crate::providers::StreamDialect;
@@ -11,11 +18,11 @@ use super::stream_tool_calls::StreamToolCalls;
 use super::tool_calls::NormalizedToolCall;
 
 const MAX_ID_CHARS: usize = 200;
-const MAX_TODO_ID_CHARS: usize = 128;
-const MAX_TODO_TEXT_CHARS: usize = 280;
+const MAX_TODO_ID_CHARS: usize = SESSION_TODO_MAX_ENTRY_ID_CHARS;
+const MAX_TODO_TEXT_CHARS: usize = SESSION_TODO_MAX_TEXT_CHARS;
 const MAX_AGENT_TYPE_CHARS: usize = 96;
 const MAX_RAW_SUBAGENT_TEXT_CHARS: usize = 4_096;
-const MAX_TODO_ENTRIES: usize = 256;
+const MAX_TODO_ENTRIES: usize = SESSION_TODO_MAX_ENTRIES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructuredProgressSupport {
@@ -46,6 +53,240 @@ impl NormalizedTodoStatus {
             Self::InProgress => "in_progress",
             Self::Completed => "completed",
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn to_protocol_status(self) -> af_protocol::session_todos::TodoStepStatus {
+        match self {
+            Self::Pending => af_protocol::session_todos::TodoStepStatus::Pending,
+            Self::InProgress => af_protocol::session_todos::TodoStepStatus::InProgress,
+            Self::Completed => af_protocol::session_todos::TodoStepStatus::Completed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalizedTodoChangeSemantics {
+    ReplaceComplete,
+    PatchById,
+    ExplicitClear,
+    IncompleteSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTodoBatch {
+    pub todos: Vec<NormalizedTodoEntry>,
+    pub complete_input: bool,
+    pub truncated_count: usize,
+    pub skipped_count: usize,
+    pub malformed_count: usize,
+    pub explicit_empty: bool,
+    pub raw_count: usize,
+}
+
+impl ParsedTodoBatch {
+    pub const fn snapshot_semantics(&self) -> NormalizedTodoChangeSemantics {
+        if !self.complete_input {
+            NormalizedTodoChangeSemantics::IncompleteSnapshot
+        } else if self.explicit_empty {
+            NormalizedTodoChangeSemantics::ExplicitClear
+        } else {
+            NormalizedTodoChangeSemantics::ReplaceComplete
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedTodoPlanChange {
+    pub provider_item_id: Option<String>,
+    pub item_status: NormalizedItemStatus,
+    pub semantics: NormalizedTodoChangeSemantics,
+    pub entries: Vec<NormalizedTodoEntry>,
+    pub remove_ids: Vec<String>,
+    pub complete_input: bool,
+    pub confirmed: bool,
+    pub explicit_empty: bool,
+    pub truncated_count: usize,
+    pub skipped_count: usize,
+    pub malformed_count: usize,
+    pub source_cursor: Option<String>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TodoEnvelopeContext<'a> {
+    pub session_id: &'a str,
+    pub root_thread_id: &'a str,
+    pub turn_id: &'a str,
+    pub attempt_id: &'a str,
+    pub generation: u64,
+    pub plan_id: &'a str,
+    pub source: af_protocol::session_todos::TodoPlanSource,
+    pub operation_id: &'a str,
+    pub base_revision: u64,
+    pub correlation_id: &'a str,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoEnvelopeError {
+    Unconfirmed,
+    IncompleteSnapshot,
+    InvalidClearState,
+    EmptyPatch,
+    MissingPatchEntryId,
+    Validation(af_protocol::session_todos::TodoValidationError),
+}
+
+impl NormalizedTodoPlanChange {
+    pub fn from_snapshot_batch(
+        provider_item_id: Option<String>,
+        item_status: NormalizedItemStatus,
+        batch: ParsedTodoBatch,
+        confirmed: bool,
+        source_cursor: Option<String>,
+    ) -> Self {
+        let semantics = batch.snapshot_semantics();
+        Self {
+            provider_item_id,
+            item_status,
+            semantics,
+            entries: batch.todos,
+            remove_ids: Vec::new(),
+            complete_input: batch.complete_input,
+            confirmed,
+            explicit_empty: batch.explicit_empty,
+            truncated_count: batch.truncated_count,
+            skipped_count: batch.skipped_count,
+            malformed_count: batch.malformed_count,
+            source_cursor,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn to_envelope(
+        &self,
+        ctx: &TodoEnvelopeContext<'_>,
+    ) -> Result<af_protocol::session_todos::TodoPlanChangeEnvelope, TodoEnvelopeError> {
+        use af_protocol::session_todos::{
+            TodoPlanChangeEnvelope, TodoPlanChangeSemantics, TodoPlanEntry,
+        };
+        if !self.confirmed {
+            return Err(TodoEnvelopeError::Unconfirmed);
+        }
+        let (semantics, entries, remove, complete_input) = match self.semantics {
+            NormalizedTodoChangeSemantics::IncompleteSnapshot => {
+                return Err(TodoEnvelopeError::IncompleteSnapshot);
+            }
+            NormalizedTodoChangeSemantics::ExplicitClear => {
+                if !self.complete_input
+                    || !self.explicit_empty
+                    || !self.entries.is_empty()
+                    || !self.remove_ids.is_empty()
+                {
+                    return Err(TodoEnvelopeError::InvalidClearState);
+                }
+                (TodoPlanChangeSemantics::Clear, Vec::new(), Vec::new(), true)
+            }
+            NormalizedTodoChangeSemantics::ReplaceComplete => {
+                if !self.complete_input || self.explicit_empty || !self.remove_ids.is_empty() {
+                    return Err(TodoEnvelopeError::IncompleteSnapshot);
+                }
+                let mut seen_ids = HashSet::new();
+                let mut entries = Vec::with_capacity(self.entries.len());
+                for (index, entry) in self.entries.iter().enumerate() {
+                    let native_id = entry.id.as_deref().and_then(sanitize_todo_native_id);
+                    let entry_id = match native_id.as_deref() {
+                        Some(id) if seen_ids.insert(id.to_string()) => id.to_string(),
+                        Some(id) => {
+                            let suffix = format!("-{index}");
+                            let base_max = MAX_TODO_ID_CHARS.saturating_sub(suffix.len());
+                            let candidate =
+                                format!("{}{}", truncate_utf8_chars(id, base_max), suffix);
+                            seen_ids.insert(candidate.clone());
+                            candidate
+                        }
+                        None => {
+                            let candidate = format!("step-{index}");
+                            seen_ids.insert(candidate.clone());
+                            candidate
+                        }
+                    };
+                    entries.push(TodoPlanEntry {
+                        entry_id,
+                        native_id,
+                        position: u32::try_from(index).unwrap_or(u32::MAX),
+                        entry_revision: 1,
+                        text: entry.text.clone(),
+                        status: entry.status.to_protocol_status(),
+                        source: ctx.source,
+                        supersedes_id: None,
+                    });
+                }
+                (
+                    TodoPlanChangeSemantics::ReplaceComplete,
+                    entries,
+                    Vec::new(),
+                    true,
+                )
+            }
+            NormalizedTodoChangeSemantics::PatchById => {
+                if self.entries.is_empty() && self.remove_ids.is_empty() {
+                    return Err(TodoEnvelopeError::EmptyPatch);
+                }
+                let mut entries = Vec::with_capacity(self.entries.len());
+                for (index, entry) in self.entries.iter().enumerate() {
+                    let native_id = entry
+                        .id
+                        .as_deref()
+                        .and_then(sanitize_todo_native_id)
+                        .ok_or(TodoEnvelopeError::MissingPatchEntryId)?;
+                    entries.push(TodoPlanEntry {
+                        entry_id: native_id.clone(),
+                        native_id: Some(native_id),
+                        position: u32::try_from(index).unwrap_or(u32::MAX),
+                        entry_revision: 1,
+                        text: entry.text.clone(),
+                        status: entry.status.to_protocol_status(),
+                        source: ctx.source,
+                        supersedes_id: None,
+                    });
+                }
+                let mut seen_remove = HashSet::new();
+                let mut remove = Vec::new();
+                for raw in &self.remove_ids {
+                    let id = sanitize_todo_native_id(raw)
+                        .ok_or(TodoEnvelopeError::MissingPatchEntryId)?;
+                    if seen_remove.insert(id.clone()) {
+                        remove.push(id);
+                    }
+                }
+                (TodoPlanChangeSemantics::Patch, entries, remove, false)
+            }
+        };
+        let envelope = TodoPlanChangeEnvelope {
+            session_id: ctx.session_id.to_string(),
+            root_thread_id: ctx.root_thread_id.to_string(),
+            turn_id: ctx.turn_id.to_string(),
+            attempt_id: ctx.attempt_id.to_string(),
+            generation: ctx.generation,
+            plan_id: ctx.plan_id.to_string(),
+            source: ctx.source,
+            source_cursor: self
+                .source_cursor
+                .as_deref()
+                .and_then(sanitize_todo_source_cursor),
+            operation_id: ctx.operation_id.to_string(),
+            base_revision: ctx.base_revision,
+            semantics,
+            entries,
+            remove,
+            complete_input,
+            confirmed: self.confirmed,
+            correlation_id: ctx.correlation_id.to_string(),
+        };
+        envelope.validate().map_err(TodoEnvelopeError::Validation)?;
+        Ok(envelope)
     }
 }
 
@@ -151,7 +392,7 @@ pub enum NormalizedProgressEvent {
 }
 
 enum PendingClaudeTodoOp {
-    Replace(Vec<NormalizedTodoEntry>),
+    Replace(ParsedTodoBatch),
     Create {
         text: String,
         status: NormalizedTodoStatus,
@@ -206,33 +447,57 @@ impl LiveProgressParser {
     }
 
     pub fn observe_value(&mut self, val: &Value) -> Vec<NormalizedProgressEvent> {
-        let mut out = Vec::new();
-        self.observe_value_into(val, &mut out);
+        let (out, _plan_changes) = self.observe_value_with_plan_changes(val);
         out
     }
 
-    fn observe_value_into(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
+    pub fn observe_value_with_plan_changes(
+        &mut self,
+        val: &Value,
+    ) -> (Vec<NormalizedProgressEvent>, Vec<NormalizedTodoPlanChange>) {
+        let mut out = Vec::new();
+        let mut plan_changes = Vec::new();
+        self.observe_value_into(val, &mut out, Some(&mut plan_changes));
+        (out, plan_changes)
+    }
+
+    fn observe_value_into(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<NormalizedProgressEvent>,
+        mut plan_changes: Option<&mut Vec<NormalizedTodoPlanChange>>,
+    ) {
         match val {
             Value::Array(items) => {
                 for item in items {
                     if item.is_object() {
-                        self.observe_object(item, out);
+                        self.observe_object(item, out, plan_changes.as_deref_mut());
                     }
                 }
             }
-            Value::Object(_) => self.observe_object(val, out),
+            Value::Object(_) => self.observe_object(val, out, plan_changes),
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
     }
 
-    fn observe_object(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
+    fn observe_object(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<NormalizedProgressEvent>,
+        plan_changes: Option<&mut Vec<NormalizedTodoPlanChange>>,
+    ) {
         match self.dialect {
-            StreamDialect::CodexJsonl => self.observe_codex(val, out),
-            StreamDialect::ClaudeStreamJson => self.observe_claude(val, out),
+            StreamDialect::CodexJsonl => self.observe_codex(val, out, plan_changes),
+            StreamDialect::ClaudeStreamJson => self.observe_claude(val, out, plan_changes),
         }
     }
 
-    fn observe_codex(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
+    fn observe_codex(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<NormalizedProgressEvent>,
+        plan_changes: Option<&mut Vec<NormalizedTodoPlanChange>>,
+    ) {
         let Some(event_type) = val
             .get("type")
             .or_else(|| val.get("method"))
@@ -256,12 +521,24 @@ impl LiveProgressParser {
                     .get("planId")
                     .or_else(|| container.get("plan_id"))
                     .or_else(|| container.get("id"))
-                    .and_then(value_to_id);
+                    .and_then(value_to_todo_id);
+                let batch = parse_todo_entries_with_completeness(arr, false);
+                let source_cursor = extract_todo_source_cursor(container)
+                    .or_else(|| extract_todo_source_cursor(val));
                 out.push(NormalizedProgressEvent::TodoList {
-                    provider_item_id,
+                    provider_item_id: provider_item_id.clone(),
                     status: NormalizedItemStatus::InProgress,
-                    todos: parse_todo_entries(arr),
+                    todos: batch.todos.clone(),
                 });
+                if let Some(changes) = plan_changes {
+                    changes.push(NormalizedTodoPlanChange::from_snapshot_batch(
+                        provider_item_id,
+                        NormalizedItemStatus::InProgress,
+                        batch,
+                        true,
+                        source_cursor,
+                    ));
+                }
             }
             return;
         }
@@ -321,12 +598,30 @@ impl LiveProgressParser {
                         event_type,
                         item.get("status").and_then(Value::as_str),
                     );
-                    let provider_item_id = item.get("id").and_then(value_to_id);
+                    let provider_item_id = item.get("id").and_then(value_to_todo_id);
+                    let batch = parse_todo_entries_with_completeness(arr, false);
+                    let source_cursor = extract_todo_source_cursor(&item_val)
+                        .or_else(|| extract_todo_source_cursor(val));
                     out.push(NormalizedProgressEvent::TodoList {
-                        provider_item_id,
+                        provider_item_id: provider_item_id.clone(),
                         status,
-                        todos: parse_todo_entries(arr),
+                        todos: batch.todos.clone(),
                     });
+                    if let Some(changes) = plan_changes {
+                        let confirmed = !matches!(
+                            status,
+                            NormalizedItemStatus::Failed
+                                | NormalizedItemStatus::Declined
+                                | NormalizedItemStatus::Cancelled
+                        );
+                        changes.push(NormalizedTodoPlanChange::from_snapshot_batch(
+                            provider_item_id,
+                            status,
+                            batch,
+                            confirmed,
+                            source_cursor,
+                        ));
+                    }
                 }
             }
             Some("plan") => {
@@ -340,12 +635,30 @@ impl LiveProgressParser {
                         event_type,
                         item.get("status").and_then(Value::as_str),
                     );
-                    let provider_item_id = item.get("id").and_then(value_to_id);
+                    let provider_item_id = item.get("id").and_then(value_to_todo_id);
+                    let batch = parse_todo_entries_with_completeness(arr, false);
+                    let source_cursor = extract_todo_source_cursor(&item_val)
+                        .or_else(|| extract_todo_source_cursor(val));
                     out.push(NormalizedProgressEvent::TodoList {
-                        provider_item_id,
+                        provider_item_id: provider_item_id.clone(),
                         status,
-                        todos: parse_todo_entries(arr),
+                        todos: batch.todos.clone(),
                     });
+                    if let Some(changes) = plan_changes {
+                        let confirmed = !matches!(
+                            status,
+                            NormalizedItemStatus::Failed
+                                | NormalizedItemStatus::Declined
+                                | NormalizedItemStatus::Cancelled
+                        );
+                        changes.push(NormalizedTodoPlanChange::from_snapshot_batch(
+                            provider_item_id,
+                            status,
+                            batch,
+                            confirmed,
+                            source_cursor,
+                        ));
+                    }
                 }
             }
             Some("collab_agent_tool_call" | "collabAgentToolCall") => {
@@ -494,10 +807,15 @@ impl LiveProgressParser {
         }
     }
 
-    fn observe_claude(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
+    fn observe_claude(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<NormalizedProgressEvent>,
+        plan_changes: Option<&mut Vec<NormalizedTodoPlanChange>>,
+    ) {
         match val.get("type").and_then(Value::as_str) {
             Some("assistant") => self.observe_claude_assistant(val, out),
-            Some("user") => self.observe_claude_user(val, out),
+            Some("user") => self.observe_claude_user(val, out, plan_changes),
             Some("system") => self.observe_claude_system(val, out),
             Some(_) | None => {}
         }
@@ -563,7 +881,9 @@ impl LiveProgressParser {
                     {
                         self.pending_claude_todos.insert(
                             tool_use_id,
-                            PendingClaudeTodoOp::Replace(parse_todo_entries(arr)),
+                            PendingClaudeTodoOp::Replace(parse_todo_entries_with_completeness(
+                                arr, false,
+                            )),
                         );
                     }
                 }
@@ -589,7 +909,7 @@ impl LiveProgressParser {
                         i.get("taskId")
                             .or_else(|| i.get("task_id"))
                             .or_else(|| i.get("id"))
-                            .and_then(value_to_id)
+                            .and_then(value_to_todo_id)
                     }) {
                         let raw_status = input
                             .and_then(|i| i.get("status"))
@@ -655,7 +975,12 @@ impl LiveProgressParser {
         }
     }
 
-    fn observe_claude_user(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
+    fn observe_claude_user(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<NormalizedProgressEvent>,
+        mut plan_changes: Option<&mut Vec<NormalizedTodoPlanChange>>,
+    ) {
         let parent_tool_use_id = val.get("parent_tool_use_id").and_then(value_to_id);
         self.ensure_claude_subagent_started(parent_tool_use_id.as_deref(), out);
         let Some(content) = val
@@ -691,7 +1016,18 @@ impl LiveProgressParser {
 
             if let Some(op) = self.pending_claude_todos.remove(&tool_use_id) {
                 if !is_error {
-                    self.apply_claude_todo_op(op, tool_use_result, block.get("content"), out);
+                    let source_cursor = tool_use_result
+                        .and_then(extract_todo_source_cursor)
+                        .or_else(|| extract_todo_source_cursor(block))
+                        .or_else(|| extract_todo_source_cursor(val));
+                    self.apply_claude_todo_op(
+                        op,
+                        tool_use_result,
+                        block.get("content"),
+                        source_cursor,
+                        out,
+                        plan_changes.as_deref_mut(),
+                    );
                 }
                 continue;
             }
@@ -842,12 +1178,23 @@ impl LiveProgressParser {
         op: PendingClaudeTodoOp,
         tool_use_result: Option<&Value>,
         content: Option<&Value>,
+        source_cursor: Option<String>,
         out: &mut Vec<NormalizedProgressEvent>,
+        plan_changes: Option<&mut Vec<NormalizedTodoPlanChange>>,
     ) {
+        let mut plan_change = None;
+        let mut emit_legacy_event = true;
         match op {
-            PendingClaudeTodoOp::Replace(todos) => {
-                self.claude_todos = todos;
+            PendingClaudeTodoOp::Replace(batch) => {
+                self.claude_todos = batch.todos.clone();
                 self.bump_task_seq_past_existing();
+                plan_change = Some(NormalizedTodoPlanChange::from_snapshot_batch(
+                    None,
+                    NormalizedItemStatus::InProgress,
+                    batch,
+                    true,
+                    source_cursor,
+                ));
             }
             PendingClaudeTodoOp::Create { text, status } => {
                 let task_id = match extract_created_task_id(tool_use_result, content) {
@@ -857,20 +1204,35 @@ impl LiveProgressParser {
                     }
                     None => self.allocate_unique_task_id(),
                 };
+                let entry = NormalizedTodoEntry {
+                    id: Some(task_id.clone()),
+                    text: text.clone(),
+                    status,
+                };
                 if let Some(existing) = self
                     .claude_todos
                     .iter_mut()
-                    .find(|entry| entry.id.as_deref() == Some(task_id.as_str()))
+                    .find(|item| item.id.as_deref() == Some(task_id.as_str()))
                 {
                     existing.text = text;
                     existing.status = status;
                 } else if self.claude_todos.len() < MAX_TODO_ENTRIES {
-                    self.claude_todos.push(NormalizedTodoEntry {
-                        id: Some(task_id),
-                        text,
-                        status,
-                    });
+                    self.claude_todos.push(entry.clone());
                 }
+                plan_change = Some(NormalizedTodoPlanChange {
+                    provider_item_id: None,
+                    item_status: NormalizedItemStatus::InProgress,
+                    semantics: NormalizedTodoChangeSemantics::PatchById,
+                    entries: vec![entry],
+                    remove_ids: Vec::new(),
+                    complete_input: false,
+                    confirmed: true,
+                    explicit_empty: false,
+                    truncated_count: 0,
+                    skipped_count: 0,
+                    malformed_count: 0,
+                    source_cursor,
+                });
             }
             PendingClaudeTodoOp::Update {
                 task_id,
@@ -881,27 +1243,83 @@ impl LiveProgressParser {
                 if deleted {
                     self.claude_todos
                         .retain(|entry| entry.id.as_deref() != Some(task_id.as_str()));
+                    plan_change = Some(NormalizedTodoPlanChange {
+                        provider_item_id: None,
+                        item_status: NormalizedItemStatus::InProgress,
+                        semantics: NormalizedTodoChangeSemantics::PatchById,
+                        entries: Vec::new(),
+                        remove_ids: vec![task_id],
+                        complete_input: false,
+                        confirmed: true,
+                        explicit_empty: false,
+                        truncated_count: 0,
+                        skipped_count: 0,
+                        malformed_count: 0,
+                        source_cursor,
+                    });
                 } else if let Some(existing) = self
                     .claude_todos
                     .iter_mut()
                     .find(|entry| entry.id.as_deref() == Some(task_id.as_str()))
                 {
+                    let has_text = text.is_some();
                     if let Some(next_status) = status {
                         existing.status = next_status;
                     }
                     if let Some(next_text) = text {
                         existing.text = next_text;
                     }
+                    if status.is_some() || has_text {
+                        plan_change = Some(NormalizedTodoPlanChange {
+                            provider_item_id: None,
+                            item_status: NormalizedItemStatus::InProgress,
+                            semantics: NormalizedTodoChangeSemantics::PatchById,
+                            entries: vec![existing.clone()],
+                            remove_ids: Vec::new(),
+                            complete_input: false,
+                            confirmed: true,
+                            explicit_empty: false,
+                            truncated_count: 0,
+                            skipped_count: 0,
+                            malformed_count: 0,
+                            source_cursor,
+                        });
+                    }
                 } else {
-                    return;
+                    emit_legacy_event = false;
+                    if let Some(next_text) = text {
+                        plan_change = Some(NormalizedTodoPlanChange {
+                            provider_item_id: None,
+                            item_status: NormalizedItemStatus::InProgress,
+                            semantics: NormalizedTodoChangeSemantics::PatchById,
+                            entries: vec![NormalizedTodoEntry {
+                                id: Some(task_id),
+                                text: next_text,
+                                status: status.unwrap_or(NormalizedTodoStatus::Pending),
+                            }],
+                            remove_ids: Vec::new(),
+                            complete_input: false,
+                            confirmed: true,
+                            explicit_empty: false,
+                            truncated_count: 0,
+                            skipped_count: 0,
+                            malformed_count: 0,
+                            source_cursor,
+                        });
+                    }
                 }
             }
         }
-        out.push(NormalizedProgressEvent::TodoList {
-            provider_item_id: None,
-            status: NormalizedItemStatus::InProgress,
-            todos: self.claude_todos.clone(),
-        });
+        if emit_legacy_event {
+            out.push(NormalizedProgressEvent::TodoList {
+                provider_item_id: None,
+                status: NormalizedItemStatus::InProgress,
+                todos: self.claude_todos.clone(),
+            });
+        }
+        if let (Some(changes), Some(change)) = (plan_changes, plan_change) {
+            changes.push(change);
+        }
     }
 
     fn observe_claude_system(&mut self, val: &Value, out: &mut Vec<NormalizedProgressEvent>) {
@@ -1089,8 +1507,69 @@ impl LiveProgressParser {
 pub fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
     item.get("todos")
         .and_then(Value::as_array)
-        .map(parse_todo_entries)
+        .map(|arr| parse_todo_entries_with_completeness(arr, false).todos)
         .unwrap_or_default()
+}
+
+pub(crate) fn sanitize_todo_native_id(raw: &str) -> Option<String> {
+    let cleaned = strip_untrusted_control_and_bidi_chars(raw, false);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if inspect_plain_text_clean(trimmed).is_err()
+        || contains_known_plaintext_secret_prefix(trimmed)
+        || redact_sensitive_text_untruncated(trimmed) != trimmed
+    {
+        return Some(format!("redacted-{}", sha256_short_hex(trimmed.as_bytes())));
+    }
+    Some(
+        truncate_utf8_chars(trimmed, MAX_TODO_ID_CHARS)
+            .trim_end()
+            .to_string(),
+    )
+}
+
+pub(super) fn sanitize_todo_source_cursor(raw: &str) -> Option<String> {
+    let sanitized = sanitize_todo_native_id(raw)?;
+    Some(
+        truncate_utf8_chars(&sanitized, SESSION_TODO_MAX_CURSOR_CHARS)
+            .trim_end()
+            .to_string(),
+    )
+}
+
+pub(super) fn value_to_todo_id(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => sanitize_todo_native_id(s),
+        Value::Number(n) => sanitize_todo_native_id(&n.to_string()),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+pub(super) fn extract_todo_source_cursor(val: &Value) -> Option<String> {
+    for key in [
+        "sourceCursor",
+        "source_cursor",
+        "cursor",
+        "seq",
+        "sequence",
+        "eventId",
+        "event_id",
+        "revision",
+    ] {
+        if let Some(raw) = val.get(key) {
+            let candidate = match raw {
+                Value::String(s) => sanitize_todo_source_cursor(s),
+                Value::Number(n) => sanitize_todo_source_cursor(&n.to_string()),
+                Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+            };
+            if candidate.is_some() {
+                return candidate;
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn sanitize_id(raw: &str) -> Option<String> {
@@ -1234,36 +1713,78 @@ fn normalize_todo_status(raw: &str) -> NormalizedTodoStatus {
     }
 }
 
-pub(super) fn parse_todo_entries<'a>(
-    entries: impl IntoIterator<Item = &'a Value>,
-) -> Vec<NormalizedTodoEntry> {
+pub(super) fn parse_todo_entries_with_completeness(
+    entries: &[Value],
+    filter_skipped: bool,
+) -> ParsedTodoBatch {
+    let raw_count = entries.len();
+    let explicit_empty = raw_count == 0;
     let mut todos = Vec::new();
-    for entry in entries.into_iter().take(MAX_TODO_ENTRIES) {
+    let mut truncated_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut malformed_count = 0usize;
+
+    for entry in entries {
+        if filter_skipped
+            && entry
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("skipped"))
+        {
+            skipped_count = skipped_count.saturating_add(1);
+            continue;
+        }
+        if todos.len() >= MAX_TODO_ENTRIES {
+            truncated_count = truncated_count.saturating_add(1);
+            continue;
+        }
+        if !entry.is_object() {
+            malformed_count = malformed_count.saturating_add(1);
+            continue;
+        }
         let Some(text) = first_display_text(
             entry,
             &["text", "step", "content", "title", "subject"],
             MAX_TODO_TEXT_CHARS,
         ) else {
+            malformed_count = malformed_count.saturating_add(1);
             continue;
         };
-        let id = entry
-            .get("id")
-            .and_then(value_to_id)
-            .map(|id| truncate_utf8_chars(&id, MAX_TODO_ID_CHARS).to_string());
-        let status = if let Some(raw_status) = entry.get("status").and_then(Value::as_str) {
-            normalize_todo_status(raw_status)
-        } else if let Some(completed) = entry.get("completed").and_then(Value::as_bool) {
-            if completed {
-                NormalizedTodoStatus::Completed
-            } else {
+        let id = entry.get("id").and_then(value_to_todo_id);
+        let status = match entry.get("status") {
+            Some(Value::String(raw_status)) => normalize_todo_status(raw_status),
+            Some(Value::Null) | None => match entry.get("completed") {
+                Some(Value::Bool(completed)) => {
+                    if *completed {
+                        NormalizedTodoStatus::Completed
+                    } else {
+                        NormalizedTodoStatus::Pending
+                    }
+                }
+                Some(Value::Null) | None => NormalizedTodoStatus::Pending,
+                Some(_) => {
+                    malformed_count = malformed_count.saturating_add(1);
+                    NormalizedTodoStatus::Pending
+                }
+            },
+            Some(_) => {
+                malformed_count = malformed_count.saturating_add(1);
                 NormalizedTodoStatus::Pending
             }
-        } else {
-            NormalizedTodoStatus::Pending
         };
         todos.push(NormalizedTodoEntry { id, text, status });
     }
-    todos
+
+    let complete_input = truncated_count == 0 && skipped_count == 0 && malformed_count == 0;
+    ParsedTodoBatch {
+        todos,
+        complete_input,
+        truncated_count,
+        skipped_count,
+        malformed_count,
+        explicit_empty,
+        raw_count,
+    }
 }
 
 pub(super) fn parse_item_status_for_event(
@@ -1449,7 +1970,7 @@ fn extract_created_task_id(
             .or_else(|| res.get("taskId"))
             .or_else(|| res.get("task_id"))
             .or_else(|| res.get("id"))
-            .and_then(value_to_id)
+            .and_then(value_to_todo_id)
     {
         return Some(id);
     }
@@ -1461,7 +1982,7 @@ fn extract_created_task_id(
                 .or_else(|| parsed.get("taskId"))
                 .or_else(|| parsed.get("task_id"))
                 .or_else(|| parsed.get("id"))
-                .and_then(value_to_id)
+                .and_then(value_to_todo_id)
         {
             return Some(id);
         }
@@ -1471,7 +1992,7 @@ fn extract_created_task_id(
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
             if !digits.is_empty() {
-                return Some(digits);
+                return sanitize_todo_native_id(&digits);
             }
         }
     }
@@ -2162,5 +2683,385 @@ mod tests {
         assert!(sum_a.contains(secret));
         assert!(Arc::ptr_eq(desc_a, desc_b));
         assert!(Arc::ptr_eq(sum_a, sum_b));
+    }
+
+    fn test_envelope_ctx(op_id: &str) -> TodoEnvelopeContext<'_> {
+        TodoEnvelopeContext {
+            session_id: "sess-d23",
+            root_thread_id: "thr-d23",
+            turn_id: "turn-d23",
+            attempt_id: "att-d23",
+            generation: 1,
+            plan_id: "plan-d23",
+            source: af_protocol::session_todos::TodoPlanSource::NativeTool,
+            operation_id: op_id,
+            base_revision: 0,
+            correlation_id: "corr-d23",
+        }
+    }
+
+    #[test]
+    fn v02_claude_and_codex_produce_equivalent_replace_and_clear_envelopes() {
+        use af_protocol::session_todos::TodoPlanChangeSemantics;
+        let items = json!([
+            { "id": "a", "content": "Inspect code", "status": "completed" },
+            { "id": "b", "content": "Fix parser", "status": "in_progress" },
+            { "id": "c", "content": "Verify tests", "status": "pending" }
+        ]);
+        let codex_items = json!([
+            { "id": "a", "step": "Inspect code", "status": "completed" },
+            { "id": "b", "step": "Fix parser", "status": "inProgress" },
+            { "id": "c", "step": "Verify tests", "status": "pending" }
+        ]);
+
+        let mut claude = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let (_, req_changes) = claude.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-eq-1",
+                "name": "TodoWrite",
+                "input": { "todos": items }
+            }] }
+        }));
+        assert!(req_changes.is_empty());
+        let (_, claude_changes) = claude.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-eq-1",
+                "is_error": false,
+                "content": "ok"
+            }] },
+            "tool_use_result": { "seq": 12 }
+        }));
+
+        let mut codex = LiveProgressParser::new(StreamDialect::CodexJsonl);
+        let (_, codex_changes) = codex.observe_value_with_plan_changes(&json!({
+            "method": "turn/plan/updated",
+            "params": { "seq": 12, "plan": codex_items }
+        }));
+
+        assert_eq!(claude_changes.len(), 1);
+        assert_eq!(codex_changes.len(), 1);
+        let claude_env = claude_changes[0]
+            .to_envelope(&test_envelope_ctx("op-eq-1"))
+            .expect("claude replace envelope");
+        let codex_env = codex_changes[0]
+            .to_envelope(&test_envelope_ctx("op-eq-1"))
+            .expect("codex replace envelope");
+        assert_eq!(
+            claude_env.semantics,
+            TodoPlanChangeSemantics::ReplaceComplete
+        );
+        assert_eq!(claude_env.semantics, codex_env.semantics);
+        assert!(claude_env.complete_input);
+        assert!(codex_env.complete_input);
+        assert_eq!(claude_env.entries, codex_env.entries);
+        assert_eq!(claude_env.source_cursor.as_deref(), Some("12"));
+        assert_eq!(codex_env.source_cursor.as_deref(), Some("12"));
+
+        let (_, _) = claude.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-clear-1",
+                "name": "TodoWrite",
+                "input": { "todos": [] }
+            }] }
+        }));
+        let (_, claude_clear) = claude.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-clear-1",
+                "is_error": false,
+                "content": "cleared"
+            }] }
+        }));
+        let (_, codex_clear) = codex.observe_value_with_plan_changes(&json!({
+            "type": "turn.plan.updated",
+            "plan": []
+        }));
+
+        let c_env = claude_clear[0]
+            .to_envelope(&test_envelope_ctx("op-clear-1"))
+            .expect("claude clear envelope");
+        let x_env = codex_clear[0]
+            .to_envelope(&test_envelope_ctx("op-clear-1"))
+            .expect("codex clear envelope");
+        assert_eq!(c_env.semantics, TodoPlanChangeSemantics::Clear);
+        assert_eq!(x_env.semantics, TodoPlanChangeSemantics::Clear);
+        assert!(c_env.entries.is_empty());
+        assert!(x_env.entries.is_empty());
+        assert!(c_env.complete_input && x_env.complete_input);
+    }
+
+    #[test]
+    fn v02_claude_task_create_update_and_delete_emit_confirmed_patch_envelopes() {
+        use af_protocol::session_todos::{TodoPlanChangeSemantics, TodoStepStatus};
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-c1",
+                "name": "TaskCreate",
+                "input": { "subject": "Draft spec", "status": "pending" }
+            }] }
+        }));
+        let (_, create_changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-c1",
+                "is_error": false,
+                "content": "Task #42 created"
+            }] }
+        }));
+        assert_eq!(create_changes.len(), 1);
+        let create_env = create_changes[0]
+            .to_envelope(&test_envelope_ctx("op-patch-create"))
+            .expect("create patch");
+        assert_eq!(create_env.semantics, TodoPlanChangeSemantics::Patch);
+        assert!(!create_env.complete_input);
+        assert_eq!(create_env.entries.len(), 1);
+        assert_eq!(create_env.entries[0].entry_id, "42");
+        assert_eq!(create_env.entries[0].status, TodoStepStatus::Pending);
+
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-u1",
+                "name": "TaskUpdate",
+                "input": { "taskId": "42", "status": "in_progress" }
+            }] }
+        }));
+        let (_, update_changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-u1",
+                "is_error": false,
+                "content": "updated"
+            }] }
+        }));
+        let update_env = update_changes[0]
+            .to_envelope(&test_envelope_ctx("op-patch-update"))
+            .expect("update patch");
+        assert_eq!(update_env.semantics, TodoPlanChangeSemantics::Patch);
+        assert_eq!(update_env.entries[0].entry_id, "42");
+        assert_eq!(update_env.entries[0].status, TodoStepStatus::InProgress);
+
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-d-err",
+                "name": "TaskUpdate",
+                "input": { "taskId": "42", "status": "deleted" }
+            }] }
+        }));
+        let (err_evs, err_changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-d-err",
+                "is_error": true,
+                "content": "denied"
+            }] }
+        }));
+        assert!(err_evs.is_empty());
+        assert!(err_changes.is_empty());
+
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-d-ok",
+                "name": "TaskUpdate",
+                "input": { "taskId": "42", "status": "deleted" }
+            }] }
+        }));
+        let (_, del_changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-d-ok",
+                "is_error": false,
+                "content": "deleted"
+            }] }
+        }));
+        let del_env = del_changes[0]
+            .to_envelope(&test_envelope_ctx("op-patch-del"))
+            .expect("delete patch");
+        assert_eq!(del_env.semantics, TodoPlanChangeSemantics::Patch);
+        assert!(del_env.entries.is_empty());
+        assert_eq!(del_env.remove, vec!["42".to_string()]);
+    }
+
+    #[test]
+    fn v09_missing_malformed_truncated_and_failed_inputs_never_clear_or_replace() {
+        let mut claude = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let (_, missing_claude) = claude.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-miss",
+                "name": "TodoWrite",
+                "input": {}
+            }] }
+        }));
+        assert!(missing_claude.is_empty());
+        let (_, missing_res) = claude.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-miss",
+                "is_error": false,
+                "content": "ok"
+            }] }
+        }));
+        assert!(missing_res.is_empty());
+
+        let _ = claude.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-mal",
+                "name": "TodoWrite",
+                "input": { "todos": [123, { "status": "pending" }, { "content": "Valid", "status": 99 }] }
+            }] }
+        }));
+        let (_, malformed_changes) = claude.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-mal",
+                "is_error": false,
+                "content": "ok"
+            }] }
+        }));
+        assert_eq!(malformed_changes.len(), 1);
+        assert!(!malformed_changes[0].complete_input);
+        assert!(!malformed_changes[0].explicit_empty);
+        assert_eq!(malformed_changes[0].malformed_count, 3);
+        assert_eq!(
+            malformed_changes[0].semantics,
+            NormalizedTodoChangeSemantics::IncompleteSnapshot
+        );
+        assert_eq!(
+            malformed_changes[0].to_envelope(&test_envelope_ctx("op-mal")),
+            Err(TodoEnvelopeError::IncompleteSnapshot)
+        );
+
+        let oversized: Vec<Value> = (0..260)
+            .map(|i| json!({ "content": format!("Step {i}"), "status": "pending" }))
+            .collect();
+        let mut codex = LiveProgressParser::new(StreamDialect::CodexJsonl);
+        let (_, truncated_changes) = codex.observe_value_with_plan_changes(&json!({
+            "method": "turn/plan/updated",
+            "params": { "plan": oversized }
+        }));
+        assert_eq!(truncated_changes.len(), 1);
+        assert_eq!(truncated_changes[0].entries.len(), MAX_TODO_ENTRIES);
+        assert_eq!(truncated_changes[0].truncated_count, 4);
+        assert!(!truncated_changes[0].complete_input);
+        assert!(!truncated_changes[0].explicit_empty);
+        assert_eq!(
+            truncated_changes[0].semantics,
+            NormalizedTodoChangeSemantics::IncompleteSnapshot
+        );
+        assert_eq!(
+            truncated_changes[0].to_envelope(&test_envelope_ctx("op-trunc")),
+            Err(TodoEnvelopeError::IncompleteSnapshot)
+        );
+
+        let (_, missing_codex) = codex.observe_value_with_plan_changes(&json!({
+            "method": "turn/plan/updated",
+            "params": {}
+        }));
+        assert!(missing_codex.is_empty());
+
+        let (_, failed_codex_item) = codex.observe_value_with_plan_changes(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "todo-fail-1",
+                "type": "todo_list",
+                "status": "failed",
+                "items": []
+            }
+        }));
+        assert_eq!(failed_codex_item.len(), 1);
+        assert!(!failed_codex_item[0].confirmed);
+        assert_eq!(
+            failed_codex_item[0].to_envelope(&test_envelope_ctx("op-fail")),
+            Err(TodoEnvelopeError::Unconfirmed)
+        );
+    }
+
+    #[test]
+    fn v09_sensitive_tokens_in_native_ids_text_and_cursor_are_redacted_and_aliased() {
+        let secret_id = ["ghp", "_0123456789abcdef0123456789abcdef0123"].concat();
+        let secret_text_tok = ["sk-", "ant-api03-abcdefghijklmnopqrstuvwxyz012345"].concat();
+        let secret_cursor = ["ghp", "_fedcba9876543210fedcba9876543210fedc"].concat();
+
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-sec-c",
+                "name": "TaskCreate",
+                "input": { "subject": format!("Rotate key {secret_text_tok}") }
+            }] }
+        }));
+        let (_, create_changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-sec-c",
+                "is_error": false,
+                "content": "created"
+            }] },
+            "tool_use_result": { "taskId": secret_id, "sourceCursor": secret_cursor }
+        }));
+        let create_env = create_changes[0]
+            .to_envelope(&test_envelope_ctx("op-sec-c"))
+            .expect("redacted create envelope");
+        let aliased_id = create_env.entries[0].entry_id.clone();
+        assert!(aliased_id.starts_with("redacted-"));
+        assert!(!aliased_id.contains(&secret_id));
+        assert!(!create_env.entries[0].text.contains(&secret_text_tok));
+        assert!(
+            create_env
+                .source_cursor
+                .as_deref()
+                .is_some_and(|c| c.starts_with("redacted-") && !c.contains(&secret_cursor))
+        );
+
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-sec-d",
+                "name": "TaskUpdate",
+                "input": { "taskId": secret_id, "status": "deleted" }
+            }] }
+        }));
+        let (_, del_changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-sec-d",
+                "is_error": false,
+                "content": "deleted"
+            }] }
+        }));
+        let del_env = del_changes[0]
+            .to_envelope(&test_envelope_ctx("op-sec-d"))
+            .expect("redacted delete envelope");
+        assert_eq!(del_env.remove, vec![aliased_id]);
     }
 }

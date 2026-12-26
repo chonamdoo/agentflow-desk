@@ -4,16 +4,22 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::live_progress::{
-    NormalizedItemStatus, NormalizedProgressEvent, NormalizedTodoEntry,
-    parse_item_status_for_event, parse_todo_entries, value_to_id,
+    NormalizedItemStatus, NormalizedProgressEvent, NormalizedTodoPlanChange, ParsedTodoBatch,
+    extract_todo_source_cursor, parse_item_status_for_event, parse_todo_entries_with_completeness,
+    value_to_id,
 };
 
 const STEPS_TOOL: &str = "update_steps";
 const MAX_OPEN_CALLS: usize = 32;
 
+struct OpenStepCall {
+    batch: Option<ParsedTodoBatch>,
+    source_cursor: Option<String>,
+}
+
 pub(crate) struct AcpTodoReader {
     tx: UnboundedSender<NormalizedProgressEvent>,
-    open_calls: HashMap<String, Option<Vec<NormalizedTodoEntry>>>,
+    open_calls: HashMap<String, OpenStepCall>,
 }
 
 impl AcpTodoReader {
@@ -25,30 +31,75 @@ impl AcpTodoReader {
     }
 
     pub(crate) fn observe(&mut self, update: &Value) {
-        let todos = match update.get("sessionUpdate").and_then(Value::as_str) {
-            Some("plan") => update.get("entries").and_then(read_steps),
-            Some("tool_call" | "tool_call_update") => self.steps_of_succeeded_call(update),
-            _ => None,
-        };
-        if let Some(todos) = todos {
+        let _ = self.observe_with_plan_change(update);
+    }
+
+    pub(crate) fn observe_with_plan_change(
+        &mut self,
+        update: &Value,
+    ) -> Option<NormalizedTodoPlanChange> {
+        if is_replay_update(update) {
+            return None;
+        }
+        let (batch, source_cursor, filter_skipped) =
+            match update.get("sessionUpdate").and_then(Value::as_str) {
+                Some("plan") => (
+                    update
+                        .get("entries")
+                        .and_then(|v| read_steps_with_completeness(v, false))?,
+                    extract_todo_source_cursor(update),
+                    false,
+                ),
+                Some("tool_call" | "tool_call_update") => {
+                    let (batch, cursor) = self.steps_of_succeeded_call(update)?;
+                    (batch, cursor, true)
+                }
+                _ => return None,
+            };
+        let emit_legacy = batch.explicit_empty
+            || !batch.todos.is_empty()
+            || (filter_skipped
+                && batch.skipped_count > 0
+                && batch.malformed_count == 0
+                && batch.truncated_count == 0);
+        if emit_legacy {
             let _ = self.tx.send(NormalizedProgressEvent::TodoList {
                 provider_item_id: None,
                 status: NormalizedItemStatus::InProgress,
-                todos,
+                todos: batch.todos.clone(),
             });
         }
+        Some(NormalizedTodoPlanChange::from_snapshot_batch(
+            None,
+            NormalizedItemStatus::InProgress,
+            batch,
+            true,
+            source_cursor,
+        ))
     }
 
-    fn steps_of_succeeded_call(&mut self, update: &Value) -> Option<Vec<NormalizedTodoEntry>> {
+    fn steps_of_succeeded_call(
+        &mut self,
+        update: &Value,
+    ) -> Option<(ParsedTodoBatch, Option<String>)> {
         let call = update.get("toolCallId").and_then(value_to_id)?;
         if !self.open_calls.contains_key(&call)
             && (!is_steps_tool(update) || self.open_calls.len() >= MAX_OPEN_CALLS)
         {
             return None;
         }
-        let steps = self.open_calls.entry(call.clone()).or_default();
-        if let Some(read) = update.pointer("/rawInput/steps").and_then(read_steps) {
-            *steps = Some(read);
+        let open = self.open_calls.entry(call.clone()).or_insert(OpenStepCall {
+            batch: None,
+            source_cursor: None,
+        });
+        if let Some(read) = update
+            .pointer("/rawInput/steps")
+            .and_then(|v| read_steps_with_completeness(v, true))
+        {
+            open.batch = Some(read);
+        }
+        if let Some(cursor) = extract_todo_source_cursor(update) {
+            open.source_cursor = Some(cursor);
         }
         let status = update.get("status").and_then(Value::as_str);
         if status.is_none_or(is_still_open) {
@@ -56,11 +107,15 @@ impl AcpTodoReader {
         }
         let ended = self.open_calls.remove(&call)?;
         if parse_item_status_for_event("", status) == NormalizedItemStatus::Completed {
-            ended
+            ended.batch.map(|batch| (batch, ended.source_cursor))
         } else {
             None
         }
     }
+}
+
+fn is_replay_update(update: &Value) -> bool {
+    update.pointer("/_meta/isReplay").and_then(Value::as_bool) == Some(true)
 }
 
 fn is_still_open(status: &str) -> bool {
@@ -79,19 +134,9 @@ pub(super) fn is_steps_tool(update: &Value) -> bool {
     }
 }
 
-fn read_steps(steps: &Value) -> Option<Vec<NormalizedTodoEntry>> {
-    let kept: Vec<&Value> = steps
-        .as_array()?
-        .iter()
-        .filter(|step| {
-            !step
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|status| status.trim().eq_ignore_ascii_case("skipped"))
-        })
-        .collect();
-    let todos = parse_todo_entries(kept.iter().copied());
-    (kept.is_empty() || !todos.is_empty()).then_some(todos)
+fn read_steps_with_completeness(steps: &Value, filter_skipped: bool) -> Option<ParsedTodoBatch> {
+    let arr = steps.as_array()?;
+    Some(parse_todo_entries_with_completeness(arr, filter_skipped))
 }
 
 #[cfg(test)]
@@ -339,5 +384,152 @@ mod tests {
             ]),
             Vec::<Value>::new()
         );
+    }
+
+    #[test]
+    fn plan_change_tracks_completeness_clear_malformed_skipped_truncated_and_replay() {
+        use super::super::live_progress::{
+            NormalizedTodoChangeSemantics, TodoEnvelopeContext, TodoEnvelopeError,
+        };
+        use af_protocol::session_todos::{TodoPlanChangeSemantics, TodoPlanSource};
+
+        let ctx = TodoEnvelopeContext {
+            session_id: "sess-acp",
+            root_thread_id: "thr-acp",
+            turn_id: "turn-acp",
+            attempt_id: "att-acp",
+            generation: 1,
+            plan_id: "plan-acp",
+            source: TodoPlanSource::NativeTool,
+            operation_id: "op-acp",
+            base_revision: 0,
+            correlation_id: "corr-acp",
+        };
+        let (tx, mut rx) = unbounded_channel();
+        let mut reader = AcpTodoReader::new(tx);
+
+        let clear = reader
+            .observe_with_plan_change(&json!({
+                "sessionUpdate": "plan",
+                "seq": 5,
+                "entries": [],
+            }))
+            .expect("explicit empty plan change");
+        assert!(clear.explicit_empty);
+        assert!(clear.complete_input);
+        assert_eq!(
+            clear.semantics,
+            NormalizedTodoChangeSemantics::ExplicitClear
+        );
+        assert_eq!(clear.source_cursor.as_deref(), Some("5"));
+        let clear_env = clear.to_envelope(&ctx).expect("clear envelope");
+        assert_eq!(clear_env.semantics, TodoPlanChangeSemantics::Clear);
+
+        let replay = reader.observe_with_plan_change(&json!({
+            "sessionUpdate": "plan",
+            "_meta": { "isReplay": true },
+            "entries": [{ "content": "Old", "status": "pending" }],
+        }));
+        assert!(replay.is_none());
+
+        let malformed = reader
+            .observe_with_plan_change(&json!({
+                "sessionUpdate": "plan",
+                "entries": [1, { "status": "pending" }],
+            }))
+            .expect("malformed plan change");
+        assert!(!malformed.explicit_empty);
+        assert!(!malformed.complete_input);
+        assert_eq!(malformed.malformed_count, 2);
+        assert_eq!(
+            malformed.semantics,
+            NormalizedTodoChangeSemantics::IncompleteSnapshot
+        );
+        assert_eq!(
+            malformed.to_envelope(&ctx),
+            Err(TodoEnvelopeError::IncompleteSnapshot)
+        );
+
+        let oversized: Vec<Value> = (0..258)
+            .map(|i| json!({ "content": format!("Step {i}"), "status": "pending" }))
+            .collect();
+        let truncated = reader
+            .observe_with_plan_change(&json!({
+                "sessionUpdate": "plan",
+                "entries": oversized,
+            }))
+            .expect("truncated plan change");
+        assert_eq!(truncated.entries.len(), 256);
+        assert_eq!(truncated.truncated_count, 2);
+        assert!(!truncated.complete_input);
+        assert_eq!(
+            truncated.to_envelope(&ctx),
+            Err(TodoEnvelopeError::IncompleteSnapshot)
+        );
+
+        assert!(
+            reader
+                .observe_with_plan_change(&steps_call(
+                    "skip-1",
+                    json!([
+                        { "title": "Inspect", "status": "done" },
+                        { "title": "Optional", "status": "skipped" },
+                    ]),
+                ))
+                .is_none()
+        );
+        let skipped = reader
+            .observe_with_plan_change(&ended("skip-1", "completed"))
+            .expect("skipped steps change");
+        assert!(!skipped.complete_input);
+        assert_eq!(skipped.skipped_count, 1);
+        assert_eq!(
+            skipped.semantics,
+            NormalizedTodoChangeSemantics::IncompleteSnapshot
+        );
+        assert_eq!(
+            skipped.to_envelope(&ctx),
+            Err(TodoEnvelopeError::IncompleteSnapshot)
+        );
+
+        assert!(
+            reader
+                .observe_with_plan_change(&steps_call(
+                    "fail-1",
+                    json!([{ "title": "Dropped", "status": "done" }]),
+                ))
+                .is_none()
+        );
+        assert!(
+            reader
+                .observe_with_plan_change(&ended("fail-1", "failed"))
+                .is_none()
+        );
+
+        assert!(
+            reader
+                .observe_with_plan_change(&steps_call(
+                    "ok-1",
+                    json!([
+                        { "id": "a", "title": "Inspect code", "status": "completed" },
+                        { "id": "b", "title": "Fix parser", "status": "in_progress" },
+                    ]),
+                ))
+                .is_none()
+        );
+        let ok = reader
+            .observe_with_plan_change(&ended("ok-1", "completed"))
+            .expect("complete steps change");
+        assert_eq!(ok.semantics, NormalizedTodoChangeSemantics::ReplaceComplete);
+        assert!(ok.complete_input);
+        let ok_env = ok.to_envelope(&ctx).expect("replace envelope");
+        assert_eq!(ok_env.semantics, TodoPlanChangeSemantics::ReplaceComplete);
+        assert_eq!(ok_env.entries.len(), 2);
+
+        let mut received = 0usize;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 4);
     }
 }

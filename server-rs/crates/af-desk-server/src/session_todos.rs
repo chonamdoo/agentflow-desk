@@ -10,9 +10,9 @@ use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::policy::{AutonomyInput, AutonomyLevel, ElevationGrant, effective_autonomy};
 use af_protocol::session_todos::{
-    SESSION_TODO_MAX_ENTRY_ID_CHARS, TodoCaptureKind, TodoNativeAvailability,
-    TodoPlanChangeEnvelope, TodoSessionScopeKind, TodoTrackingCapability, TodoTrackingContext,
-    TodoTrackingDecision, TodoTrackingMode, is_valid_id, resolve_todo_tracking_mode,
+    SESSION_TODO_MAX_ENTRY_ID_CHARS, TodoPlanChangeEnvelope, TodoSessionScopeKind,
+    TodoTrackingCapability, TodoTrackingContext, TodoTrackingDecision, TodoTrackingMode,
+    is_valid_id, resolve_todo_tracking_mode,
 };
 use af_redact::sha256_hex;
 use bytes::Bytes;
@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 use crate::event_hub::sync_db_events_and_notify;
 use crate::http_primitives::{RouteRequest, parse_query_map, run_db};
-use crate::providers::{BotRouting, SupportedProvider};
+use crate::providers::SupportedProvider;
 use crate::routes_wave0::json_response_opts;
 
 pub const SESSION_TODO_COMPLETION_AUTHORITY: &str = "session_todo_plan";
@@ -95,24 +95,9 @@ fn parse_history_limit_query(raw_query: Option<&str>) -> Result<usize, &'static 
 }
 
 fn todo_tracking_capability_for_provider(provider_id: &str) -> TodoTrackingCapability {
-    let Ok(provider) = SupportedProvider::from_id(provider_id) else {
-        return TodoTrackingCapability::UNKNOWN_FAIL_CLOSED;
-    };
-    let caps = provider.descriptor().capabilities;
-    let (native_availability, capture_kind) = if caps.live_todo_stream.is_supported() {
-        (TodoNativeAvailability::Available, TodoCaptureKind::Snapshot)
-    } else {
-        (TodoNativeAvailability::Unavailable, TodoCaptureKind::None)
-    };
-    let scoped_mcp = matches!(caps.room_routing, BotRouting::DeskMcpTools)
-        || matches!(caps.bot_routing, BotRouting::DeskMcpTools)
-        || caps.mcp_sse;
-    TodoTrackingCapability {
-        native_availability,
-        capture_kind,
-        can_disable_native: false,
-        scoped_mcp,
-    }
+    SupportedProvider::from_id(provider_id)
+        .map(SupportedProvider::todo_tracking_capability)
+        .unwrap_or(TodoTrackingCapability::UNKNOWN_FAIL_CLOSED)
 }
 
 struct TodoDecisionFacts<'a> {
@@ -879,8 +864,12 @@ pub async fn handle_session_todos_route(
 
 #[cfg(test)]
 mod tests {
-    use af_protocol::session_todos::{TodoTrackingMode, TodoTrackingReason};
+    use af_protocol::session_todos::{
+        TodoCaptureKind, TodoNativeAvailability, TodoTrackingMode, TodoTrackingReason,
+    };
     use serde_json::json;
+
+    use crate::providers::BotRouting;
 
     use super::*;
 
@@ -967,6 +956,33 @@ mod tests {
         assert_eq!(
             unknown_decision.reason,
             TodoTrackingReason::UnknownCapabilityFailClosed
+        );
+        assert_eq!(
+            todo_tracking_capability_for_provider(SupportedProvider::Claude.id()),
+            TodoTrackingCapability {
+                native_availability: TodoNativeAvailability::Available,
+                capture_kind: TodoCaptureKind::Delta,
+                can_disable_native: false,
+                scoped_mcp: true,
+            }
+        );
+        assert_eq!(
+            todo_tracking_capability_for_provider(SupportedProvider::Codex.id()),
+            TodoTrackingCapability {
+                native_availability: TodoNativeAvailability::Available,
+                capture_kind: TodoCaptureKind::Snapshot,
+                can_disable_native: false,
+                scoped_mcp: true,
+            }
+        );
+        assert_eq!(
+            todo_tracking_capability_for_provider(SupportedProvider::Agy.id()),
+            TodoTrackingCapability {
+                native_availability: TodoNativeAvailability::Available,
+                capture_kind: TodoCaptureKind::Snapshot,
+                can_disable_native: false,
+                scoped_mcp: true,
+            }
         );
     }
 
