@@ -128,8 +128,12 @@ internal fun OlderMessagesButton(
 
 internal enum class ConversationConnection { CONNECTED, CONNECTING, RECONNECTING, DISCONNECTED }
 
-internal fun conversationConnection(status: AgUiConnectionStatus): ConversationConnection = when (status) {
-    AgUiConnectionStatus.IDLE, AgUiConnectionStatus.LIVE -> ConversationConnection.CONNECTED
+internal fun conversationConnection(
+    status: AgUiConnectionStatus,
+    isLiveAttached: Boolean = false,
+): ConversationConnection = when (status) {
+    AgUiConnectionStatus.LIVE -> ConversationConnection.CONNECTED
+    AgUiConnectionStatus.IDLE -> if (isLiveAttached) ConversationConnection.DISCONNECTED else ConversationConnection.CONNECTED
     AgUiConnectionStatus.CONNECTING -> ConversationConnection.CONNECTING
     AgUiConnectionStatus.RECONNECTING -> ConversationConnection.RECONNECTING
     AgUiConnectionStatus.FAILED -> ConversationConnection.DISCONNECTED

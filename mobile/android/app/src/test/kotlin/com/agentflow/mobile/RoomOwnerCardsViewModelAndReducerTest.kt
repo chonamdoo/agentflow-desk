@@ -1484,4 +1484,124 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(vm.state.value.isConnectionLost)
         assertEquals("연결 끊긴 상태에서 작성", vm.state.value.composerInput)
     }
+
+    @Test
+    fun roomUpdateStopAndCardCommitConnectivityFailuresPreserveConnectionLostAfterEditInput() = runTest(mainDispatcher) {
+        val pendingCard = RoomOwnerCard(
+            cardId = "card-offline-1",
+            kind = RoomOwnerCardKind.ACTION_PROPOSAL,
+            roomId = "room-ops-offline",
+            chainId = "chain-1",
+            reason = "연결 확인",
+            status = RoomOwnerCardStatus.PENDING,
+            expiresAtEpochMs = 2_000_000_000_000L,
+        )
+        val room1 = RoomSummary(
+            roomId = "room-ops-offline",
+            name = "연결 오류 방",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "running",
+            state = "TURN_ACTIVE",
+            members = listOf("bot-a", "bot-b"),
+            ownerCards = listOf(pendingCard),
+        )
+        val offlineMessage = "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+        val baseState = RoomThreadReducer.loaded(RoomThreadReducer.opening(room1.roomId, room1), room1)
+
+        val afterUpdateFail = RoomThreadReducer.updateFailed(baseState, offlineMessage, roomId = room1.roomId)
+        assertTrue(afterUpdateFail.isConnectionLost)
+        val afterUpdateEdit = RoomThreadReducer.editInput(afterUpdateFail, "수정 실패 후 초안")
+        assertTrue(afterUpdateEdit.isConnectionLost)
+        assertNull(afterUpdateEdit.errorMessage)
+
+        val afterStopFail = RoomThreadReducer.stopFailed(baseState, offlineMessage, roomId = room1.roomId)
+        assertTrue(afterStopFail.isConnectionLost)
+        val afterStopEdit = RoomThreadReducer.editInput(afterStopFail, "중지 실패 후 초안")
+        assertTrue(afterStopEdit.isConnectionLost)
+        assertNull(afterStopEdit.errorMessage)
+
+        val afterCommitFail = RoomThreadReducer.cardCommitFailed(baseState, pendingCard.cardId, offlineMessage, roomId = room1.roomId)
+        assertTrue(afterCommitFail.isConnectionLost)
+        val afterCommitEdit = RoomThreadReducer.editInput(afterCommitFail, "카드 실패 후 초안")
+        assertTrue(afterCommitEdit.isConnectionLost)
+        assertNull(afterCommitEdit.errorMessage)
+
+        assertFalse(RoomThreadReducer.updateFailed(baseState, "권한이 없습니다", roomId = room1.roomId).isConnectionLost)
+        assertFalse(RoomThreadReducer.stopFailed(baseState, "이미 중지되었습니다", roomId = room1.roomId).isConnectionLost)
+        assertFalse(RoomThreadReducer.cardCommitFailed(baseState, pendingCard.cardId, "만료된 카드입니다", roomId = room1.roomId).isConnectionLost)
+
+        val repo = object : TestRoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(room1)
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = Result.failure(IOException("Failed to connect"))
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
+                Result.success(RoomSendResult(room = room1))
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                Result.failure(IOException("Connection reset"))
+            override suspend fun commitRoomCard(
+                roomId: String,
+                cardId: String,
+                actionKind: RoomCardActionKind,
+                optionId: String?,
+                params: Map<String, String>?,
+            ): Result<RoomCardCommitResult> = Result.failure(IOException("Network unreachable"))
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom(room1.roomId, room1)
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        vm.updateRoom(name = "변경 이름")
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+        vm.editInput("업데이트 실패 후 입력")
+        assertTrue(vm.state.value.isConnectionLost)
+        assertNull(vm.state.value.errorMessage)
+
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        vm.stopRoom()
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+        vm.editInput("중지 실패 후 입력")
+        assertTrue(vm.state.value.isConnectionLost)
+        assertNull(vm.state.value.errorMessage)
+
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        vm.commitOwnerCard(pendingCard, RoomCardActionKind.DISMISS, null, null, 1_796_214_000_000L)
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+        vm.editInput("카드 커밋 실패 후 입력")
+        assertTrue(vm.state.value.isConnectionLost)
+        assertNull(vm.state.value.errorMessage)
+
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+    }
 }

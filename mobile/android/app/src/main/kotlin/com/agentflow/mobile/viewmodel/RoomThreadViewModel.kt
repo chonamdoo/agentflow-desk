@@ -140,13 +140,12 @@ class RoomThreadViewModel @Inject constructor(
                     )
                 }
                 .onFailure { error ->
-                    val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 불러오지 못했습니다")
                     mutableState.value = RoomThreadReducer.loadFailed(
                         state = mutableState.value,
                         message = msg,
                         roomId = roomId,
-                        isConnectionLost = offlineError || HomeBriefingHelpers.isConnectivityError(msg),
+                        isConnectionLost = isOfflineError(error, msg),
                     )
                 }
         }
@@ -377,8 +376,15 @@ class RoomThreadViewModel @Inject constructor(
         viewModelScope.launch {
             val result = roomRepository.discard(context, record)
             if (!currentDelivery(epoch, context)) return@launch
-            val error = result.exceptionOrNull()?.message?.let(::formatUserFacingNetworkError)
-            val next = RoomThreadReducer.sendFailed(mutableState.value, error.orEmpty(), context.roomId)
+            val failure = result.exceptionOrNull()
+            val error = failure?.message?.let(::formatUserFacingNetworkError)
+            val offlineError = failure != null && isOfflineError(failure, error.orEmpty())
+            val next = RoomThreadReducer.sendFailed(
+                state = mutableState.value,
+                message = error.orEmpty(),
+                roomId = context.roomId,
+                isConnectionLost = mutableState.value.isConnectionLost || offlineError,
+            )
             if (next.roomId == context.roomId) {
                 val clearedHeld = if (result.isSuccess) next.heldExecutions.toPersistentMap().removing(record.id) else next.heldExecutions
                 mutableState.value = next.copy(
@@ -432,10 +438,7 @@ class RoomThreadViewModel @Inject constructor(
             }
             if (error != null) {
                 val message = formatUserFacingNetworkError(error.message ?: "그룹 메시지를 보내지 못했습니다")
-                val offlineError = error !is RoomDeliveryDeferred &&
-                    (error is IOException ||
-                        HomeBriefingHelpers.isConnectivityError(error.message) ||
-                        HomeBriefingHelpers.isConnectivityError(message))
+                val offlineError = error !is RoomDeliveryDeferred && isOfflineError(error, message)
                 next = RoomThreadReducer.sendFailed(
                     state = next,
                     message = message,
@@ -557,6 +560,7 @@ class RoomThreadViewModel @Inject constructor(
                             cardId = cleanCardId,
                             message = msg,
                             roomId = roomId,
+                            isConnectionLost = mutableState.value.isConnectionLost || isOfflineError(error, msg),
                         )
                         if (mutableState.value.roomId == roomId) {
                             messageChannel.trySend(msg)
@@ -604,7 +608,12 @@ class RoomThreadViewModel @Inject constructor(
                 }
                 .onFailure { error ->
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화 설정을 변경하지 못했습니다")
-                    mutableState.value = RoomThreadReducer.updateFailed(mutableState.value, msg, roomId = roomId)
+                    mutableState.value = RoomThreadReducer.updateFailed(
+                        state = mutableState.value,
+                        message = msg,
+                        roomId = roomId,
+                        isConnectionLost = mutableState.value.isConnectionLost || isOfflineError(error, msg),
+                    )
                     if (mutableState.value.roomId == roomId) {
                         messageChannel.trySend(msg)
                         if (msg.contains("다른 기기") || msg.contains("순서가 바뀌")) {
@@ -630,13 +639,23 @@ class RoomThreadViewModel @Inject constructor(
                 }
                 .onFailure { error ->
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 멈추지 못했습니다")
-                    mutableState.value = RoomThreadReducer.stopFailed(mutableState.value, msg, roomId = roomId)
+                    mutableState.value = RoomThreadReducer.stopFailed(
+                        state = mutableState.value,
+                        message = msg,
+                        roomId = roomId,
+                        isConnectionLost = mutableState.value.isConnectionLost || isOfflineError(error, msg),
+                    )
                     if (mutableState.value.roomId == roomId) {
                         messageChannel.trySend(msg)
                     }
                 }
         }
     }
+
+    private fun isOfflineError(error: Throwable, formattedMessage: String): Boolean =
+        error is IOException ||
+            HomeBriefingHelpers.isConnectivityError(error.message) ||
+            HomeBriefingHelpers.isConnectivityError(formattedMessage)
 
     override fun onCleared() {
         loadJob?.cancel()

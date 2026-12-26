@@ -52,7 +52,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiRole
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
@@ -686,9 +685,10 @@ fun BotThreadScreen(
                 }
             }
         }
+        val connection = conversationConnection(stream.connectionStatus, live.isLiveAttached)
         BotThreadMessageList(
             bot = bot,
-            connectionStatus = stream.connectionStatus,
+            connection = connection,
             workingCard = workingCard,
             onRetryWorking = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == true) {
                 { onToggleBotPaused(false) }
@@ -789,7 +789,7 @@ fun BotThreadScreen(
                 McpPreSendPreviewTray(servers = live.mcpPreviewServers)
             }
             BotChatComposerSlot(
-                connection = conversationConnection(stream.connectionStatus),
+                connection = connection,
                 onReconnect = onReconnect,
                 conversationId = live.conversationId,
                 composerStateFlow = composerStateFlow,
@@ -857,7 +857,7 @@ fun BotThreadScreen(
 @Composable
 private fun BotThreadMessageList(
     bot: BotSummary?,
-    connectionStatus: AgUiConnectionStatus,
+    connection: ConversationConnection,
     workingCard: WorkingCardModel?,
     onRetryWorking: (() -> Unit)?,
     historyError: String?,
@@ -943,7 +943,7 @@ private fun BotThreadMessageList(
         item(key = "bot-header", contentType = "bot-header") {
             BotThreadHeader(
                 bot = bot,
-                connectionStatus = connectionStatus,
+                connection = connection,
                 scope = scope,
                 estopActive = estopActive,
                 hostMode = hostMode,
@@ -1406,7 +1406,7 @@ private fun BotThreadMessageList(
 @Composable
 private fun BotThreadHeader(
     bot: BotSummary,
-    connectionStatus: AgUiConnectionStatus,
+    connection: ConversationConnection,
     scope: String,
     estopActive: Boolean,
     hostMode: HostMode,
@@ -1445,7 +1445,7 @@ private fun BotThreadHeader(
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             CardStateBadge(bot.cardState)
-            ConversationConnectionLine(conversationConnection(connectionStatus))
+            ConversationConnectionLine(connection)
         }
         if (MobileScope.isMobileOwner(scope)) {
             Row(
@@ -2006,10 +2006,9 @@ private fun BotChatComposerSlot(
 ) {
     val composer by composerStateFlow.collectAsStateWithLifecycle()
     val disconnected = connection == ConversationConnection.DISCONNECTED
-    val reconnecting = connection == ConversationConnection.RECONNECTING
+    val connected = connection == ConversationConnection.CONNECTED
     val enabled = lockReason == null
-    val canSend = !disconnected &&
-        !reconnecting &&
+    val canSend = connected &&
         (composer.input.isNotBlank() || composer.attachments.isNotEmpty()) &&
         !composer.isSending
     val directoryTarget = if (enabled && canSelectModel && canAttach) {
@@ -2051,7 +2050,7 @@ private fun BotChatComposerSlot(
         canSend = canSend,
         isSending = composer.isSending,
         onEdit = onEdit,
-        onSend = { if (!disconnected && !reconnecting) onSend() },
+        onSend = { if (connected) onSend() },
         enabled = enabled,
         isRunning = isRunning,
         isStopping = isStopping,

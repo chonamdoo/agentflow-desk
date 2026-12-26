@@ -1201,9 +1201,17 @@ class BotLiveViewModel @Inject constructor(
             hydrateGenUiBlocks(bot.botId, bot.displayName)
         } else {
             hasSeenRealtimeDisconnect = false
+            val nextConnectionStatus = if (streamStatus == AgUiConnectionStatus.FAILED ||
+                streamStatus == AgUiConnectionStatus.RECONNECTING ||
+                (current.isLiveAttached && streamStatus == AgUiConnectionStatus.IDLE)
+            ) {
+                AgUiConnectionStatus.RECONNECTING
+            } else {
+                AgUiConnectionStatus.CONNECTING
+            }
             mutableState.value = current.copy(
                 bot = bot,
-                streamState = AgUiStreamState(),
+                streamState = AgUiStreamState(connectionStatus = nextConnectionStatus),
                 isLiveAttached = false,
             )
             projectConversationStop()

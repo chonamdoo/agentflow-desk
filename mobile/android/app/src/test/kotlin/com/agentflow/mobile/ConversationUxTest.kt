@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.items
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -30,6 +31,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -37,11 +39,15 @@ import com.agentflow.mobile.core.model.BotBrowserActivityState
 import com.agentflow.mobile.core.model.BotBrowserWallAlert
 import com.agentflow.mobile.core.model.BotBrowserWallKind
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -55,7 +61,10 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.repository.BotStreamRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
+import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.DistanceFromEnd
 import com.agentflow.mobile.ui.components.ScrollToEndTracker
@@ -65,11 +74,14 @@ import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -207,6 +219,7 @@ class ConversationUxTest {
             stateRaw = "active",
         )
         var status by mutableStateOf(AgUiConnectionStatus.FAILED)
+        var attached by mutableStateOf(true)
         val composerFlow = MutableStateFlow(BotChatComposerState())
         var sent = 0
         var reconnected = 0
@@ -218,6 +231,7 @@ class ConversationUxTest {
                         bot = bot,
                         conversationId = "conv-1",
                         streamState = AgUiStreamState(connectionStatus = status),
+                        isLiveAttached = attached,
                     ),
                     composerStateFlow = composerFlow,
                     inbox = InboxUiState(),
@@ -250,6 +264,25 @@ class ConversationUxTest {
         compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         assertEquals(1, reconnected)
 
+        compose.runOnIdle {
+            status = AgUiConnectionStatus.IDLE
+            attached = true
+        }
+        compose.waitForIdle()
+        input.assertTextContains("오프라인 초안")
+        compose.onNodeWithContentDescription("보내기").assertIsNotEnabled()
+        input.performImeAction()
+        compose.waitForIdle()
+        assertEquals(0, sent)
+
+        compose.runOnIdle { status = AgUiConnectionStatus.CONNECTING }
+        compose.waitForIdle()
+        input.assertTextContains("오프라인 초안")
+        compose.onNodeWithContentDescription("보내기").assertIsNotEnabled()
+        input.performImeAction()
+        compose.waitForIdle()
+        assertEquals(0, sent)
+
         compose.runOnIdle { status = AgUiConnectionStatus.RECONNECTING }
         compose.waitForIdle()
         input.assertTextContains("오프라인 초안")
@@ -260,6 +293,116 @@ class ConversationUxTest {
 
         compose.runOnIdle { status = AgUiConnectionStatus.LIVE }
         compose.waitForIdle()
+        compose.onNodeWithContentDescription("보내기").assertIsEnabled().performClick()
+        assertEquals(1, sent)
+    }
+
+    @Test
+    fun botThreadManualReconnectViaViewModelBlocksSendAcrossEntireTransition() {
+        val bot = BotSummary(
+            botId = "bot-reconnect",
+            slug = "bot-reconnect",
+            displayName = "재연결 봇",
+            role = "assistant",
+            cardState = CardState.IDLE,
+            characterState = BotCharacterState.IDLE,
+            hueSlot = BotIdentity.of("bot-reconnect").hue,
+            policyEpoch = 1,
+            stateRaw = "active",
+        )
+        val streams = mutableListOf<MutableSharedFlow<AgUiStreamSignal>>()
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> {
+                val flow = MutableSharedFlow<AgUiStreamSignal>(replay = 4)
+                streams += flow
+                return flow
+            }
+        }
+        val chatRepo = object : TestBotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
+                Result.success(BotChatThread(conversationId = "conv-reconnect"))
+
+            override suspend fun sendMessage(
+                botId: String,
+                prompt: String,
+                conversationId: String?,
+                selection: ChatModelOption?,
+            ): Result<BotChatSendResult> = Result.success(BotChatSendResult(conversationId = "conv-reconnect"))
+        }
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+                Result.failure(UnsupportedOperationException())
+        }
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
+        var sent = 0
+        vm.attach(bot)
+        compose.setContent {
+            val live by vm.state.collectAsState()
+            AgentFlowTheme {
+                BotThreadScreen(
+                    bot = bot,
+                    live = live,
+                    composerStateFlow = vm.composerState,
+                    inbox = InboxUiState(),
+                    nowMs = 1_000L,
+                    dispatchInbox = {},
+                    formStates = persistentMapOf(),
+                    onSubmitForm = { _, _ -> },
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onOpenApproval = {},
+                    onBack = {},
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    onEditChatInput = vm::editChatInput,
+                    onSendChatMessage = { sent += 1 },
+                    onReconnect = vm::reconnectIfDisconnected,
+                )
+            }
+        }
+        compose.waitForIdle()
+        streams.first().tryEmit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+        compose.waitForIdle()
+
+        val input = compose.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("수동 재연결 초안")
+        compose.waitForIdle()
+        compose.onNodeWithTag("conversation-disconnected-note").assertIsDisplayed()
+        compose.onNodeWithContentDescription("보내기").assertIsNotEnabled()
+        input.performImeAction()
+        compose.waitForIdle()
+        assertEquals(0, sent)
+
+        compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
+        compose.waitForIdle()
+        assertEquals(2, streams.size)
+        assertEquals(AgUiConnectionStatus.RECONNECTING, vm.state.value.streamState.connectionStatus)
+        input.assertTextContains("수동 재연결 초안")
+        compose.onNodeWithContentDescription("보내기").assertIsNotEnabled()
+        input.performImeAction()
+        compose.waitForIdle()
+        assertEquals(0, sent)
+
+        streams.last().tryEmit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.CONNECTING))
+        compose.waitForIdle()
+        assertEquals(AgUiConnectionStatus.CONNECTING, vm.state.value.streamState.connectionStatus)
+        input.assertTextContains("수동 재연결 초안")
+        compose.onNodeWithContentDescription("보내기").assertIsNotEnabled()
+        input.performImeAction()
+        compose.waitForIdle()
+        assertEquals(0, sent)
+
+        streams.last().tryEmit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        compose.waitForIdle()
+        assertEquals(AgUiConnectionStatus.LIVE, vm.state.value.streamState.connectionStatus)
+        input.assertTextContains("수동 재연결 초안")
         compose.onNodeWithContentDescription("보내기").assertIsEnabled().performClick()
         assertEquals(1, sent)
     }
