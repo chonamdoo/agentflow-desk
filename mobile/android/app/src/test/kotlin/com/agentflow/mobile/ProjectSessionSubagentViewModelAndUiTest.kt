@@ -10,6 +10,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostPreview
@@ -18,6 +19,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SubagentItem
 import com.agentflow.mobile.core.model.SubagentStatus
@@ -35,6 +37,8 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.subagent.SubagentUiState
 import java.io.IOException
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.FinishedAnswers
+import com.agentflow.mobile.ui.projectAnswers
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
@@ -110,6 +114,143 @@ class ProjectSessionSubagentViewModelAndUiTest {
         val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
         override fun observeEvents(): Flow<DeskRealtimeEvent> = events
         override fun observeSessionEvents(): Flow<DeskRealtimeEvent> = events
+    }
+
+    @Test
+    fun answersFromEveryProviderAreReadTheSameWay() = runTest(testDispatcher) {
+        for (provider in listOf("claude", "codex", "agy", "local-llm")) {
+            var messages = persistentListOf(ProjectSessionMessage("q", BotChatRole.USER, "정리해 줘"))
+            val repo = object : TestProjectSessionRepository {
+                override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                    Result.success("queued")
+
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(
+                            sessionId = sessionId, projectId = "proj-1", title = "대화", status = "idle", provider = provider,
+                        ),
+                        messages = messages,
+                    ),
+                )
+            }
+            val vm = ProjectSessionViewModel(
+                repository = repo,
+                realtimeRepository = FakeRealtimeRepo(),
+                hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+            )
+            val answers = FinishedAnswers()
+            fun next() = vm.state.value.let {
+                answers.next(!it.isLoading, it.historyEpoch, false, projectAnswers(it.messages))
+            }
+            assertEquals(provider, emptyList<Any>(), next())
+            vm.openSession("sess-1", "proj")
+            runCurrent()
+            assertEquals(provider, emptyList<Any>(), next())
+
+            messages = messages.add(ProjectSessionMessage("a", BotChatRole.ASSISTANT, "새 답"))
+            vm.refresh()
+            runCurrent()
+            assertEquals(provider, listOf("새 답"), next().map { it.markdown })
+            vm.closeSession("sess-1")
+        }
+    }
+
+    @Test
+    fun repeatedDisconnectsCountAsOneBreakSoAnswersFinishedMeanwhileAreStillNew() = runTest(testDispatcher) {
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "대화", status = "running"),
+                ),
+            )
+            override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                Result.success("queued")
+        }
+        val rt = FakeRealtimeRepo()
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            realtimeRepository = rt,
+            hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+        )
+        vm.openSession("sess-1", "proj")
+        runCurrent()
+        val opened = vm.state.value.historyEpoch
+
+        val seen = List(3) {
+            rt.events.emit(DeskRealtimeEvent.Disconnected("ws_failure", 1_000L))
+            runCurrent()
+            vm.refresh()
+            runCurrent()
+            vm.state.value.historyEpoch
+        }
+
+        assertEquals(List(3) { opened + 1 }, seen)
+        vm.closeSession("sess-1")
+    }
+
+    @Test
+    fun interruptTurnBumpsEpochSoDelayedStoppedAnswerIsNotReadAloud() = runTest(testDispatcher) {
+        val q1 = ProjectSessionMessage("q1", BotChatRole.USER, "작업해 줘")
+        val stoppedAnswer = ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "중단된 답")
+        val nextAnswer = ProjectSessionMessage("a2", BotChatRole.ASSISTANT, "다음 답")
+        var messages = persistentListOf(q1)
+        var status = "running"
+        val interruptGate = CompletableDeferred<Result<String>>()
+        val delayedReloadGate = CompletableDeferred<Unit>()
+        var loadCount = 0
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCount += 1
+                if (loadCount == 2) delayedReloadGate.await()
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "대화", status = status),
+                        messages = messages,
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                Result.success("queued")
+
+            override suspend fun interruptSession(sessionId: String): Result<String> = interruptGate.await()
+        }
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            realtimeRepository = FakeRealtimeRepo(),
+            hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+        )
+        val answers = FinishedAnswers()
+        fun feed() = vm.state.value.let {
+            answers.next(!it.isLoading, it.historyEpoch, it.isInterrupting, projectAnswers(it.messages))
+        }
+
+        assertEquals(emptyList<Any>(), feed())
+        vm.openSession("sess-1", "proj")
+        runCurrent()
+        assertEquals(emptyList<Any>(), feed())
+
+        vm.interruptTurn("sess-1")
+        runCurrent()
+        assertTrue(vm.state.value.isInterrupting)
+        assertEquals(emptyList<Any>(), feed())
+
+        status = "idle"
+        messages = persistentListOf(q1, stoppedAnswer)
+        interruptGate.complete(Result.success("interrupted"))
+        runCurrent()
+        assertEquals(false, vm.state.value.isInterrupting)
+        assertEquals(emptyList<Any>(), feed())
+
+        delayedReloadGate.complete(Unit)
+        runCurrent()
+        assertEquals(emptyList<Any>(), feed())
+
+        messages = persistentListOf(q1, stoppedAnswer, nextAnswer)
+        vm.refresh()
+        runCurrent()
+        assertEquals(listOf("다음 답"), feed().map { it.markdown })
+        vm.closeSession("sess-1")
     }
 
     @Test

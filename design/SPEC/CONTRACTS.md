@@ -734,6 +734,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
+- **보관된 대화의 복원과 정리 (`#3382`).** `POST /api/sessions/:id/unarchive`는 역할 대화면 `409 role_session_archived`, 보관된 프로젝트면 `409 project_archived`이고 쓰기 0이다. 보관된 역할 대화에서도 중단과 줄 비우기는 된다.
 - **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
 - **읽기 전용 휴대폰의 알림 등록 (`#3382`).** `mobile:readonly`는 자기 기기의 푸시 등록과 해제(`POST`·`DELETE /api/mobile/push-token`)를 할 수 있다. 다른 기기의 것은 바꿀 수 없다.
@@ -762,6 +763,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - **`publish`**: `af publish --run <run>`(§3.8). 헤드리스 호스트의 `publish` 전용 자격 경계는 §7.1을 그대로 따르며, 1차 공장의 GitHub 읽기(`gh`)는 사용자가 `gh auth login`을 해 둔 기계에서만 연다(H5; 미인증 시 `worker.reason = "gh_unauthenticated"`). 공장 루프가 스스로 하는 `gh` 쓰기는 감시를 켠 프로젝트의 되돌리기 PR 초안 생성(`gh pr revert --draft`) 하나다(§52.4, 2026-12-22 승인).
   - **`abort`**: `af abort --run <run> --cause user`(§3.5). 전역 또는 프로젝트 `kill switch`로 미발행 빌드를 멈출 때만 부른다. `--cause` 집합(`user|hold`, §3.5)은 넓히지 않는다.
   - **금지 동사.** **`af merge --expect`(§16.6, 사람 주체 전용 — 1차 자동 병합 금지, `autoMerge: true`는 `409 auto_merge_unavailable`)**, `continue`(특히 `--approve`), `spec approve`, `decision answer`, `pause`, `resume`, `hold`, `project`, `install`, `gc`, `review set`, `skill`·`stack` 쓰기 동사 등 위 다섯 종 밖의 모든 `af` 동사는 공장 루프가 부를 수 없다. 자동 병합은 3차(S12)에서 §16.6 별도 계약 개정 뒤에만 연다.
+- **공장 설정 검증과 거절.** PUT /api/projects/:id/autonomy와 PATCH /api/projects/:id의 limits(factoryLimits)와 tuning은 서버가 저장하고 적용하는 키만 받는다. 모르는 키나 지원하지 않는 키가 있으면 저장하지 않고 400 invalid_request로 거절한다. autoMerge: true는 프로젝트 모드와 호출 경로를 가리지 않고 409 auto_merge_unavailable로 거절한다. 감시 시간은 §52.2대로 limits.mainCiWatchSeconds(초) 하나만 쓴다.
 - **호출의 유일한 근거는 `board`.** 공장 루프는 직전 `af` 호출의 표준 출력이나 서버 DB 행을 근거로 다음 `af` 동사를 이어 부르지 않는다. 모든 쓰기 호출은 해당 pass에서 새로 읽은 `af status --board`의 **안정 필드**(§19; 진단 필드 금지)로 전제를 확인한 뒤 단발 멱등 호출로 낸다:
   1. `af start`: board에 같은 `origin`의 끝나지 않은 run과 `queued` 요청이 없고 `control.hold == null`일 때만 부른다. `--request-id`는 호출 전에 항목에 먼저 기록하고 재시도·복구 시 같은 값을 재사용한다(§3.4 멱등성, I2). 일시적 거절(`busy`, `on_hold`, `at_capacity`, §3.4)은 실패로 세지 않는다.
   2. `af publish`: board가 해당 run의 `desired == "done"`을 보이고 `prs[]`에 그 run의 PR이 없을 때만 부른다(I3; §3.8 멱등성). 종료 코드 0이나 워커 프로세스 종료는 완료가 아니다(§7.5 P3).
@@ -2503,6 +2505,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **리뷰 대화와 옆 대화.** `forkedFrom.kind`가 `review`나 `side_chat`인 세션은 실행 형태의 상한이 읽기 전용이다. `PATCH /api/sessions/:id`가 이 세션의 `autonomy`를 읽기 전용보다 높이면 `409 session_read_only`로 거부하고 아무것도 바꾸지 않는다. 권한을 적지 않은 포크는 읽기 전용을 물려받는다.
 - **무인 실행 도구 및 승인 질문.** 무인 실행(일정, 자동화, 역할 깨우기, PM 런타임, 웹훅)은 `Ask::Reject`로 승인 질문을 즉시 거절하되, 읽기 도구는 유지한다(`NoTools`/`--tools ""`로 강등하지 않으며 `agy` 자동화가 기본 설정에서 `capability_unavailable`로 실패하지 않게 하고, Codex `supervised`는 무인·대화형 모두 신규 실행 `--sandbox read-only`·재개 `-c sandbox_mode="read-only"`와 `-c approval_policy="never"`를 함께 강제해 사용자 로컬 Codex 설정으로 권한이 넓어지지 않게 한다; `#676`). PM 런타임과 역할 깨우기 턴도 같은 무인 규칙을 적용해 판정(`Ask::Reject`)과 실제 실행(대화형 질문 비활성·즉시 거절)이 일치하게 한다.
 - **외부 MCP (`P6`).** 외부 MCP 서버(변경형 `mutating_requires_approval` 포함)는 `effective_autonomy` 정책 결과를 그대로 소비한다. 소유자 승인으로 유효 권한이 `auto` 또는 `full`(`WorkspaceAutoEdit`, `FullBypass`, `BotWorkspaceWrite`)이거나 실시간 승인 질문 경로가 있는 프로바이더(`claude`, `agy`)의 소유자가 직접 고른 대화형 `supervised` 세션(호출마다 승인 질문)이면 첨부하고, 승인 질문을 거절로 닫는 실행(무인 실행)이나 `supervised` 이하로 좁혀진 실행에서는 변경형 외부 MCP를 첨부하지 않는다. 실시간 승인 질문 경로가 없는 `codex` 대화형 `supervised` 세션에서는 읽기 전용 외부 MCP(`read_only`)만 유지하고 변경형 외부 MCP는 제외한다(`IsolationScope::Session`·`IsolationScope::Bot` 공통; 페일오버 시도는 정책 판정 뒤 MCP를 준비하며, 내부 Desk MCP(`work-items`, `afdesk_pm`, `readonly_mcp`, `af_skills`)는 자체 가드·CAS로 통제되는 별도 범위다; `#676`).
+- **봇이 목표·결정을 읽는 길 (`#3381`).** 봇은 읽기 전용 도구 `get_bot_dashboard`로 필요할 때만 자기 목표·결정 화면의 확정된 내용을 읽는다. 턴마다 넣지 않는다.
 - **원격 MCP 목록의 허용 주소.** `POST /api/mcp-marketplace/refresh-remote`는 `settings.mcp.remoteRegistryHosts`를 읽는다. 목록이 비어 있으면 주소를 더 제한하지 않는다(https, 사설 주소 차단 등 기존 검사는 그대로다). 하나라도 있으면 요청 주소의 호스트 이름이 목록의 한 항목과 정확히 같을 때만 받고(하위 도메인 제외, 포트는 보지 않음), 아니면 네트워크 요청 없이 `403 remote_registry_host_not_allowed`로 거절한다. 다른 주소로 넘기는 응답(redirect)은 따라가지 않는다. 저장된 목록을 읽지 못하거나 형식이 틀리면 비어 있는 것으로 보지 않고 `409 remote_registry_hosts_unreadable`로 거절한다.
 - **소유자 전용 설정·프로젝트 키.** `POST /api/projects`·`PATCH /api/projects/:id`의 `autonomy`, `PATCH /api/settings`의 `autonomy`·`projects.*`(비객체 삭제 우회 포함)·`providers.blackboxModels`·`mcp.remoteRegistryHosts`(비객체 `mcp`로 지우는 우회 포함)는 소유자 전용이며 비소유자 요청 시 HTTP 403 `owner_required`로 거부한다. 새 설정 키와 기본값은 `settings.autonomy.ownerCap` = `"full"`, `settings.autonomy.unattendedCap` = `"full"`, `settings.providers.blackboxModels` = `[]`이다.
 - **블랙박스 노드.** 프로바이더가 제공하는 자체 오케스트레이터(하위 실행을 스스로 띄우는 모드; `role == "blackbox"`, `startMeta.blackbox`/`nodeKind`/`executionKind`, 또는 정규화·기본 모델 해석 결과가 `settings.providers.blackboxModels`에 일치하는 경우)는 안을 들여다보지 않고 밖에서만 경계 짓는 노드다. 이 절의 정지·프로바이더·모델·권한 판정을 노드 전체에 적용하고, 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않는다. 노드가 만든 저장소 변경의 완료는 `run.done`으로만 판정한다(§26.1).
@@ -4903,9 +4906,17 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 `§11`에 `POST /api/prs/:id/merge`의 `sha`/`headSha` 필수 계약을 추가했다. 프로젝트 권한·PR 조회 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 권한 없는 호출자의 `403 project_forbidden`, 불일치·형식 오류의 `400 invalid_request`, 오래된 head SHA의 `409 head_sha_mismatch`는 유지한다. 소유자 승인("전체다 하자")을 받았다. 영향 범위는 `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다.
 
+### 2026-12-25 · #3381 봇이 목표·결정을 읽는 길 (`§30.5`)
+
+소유자 승인(2026-12-25)에 따라 봇이 읽기 전용 도구로 자기 목표·결정 화면의 확정된 내용을 읽는다. 봇이 이 내용을 몰랐기 때문이다. 턴마다 넣으면 토큰이 늘어 필요할 때만 읽게 했다. 적용 대상은 `af-desk-server`다.
+
 ### 2026-12-25 · #3382 읽기 전용 휴대폰의 알림 등록 (`§7.6`)
 
 소유자 승인(2026-12-25)에 따라 읽기 전용 휴대폰이 자기 기기의 푸시만 등록·해제할 수 있게 권한을 넓혔다. 읽기 전용 휴대폰에서 알림을 켤 수 없었기 때문이다. 적용 대상은 `af-desk-server`다.
+
+### 2026-12-25 · #3382 보관된 대화의 복원과 정리 (`§7.6`)
+
+소유자 승인(2026-12-25)에 따라 역할 대화와 보관된 프로젝트의 대화는 복원하지 않고, 보관된 역할 대화에서도 중단과 줄 비우기를 허용했다. PM 대화가 둘이 될 수 있었고, 남은 일을 비우지 못해 지울 수 없었기 때문이다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #3316 업데이트 확인 주소가 없을 때 (`§38`)
 

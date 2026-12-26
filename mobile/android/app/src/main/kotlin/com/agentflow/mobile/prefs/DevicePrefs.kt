@@ -12,11 +12,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+enum class ReadAloudScope(val label: String, val maxChars: Int, val maxSentences: Int) {
+    SUMMARY("요약만", 220, 2),
+    FULL("전체", Int.MAX_VALUE, Int.MAX_VALUE),
+}
+
 enum class DisplayMode(val label: String) { SYSTEM("시스템 설정"), LIGHT("밝게"), DARK("어둡게") }
 
 data class DevicePrefsState(
     val notificationsEnabled: Boolean = true,
     val readAloud: Boolean = false,
+    val readAloudScope: ReadAloudScope = ReadAloudScope.SUMMARY,
     val quietHours: Boolean = false,
     val quietStart: LocalTime = LocalTime.of(22, 0),
     val quietEnd: LocalTime = LocalTime.of(7, 0),
@@ -51,6 +57,8 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         DevicePrefsState(
             notificationsEnabled = prefs.getBoolean("notifications", true),
             readAloud = prefs.getBoolean("read_aloud", false),
+            readAloudScope = ReadAloudScope.entries.find { it.name == prefs.getString("read_aloud_scope", null) }
+                ?: ReadAloudScope.SUMMARY,
             quietHours = prefs.getBoolean("quiet_hours", false),
             quietStart = LocalTime.ofSecondOfDay(prefs.getLong("quiet_start", 22 * 3600L)),
             quietEnd = LocalTime.ofSecondOfDay(prefs.getLong("quiet_end", 7 * 3600L)),
@@ -72,6 +80,11 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         prefs.edit().putLong("quiet_start", start.toSecondOfDay().toLong())
             .putLong("quiet_end", end.toSecondOfDay().toLong()).apply()
         mutable.value = mutable.value.copy(quietStart = start, quietEnd = end)
+    }
+
+    fun setReadAloudScope(scope: ReadAloudScope) {
+        prefs.edit().putString("read_aloud_scope", scope.name).apply()
+        mutable.value = mutable.value.copy(readAloudScope = scope)
     }
 
     fun setDisplayMode(mode: DisplayMode) {

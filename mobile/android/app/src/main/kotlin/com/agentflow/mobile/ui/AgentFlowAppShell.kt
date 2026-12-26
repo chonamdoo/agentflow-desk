@@ -273,7 +273,7 @@ fun AgentFlowAppShell(
             delay(30_000)
         }
     }
-    val speak = rememberSpeaker()
+    val speaker = rememberSpeaker()
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, homeViewModel, qaViewModel, hostResourcesViewModel) {
@@ -784,6 +784,7 @@ fun AgentFlowAppShell(
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
                 com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
+                LocalSpeaker provides speaker,
             ) {
             NavDisplay(
                 backStack = backStack,
@@ -1192,6 +1193,16 @@ fun AgentFlowAppShell(
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
+                    ReadFinishedAnswers(
+                        screen = key.sessionId,
+                        conversation = key.sessionId,
+                        loaded = sessionSynced && !projectSessionState.isLoading,
+                        loadEpoch = projectSessionState.historyEpoch,
+                        stopped = projectSessionState.isInterrupting,
+                        answers = projectAnswers(projectSessionState.messages),
+                        prefs = prefs,
+                        speaker = speaker,
+                    )
                     val pmSessionProjectId = projectSessionState.session
                         ?.takeIf { sessionSynced && it.role.equals("pm", ignoreCase = true) }
                         ?.projectId
@@ -1855,12 +1866,16 @@ fun AgentFlowAppShell(
                             botLiveViewModel.setVisible(key.botId, false)
                         }
                     }
-                    val finished = botLiveState.streamState.lastOutcome
-                    LaunchedEffect(finished) {
-                        if (finished != null && prefs.readAloud) {
-                            botLiveState.streamState.messages.lastOrNull()?.content?.takeIf { it.isNotBlank() }?.let(speak)
-                        }
-                    }
+                    ReadFinishedAnswers(
+                        screen = key.botId,
+                        conversation = botLiveState.conversationId,
+                        loaded = botLiveState.bot?.botId == key.botId && !botLiveState.isLoadingHistory,
+                        loadEpoch = botLiveState.historyEpoch,
+                        stopped = botLiveState.conversationStop?.phase?.isInProgress == true,
+                        answers = botAnswers(botLiveState.chatMessages),
+                        prefs = prefs,
+                        speaker = speaker,
+                    )
                     val botApprovals = remember(visibleApprovals, inboxState.outboundSends, key.botId) {
                         botApprovalCards(visibleApprovals, inboxState, key.botId)
                     }
@@ -2070,6 +2085,7 @@ fun AgentFlowAppShell(
                         prefs = prefs,
                         onNotifications = settingsViewModel::setNotifications,
                         onReadAloud = settingsViewModel::setReadAloud,
+                        onReadAloudScope = settingsViewModel::setReadAloudScope,
                         onQuietHours = settingsViewModel::setQuietHours,
                         onQuietRange = settingsViewModel::setQuietRange,
                         onDisplayMode = settingsViewModel::setDisplayMode,

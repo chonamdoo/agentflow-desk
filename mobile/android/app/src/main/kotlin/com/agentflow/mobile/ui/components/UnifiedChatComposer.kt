@@ -102,6 +102,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.ui.LocalSpeaker
 
 internal enum class ComposerPrimaryActionMode {
     SENDING,
@@ -184,6 +185,11 @@ internal fun UnifiedChatComposer(
         activeVoice.bindDestination(destination)
         activeVoice.setLocked(!enabled || isSending)
         if (isRunning || isStopping) activeVoice.discardSend()
+    }
+    val speaker = LocalSpeaker.current
+    DisposableEffect(speaker, activeVoice.state.isListening) {
+        speaker?.listen(activeVoice.state.isListening)
+        onDispose { speaker?.listen(false) }
     }
     val hasFiles = attachments.isNotEmpty()
     val voiceMode = activeVoice.state.isListening || activeVoice.pendingSend != null

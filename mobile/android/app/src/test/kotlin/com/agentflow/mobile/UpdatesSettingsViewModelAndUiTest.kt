@@ -89,6 +89,7 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.prefs.ReadAloudScope
 import com.agentflow.mobile.ui.ShellScreen
 import com.agentflow.mobile.ui.screens.ConnectionBrowser
 import com.agentflow.mobile.ui.screens.ProjectDrawer
@@ -391,6 +392,63 @@ class UpdatesSettingsViewModelAndUiTest {
         val pushOff = "승인이 필요할 때만 알립니다. 앱이 화면에 떠 있지 않으면 알림이 오지 않습니다"
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(pushOff))
         composeRule.onNodeWithText(pushOff).assertIsDisplayed()
+    }
+
+    @Test
+    fun theReadingScopeIsChosenUnderTheVoiceReadingRow() {
+        val chosen = mutableListOf<ReadAloudScope>()
+        var prefs by mutableStateOf(DevicePrefsState())
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                SettingsScreen(
+                    host = null,
+                    serverVersion = null,
+                    reachable = false,
+                    prefs = prefs,
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onReadAloudScope = { chosen += it },
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = false,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = UpdatesUiState(),
+                    onRefreshUpdates = {},
+                    onRequestProviderCliUpdate = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("알림 · 음성"))
+        composeRule.onNodeWithText("알림 · 음성").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("음성 읽기"))
+        composeRule.onNodeWithTag("read-aloud-scope").assertDoesNotExist()
+
+        prefs = prefs.copy(readAloud = true)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("read-aloud-scope").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("전체").performClick()
+
+        assertEquals(listOf(ReadAloudScope.FULL), chosen)
     }
 
     private class FakeWorkspace : Workspace {

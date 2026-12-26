@@ -501,6 +501,90 @@ fn verify_session_issue_link(
     proven.then_some(number)
 }
 
+pub fn session_issue_matches_cached_issue(
+    parsed: &Value,
+    cached_number: i64,
+    cached_url: &str,
+) -> bool {
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    let Some(number) = obj
+        .get("number")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0 && n == cached_number)
+    else {
+        return false;
+    };
+
+    let has_url = obj.get("url").is_some_and(|v| !v.is_null());
+    let has_html_url = obj.get("htmlUrl").is_some_and(|v| !v.is_null());
+    let has_host = obj.get("host").is_some_and(|v| !v.is_null());
+    let has_repository = obj.get("repository").is_some_and(|v| !v.is_null());
+    let has_repo_fields = has_repository
+        || obj.get("owner").is_some_and(|v| !v.is_null())
+        || obj.get("repo").is_some_and(|v| !v.is_null())
+        || obj.get("fullName").is_some_and(|v| !v.is_null())
+        || obj.get("slug").is_some_and(|v| !v.is_null());
+
+    if !has_url && !has_html_url && !has_host && !has_repo_fields {
+        return true;
+    }
+
+    let Some(expected) = parse_issue_url(cached_url) else {
+        return false;
+    };
+    if expected.number != number {
+        return false;
+    }
+
+    if let Some(host_val) = obj.get("host").filter(|v| !v.is_null()) {
+        let Some(host_key) = host_val.as_str().and_then(parse_valid_host) else {
+            return false;
+        };
+        if host_key != expected.host {
+            return false;
+        }
+    }
+
+    for key in ["url", "htmlUrl"] {
+        if let Some(url_val) = obj.get(key).filter(|v| !v.is_null()) {
+            let Some(url_str) = url_val.as_str() else {
+                return false;
+            };
+            let Some(parsed_url) = parse_issue_url(url_str) else {
+                return false;
+            };
+            if parsed_url.number != number
+                || parsed_url.repo != expected.repo
+                || parsed_url.host != expected.host
+            {
+                return false;
+            }
+        }
+    }
+
+    if let Some(repo_val) = obj.get("repository").filter(|v| !v.is_null()) {
+        let Some(parsed_repo) = repo_val.as_str().and_then(parse_explicit_repo_slug) else {
+            return false;
+        };
+        if parsed_repo.canonical != expected.repo {
+            return false;
+        }
+    }
+
+    if let Some(repo_check) = extract_explicit_repo_from_issue_obj(obj) {
+        let Ok(field_repo) = repo_check else {
+            return false;
+        };
+        if field_repo != expected.repo {
+            return false;
+        }
+    }
+
+    true
+}
+
 fn verify_factory_item_issue_link(
     work_key: &str,
     state: &ItemState,

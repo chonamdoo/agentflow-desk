@@ -48,7 +48,8 @@ const PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL: &str = "COALESCE(CASE WHEN forked_from
 pub(crate) use af_desk_db_core::{PROJECT_SELECT, get_project_on_conn, row_to_project};
 
 pub(crate) use af_desk_db_sessions::session_read::{
-    SESSION_SELECT, get_session_on_conn, parse_started_by, row_to_session, row_to_turn,
+    SESSION_SELECT, get_session_for_permission_cap_on_conn, get_session_on_conn, parse_started_by,
+    row_to_session, row_to_turn,
 };
 
 pub struct SnapshotQuery<'a> {
@@ -441,9 +442,7 @@ impl DeskDb {
     }
 
     pub fn get_session_for_permission_cap(&self, id: &str) -> Result<SessionRecord, DbError> {
-        let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
-        let sql = format!("{any_session} WHERE id = ?1 LIMIT 1");
-        self.with_conn(|conn| Ok(conn.query_row(&sql, [id], row_to_session)?))
+        self.with_conn(|conn| get_session_for_permission_cap_on_conn(conn, id))
     }
 
     pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {

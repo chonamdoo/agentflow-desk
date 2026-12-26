@@ -32,6 +32,18 @@ fn serialize_project_slug<S: serde::Serializer>(
     serializer.serialize_str(&wire_slug(slug))
 }
 
+fn serialize_factory_limits<S: serde::Serializer>(
+    limits: &Option<Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match limits {
+        Some(value) => {
+            af_protocol::factory::filter_known_factory_limit_keys(value).serialize(serializer)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
 impl ProjectRecord {
     pub fn matches_slug(&self, slug: &str) -> bool {
         self.slug == slug || (Self::is_slug_alias(slug) && wire_slug(&self.slug) == slug)
@@ -85,7 +97,10 @@ pub struct ProjectRecord {
     pub autonomy: Option<String>,
     pub autonomy_mode: String,
     pub vision_path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_factory_limits"
+    )]
     pub factory_limits: Option<Value>,
     pub kill_switch: bool,
     pub timezone: Option<String>,
