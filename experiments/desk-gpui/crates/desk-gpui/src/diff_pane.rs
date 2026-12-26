@@ -656,6 +656,7 @@ impl DiffPane {
         self.file_loading = true;
         self.file_error = None;
         self.md_preview = is_markdown_path(&norm);
+        self.viewer_md_scroll.set_offset(Point::default());
         if let Some(sid) = self.session_id.clone() {
             (self.callbacks.on_read_file)(sid, norm);
         }
@@ -672,11 +673,15 @@ impl DiffPane {
         self.loaded_file = None;
         self.file_loading = false;
         self.file_error = None;
+        self.viewer_md_scroll.set_offset(Point::default());
         cx.notify();
     }
 
     pub fn toggle_md_preview(&mut self, preview: bool, cx: &mut Context<Self>) {
         self.md_preview = preview;
+        if !preview {
+            self.viewer_md_scroll.set_offset(Point::default());
+        }
         cx.notify();
     }
 
@@ -2154,10 +2159,12 @@ impl Render for DiffPane {
         let git_summary = summarize_git_status(self.git_status.as_ref(), &self.files);
         let pr_header = self.render_pr_header(
             palette,
-            total_add,
-            total_del,
-            file_count,
-            changed_count,
+            PrHeaderStats {
+                total_add,
+                total_del,
+                file_count,
+                changed_count,
+            },
             &git_summary,
             cx,
         );
@@ -2261,6 +2268,35 @@ impl Render for DiffPane {
         };
 
         if show_status_strip {
+            let (offset_y, content_height) = self.overview_scroll_metrics(1.0);
+            let fade_edges =
+                crate::theme::nara_layout::scroll_fade_edges(offset_y, content_height, 1.0);
+            if fade_edges.top || fade_edges.bottom {
+                let mut faded = div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(workspace_body);
+                for overlay in
+                    crate::ui_components::nara::render_scroll_fade_overlay(fade_edges, palette)
+                {
+                    faded = faded.child(overlay);
+                }
+                workspace_body = div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(faded);
+            }
             let strip = self.render_bottom_status_strip(palette, &git_summary, tree_count);
             workspace_body = workspace_body.child(strip);
         }
@@ -2305,6 +2341,13 @@ impl Render for DiffPane {
     }
 }
 
+struct PrHeaderStats {
+    total_add: u64,
+    total_del: u64,
+    file_count: usize,
+    changed_count: usize,
+}
+
 impl DiffPane {
     fn select_file_from_picker(&mut self, file_ix: usize, cx: &mut Context<Self>) {
         self.file_picker_open = false;
@@ -2312,23 +2355,54 @@ impl DiffPane {
         self.select_file(file_ix, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn overview_scroll_metrics(&self, viewport_height: f32) -> (f32, f32) {
-        let offset_y = (-f32::from(self.viewer_md_scroll.offset().y)).max(0.0);
-        let max_scroll = f32::from(self.viewer_md_scroll.max_offset().height).max(0.0);
-        (offset_y, viewport_height.max(0.0) + max_scroll)
+        let vp = viewport_height.max(0.0);
+        let read_handle = |handle: &ScrollHandle| -> (f32, f32) {
+            let offset_y = (-f32::from(handle.offset().y)).max(0.0);
+            let max_scroll = f32::from(handle.max_offset().height).max(0.0);
+            (offset_y, vp + max_scroll)
+        };
+        match self.active_tab {
+            InspectorTab::Files => {
+                if let Some(path) = self.selected_file_path.as_deref() {
+                    if is_markdown_path(path) && self.md_preview {
+                        read_handle(&self.viewer_md_scroll)
+                    } else {
+                        let base = self.viewer_lines_scroll.0.borrow().base_handle.clone();
+                        read_handle(&base)
+                    }
+                } else {
+                    let base = self.tree_scroll.0.borrow().base_handle.clone();
+                    read_handle(&base)
+                }
+            }
+            InspectorTab::Changes => {
+                let lines = self.lines_scroll.0.borrow().base_handle.clone();
+                let (offset_y, content_height) = read_handle(&lines);
+                if content_height > vp {
+                    (offset_y, content_height)
+                } else {
+                    let files = self.files_scroll.0.borrow().base_handle.clone();
+                    read_handle(&files)
+                }
+            }
+            InspectorTab::Browser | InspectorTab::Workbench => (0.0, vp),
+        }
     }
 
     fn render_pr_header(
         &self,
         palette: &'static ThemePalette,
-        total_add: u64,
-        total_del: u64,
-        file_count: usize,
-        changed_count: usize,
+        stats: PrHeaderStats,
         git_summary: &GitStatusStripSummary,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let PrHeaderStats {
+            total_add,
+            total_del,
+            file_count,
+            changed_count,
+        } = stats;
         let repo_label = self.resolved_repo_label();
         let branch = self.resolved_branch();
         let has_worktree = self.has_worktree();

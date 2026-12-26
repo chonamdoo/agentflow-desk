@@ -2696,9 +2696,6 @@ pub struct DeskApp {
     show_sidebar: bool,
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
-    pip_device_name: Option<String>,
-    pip_device_kind: Option<String>,
-    pip_collapsed: bool,
     last_viewport_height: f32,
     display_lang: ui_components::nara::NaraDisplayLang,
     last_active_session_id: Option<String>,
@@ -5731,17 +5728,9 @@ impl DeskApp {
             show_sidebar: true,
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
-            pip_device_name: None,
-            pip_device_kind: None,
-            pip_collapsed: false,
             last_viewport_height: dim::legacy::D800,
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
-            last_active_session_id: args.home.as_deref().and_then(|home| {
-                std::fs::read_to_string(home.join("nara-last-session.txt"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            }),
+            last_active_session_id: load_last_active_session_id(args.home.as_deref()),
             diff_manual_override: None,
             diff_file_count: 0,
             theme_mode: ThemeMode::Dark,
@@ -16716,25 +16705,42 @@ impl DeskApp {
                 &self.pending_archiving_session_ids,
             )
         {
+            let restored_project_id = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .and_then(|s| s.project_id.clone());
             self.active_session_id = Some(sid.clone());
             self.remember_last_active_session(&sid);
             *session_slot.lock().expect("sid") = Some(sid.clone());
             self.initial_session_loaded = true;
+            if let Some(proj_id) = restored_project_id {
+                self.active_project_id = Some(proj_id.clone());
+                self.sync_swarm_active_project(Some(proj_id.clone()));
+                self.sync_self_improvement_project_scope();
+                self.center_mode = CenterMode::Project;
+                self.last_workspace_mode = CenterMode::Project;
+                self.project_tab = ProjectTab::Chat;
+                self.sync_swarm_submit_guard();
+                self.task_pane.update(cx, |pane, _| {
+                    pane.collapsed_projects.remove(&proj_id);
+                });
+            }
             self.load_session_surfaces(&sid, cx);
         } else if self.center_mode == CenterMode::Home
             && !self.new_task_draft_mode
             && !preserve_cli_session
         {
-            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
-                if let Some(orch_sid) = self.orchestrator_session_id.clone() {
-                    self.active_session_id = Some(orch_sid.clone());
+            if self.active_session_id.is_none()
+                && let Some(orch_sid) = self.orchestrator_session_id.clone()
+            {
+                self.active_session_id = Some(orch_sid.clone());
+                if self.last_active_session_id.is_none() {
                     self.remember_last_active_session(&orch_sid);
-                    *session_slot.lock().expect("sid") = Some(orch_sid.clone());
-                    self.initial_session_loaded = true;
-                    self.load_session_surfaces(&orch_sid, cx);
-                } else if self.active_session_id.is_some() {
-                    self.clear_active_session_surfaces(session_slot, cx);
                 }
+                *session_slot.lock().expect("sid") = Some(orch_sid.clone());
+                self.initial_session_loaded = true;
+                self.load_session_surfaces(&orch_sid, cx);
             }
             if should_auto_ensure_orchestrator(
                 state.snapshot.is_some(),
@@ -17749,16 +17755,9 @@ impl DeskApp {
     }
 
     fn sync_display_lang(&mut self, cx: &mut Context<Self>) {
-        let code = {
-            let settings = &self.settings_pane.read(cx).settings;
-            let lang = settings.appearance.language.trim();
-            if !lang.is_empty() {
-                Some(lang.to_string())
-            } else {
-                settings.locale.clone()
-            }
-        };
-        let resolved = ui_components::nara::NaraDisplayLang::from_code(code.as_deref());
+        let resolved = ui_components::nara::NaraDisplayLang::from_code(Some(
+            self.settings_pane.read(cx).settings.effective_language(),
+        ));
         if self.display_lang != resolved {
             self.display_lang = resolved;
             self.task_pane.update(cx, |pane, cx| {
@@ -17771,8 +17770,11 @@ impl DeskApp {
 
     fn remember_last_active_session(&mut self, sid: &str) {
         self.last_active_session_id = Some(sid.to_string());
-        if let Some(home) = self.args.home.as_deref() {
-            let _ = std::fs::write(home.join("nara-last-session.txt"), sid);
+        if let Some(path) = resolve_last_session_path(self.args.home.as_deref()) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, sid);
         }
     }
 
@@ -19722,6 +19724,7 @@ impl DeskApp {
         *self.draft_model_slot.lock().expect("draft_model") = None;
         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
         self.active_session_id = Some(sid.clone());
+        self.remember_last_active_session(&sid);
         *self.session_slot.lock().expect("sid") = Some(sid.clone());
         if changed {
             self.load_session_surfaces(&sid, cx);
@@ -22632,45 +22635,9 @@ impl DeskApp {
 
         if show_diff_drawer {
             let layout = resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX);
-            let pip_spec = if let (Some(name), Some(kind)) = (
-                self.pip_device_name.as_deref(),
-                self.pip_device_kind.as_deref(),
-            ) {
-                let entity = cx.entity().clone();
-                Some(ui_components::nara::NaraPipSpec {
-                    device_name: name.to_string(),
-                    device_kind: kind.to_string(),
-                    user_collapsed: self.pip_collapsed,
-                    body: None,
-                    on_toggle: Some(Arc::new(move |_, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.pip_collapsed = !this.pip_collapsed;
-                            cx.notify();
-                        });
-                    })),
-                })
-            } else {
-                None
-            };
-            let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX)
-                .max(theme::nara_layout::ZERO_PX);
-            let (scroll_offset_y, content_height) = self
-                .diff_pane
-                .read(cx)
-                .overview_scroll_metrics(stack_height);
-            let panel = ui_components::nara::nara_rstack_with_pip(
-                self.diff_pane.clone().into_any_element(),
-                pip_spec,
-                stack_height,
-                content_height,
-                scroll_offset_y,
-                palette,
-            )
-            .w_full()
-            .into_any_element();
             return wrap_animated_right_drawer(
                 center,
-                panel,
+                self.diff_pane.clone().into_any_element(),
                 layout,
                 palette,
                 "diff-drawer-slide",
@@ -24224,7 +24191,8 @@ impl Render for DeskApp {
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let composing = this.task_pane.read(cx).filter_composer.is_composing()
-                    || this.thread_pane.read(cx).is_any_composer_composing();
+                    || this.thread_pane.read(cx).is_any_composer_composing()
+                    || this.bots_pane.read(cx).is_any_composer_composing();
                 if ime::should_guard_ime_key(composing, event.keystroke.key.as_str(), None) {
                     return;
                 }
@@ -24740,6 +24708,28 @@ pub fn build_app_keybindings() -> Vec<KeyBinding> {
     let bindings = base;
 
     bindings
+}
+
+fn resolve_last_session_path(
+    explicit_home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(home) = explicit_home {
+        return Some(home.join("nara-last-session.txt"));
+    }
+    let user_home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    Some(
+        user_home
+            .join(".agentflow-desk")
+            .join("nara-last-session.txt"),
+    )
+}
+
+fn load_last_active_session_id(explicit_home: Option<&std::path::Path>) -> Option<String> {
+    let path = resolve_last_session_path(explicit_home)?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn select_last_active_session_id(

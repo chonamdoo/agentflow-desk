@@ -6,8 +6,8 @@ use crate::icons::{IconName, icon_svg};
 use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
 
 use super::{
-    PartState, RowState, apply_nara_row_style, render_action_button, render_card_shell,
-    render_part_label, render_skeleton_bar,
+    NaraDisplayLang, PartState, RowState, apply_nara_row_style, render_action_button,
+    render_card_shell, render_part_label, render_skeleton_bar,
 };
 
 pub struct NaraRow {
@@ -100,6 +100,7 @@ pub struct NaraViewFrame {
     pub body: AnyElement,
     pub quote_label: String,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
 }
 
 pub fn nara_view(view: NaraViewFrame, palette: &ThemePalette) -> Div {
@@ -109,7 +110,7 @@ pub fn nara_view(view: NaraViewFrame, palette: &ThemePalette) -> Div {
             .text_size(px(type_scale::UI))
             .line_height(px(type_scale::LH_UI))
             .text_color(rgb(palette.fg3))
-            .child("볼 것이 없어요.")
+            .child(view.lang.text("볼 것이 없어요.", "Nothing to show."))
             .into_any_element(),
         PartState::Loading => div()
             .p(px(space::S4U))
@@ -152,6 +153,7 @@ pub struct NaraSiftCard {
     pub remaining: usize,
     pub ai_guess: bool,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
 }
 
 pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
@@ -174,7 +176,7 @@ pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
                         .child(sift.title),
                 )
                 .child(render_part_label(
-                    &format!("남은 {}", sift.remaining),
+                    &format!("{} {}", sift.lang.text("남은", "Remaining"), sift.remaining),
                     palette,
                 )),
         )
@@ -184,7 +186,7 @@ pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg3))
                 .child(if sift.ai_guess {
-                    format!("추측 · {}", sift.reason)
+                    format!("{} · {}", sift.lang.text("추측", "Estimate"), sift.reason)
                 } else {
                     sift.reason
                 }),
@@ -195,12 +197,17 @@ pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
                 .items_center()
                 .gap(px(space::S2U))
                 .child(render_action_button(
-                    "확정",
+                    sift.lang.text("확정", "Confirm"),
                     true,
                     sift.state == PartState::Offline,
                     palette,
                 ))
-                .child(render_action_button("보류", false, false, palette)),
+                .child(render_action_button(
+                    sift.lang.text("보류", "Hold"),
+                    false,
+                    false,
+                    palette,
+                )),
         )
 }
 
@@ -261,6 +268,7 @@ pub struct NaraHistRow {
     pub revertable: bool,
     pub non_revert_reason: Option<String>,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
 }
 
 pub fn nara_hist(hist: NaraHistRow, palette: &ThemePalette) -> Div {
@@ -272,12 +280,17 @@ pub fn nara_hist(hist: NaraHistRow, palette: &ThemePalette) -> Div {
             .child(render_skeleton_bar(palette));
     }
     let trailing = if hist.revertable {
-        render_action_button("되돌리기", false, hist.state == PartState::Offline, palette)
+        render_action_button(
+            hist.lang.text("되돌리기", "Undo"),
+            false,
+            hist.state == PartState::Offline,
+            palette,
+        )
     } else {
         render_part_label(
             hist.non_revert_reason
                 .as_deref()
-                .unwrap_or("되돌릴 수 없음"),
+                .unwrap_or(hist.lang.text("되돌릴 수 없음", "Cannot undo")),
             palette,
         )
     };
@@ -325,6 +338,7 @@ pub struct NaraNumCard {
     pub limit_ratio: Option<f32>,
     pub measured_at: Option<String>,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
 }
 
 pub fn nara_num(num: NaraNumCard, palette: &ThemePalette) -> Div {
@@ -334,9 +348,9 @@ pub fn nara_num(num: NaraNumCard, palette: &ThemePalette) -> Div {
             .child(render_skeleton_bar(palette));
     }
     let value_text = match (num.state, num.value) {
-        (PartState::Failed, _) => "불러오지 못함".to_string(),
+        (PartState::Failed, _) => num.lang.text("불러오지 못함", "Failed to load").to_string(),
         (_, Some(v)) => format!("{v} {}", num.unit),
-        (_, None) => "값 없음".to_string(),
+        (_, None) => num.lang.text("값 없음", "No value").to_string(),
     };
     let mut card = render_card_shell(palette, false)
         .child(render_part_label(&num.label, palette))
@@ -442,6 +456,7 @@ pub struct NaraPickMenu {
     pub search_placeholder: String,
     pub options: Vec<(String, bool)>,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
 }
 
 pub fn nara_pick(pick: NaraPickMenu, palette: &ThemePalette) -> Div {
@@ -474,11 +489,23 @@ pub fn nara_pick(pick: NaraPickMenu, palette: &ThemePalette) -> Div {
     }
     if pick.state == PartState::Failed {
         return box_div
-            .child(render_part_label("목록을 불러오지 못했어요.", palette))
-            .child(render_action_button("다시 시도", false, false, palette));
+            .child(render_part_label(
+                pick.lang
+                    .text("목록을 불러오지 못했어요.", "Failed to load list."),
+                palette,
+            ))
+            .child(render_action_button(
+                pick.lang.text("다시 시도", "Retry"),
+                false,
+                false,
+                palette,
+            ));
     }
     if pick.options.is_empty() || pick.state == PartState::Empty {
-        return box_div.child(render_part_label("찾는 것이 없어요.", palette));
+        return box_div.child(render_part_label(
+            pick.lang.text("찾는 것이 없어요.", "No matches."),
+            palette,
+        ));
     }
     for (label, selected) in pick.options {
         let row = div()
@@ -579,12 +606,17 @@ pub struct NaraStopControl {
     pub stop_all: bool,
     pub outcome_summary: Option<String>,
     pub state: PartState,
+    pub lang: NaraDisplayLang,
     pub actions_slot: Option<AnyElement>,
 }
 
 pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
     let label = if stop.stop_all {
-        format!("{} (한 번 더 확인)", stop.scope_label)
+        format!(
+            "{} ({})",
+            stop.scope_label,
+            stop.lang.text("한 번 더 확인", "Confirm once more")
+        )
     } else {
         stop.scope_label
     };
@@ -592,9 +624,9 @@ pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
         Some(slot) => div().flex_shrink_0().child(slot),
         None => div().child(render_action_button(
             if stop.state == PartState::Done {
-                "다시 켜기"
+                stop.lang.text("다시 켜기", "Resume")
             } else {
-                "멈추기"
+                stop.lang.text("멈추기", "Stop")
             },
             stop.stop_all,
             stop.state == PartState::Offline,

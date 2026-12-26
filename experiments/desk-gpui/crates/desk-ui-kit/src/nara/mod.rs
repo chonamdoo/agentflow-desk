@@ -1042,4 +1042,53 @@ mod tests {
         assert_eq!(provider_initial_glyph("acme"), "A");
         assert_eq!(provider_initial_glyph(""), "?");
     }
+
+    #[test]
+    fn display_lang_and_pip_toggle_handler_are_wired() {
+        let palette = &DARK_PALETTE;
+        let _en_box = nara_host_notice_box(
+            &HostResourceNotice {
+                kind: HostPressureKind::Disk,
+                title: "Disk low".into(),
+                reason: Some("Low space".into()),
+                metrics: "Free 4 GB".into(),
+                bar_metrics: "Free 4 GB".into(),
+                can_free_disk: true,
+            },
+            NaraDisplayLang::En,
+            palette,
+        );
+        let _en_bar = nara_host_notice_bar(
+            &HostResourceNotice {
+                kind: HostPressureKind::Disk,
+                title: "Disk low".into(),
+                reason: None,
+                metrics: "Free 4 GB".into(),
+                bar_metrics: "Free 4 GB".into(),
+                can_free_disk: false,
+            },
+            NaraDisplayLang::En,
+            palette,
+        );
+        assert_eq!(NaraDisplayLang::En.text("확정", "Confirm"), "Confirm");
+        assert_eq!(NaraDisplayLang::Ko.text("확정", "Confirm"), "확정");
+        assert_eq!(
+            NaraDisplayLang::En.text("볼 것이 없어요.", "Nothing to show."),
+            "Nothing to show."
+        );
+        let layout = resolve_rstack_layout(
+            nara_layout::PIP_MIN_STACK_HEIGHT_PX + space::S9U,
+            true,
+            nara_layout::PIP_DEFAULT_HEIGHT_PX,
+            false,
+        );
+        assert!(!layout.pip_collapsed);
+        let collapsed = resolve_rstack_layout(
+            nara_layout::PIP_MIN_STACK_HEIGHT_PX,
+            true,
+            nara_layout::PIP_DEFAULT_HEIGHT_PX,
+            false,
+        );
+        assert!(collapsed.pip_collapsed);
+    }
 }

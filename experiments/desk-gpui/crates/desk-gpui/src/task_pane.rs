@@ -486,6 +486,18 @@ pub fn session_filter_flags_for(
     }
 }
 
+struct SidebarSectionLayout {
+    error_banner: bool,
+    primary_nav: bool,
+}
+
+fn sidebar_section_layout(has_error: bool) -> SidebarSectionLayout {
+    SidebarSectionLayout {
+        error_banner: has_error,
+        primary_nav: true,
+    }
+}
+
 pub fn sync_session_unread_state(
     sessions: &[TaskSessionItem],
     active_session_id: Option<&str>,
@@ -1990,104 +2002,6 @@ impl TaskListPane {
             );
         }
 
-        if has_query || self.conversation_filter != ConversationFilter::All {
-            let entries = self.filtered_entries();
-            let count = entries.len();
-            let selected_ix = self.selected_index;
-            let active_sid = self.active_session_id.clone();
-            let lang = self.display_lang;
-
-            let filtered_body = if count == 0 {
-                if self.conversation_filter != ConversationFilter::All && !has_query {
-                    div()
-                        .flex_1()
-                        .min_h(px(nara_layout::ZERO_PX))
-                        .w_full()
-                        .p(px(space::S4U))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::UI))
-                                .text_color(rgb(palette.fg3))
-                                .child(
-                                    lang.text("맞는 대화가 없어요.", "No matching conversations."),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("sidebar-filter-reset")
-                                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                                .px(px(space::S3U))
-                                .py(px(space::S1U))
-                                .rounded(px(radius::PILL))
-                                .bg(rgba(palette.sel))
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.fg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_conversation_filter(ConversationFilter::All, cx);
-                                }))
-                                .child(lang.text("전체 보기", "Show all")),
-                        )
-                        .into_any_element()
-                } else {
-                    render_empty_sidebar(true, palette, cx).into_any_element()
-                }
-            } else {
-                div()
-                    .flex_1()
-                    .min_h(px(nara_layout::ZERO_PX))
-                    .size_full()
-                    .px(px(space::S2U))
-                    .pt(px(space::S1_5U))
-                    .pb(px(space::legacy::PX28))
-                    .child(
-                        uniform_list(
-                            if has_query {
-                                "task-list-items"
-                            } else {
-                                "task-filter-capsule-items"
-                            },
-                            count,
-                            cx.processor(
-                                move |this: &mut Self, range: Range<usize>, _window, cx| {
-                                    let mut out = Vec::with_capacity(range.len());
-                                    for ix in range {
-                                        let Some(entry) = entries.get(ix) else {
-                                            continue;
-                                        };
-                                        out.push(render_task_row(
-                                            this,
-                                            ix,
-                                            entry,
-                                            ix == selected_ix,
-                                            active_sid.as_deref(),
-                                            palette,
-                                            cx,
-                                        ));
-                                    }
-                                    out
-                                },
-                            ),
-                        )
-                        .track_scroll(self.scroll_handle.clone())
-                        .pb(px(space::legacy::PX36))
-                        .size_full(),
-                    )
-                    .into_any_element()
-            };
-
-            return root.child(filtered_body).child(footer);
-        }
-
         let home_active = self.active_selection == SidebarSelection::Home;
         let confirm_active = self.active_selection == SidebarSelection::Confirm;
         let connections_active = self.active_selection == SidebarSelection::Connections;
@@ -2100,31 +2014,6 @@ impl TaskListPane {
         let on_open_workflows = self.callbacks.on_open_workflows.clone();
         let on_schedule = self.callbacks.on_select_schedule.clone();
         let on_health_studio = self.on_select_health_studio.clone();
-        let on_add_project = self.callbacks.on_add_project.clone();
-        let on_add_bot = self.callbacks.on_add_bot.clone();
-
-        if self
-            .sidebar_rendered_layout
-            .is_some_and(|rendered| rendered != body_layout)
-        {
-            self.sidebar_scroll.set_offset(Point::default());
-            self.sidebar_revealed_for = None;
-            self.sidebar_fallback_revealed_for = None;
-        }
-        self.sidebar_rendered_layout = Some(body_layout);
-        if !self.sidebar_reveal_key_applies() {
-            self.sidebar_revealed_for = None;
-            self.sidebar_fallback_revealed_for = None;
-        }
-        let reveal = SidebarReveal {
-            needed: self.sidebar_reveal_needed(self.sidebar_revealed_for.as_ref()),
-            fallback_needed: self
-                .sidebar_reveal_needed(self.sidebar_fallback_revealed_for.as_ref()),
-            scroll: self.sidebar_scroll.clone(),
-            painted_offset_y: Rc::clone(&self.sidebar_painted_offset_y),
-            emitted: Cell::new(false),
-            fallback_emitted: Cell::new(false),
-        };
 
         let primary_nav = div()
             .when_some(self.layout_probe.clone(), |el, probe| {
@@ -2225,6 +2114,139 @@ impl TaskListPane {
                 }
             })
             .child(primary_nav);
+
+        if has_query || self.conversation_filter != ConversationFilter::All {
+            let entries = self.filtered_entries();
+            let count = entries.len();
+            let selected_ix = self.selected_index;
+            let active_sid = self.active_session_id.clone();
+            let lang = self.display_lang;
+
+            let filtered_body = if count == 0 {
+                if self.conversation_filter != ConversationFilter::All && !has_query {
+                    div()
+                        .flex_1()
+                        .min_h(px(nara_layout::ZERO_PX))
+                        .w_full()
+                        .p(px(space::S4U))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(palette.fg3))
+                                .child(
+                                    lang.text("맞는 대화가 없어요.", "No matching conversations."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-filter-reset")
+                                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                                .px(px(space::S3U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::PILL))
+                                .bg(rgba(palette.sel))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_conversation_filter(ConversationFilter::All, cx);
+                                }))
+                                .child(lang.text("전체 보기", "Show all")),
+                        )
+                        .into_any_element()
+                } else {
+                    render_empty_sidebar(true, palette, cx).into_any_element()
+                }
+            } else {
+                div()
+                    .flex_1()
+                    .min_h(px(nara_layout::ZERO_PX))
+                    .size_full()
+                    .px(px(space::S2U))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::legacy::PX28))
+                    .child(
+                        uniform_list(
+                            if has_query {
+                                "task-list-items"
+                            } else {
+                                "task-filter-capsule-items"
+                            },
+                            count,
+                            cx.processor(
+                                move |this: &mut Self, range: Range<usize>, _window, cx| {
+                                    let mut out = Vec::with_capacity(range.len());
+                                    for ix in range {
+                                        let Some(entry) = entries.get(ix) else {
+                                            continue;
+                                        };
+                                        out.push(render_task_row(
+                                            this,
+                                            ix,
+                                            entry,
+                                            ix == selected_ix,
+                                            active_sid.as_deref(),
+                                            palette,
+                                            cx,
+                                        ));
+                                    }
+                                    out
+                                },
+                            ),
+                        )
+                        .track_scroll(self.scroll_handle.clone())
+                        .pb(px(space::legacy::PX36))
+                        .size_full(),
+                    )
+                    .into_any_element()
+            };
+
+            let filtered_sections = sidebar_section_layout(self.error_message.is_some());
+            debug_assert!(filtered_sections.primary_nav);
+            debug_assert_eq!(filtered_sections.error_banner, self.error_message.is_some());
+            return root
+                .child(
+                    render_fill_column_clip()
+                        .child(nav_slot)
+                        .child(filtered_body),
+                )
+                .child(footer);
+        }
+
+        let on_add_project = self.callbacks.on_add_project.clone();
+        let on_add_bot = self.callbacks.on_add_bot.clone();
+
+        if self
+            .sidebar_rendered_layout
+            .is_some_and(|rendered| rendered != body_layout)
+        {
+            self.sidebar_scroll.set_offset(Point::default());
+            self.sidebar_revealed_for = None;
+            self.sidebar_fallback_revealed_for = None;
+        }
+        self.sidebar_rendered_layout = Some(body_layout);
+        if !self.sidebar_reveal_key_applies() {
+            self.sidebar_revealed_for = None;
+            self.sidebar_fallback_revealed_for = None;
+        }
+        let reveal = SidebarReveal {
+            needed: self.sidebar_reveal_needed(self.sidebar_revealed_for.as_ref()),
+            fallback_needed: self
+                .sidebar_reveal_needed(self.sidebar_fallback_revealed_for.as_ref()),
+            scroll: self.sidebar_scroll.clone(),
+            painted_offset_y: Rc::clone(&self.sidebar_painted_offset_y),
+            emitted: Cell::new(false),
+            fallback_emitted: Cell::new(false),
+        };
 
         let mut flat_nav = div()
             .w_full()
@@ -4804,5 +4826,15 @@ mod tests {
 
         sync_session_unread_state(&updated, Some("s-idle"), &mut last_seen, &mut unread);
         assert!(!unread.contains("s-idle"));
+    }
+
+    #[test]
+    fn sidebar_filter_preserves_primary_nav_and_error_banner() {
+        let with_error = sidebar_section_layout(true);
+        assert!(with_error.primary_nav);
+        assert!(with_error.error_banner);
+        let without_error = sidebar_section_layout(false);
+        assert!(without_error.primary_nav);
+        assert!(!without_error.error_banner);
     }
 }

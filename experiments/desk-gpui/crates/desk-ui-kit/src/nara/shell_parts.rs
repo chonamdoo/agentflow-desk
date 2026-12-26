@@ -655,7 +655,11 @@ pub fn nara_filter_capsule_grid(
         )
 }
 
-pub fn nara_host_notice_box(notice: &HostResourceNotice, palette: &ThemePalette) -> Div {
+pub fn nara_host_notice_box(
+    notice: &HostResourceNotice,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
     let mut text = div()
         .w(px(nara_layout::HOST_ALERT_WIDTH_PX - space::S8U))
         .flex_shrink_0()
@@ -729,7 +733,7 @@ pub fn nara_host_notice_box(notice: &HostResourceNotice, palette: &ThemePalette)
                 .pt(px(space::S1U))
                 .flex()
                 .child(render_action_button(
-                    NaraDisplayLang::Ko.text("공간 비우기", "Free space"),
+                    lang.text("공간 비우기", "Free space"),
                     false,
                     false,
                     palette,
@@ -739,7 +743,11 @@ pub fn nara_host_notice_box(notice: &HostResourceNotice, palette: &ThemePalette)
     outer
 }
 
-pub fn nara_host_notice_bar(notice: &HostResourceNotice, palette: &ThemePalette) -> Div {
+pub fn nara_host_notice_bar(
+    notice: &HostResourceNotice,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
     div()
         .w_full()
         .max_w(px(nara_layout::HOST_BAR_MAX_WIDTH_PX))
@@ -782,7 +790,7 @@ pub fn nara_host_notice_bar(notice: &HostResourceNotice, palette: &ThemePalette)
                 ),
         )
         .child(render_action_button(
-            NaraDisplayLang::Ko.text("보기", "View"),
+            lang.text("보기", "View"),
             false,
             false,
             palette,

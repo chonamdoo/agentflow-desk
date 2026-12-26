@@ -267,6 +267,7 @@ fn build_parts_showcase(
                     body: div().child("내용").into_any_element(),
                     quote_label: "인용".into(),
                     state,
+                    lang: NaraDisplayLang::Ko,
                 },
                 palette,
             ))
@@ -277,6 +278,7 @@ fn build_parts_showcase(
                     remaining: 3,
                     ai_guess: true,
                     state,
+                    lang: NaraDisplayLang::Ko,
                 },
                 palette,
             ))
@@ -298,6 +300,7 @@ fn build_parts_showcase(
                     revertable: state != PartState::Offline,
                     non_revert_reason: Some("연결 끊김".into()),
                     state,
+                    lang: NaraDisplayLang::Ko,
                 },
                 palette,
             ))
@@ -310,6 +313,7 @@ fn build_parts_showcase(
                     limit_ratio: Some(0.64),
                     measured_at: Some("14:00 측정".into()),
                     state,
+                    lang: NaraDisplayLang::Ko,
                 },
                 palette,
             ))
@@ -331,6 +335,7 @@ fn build_parts_showcase(
                         vec![("모델 A".into(), true), ("모델 B".into(), false)]
                     },
                     state,
+                    lang: NaraDisplayLang::Ko,
                 },
                 palette,
             ))
@@ -350,6 +355,7 @@ fn build_parts_showcase(
                     stop_all: false,
                     outcome_summary: Some(format!("부품 {}개", NaraPartId::ALL.len())),
                     state,
+                    lang: NaraDisplayLang::Ko,
                     actions_slot: None,
                 },
                 palette,
@@ -382,8 +388,8 @@ fn parts_blocked(fx: &mut FixtureCx) -> GalleryView {
     Box::new(move || {
         let notice = sample_host_notice(HostPressureKind::Disk, true).expect("disk notice");
         let panel = card_panel(palette, "차단 상태")
-            .child(nara_host_notice_box(&notice, palette))
-            .child(nara_host_notice_bar(&notice, palette))
+            .child(nara_host_notice_box(&notice, NaraDisplayLang::Ko, palette))
+            .child(nara_host_notice_bar(&notice, NaraDisplayLang::Ko, palette))
             .child(nara_note(
                 NaraNote {
                     title: "연결 끊김".into(),
@@ -412,6 +418,7 @@ fn build_shell_view(
     let palette = ThemePalette::for_mode(fx.theme);
     let theme = fx.theme;
     let scroll = ScrollHandle::new();
+    let pip_collapsed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     Box::new(move || {
         let counts = FilterCapsuleCounts {
             all: 6,
@@ -455,7 +462,7 @@ fn build_shell_view(
         if let Some(kind) = pressure
             && let Some(notice) = sample_host_notice(kind, state != PartState::Offline)
         {
-            overview = overview.child(nara_host_notice_box(&notice, palette));
+            overview = overview.child(nara_host_notice_box(&notice, NaraDisplayLang::Ko, palette));
         }
         overview = overview.child(nara_running_servers_section(
             &servers,
@@ -463,18 +470,25 @@ fn build_shell_view(
             NaraDisplayLang::Ko,
             palette,
         ));
-        let pip = show_pip.then(|| NaraPipSpec {
-            device_name: "Pixel 10".into(),
-            device_kind: "에뮬레이터".into(),
-            user_collapsed: false,
-            body: Some(
-                div()
-                    .p(px(space::S2U))
-                    .text_color(rgb(palette.fg3))
-                    .child("실시간 화면")
-                    .into_any_element(),
-            ),
-            on_toggle: None,
+        let pip = show_pip.then(|| {
+            let toggle_flag = std::sync::Arc::clone(&pip_collapsed);
+            NaraPipSpec {
+                device_name: "Pixel 10".into(),
+                device_kind: "에뮬레이터".into(),
+                user_collapsed: pip_collapsed.load(std::sync::atomic::Ordering::Relaxed),
+                body: Some(
+                    div()
+                        .p(px(space::S2U))
+                        .text_color(rgb(palette.fg3))
+                        .child("실시간 화면")
+                        .into_any_element(),
+                ),
+                on_toggle: Some(std::sync::Arc::new(move |window, _cx| {
+                    let prev = toggle_flag.load(std::sync::atomic::Ordering::Relaxed);
+                    toggle_flag.store(!prev, std::sync::atomic::Ordering::Relaxed);
+                    window.refresh();
+                })),
+            }
         });
         let dock = nara_rstack_with_pip(
             overview.into_any_element(),
