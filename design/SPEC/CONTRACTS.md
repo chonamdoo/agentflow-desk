@@ -4653,7 +4653,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `servers`(`HostLocalServer[]`):
   - `{ port, host, url, label, source: "project" | "agent" | "host", projectId? }`.
   - 서버 자체 리스닝 포트는 제외하고, 4초 TTL 캐시와 `spawn_blocking`으로 가볍게 수집한다.
-  - `source` 분류: 등록된 프로젝트 경로와 `cwd`/명령이 일치하면 `"project"`(`projectId` 포함, 파일 경로 미노출), 알려진 에이전트·빌드 도우미(`sccache` 등)면 `"agent"`, 그 밖의 로컬 개발·DB 서버는 `"host"`.
+  - `source` 분류: `"project"`는 등록된 프로젝트 경로와 프로세스 `cwd`를 최장 경계 일치로 먼저 대조하고 `cwd`가 없을 때만 명령줄 인자 경로 토큰 경계 일치로 판별한다(`projectId` 포함, 파일 경로 미노출). 알려진 에이전트·빌드 도우미(`sccache` 등)면 `"agent"`, 그 밖의 로컬 개발·DB 서버는 `"host"`.
   - 정렬: `source` 순위(`project` → `agent` → `host`) 다음 오름차순 `port`.
   - `host`는 `"localhost"`, `url`은 `"http://localhost:{port}"`.
 - **표본 시각(`sampledAt`)과 연결 끊김**: `sampledAt`은 정보성 RFC 3339 표본 시각이다. `docs/design/nara/README.md` 기준에 따라 클라이언트는 서버와 연결이 끊기거나 오프라인일 때 자원 부족 알림을 숨긴다(연결이 유지되는 동안 `sampledAt` 경과만으로 알림을 자동 숨기지 않는다).

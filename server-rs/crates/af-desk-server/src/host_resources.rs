@@ -35,25 +35,64 @@ pub struct HostResourcesBundle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MaterialFingerprint {
+struct PressureFingerprint {
     pressure_kind: Option<HostPressureKind>,
     overloaded: bool,
     disk_low: bool,
     waiting_tasks_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaterialFingerprint {
+    pressure: PressureFingerprint,
     servers: Vec<HostLocalServer>,
 }
 
-impl MaterialFingerprint {
-    fn from_bundle(bundle: &HostResourcesBundle) -> Option<Self> {
-        let servers = bundle.servers.clone()?;
-        Some(Self {
-            pressure_kind: bundle.host_resources.pressure_kind,
-            overloaded: bundle.host_resources.overloaded,
-            disk_low: bundle.host_resources.disk_low,
-            waiting_tasks_count: bundle.host_resources.waiting_tasks_count,
-            servers,
-        })
+impl PressureFingerprint {
+    fn from_snapshot(snap: &HostResourcesSnapshot) -> Self {
+        Self {
+            pressure_kind: snap.pressure_kind,
+            overloaded: snap.overloaded,
+            disk_low: snap.disk_low,
+            waiting_tasks_count: snap.waiting_tasks_count,
+        }
     }
+}
+
+fn decide_publish_servers(
+    last_emitted: Option<&MaterialFingerprint>,
+    snapshot: &HostResourcesSnapshot,
+    probed_servers: Option<&[HostLocalServer]>,
+    last_good_servers: Option<&[HostLocalServer]>,
+) -> Option<(MaterialFingerprint, Vec<HostLocalServer>)> {
+    let pressure = PressureFingerprint::from_snapshot(snapshot);
+    let effective_servers = match probed_servers {
+        Some(list) => list.to_vec(),
+        None => last_good_servers.unwrap_or(&[]).to_vec(),
+    };
+    let pressure_changed = last_emitted.is_none_or(|prev| prev.pressure != pressure);
+    let servers_changed = probed_servers.is_some()
+        && last_emitted.is_none_or(|prev| prev.servers != effective_servers);
+    if !pressure_changed && !servers_changed {
+        return None;
+    }
+    if probed_servers.is_none() && !pressure_changed {
+        return None;
+    }
+    let next_servers = if probed_servers.is_some() {
+        effective_servers.clone()
+    } else {
+        last_emitted
+            .map(|prev| prev.servers.clone())
+            .unwrap_or_else(|| effective_servers.clone())
+    };
+    Some((
+        MaterialFingerprint {
+            pressure,
+            servers: next_servers,
+        },
+        effective_servers,
+    ))
 }
 
 pub struct HostResourcesMonitor {
@@ -173,7 +212,9 @@ impl HostResourcesMonitor {
                         0
                     };
                     let projects = if need_projects {
-                        d.list_projects(false)
+                        Registry::load(d, false)
+                            .map(|reg| reg.projects)
+                            .or_else(|_| d.list_projects(false))
                             .unwrap_or_default()
                             .into_iter()
                             .map(|p| (p.id, p.name, p.path))
@@ -279,29 +320,26 @@ impl HostResourcesMonitor {
         realtime: &Batch4State,
     ) -> bool {
         let bundle = self.sample(db).await;
-        let Some(fingerprint) = MaterialFingerprint::from_bundle(&bundle) else {
-            return false;
-        };
-        let Some(servers) = bundle.servers else {
-            return false;
-        };
-        let should_emit = match self.last_emitted.lock() {
+        let last_good = self.last_good_servers.lock().ok().and_then(|g| g.clone());
+        let servers_to_emit = match self.last_emitted.lock() {
             Ok(mut guard) => {
-                if guard.as_ref() == Some(&fingerprint) {
-                    false
-                } else {
-                    *guard = Some(fingerprint);
-                    true
-                }
+                let decision = decide_publish_servers(
+                    guard.as_ref(),
+                    &bundle.host_resources,
+                    bundle.servers.as_deref(),
+                    last_good.as_deref(),
+                );
+                let Some((next_fp, emit_servers)) = decision else {
+                    return false;
+                };
+                *guard = Some(next_fp);
+                emit_servers
             }
-            Err(_) => false,
+            Err(_) => return false,
         };
-        if !should_emit {
-            return false;
-        }
         let payload = HostResourcesChangedPayload {
             host_resources: bundle.host_resources,
-            servers,
+            servers: servers_to_emit,
         };
         let value = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
         realtime.publish_ephemeral_event("host.resources.changed", None, None, value);
@@ -778,8 +816,8 @@ fn probe_local_servers(
             .filter_map(|(pid, _)| set.insert(*pid).then_some(*pid))
             .collect()
     };
-    let cwds = probe_pid_cwds(&pids);
-    let comms = probe_pid_commands(&pids);
+    let cwds = probe_pid_cwds(&pids)?;
+    let comms = probe_pid_commands(&pids)?;
     let mut sorted_projects = projects.to_vec();
     sorted_projects.sort_by(|a, b| b.2.len().cmp(&a.2.len()));
 
@@ -866,9 +904,9 @@ fn extract_local_port(endpoint: &str) -> Option<u16> {
     port_str.parse::<u16>().ok().filter(|p| *p > 0)
 }
 
-fn probe_pid_cwds(pids: &[u32]) -> HashMap<u32, String> {
+fn probe_pid_cwds(pids: &[u32]) -> Option<HashMap<u32, String>> {
     if pids.is_empty() {
-        return HashMap::new();
+        return Some(HashMap::new());
     }
     #[cfg(target_os = "macos")]
     {
@@ -883,21 +921,23 @@ fn probe_pid_cwds(pids: &[u32]) -> HashMap<u32, String> {
             true,
         )
         .map(|out| parse_lsof_cwds(&out))
-        .unwrap_or_default()
     }
     #[cfg(target_os = "linux")]
     {
+        if !Path::new("/proc").is_dir() {
+            return None;
+        }
         let mut map = HashMap::new();
         for pid in pids {
             if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
                 map.insert(*pid, path.to_string_lossy().into_owned());
             }
         }
-        map
+        Some(map)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        HashMap::new()
+        Some(HashMap::new())
     }
 }
 
@@ -919,9 +959,9 @@ pub fn parse_lsof_cwds(stdout: &str) -> HashMap<u32, String> {
     map
 }
 
-fn probe_pid_commands(pids: &[u32]) -> HashMap<u32, (String, String)> {
+fn probe_pid_commands(pids: &[u32]) -> Option<HashMap<u32, (String, String)>> {
     if pids.is_empty() {
-        return HashMap::new();
+        return Some(HashMap::new());
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -930,29 +970,35 @@ fn probe_pid_commands(pids: &[u32]) -> HashMap<u32, (String, String)> {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let mut map = run_scrubbed_output("ps", &["-o", "pid=,args=", "-p", &joined])
-            .map(|out| parse_ps_args(&out))
-            .unwrap_or_default();
-        if let Some(comm_out) = run_scrubbed_output("ps", &["-o", "pid=,comm=", "-p", &joined]) {
-            for (pid, comm) in parse_ps_comms(&comm_out) {
-                map.entry(pid)
-                    .and_modify(|(existing_comm, _)| {
-                        if existing_comm.is_empty() {
-                            *existing_comm = comm.clone();
-                        }
-                    })
-                    .or_insert_with(|| (comm, String::new()));
-            }
-        }
-        map
+        let comm_out = run_scrubbed_output("ps", &["-o", "pid=,comm=", "-p", &joined])?;
+        let args_out = run_scrubbed_output("ps", &["-o", "pid=,args=", "-p", &joined])?;
+        let comms = parse_ps_comms(&comm_out);
+        let args = parse_ps_args(&args_out);
+        Some(merge_ps_maps(&comms, &args))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        HashMap::new()
+        Some(HashMap::new())
     }
 }
 
-pub fn parse_ps_args(stdout: &str) -> HashMap<u32, (String, String)> {
+pub fn merge_ps_maps(
+    comms: &HashMap<u32, String>,
+    args: &HashMap<u32, String>,
+) -> HashMap<u32, (String, String)> {
+    let mut map = HashMap::new();
+    for (pid, comm) in comms {
+        let arg = args.get(pid).cloned().unwrap_or_default();
+        map.insert(*pid, (comm.clone(), arg));
+    }
+    for (pid, arg) in args {
+        map.entry(*pid)
+            .or_insert_with(|| (String::new(), arg.clone()));
+    }
+    map
+}
+
+pub fn parse_ps_args(stdout: &str) -> HashMap<u32, String> {
     let mut map = HashMap::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -967,8 +1013,7 @@ pub fn parse_ps_args(stdout: &str) -> HashMap<u32, (String, String)> {
             continue;
         };
         let args = parts.next().unwrap_or("").trim().to_string();
-        let exec = args.split_whitespace().next().unwrap_or("").to_string();
-        map.insert(pid, (exec, args));
+        map.insert(pid, args);
     }
     map
 }
@@ -995,27 +1040,6 @@ pub fn parse_ps_comms(stdout: &str) -> HashMap<u32, String> {
     map
 }
 
-pub fn parse_ps_commands(stdout: &str) -> HashMap<u32, (String, String)> {
-    let mut map = HashMap::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.splitn(3, char::is_whitespace);
-        let Some(pid_str) = parts.next() else {
-            continue;
-        };
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        let comm = parts.next().unwrap_or("").trim().to_string();
-        let args = parts.next().unwrap_or("").trim().to_string();
-        map.insert(pid, (comm, args));
-    }
-    map
-}
-
 fn path_matches_project(candidate: &str, project_path: &str) -> bool {
     let cand = candidate.trim().trim_end_matches('/');
     let proj = project_path.trim().trim_end_matches('/');
@@ -1028,12 +1052,55 @@ fn path_matches_project(candidate: &str, project_path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn executable_basename(raw: &str) -> &str {
-    Path::new(raw.trim())
+fn normalize_process_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let without_paren = trimmed
+        .split_once(" (")
+        .map(|(head, _)| head.trim())
+        .unwrap_or(trimmed);
+    let base = Path::new(without_paren)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(raw.trim())
+        .unwrap_or(without_paren)
+        .trim();
+    if let Some((head, _)) = base.split_once(':') {
+        let h = head.trim();
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    base.trim_end_matches(':').trim()
+}
+
+fn resolve_effective_executable<'a>(comm: &'a str, args: &'a str) -> &'a str {
+    let comm_name = normalize_process_name(comm);
+    let args_head = args
         .trim()
+        .split_once(" (")
+        .map(|(h, _)| h.trim())
+        .unwrap_or(args.trim());
+    let first_arg = args_head.split_whitespace().next().unwrap_or("");
+    let arg_name = if first_arg.is_empty() {
+        ""
+    } else {
+        normalize_process_name(first_arg)
+    };
+    if comm_name.is_empty() {
+        return arg_name;
+    }
+    if comm_name.len() == 15
+        && !comm_name.contains(' ')
+        && !arg_name.is_empty()
+        && arg_name.len() > comm_name.len()
+        && arg_name.starts_with(comm_name)
+    {
+        return arg_name;
+    }
+    comm_name
+}
+
+fn executable_basename(raw: &str) -> &str {
+    normalize_process_name(raw)
 }
 
 fn token_path_candidates(token: &str) -> impl Iterator<Item = &str> {
@@ -1097,6 +1164,7 @@ fn is_known_host_binary(lower_base: &str) -> bool {
                 | "nodejs"
                 | "vite"
                 | "next"
+                | "next-server"
                 | "bun"
                 | "deno"
                 | "uvicorn"
@@ -1149,11 +1217,23 @@ fn sanitized_process_label(comm: &str, args: &str) -> String {
     if matches!(lower_base.as_str(), "redis" | "redis-server") {
         return "Redis".to_string();
     }
+    if matches!(lower_base.as_str(), "mysql" | "mysqld") {
+        return "MySQL".to_string();
+    }
+    if matches!(lower_base.as_str(), "next" | "next-server") {
+        return "Next.js".to_string();
+    }
+    if lower_base == "nginx" {
+        return "nginx".to_string();
+    }
     if lower_base == "sccache" {
         return "sccache".to_string();
     }
     if let Some(hint) = arg_script_hint(args) {
         return hint.to_string();
+    }
+    if matches!(lower_base.as_str(), "node" | "nodejs") {
+        return "Node".to_string();
     }
     if !raw.is_empty() {
         return raw.to_string();
@@ -1194,19 +1274,7 @@ pub fn classify_listener(
         });
     }
 
-    let base_from_comm = executable_basename(comm);
-    let base_from_args = args
-        .split_whitespace()
-        .next()
-        .map(executable_basename)
-        .unwrap_or("");
-    let effective_base = if !base_from_args.is_empty()
-        && (base_from_comm.is_empty() || base_from_args.len() > base_from_comm.len())
-    {
-        base_from_args
-    } else {
-        base_from_comm
-    };
+    let effective_base = resolve_effective_executable(comm, args);
     let lower_base = effective_base.to_ascii_lowercase();
     if is_agent_binary(&lower_base) {
         return Some(HostLocalServer {
@@ -1438,15 +1506,69 @@ mod tests {
             ),
             vec![(99, 5173)]
         );
+        let ps_comms_out = concat!(
+            "201 /Applications/Google Drive.app/Contents/MacOS/Google Drive\n",
+            "202 /Applications/Go Server.app/Contents/MacOS/Go Server\n",
+            "203 /Applications/Redis Insight.app/Contents/MacOS/Redis Insight\n",
+            "204 /Users/u/Library/Application Support/nvm/bin/node\n",
+            "205 /Users/u/Library/Application Support/mysql/bin/mysqld\n",
+            "206 nginx: master process /usr/sbin/nginx\n",
+            "207 next-server (v15.1.0)\n",
+        );
+        let ps_args_out = concat!(
+            "201 /Applications/Google Drive.app/Contents/MacOS/Google Drive --helper\n",
+            "202 /Applications/Go Server.app/Contents/MacOS/Go Server --port 8080\n",
+            "203 /Applications/Redis Insight.app/Contents/MacOS/Redis Insight\n",
+            "204 /Users/u/Library/Application Support/nvm/bin/node server.js\n",
+            "205 /Users/u/Library/Application Support/mysql/bin/mysqld --daemonize\n",
+            "206 nginx: master process /usr/sbin/nginx\n",
+            "207 next-server (v15.1.0)\n",
+        );
+        let merged = merge_ps_maps(&parse_ps_comms(ps_comms_out), &parse_ps_args(ps_args_out));
+        let classify_pid = |pid: u32, port: u16| {
+            let (comm, args) = merged.get(&pid).expect("pid entry");
+            classify_listener(port, Some("/tmp"), comm, args, &projects)
+        };
+        assert!(classify_pid(201, 7701).is_none());
+        assert!(classify_pid(202, 7702).is_none());
+        assert!(classify_pid(203, 7703).is_none());
+        assert_eq!(classify_pid(204, 7704).expect("node").label, "Node");
+        assert_eq!(classify_pid(205, 7705).expect("mysql").label, "MySQL");
+        assert_eq!(classify_pid(206, 7706).expect("nginx").label, "nginx");
+        assert_eq!(
+            classify_pid(207, 7707).expect("next-server").label,
+            "Next.js"
+        );
+
+        let base_snap = fallback_snapshot(0);
+        let mut busy_snap = base_snap.clone();
+        busy_snap.overloaded = true;
+        busy_snap.pressure_kind = Some(HostPressureKind::Cpu);
+        let prior_servers = vec![HostLocalServer {
+            port: 5173,
+            host: "localhost".to_string(),
+            url: "http://localhost:5173".to_string(),
+            label: "Alpha".to_string(),
+            source: HostServerSource::Project,
+            project_id: Some("prj_a".to_string()),
+        }];
+        let prev_fp = MaterialFingerprint {
+            pressure: PressureFingerprint::from_snapshot(&base_snap),
+            servers: prior_servers.clone(),
+        };
+        assert!(
+            decide_publish_servers(Some(&prev_fp), &base_snap, None, Some(&prior_servers))
+                .is_none()
+        );
+        let (next_fp, emitted_servers) =
+            decide_publish_servers(Some(&prev_fp), &busy_snap, None, Some(&prior_servers))
+                .expect("pressure change emits even without port scan");
+        assert_eq!(next_fp.servers, prior_servers);
+        assert_eq!(emitted_servers, prior_servers);
+        assert!(decide_publish_servers(None, &busy_snap, None, None).is_some());
         assert_eq!(
             parse_ps_args("  101 /usr/local/bin/node /work/app/server.js\n"),
-            HashMap::from([(
-                101,
-                (
-                    "/usr/local/bin/node".to_string(),
-                    "/usr/local/bin/node /work/app/server.js".to_string()
-                )
-            )])
+            HashMap::from([(101, "/usr/local/bin/node /work/app/server.js".to_string())])
         );
 
         let mut payload = serde_json::to_value(HostResourcesChangedPayload {
