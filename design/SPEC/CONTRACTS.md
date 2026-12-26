@@ -1480,7 +1480,7 @@ gates:
 
 - **구조 지문**은 `sqlite_master`의 `type`, `name`, `tbl_name`, `sql`(`sqlite_`로 시작하는 이름 제외), `PRAGMA user_version`, `__drizzle_migrations`의 이름과 해시를 정렬해 만든 SHA-256이다. 언제나 서버를 멈춘 뒤에 잰다.
 - 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:357`의 `finish_schema`).
-- **알려진 한계.** 세 표는 기동할 때가 아니라 처음 쓸 때 생긴다: `conversation_recall_audit`(`server-rs/crates/af-desk-db/src/conversation_recall.rs:729`), `runner_stream_checkpoints`·`runner_stream_digests`(`server-rs/crates/af-desk-db/src/write_realtime.rs:229`). 새 판에서 처음 쓰이면 지문이 달라져 자동 복귀 대신 멈춘다. 안전한 쪽으로 틀린다. 비교에 예외를 두지 않는다. `#2576` 전에 세 표를 `finish_schema`에서 만들게 옮기면 없어진다.
+- **알려진 한계.** 세 표는 기동할 때가 아니라 처음 쓸 때 생긴다: `conversation_recall_audit`(`server-rs/crates/af-desk-db/src/conversation_recall.rs:729`), `runner_stream_checkpoints`·`runner_stream_digests`(`server-rs/crates/af-desk-db-base/src/write_realtime.rs:229`). 새 판에서 처음 쓰이면 지문이 달라져 자동 복귀 대신 멈춘다. 안전한 쪽으로 틀린다. 비교에 예외를 두지 않는다. `#2576` 전에 세 표를 `finish_schema`에서 만들게 옮기면 없어진다.
 - 자동 복귀는 배포 하나에 **한 번**이다. 돌아간 판도 120초 안에 확정되지 않으면 멈춘다(`return_failed`). 그래서 두 판을 오가지 않는다.
 - 자동으로 DB를 복원하지 않는다.
 - 확정한 뒤 생긴 문제는 자동으로 되돌리지 않는다. 사람이 `rollback`을 실행한다. 지문이 다르면 취소(`db_changed`)한다. 확정한 뒤의 복원은 거절한다. 그동안 쌓인 데이터를 잃기 때문이다. 이때는 고친 판을 올리거나 `deploy/vm/RESTORE-DRILL.md`를 따른다.
@@ -1497,7 +1497,7 @@ gates:
 
 1. 서버가 멈춘 것을 확인하고, 백업의 SHA-256을 기록과 비교한다.
 2. 모드를 `boot-hold`로 바꾼다.
-3. **돌아갈 판의** `af-desk-host host restore --backup <백업 경로>`를 부른다. `AFDESK_MIGRATIONS_DIR=<돌아갈 판>/drizzle`을 넘긴다. 이 명령은 복원할 DB에 마이그레이션을 적용하므로(`server-rs/crates/af-desk-db/src/storage_maintenance.rs:1193`) 새 판의 것을 쓰면 안 된다.
+3. **돌아갈 판의** `af-desk-host host restore --backup <백업 경로>`를 부른다. `AFDESK_MIGRATIONS_DIR=<돌아갈 판>/drizzle`을 넘긴다. 이 명령은 복원할 DB에 마이그레이션을 적용하므로(`server-rs/crates/af-desk-db-base/src/storage_maintenance.rs:1193`) 새 판의 것을 쓰면 안 된다.
 4. 지문을 `fallback.fingerprint`와 다시 비교한다. 다르면 다시 멈춤(`restore_mismatch`)이다.
 5. `returning`을 기록하고 돌아갈 판을 고른다. 그 뒤는 `rollback`과 같다.
 
@@ -3842,7 +3842,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 - **대상.** 완료 검사를 켠 프로젝트의 일반 Desk 코딩 세션에서, 쓰기 가능한 턴이 정상 종료하고 그 턴에서 파일이 바뀐 경우다.
 - **대상 아님.** `af` 코딩 실행, 공장 루프(§7.7), 봇과 방 대화(§26), 질문과 읽기 전용 턴, 루틴·자동화·워크플로·역할 턴이다. 공장 루프의 `maxFixAttempts`(`app/packages/contracts/src/factory-api.ts:353`, `MAX_FACTORY_FIX_ATTEMPTS`는 `app/packages/contracts/src/checks.ts:7`) 2회는 그대로 둔다.
-- **검사.** 프로젝트 설정 `checks`(`.codeden/project.json`, 없으면 `.agentflow/project.json`)의 명령 하나를 실행하는 것이다. 개수 상한 20, 기본 시간 600초, 최대 3600초는 기존 값이다(`server-rs/crates/af-desk-db/src/project_config.rs:12-15`). 설정 읽기와 검증은 기존 `diagnose_project_config`(`server-rs/crates/af-desk-db/src/project_config.rs:194`)를 쓴다.
+- **검사.** 프로젝트 설정 `checks`(`.codeden/project.json`, 없으면 `.agentflow/project.json`)의 명령 하나를 실행하는 것이다. 개수 상한 20, 기본 시간 600초, 최대 3600초는 기존 값이다(`server-rs/crates/af-desk-db-base/src/project_config.rs:12-15`). 설정 읽기와 검증은 기존 `diagnose_project_config`(`server-rs/crates/af-desk-db-base/src/project_config.rs:194`)를 쓴다.
 - **연쇄.** 사용자 턴 하나에서 시작한 검사와 자동 턴의 묶음이다. 연쇄 하나는 결과 하나로 끝난다.
 - **반환.** 실패한 검사의 내용을 담은 자동 턴을 같은 세션에 넣는 것이다.
 - **자동 턴.** 서버가 반환으로 넣은 턴이다. 기존 턴 경로(`spawn_session_turn_with_provenance`, `server-rs/crates/af-desk-server/src/session_runner.rs:8338`)로 시작한다.
@@ -3929,7 +3929,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
     `SIGTERM` 유예 뒤 `SIGKILL` 직전에도 1–3을 다시 확인한다(`af-desk-server/Cargo.toml`은 `af-qa-node`에 의존하지 않으므로 `#2526`이 위 부팅 ID·`lstart` 조회·재검증을 공용 모듈로 분리·재사용한다).
   - **규칙 C (재시작 뒤 불일치·확인 불가).**
     - **다른 부팅, 복원본, 또는 `lstart`가 읽히는데 다른 경우(PID 재사용):** 신호 0건으로 `check_*` 네 열과 `check_unverified_since`를 `NULL`로 비우고 다음 상태로 넘긴다. 오프라인 백업 복원(`sanitize_and_verify_restored_desk_db`, `server-rs/crates/af-desk-server/src/host_adopt.rs:1755`)도 `post_restore_generation`을 새 UUID로 바꾸고(`:2530`) `estop_epoch`를 1 올리며(`:2507`), `check_*` 네 열과 `check_unverified_since`를 모두 `NULL`로 비운다.
-    - **같은 부팅·같은 복원 세대인데 그룹이 살아 있고 신원을 증명할 수 없는 경우(리더 종료·자식 잔존 또는 `lstart` 읽기 실패):** 신호 0건으로 **`check_*` 네 열을 유지**하고, 최초 관측 시각을 **`check_unverified_since`**(ISO-8601 UTC, 재시작해도 덮어쓰지 않음)에 기록한 뒤 행을 **`check_pending`으로 되돌린다**. 해당 그룹이 사라질 때까지 그 프로젝트에서 새 검사를 시작하지 않는다(결과 항목 `stopDetail: "check_group_unverified"`로 사용자에게 이유를 표시한다). 고정 기한(`check_unverified_since + CHECK_MAX_TIMEOUT_SEC`, `CHECK_MAX_TIMEOUT_SEC` = 3,600초, `server-rs/crates/af-desk-db/src/project_config.rs:13`)은 **그 프로젝트 차단에 묶여 대기 중인 모든 연쇄**에 동일하게 적용한다. 기한이 지나면 대기 연쇄마다 `interrupted`(`returned_count == 0`이면 `not_run`, `>= 1`이면 `failed`, `stop_detail = 'check_group_unverified'`)로 닫되 **그룹이 사라질 때까지 차단 행의 `check_*` 네 열, `check_unverified_since`, 프로젝트 차단은 유지**한다. 그룹 종료가 확인되면 네 열과 `check_unverified_since`를 `NULL`로 비우고 차단을 푼다(이후 재부팅·복원이 일어나도 규칙 C에 따라 해제된다).
+    - **같은 부팅·같은 복원 세대인데 그룹이 살아 있고 신원을 증명할 수 없는 경우(리더 종료·자식 잔존 또는 `lstart` 읽기 실패):** 신호 0건으로 **`check_*` 네 열을 유지**하고, 최초 관측 시각을 **`check_unverified_since`**(ISO-8601 UTC, 재시작해도 덮어쓰지 않음)에 기록한 뒤 행을 **`check_pending`으로 되돌린다**. 해당 그룹이 사라질 때까지 그 프로젝트에서 새 검사를 시작하지 않는다(결과 항목 `stopDetail: "check_group_unverified"`로 사용자에게 이유를 표시한다). 고정 기한(`check_unverified_since + CHECK_MAX_TIMEOUT_SEC`, `CHECK_MAX_TIMEOUT_SEC` = 3,600초, `server-rs/crates/af-desk-db-base/src/project_config.rs:13`)은 **그 프로젝트 차단에 묶여 대기 중인 모든 연쇄**에 동일하게 적용한다. 기한이 지나면 대기 연쇄마다 `interrupted`(`returned_count == 0`이면 `not_run`, `>= 1`이면 `failed`, `stop_detail = 'check_group_unverified'`)로 닫되 **그룹이 사라질 때까지 차단 행의 `check_*` 네 열, `check_unverified_since`, 프로젝트 차단은 유지**한다. 그룹 종료가 확인되면 네 열과 `check_unverified_since`를 `NULL`로 비우고 차단을 푼다(이후 재부팅·복원이 일어나도 규칙 C에 따라 해제된다).
 - **재시작과 부팅 복구.** 기존 `drain_next_queued_turn`(`server-rs/crates/af-desk-server/src/session_runner.rs:2999`)에는 부팅 호출자가 없으므로 `#2526`의 완료 검사 모듈이 기동 복구 패스를 직접 실행한다(`HostMode::Normal` 진입 뒤). 완료 검사가 대기열에 넣은 턴(`completion_check:<chainId>:<returned_count>`)은 범용 대기 턴 소비자(`next_queued_session_turn_with_attachments` `server-rs/crates/af-desk-db/src/write_sessions.rs:3885`·`server-rs/crates/af-desk-server/src/session_runner.rs:8423`, `drain_next_queued_turn` `server-rs/crates/af-desk-server/src/session_runner.rs:3026`, `POST /api/sessions/:id/resume` `server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs:3316`·`:3359`·`:3423`, `change_queued_owner_turn` `server-rs/crates/af-desk-db/src/write_sessions.rs:1218`)에서 **차단(fence)** 해, 오직 이 절의 `retry_queued → retry_running` 관문만 소비할 수 있게 한다.
   - **`AFDESK_B_OFF=1` 또는 표지 `disabled`로 뜬 경우:** 열린 연쇄 전체(`check_pending`, `check_running`, `retry_queued`, `retry_running`)를 즉시 `stopped_by = 'feature_disabled'`(`returned_count == 0`이면 `not_run`, `>= 1`이면 `failed`)로 닫고, 대기 턴(`completion_check:<chainId>:<returned_count>`)을 같은 트랜잭션에서 지우며, `check_running`은 위 규칙 B·C를 적용한다(신원 증명 불가 그룹이면 `check_*` 4열·`check_unverified_since`와 프로젝트 차단은 그룹 종료 시까지 유지). 나중에 `AFDESK_B_OFF=1`을 제거하거나 표지를 다시 열어도 이미 닫힌 연쇄는 절대 재개하지 않는다.
   - **켜진 상태로 뜬 경우:** 열린 연쇄를 상태별로 처리한다.
@@ -3984,7 +3984,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **명령 해시.** `[source, [[command, effectiveTimeoutSec], …]]`를 UTF-8 JSON으로 직렬화한 SHA-256 소문자 64자리다. `effectiveTimeoutSec`는 생략 시 600이다. 설정 파일 위치가 바뀌어도 해시가 바뀐다.
 - **`PUT /api/projects/:projectId/completion-checks`.** 본문은 `{ "enabled": true, "approvedHash": "<GET에서 받은 hash>" }`이다. 모르는 필드는 거절한다. 서버는 저장 직전에 해시를 다시 계산해 비교한다. 표지가 `available`일 때 `{ "enabled": false }`는 승인 해시를 지우고 끈다. 성공 응답은 `200`이고 본문은 `GET`과 같다. 끄거나 해시가 바뀌면 열린 연쇄에 `approval_changed`를 기록한다.
 - **`DELETE /api/projects/:projectId/completion-checks`.** 기능 표지 `sessions.completion_checks`가 `disabled`인 상태에서도 허용하는 승인 철회 경로다. `settings.json`의 `projects.<projectId>.completionChecks`에서 `enabled: false`, `approvedHash: null`, `approvedAt: null`로 바꾸고 열린 연쇄에 `approval_changed`를 기록한다(대기 턴이 있으면 같은 트랜잭션에서 지운다). 응답은 `200`이고 `{ "schema": 1, "projectId": "<id>", "enabled": false, "approval": { "state": "not_approved", "approvedHash": null, "approvedAt": null } }`다.
-- **저장 위치.** `settings.json`의 `projects.<projectId>.completionChecks = { enabled, approvedHash, approvedAt }`이다. 이 키는 위 `PUT`·`DELETE`만 쓴다. `PATCH /api/settings`로 이 키를 보내면(부모 객체 `projects`를 통한 우회 포함) `400 invalid_settings_patch`다(`#2526`이 `validate_project_override_entry`, `server-rs/crates/af-desk-db/src/settings.rs:1599`에 거절을 추가한다). 키가 없으면 꺼짐이다.
+- **저장 위치.** `settings.json`의 `projects.<projectId>.completionChecks = { enabled, approvedHash, approvedAt }`이다. 이 키는 위 `PUT`·`DELETE`만 쓴다. `PATCH /api/settings`로 이 키를 보내면(부모 객체 `projects`를 통한 우회 포함) `400 invalid_settings_patch`다(`#2526`이 `validate_project_override_entry`, `server-rs/crates/af-desk-db-base/src/settings.rs:1599`에 거절을 추가한다). 키가 없으면 꺼짐이다.
 
 | HTTP | `error.code` | 조건 |
 |---:|---|---|

@@ -17,8 +17,8 @@
 
 | 확인한 사실 | 근거 |
 |---|---|
-| 프로젝트 설정 `checks` 상한 20개, 기본 시간 600초, 최대 3600초, 명령 길이 2000자 | `server-rs/crates/af-desk-db/src/project_config.rs:12-15` |
-| 설정 읽기와 검증 함수는 `diagnose_project_config`다 | `server-rs/crates/af-desk-db/src/project_config.rs:194` |
+| 프로젝트 설정 `checks` 상한 20개, 기본 시간 600초, 최대 3600초, 명령 길이 2000자 | `server-rs/crates/af-desk-db-base/src/project_config.rs:12-15` |
+| 설정 읽기와 검증 함수는 `diagnose_project_config`다 | `server-rs/crates/af-desk-db-base/src/project_config.rs:194` |
 | 공장 루프의 `maxFixAttempts` 기본값과 상한은 `2`(`MAX_FACTORY_FIX_ATTEMPTS`)다 | `app/packages/contracts/src/factory-api.ts:353`, `app/packages/contracts/src/checks.ts:7` |
 | 일반 세션 턴 시작 경로는 `spawn_session_turn_with_provenance`다 | `server-rs/crates/af-desk-server/src/session_runner.rs:8338` |
 | `TurnProvenance`는 `attended`와 `grant`만 가지며 `AutonomyLevel`을 갖지 않는다. `build_session_autonomy_input`은 현재 설정만 읽는다 | `server-rs/crates/af-desk-server/src/policy_shadow.rs:149`, `:960`, `server-rs/crates/af-policy/src/lib.rs:140-159` |
@@ -29,7 +29,7 @@
 | 오프라인 백업 복원 정화 함수 `sanitize_and_verify_restored_desk_db`는 `post_restore_generation`을 새 UUID로 바꾸고 `estop_epoch`를 1 올린다 | `server-rs/crates/af-desk-server/src/host_adopt.rs:1755`, `:2507`, `:2530` |
 | `redact_sensitive_text`는 `DEFAULT_PREVIEW_LIMIT = 200`으로 잘라 8KB 전달에 쓸 수 없다. `redact_sensitive_text_untruncated`는 200자 절단 없이 비밀을 가린다 | `server-rs/crates/af-redact/src/lib.rs:58`, `server-rs/crates/af-redact/src/lib.rs:2134`, `server-rs/crates/af-redact/src/lib.rs:2141` |
 | `ProviderDescriptor`는 정적 능력 표다. `Capabilities`에는 현재 일반 코딩 세션 이어 보내기 필드가 없다(`supports_isolated_bot_resume`는 격리 봇 전용이다) | `server-rs/crates/af-desk-server/src/providers/mod.rs:725`, `server-rs/crates/af-desk-server/src/providers/mod.rs:1110-1122` |
-| `settings.json`의 `projects.<pid>` 검증기 `validate_project_override_entry`는 현재 `completionChecks` 키를 따로 막지 않는다 | `server-rs/crates/af-desk-db/src/settings.rs:1599` |
+| `settings.json`의 `projects.<pid>` 검증기 `validate_project_override_entry`는 현재 `completionChecks` 키를 따로 막지 않는다 | `server-rs/crates/af-desk-db-base/src/settings.rs:1599` |
 | 직접 API 런타임은 소유자가 시작하지 않은 턴을 거절한다(`direct_api_owner_only_required`) | `design/SPEC/CONTRACTS.md` §26.7(`P14`) |
 | 기능 표지 `capabilities.schema`는 `1`이며, `available` 항목은 단일 필드 불변식을 따른다 | `design/SPEC/CONTRACTS.md` §28 |
 

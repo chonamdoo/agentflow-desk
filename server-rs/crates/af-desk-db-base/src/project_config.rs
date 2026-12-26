@@ -51,7 +51,6 @@ const CHECK_ALIASES: &[(&str, &str)] = &[
     ("timeoutsec", "timeoutSec"),
 ];
 
-/// Dev-server definition inside `.codeden/project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevServerSpec {
@@ -70,7 +69,6 @@ pub enum DevServerConfig {
     Spec(DevServerSpec),
 }
 
-/// Verification check definition inside `.codeden/project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectCheckSpec {
@@ -87,7 +85,6 @@ pub enum ProjectCheckConfig {
     Spec(ProjectCheckSpec),
 }
 
-/// Validated representation of `.codeden/project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectConfig {
@@ -101,7 +98,6 @@ pub struct ProjectConfig {
     pub checks: Vec<ProjectCheckConfig>,
 }
 
-/// Structured diagnostic entry for errors or warnings in `.codeden/project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectConfigDiagnostic {
@@ -136,7 +132,6 @@ enum ProbeResult {
     Error(ProjectConfigDiagnostic),
 }
 
-/// Returns the documented `.codeden/project.json` schema summary and canonical example.
 pub fn project_config_schema_summary() -> Value {
     json!({
         "file": ".codeden/project.json",
@@ -190,7 +185,6 @@ pub fn project_config_schema_summary() -> Value {
     })
 }
 
-/// Reads and validates `<project_path>/.codeden/project.json` (with `.agentflow/project.json` fallback).
 pub fn diagnose_project_config(project_path: &Path) -> ProjectConfigDiagnostics {
     let candidates = [
         (".codeden", ".codeden/project.json"),
@@ -225,7 +219,6 @@ pub fn diagnose_project_config(project_path: &Path) -> ProjectConfigDiagnostics 
     }
 }
 
-/// Parses and validates raw JSON text as a `.codeden/project.json` document.
 pub fn validate_project_config_str(raw: &str, rel_path: &str) -> ProjectConfigDiagnostics {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(val) => val,

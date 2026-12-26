@@ -1,75 +1,7 @@
-use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use af_desk_db_base::BaseDb;
+pub use af_desk_db_base::mobile_push::{ApprovalPushSummary, MobilePushTokenRecord};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::write::now_millis;
-
-pub const MAX_MOBILE_PUSH_TOKEN_LEN: usize = 4096;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MobilePushTokenRecord {
-    pub device_id: String,
-    pub platform: String,
-    pub token: String,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalPushSummary {
-    pub action_class: String,
-    pub action_id: String,
-    pub bot_id: String,
-    pub bot_name: String,
-    pub bot_kind: String,
-}
-
-fn validate_device_id(device_id: &str) -> Result<&str, DbError> {
-    let trimmed = device_id.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err(DbError::InvalidInput {
-            code: "invalid_device_id",
-            message: "Device ID is invalid".to_string(),
-        });
-    }
-    Ok(trimmed)
-}
-
-fn validate_platform(platform: &str) -> Result<&'static str, DbError> {
-    match platform.trim() {
-        "apns" => Ok("apns"),
-        "fcm" => Ok("fcm"),
-        _ => Err(DbError::InvalidInput {
-            code: "invalid_push_platform",
-            message: "Push platform must be 'apns' or 'fcm'".to_string(),
-        }),
-    }
-}
-
-fn validate_push_token(token: &str) -> Result<&str, DbError> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_MOBILE_PUSH_TOKEN_LEN {
-        return Err(DbError::InvalidInput {
-            code: "invalid_push_token",
-            message: "Push token must be between 1 and 4096 characters".to_string(),
-        });
-    }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err(DbError::InvalidInput {
-            code: "invalid_push_token",
-            message: "Push token must not contain whitespace or control characters".to_string(),
-        });
-    }
-    Ok(trimmed)
-}
 
 impl DeskDb {
     pub fn upsert_mobile_push_token(
@@ -78,107 +10,25 @@ impl DeskDb {
         platform: &str,
         token: &str,
     ) -> Result<MobilePushTokenRecord, DbError> {
-        let device_id = validate_device_id(device_id)?.to_string();
-        let platform = validate_platform(platform)?.to_string();
-        let token = validate_push_token(token)?.to_string();
-        let now = now_millis();
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO mobile_push_tokens (device_id, platform, token, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)
-                 ON CONFLICT(device_id) DO UPDATE SET
-                     platform = excluded.platform,
-                     token = excluded.token,
-                     updated_at = excluded.updated_at",
-                params![device_id, platform, token, now],
-            )?;
-            Ok(MobilePushTokenRecord {
-                device_id,
-                platform,
-                token,
-                updated_at: now,
-            })
-        })
+        BaseDb(&self.handle).upsert_mobile_push_token(device_id, platform, token)
     }
 
     pub fn delete_mobile_push_token(&self, device_id: &str) -> Result<bool, DbError> {
-        let trimmed = device_id.trim();
-        if trimmed.is_empty() {
-            return Ok(false);
-        }
-        self.with_conn(|conn| {
-            let deleted = conn.execute(
-                "DELETE FROM mobile_push_tokens WHERE device_id = ?1",
-                params![trimmed],
-            )?;
-            Ok(deleted > 0)
-        })
+        BaseDb(&self.handle).delete_mobile_push_token(device_id)
     }
 
     pub fn delete_mobile_push_token_by_value(&self, token: &str) -> Result<bool, DbError> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            return Ok(false);
-        }
-        self.with_conn(|conn| {
-            let deleted = conn.execute(
-                "DELETE FROM mobile_push_tokens WHERE token = ?1",
-                params![trimmed],
-            )?;
-            Ok(deleted > 0)
-        })
+        BaseDb(&self.handle).delete_mobile_push_token_by_value(token)
     }
 
     pub fn list_mobile_push_tokens(&self) -> Result<Vec<MobilePushTokenRecord>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT device_id, platform, token, updated_at
-                 FROM mobile_push_tokens
-                 ORDER BY updated_at DESC, device_id ASC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(MobilePushTokenRecord {
-                    device_id: row.get(0)?,
-                    platform: row.get(1)?,
-                    token: row.get(2)?,
-                    updated_at: row.get(3)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        BaseDb(&self.handle).list_mobile_push_tokens()
     }
 
     pub fn get_approval_push_summary(
         &self,
         approval_id: &str,
     ) -> Result<Option<ApprovalPushSummary>, DbError> {
-        let trimmed = approval_id.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT a.action_class, a.action_id, a.bot_id, COALESCE(b.display_name, a.bot_id), COALESCE(b.kind, '')
-                 FROM bot_approvals a
-                 LEFT JOIN bots b ON b.bot_id = a.bot_id
-                 WHERE a.approval_id = ?1",
-                params![trimmed],
-                |row| {
-                    Ok(ApprovalPushSummary {
-                        action_class: row.get(0)?,
-                        action_id: row.get(1)?,
-                        bot_id: row.get(2)?,
-                        bot_name: row.get(3)?,
-                        bot_kind: row.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(DbError::from)
-        })
+        BaseDb(&self.handle).get_approval_push_summary(approval_id)
     }
 }
