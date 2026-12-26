@@ -278,14 +278,13 @@ private fun consumeInlineFences(
             output.append(' ')
             cursor = close.end
         } else {
-            val onlyIndentBefore = cursor == 0 && prefix.all { it == ' ' || it == '\t' }
-            val openingIndent = if (onlyIndentBefore) leadingIndentWidth(prefix).first else 0
+            val openingIndent = if (cursor == 0) openingFenceContainerIndent(prefix) else 0
             onOpen(
                 OpenFence(
                     char = run.char,
                     count = run.count,
                     blockquoteDepth = blockquoteDepth,
-                    maxClosingIndent = if (openingIndent <= 3) 3 else openingIndent + 3,
+                    maxClosingIndent = openingIndent + 3,
                 ),
             )
             output.append(prefix)
@@ -293,6 +292,17 @@ private fun consumeInlineFences(
         }
     }
     return output.toString()
+}
+
+private val OPENING_LIST_PREFIX = Regex("""^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+$""")
+
+private fun openingFenceContainerIndent(prefix: String): Int {
+    if (prefix.all { it == ' ' || it == '\t' }) {
+        val width = leadingIndentWidth(prefix).first
+        return if (width <= 3) 0 else width
+    }
+    if (!OPENING_LIST_PREFIX.matches(prefix)) return 0
+    return leadingIndentWidth(prefix.replace(Regex("\\S"), " ")).first
 }
 
 private fun nextFenceRun(

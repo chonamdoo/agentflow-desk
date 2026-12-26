@@ -217,6 +217,13 @@ class ReadAloudTest {
             "앞 </think> 뒤",
             speechText("앞 `</think>` 뒤"),
         )
+        val sameLineListFence = "앞\n- ```\n  </THINK>\n  secret\n    ```\n뒤"
+        assertEquals("앞 뒤", speechText(sameLineListFence, ReadAloudScope.FULL))
+        assertEquals("앞 뒤", speechText(sameLineListFence, ReadAloudScope.SUMMARY))
+        assertEquals(
+            "앞",
+            speechText("앞\n<think>\n`</THINK>`\nsecret", ReadAloudScope.FULL),
+        )
     }
 
     private fun project(id: String, role: BotChatRole, error: Boolean = false) =

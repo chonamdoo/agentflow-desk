@@ -138,25 +138,29 @@ private fun detectThinkingFenceOpener(
 ): ThinkingFence? {
     val effectiveDepth: Int
     val body: String
-    val containerIndent: Int
+    val maxClosingIndent: Int
+    val allowedBodyIndent: Int
     if (listMatch != null) {
         val (nestedBq, nestedBody) = stripThinkingBlockquotes(listMatch.rest)
         effectiveDepth = blockquoteDepth + nestedBq
         body = nestedBody
-        containerIndent = 0
+        allowedBodyIndent = 3
+        maxClosingIndent = (if (nestedBq == 0) listMatch.width else 0) + 3
     } else {
         effectiveDepth = blockquoteDepth
         body = afterBlockquotes
         val (indent, _) = leadingThinkingIndent(body)
-        containerIndent = when {
+        val containerIndent = when {
             indent <= 3 -> 0
             blockquoteDepth == listBlockquoteDepth && listIndent > 0 && indent - listIndent in 0..3 -> listIndent
             else -> return null
         }
+        allowedBodyIndent = containerIndent + 3
+        maxClosingIndent = containerIndent + 3
     }
 
     val (indent, idxStart) = leadingThinkingIndent(body)
-    if (indent - containerIndent > 3 || idxStart >= body.length) return null
+    if (indent > allowedBodyIndent || idxStart >= body.length) return null
     val ch = body[idxStart]
     if (ch != '`' && ch != '~') return null
     var idx = idxStart
@@ -171,7 +175,7 @@ private fun detectThinkingFenceOpener(
         char = ch,
         count = count,
         blockquoteDepth = effectiveDepth,
-        maxClosingIndent = containerIndent + 3,
+        maxClosingIndent = maxClosingIndent,
     )
 }
 
@@ -222,7 +226,7 @@ private fun scanThinkingLine(
         val currentTag = thinkingTag
         if (currentTag != null) {
             val closeTag = "</$currentTag>"
-            val closeIdx = line.indexOf(closeTag, cursor, ignoreCase = true)
+            val closeIdx = findClosingThinkingTagOutsideInlineCode(line, cursor, closeTag)
             if (closeIdx < 0) return currentTag
             thinkingTag = null
             kept.append('\n')
@@ -289,6 +293,39 @@ private fun scanThinkingLine(
         cursor += 1
     }
     return thinkingTag
+}
+
+private fun findClosingThinkingTagOutsideInlineCode(line: String, from: Int, closeTag: String): Int {
+    var idx = from
+    while (idx < line.length) {
+        val ch = line[idx]
+        if (ch == '`') {
+            var end = idx
+            while (end < line.length && line[end] == '`') end += 1
+            val closeEnd = findMatchingBacktickSpanEnd(line, end, end - idx)
+            idx = if (closeEnd >= 0) closeEnd else end
+            continue
+        }
+        if (ch == '~') {
+            var end = idx
+            while (end < line.length && line[end] == '~') end += 1
+            val len = end - idx
+            if (len >= 3) {
+                val closeEnd = findMatchingTildeFenceEnd(line, end, len)
+                if (closeEnd >= 0) {
+                    idx = closeEnd
+                    continue
+                }
+            }
+            idx = end
+            continue
+        }
+        if (ch == '<' && line.regionMatches(idx, closeTag, 0, closeTag.length, ignoreCase = true)) {
+            return idx
+        }
+        idx += 1
+    }
+    return -1
 }
 
 private fun findMatchingBacktickSpanEnd(line: String, from: Int, tickLen: Int): Int {
