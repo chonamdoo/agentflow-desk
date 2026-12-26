@@ -292,7 +292,32 @@ pub async fn try_handle_batch2(
         session_state: ctx.server_state.as_ref().map(|s| &s.batch3_state.session),
         realtime: ctx.server_state.as_ref().map(|s| &s.batch4_state),
     };
+    let mut cc_before_settings = None;
+    if matches!(*method, Method::PUT | Method::DELETE) && trimmed.ends_with("/completion-checks") {
+        let data_dir = ctx.data_dir.to_path_buf();
+        cc_before_settings = crate::http_primitives::run_db(ctx.db, move |db| {
+            Ok(crate::skill_evaluation::snapshot_tracked_settings(
+                &data_dir, db,
+            ))
+        })
+        .await
+        .ok();
+    }
     if let Some(resp) = crate::completion_checks::handle(method, trimmed, &cc_ctx).await {
+        if resp.status().is_success()
+            && let Some(before) = cc_before_settings
+            && !before.is_empty()
+        {
+            let data_dir = ctx.data_dir.to_path_buf();
+            if let Err(err) = crate::http_primitives::run_db(ctx.db, move |db| {
+                crate::skill_evaluation::notify_settings_changed(&data_dir, db, &before);
+                Ok(())
+            })
+            .await
+            {
+                eprintln!("skill evaluation settings invalidation failed ({err})");
+            }
+        }
         return Some(resp);
     }
     if trimmed == "/projects"

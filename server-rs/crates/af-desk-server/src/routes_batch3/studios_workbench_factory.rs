@@ -54,7 +54,34 @@ pub async fn handle_with_headers(
             request: ctx.route_request(),
             state: ctx.state.as_ref(),
         };
-        return crate::factory::handle_with_headers(method, path, headers, &factory).await;
+        let mut before_settings = None;
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            let data_dir = ctx.data_dir.to_path_buf();
+            before_settings = run_db(ctx.db, move |db| {
+                Ok(crate::skill_evaluation::snapshot_tracked_settings(
+                    &data_dir, db,
+                ))
+            })
+            .await
+            .ok();
+        }
+        let resp = crate::factory::handle_with_headers(method, path, headers, &factory).await;
+        if let Some(ref r) = resp
+            && r.status().is_success()
+            && let Some(before) = before_settings
+            && !before.is_empty()
+        {
+            let data_dir = ctx.data_dir.to_path_buf();
+            if let Err(err) = run_db(ctx.db, move |db| {
+                crate::skill_evaluation::notify_settings_changed(&data_dir, db, &before);
+                Ok(())
+            })
+            .await
+            {
+                eprintln!("skill evaluation settings invalidation failed ({err})");
+            }
+        }
+        return resp;
     }
     None
 }

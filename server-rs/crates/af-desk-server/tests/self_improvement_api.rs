@@ -3905,6 +3905,144 @@ async fn skill_evaluation_owner_plan_is_revocable_and_versioned() {
 }
 
 #[tokio::test]
+async fn skill_evaluation_write_routes_permanently_retire_cli_plan() {
+    let root = unique_temp_dir("skill-eval-write-routes");
+    let project = root.join("project");
+    let codeden_dir = project.join(".codeden");
+    fs::create_dir_all(&codeden_dir).unwrap();
+    fs::write(
+        codeden_dir.join("project.json"),
+        json!({ "checks": ["echo ok"] }).to_string(),
+    )
+    .unwrap();
+    let handle = spawn_server(test_config(&root.join("data"), &root.join("locks")), None)
+        .await
+        .unwrap();
+    handle.set_test_completion_checks_enabled(true);
+    let port = handle.port();
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"WriteRoutes","path":project,"agentCiEnv":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"].as_str().unwrap();
+    let eval_url = format!("/api/projects/{pid}/skill-evaluation");
+    let project_url = format!("/api/projects/{pid}");
+    let checks_url = format!("/api/projects/{pid}/completion-checks");
+
+    let (_, initial) = http_req(port, Method::GET, &eval_url, None).await;
+    let mut config = initial["config"].clone();
+    config["enabled"] = json!(true);
+    let (status, saved) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":0,"action":"save","config":config})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rev = saved["revision"].as_u64().unwrap();
+
+    let (status, plan1) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":rev,"action":"approveprofile"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan1}");
+    let plan1_id = plan1["planId"].as_str().unwrap().to_owned();
+    let plan1_rev = plan1["revision"].as_u64().unwrap();
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &project_url,
+        Some(json!({"name":"WriteRoutesRenamed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_rename) = http_req(port, Method::GET, &eval_url, None).await;
+    assert_eq!(after_rename["planId"], plan1_id);
+    assert_eq!(after_rename["revision"], plan1_rev);
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &project_url,
+        Some(json!({"agentCiEnv":false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_ci_off) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_ci_off["plan"].is_null());
+    assert!(after_ci_off["planId"].is_null());
+    assert!(after_ci_off["revision"].as_u64().unwrap() > plan1_rev);
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &project_url,
+        Some(json!({"agentCiEnv":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_ci_revert) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_ci_revert["plan"].is_null());
+    assert!(after_ci_revert["planId"].is_null());
+
+    let (status, checks_meta) = http_req(port, Method::GET, &checks_url, None).await;
+    assert_eq!(status, StatusCode::OK, "{checks_meta}");
+    let checks_hash = checks_meta["current"]["hash"].as_str().unwrap().to_owned();
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &checks_url,
+        Some(json!({"enabled":true,"approvedHash":checks_hash})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, before_plan2) = http_req(port, Method::GET, &eval_url, None).await;
+    let rev2 = before_plan2["revision"].as_u64().unwrap();
+    let (status, plan2) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":rev2,"action":"approveprofile"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan2}");
+    let plan2_rev = plan2["revision"].as_u64().unwrap();
+    assert!(!plan2["planId"].is_null());
+
+    let (status, _) = http_req(port, Method::DELETE, &checks_url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_cc_del) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_cc_del["plan"].is_null());
+    assert!(after_cc_del["planId"].is_null());
+    assert!(after_cc_del["revision"].as_u64().unwrap() > plan2_rev);
+
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &checks_url,
+        Some(json!({"enabled":true,"approvedHash":checks_hash})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_cc_reapprove) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_cc_reapprove["plan"].is_null());
+    assert!(after_cc_reapprove["planId"].is_null());
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn skill_evaluation_disabled_rejects_approval() {
     if std::env::var_os("AFDESK_B_OFF").as_deref() != Some(std::ffi::OsStr::new("1")) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())

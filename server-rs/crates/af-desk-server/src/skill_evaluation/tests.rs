@@ -1467,10 +1467,20 @@ fn stale_cli_recommendations_and_plans_are_not_exposed_across_refresh_paths() {
     rev = open_plan["revision"].as_u64().unwrap();
     assert!(!open_plan["planId"].is_null());
 
+    let unchanged_before_drift =
+        evaluation_store::access(&dir, &db, &pid, discovered_v1.clone(), None, false).unwrap();
+    assert_eq!(unchanged_before_drift["revision"], rev);
+    assert!(!unchanged_before_drift["planId"].is_null());
+    assert_eq!(
+        find_cli(&unchanged_before_drift["history"][0])["decision"],
+        "recommend"
+    );
+
     for changed in [&discovered_v2_model, &discovered_v2_cli] {
         let got = evaluation_store::access(&dir, &db, &pid, changed.clone(), None, false).unwrap();
+        rev += 1;
         assert_eq!(got["revision"], rev);
-        assert_eq!(got["pending"], false);
+        assert_eq!(got["pending"], true);
         assert!(got["plan"].is_null());
         assert!(got["planId"].is_null());
         let stale = find_cli(&got["history"][0]);
@@ -1483,13 +1493,20 @@ fn stale_cli_recommendations_and_plans_are_not_exposed_across_refresh_paths() {
         assert!(got["history"][0].get("bindings").is_none());
     }
 
-    let unchanged_get =
+    let reverted_get =
         evaluation_store::access(&dir, &db, &pid, discovered_v1.clone(), None, false).unwrap();
-    assert!(!unchanged_get["planId"].is_null());
+    rev += 1;
+    assert_eq!(reverted_get["revision"], rev);
+    assert!(reverted_get["plan"].is_null());
+    assert!(reverted_get["planId"].is_null());
     assert_eq!(
-        find_cli(&unchanged_get["history"][0])["decision"],
-        "recommend"
+        find_cli(&reverted_get["history"][0])["decision"],
+        "insufficient"
     );
+
+    let unchanged_after_revert =
+        evaluation_store::access(&dir, &db, &pid, discovered_v1.clone(), None, false).unwrap();
+    assert_eq!(unchanged_after_revert["revision"], rev);
 
     db.create_session(
         &json!({"projectId":pid,"title":"Busy","provider":"claude"}),
@@ -2174,6 +2191,7 @@ fn project_settings_binding_masks_stale_cli_and_retires_across_paths() {
     db.update_project(&pid, &json!({"autonomy": "read_only"}))
         .unwrap();
     let stale = get(discovered.clone());
+    rev += 1;
     assert_eq!(stale["revision"], rev);
     assert!(stale["plan"].is_null() && stale["planId"].is_null());
     assert_eq!(cli_entry(&stale["history"][0])["decision"], "insufficient");
@@ -2189,8 +2207,30 @@ fn project_settings_binding_masks_stale_cli_and_retires_across_paths() {
             },
             discovered.clone(),
         ),
+        Err("plan_required")
+    );
+
+    let import_drift_plan = req(rev, Action::ApproveProfile {}, discovered.clone()).unwrap();
+    let import_drift_rev = import_drift_plan["revision"].as_u64().unwrap();
+    let import_drift_id = import_drift_plan["planId"].as_str().unwrap().to_owned();
+    db.update_project(&pid, &json!({"defaultEffort": "high"}))
+        .unwrap();
+    assert_eq!(
+        req(
+            import_drift_rev,
+            Action::Import {
+                plan_id: import_drift_id,
+                rows: serde_json::from_value(cli_rows(16, &qa, &cli_h, &perm_h, &set_h)).unwrap(),
+            },
+            discovered.clone(),
+        ),
         Err("stale_plan")
     );
+    db.update_project(&pid, &json!({"defaultEffort": Value::Null}))
+        .unwrap();
+    let after_stale_plan = get(discovered.clone());
+    assert!(after_stale_plan["revision"].as_u64().unwrap() > import_drift_rev);
+    assert!(after_stale_plan["plan"].is_null());
 
     db.update_project(&pid, &json!({"autonomy": Value::Null}))
         .unwrap();
@@ -2288,4 +2328,49 @@ fn project_settings_binding_masks_stale_cli_and_retires_across_paths() {
         Err("invalid_evidence")
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_qa_hash_mismatch_closes_older_same_binding_batches() {
+    let s = cli_fixture();
+    let (q1, q2) = (s.signals.qa.clone().unwrap(), digest(&"qa-v2"));
+    let (cli_h, perm_h, set_h) = (digest(&"claude-bin"), digest(&"perm-1"), digest(&"set-1"));
+    let binding = s.signals.cli_binding(s.cli_epoch);
+    let make_batch = |idx, qa: &str| {
+        Batch::new_for_axis(
+            binding.clone(),
+            Some(Axis::Cli),
+            serde_json::from_value(cli_rows(idx, qa, &cli_h, &perm_h, &set_h)).unwrap(),
+        )
+    };
+    let batches = vec![make_batch(1, &q1), make_batch(2, &q2), make_batch(0, &q1)];
+    let results = score::evaluate(
+        &s.config.providers,
+        &s.signals.models,
+        &batches,
+        Bindings {
+            skill: &s.signals.binding(),
+            cli: &binding,
+            qa: Some(&q1),
+        },
+    );
+    let cli = serde_json::to_value(results.iter().find(|r| r.is_cli()).unwrap()).unwrap();
+    assert_eq!(cli["decision"], "insufficient");
+    assert_eq!(cli["pairs"], 2);
+
+    let closed_all = vec![make_batch(2, &q2), make_batch(0, &q1)];
+    let closed_results = score::evaluate(
+        &s.config.providers,
+        &s.signals.models,
+        &closed_all,
+        Bindings {
+            skill: &s.signals.binding(),
+            cli: &binding,
+            qa: Some(&q1),
+        },
+    );
+    let closed_cli =
+        serde_json::to_value(closed_results.iter().find(|r| r.is_cli()).unwrap()).unwrap();
+    assert_eq!(closed_cli["decision"], "unmeasured");
+    assert_eq!(closed_cli["pairs"], 0);
 }

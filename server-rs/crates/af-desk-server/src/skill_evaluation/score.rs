@@ -675,10 +675,11 @@ pub(super) fn evaluate(
                 let Some(pre_p) = &pre.profile else {
                     continue;
                 };
-                if pre.mcp.is_some()
-                    || !pre_p.valid()
-                    || bindings.qa.is_none_or(|qa| pre_p.qa_hash != qa)
-                {
+                if pre.mcp.is_some() || !pre_p.valid() {
+                    continue;
+                }
+                if bindings.qa.is_none_or(|qa| pre_p.qa_hash != qa) {
+                    closed_models.insert(pre.model.clone());
                     continue;
                 }
                 if let Some(post) = batch.rows.iter().find(|r| {

@@ -413,6 +413,9 @@ pub(super) fn access_with(
                     return Err("qa_missing");
                 }
                 if !state.plan_matches_signals(plan, &next) {
+                    state.observe(next);
+                    state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
+                    save(&root, pid, state)?;
                     return Err("stale_plan");
                 }
             }
@@ -445,6 +448,20 @@ pub(super) fn access_with(
         }
     } else {
         let current = view_signals(&state, &discovered, settings, bundles());
+        if let Some(next) = current.as_ref()
+            && state.signals.cli_context() != next.cli_context()
+            && state.has_cli_state()
+        {
+            if state.config.enabled {
+                state.observe(next.clone());
+            } else {
+                state.sync_signals(next.clone());
+            }
+            state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
+            let response = state.response_for(Some(&state.signals), now);
+            save(&root, pid, state)?;
+            return Ok(response);
+        }
         return Ok(state.response_for(current.as_ref(), now));
     }
     state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
@@ -502,9 +519,11 @@ pub fn notify_project_settings_changed(
     };
     let after_digest = project_settings_digest(dir, &project);
     let Ok(_guard) = WRITE.lock() else {
+        eprintln!("skill evaluation settings invalidation failed (storage_error)");
         return;
     };
     let Ok(mut state) = load(&root, pid) else {
+        eprintln!("skill evaluation settings invalidation failed (storage_error)");
         return;
     };
     let mutated = before_digest != after_digest;
@@ -526,7 +545,11 @@ pub fn notify_project_settings_changed(
     }
     if let Some(rev) = state.revision.checked_add(1) {
         state.revision = rev;
-        let _ = save(&root, pid, state);
+        if let Err(code) = save(&root, pid, state) {
+            eprintln!("skill evaluation settings invalidation failed ({code})");
+        }
+    } else {
+        eprintln!("skill evaluation settings invalidation failed (storage_error)");
     }
 }
 
