@@ -2506,6 +2506,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **무인 실행 도구 및 승인 질문.** 무인 실행(일정, 자동화, 역할 깨우기, PM 런타임, 웹훅)은 `Ask::Reject`로 승인 질문을 즉시 거절하되, 읽기 도구는 유지한다(`NoTools`/`--tools ""`로 강등하지 않으며 `agy` 자동화가 기본 설정에서 `capability_unavailable`로 실패하지 않게 하고, Codex `supervised`는 무인·대화형 모두 신규 실행 `--sandbox read-only`·재개 `-c sandbox_mode="read-only"`와 `-c approval_policy="never"`를 함께 강제해 사용자 로컬 Codex 설정으로 권한이 넓어지지 않게 한다; `#676`). PM 런타임과 역할 깨우기 턴도 같은 무인 규칙을 적용해 판정(`Ask::Reject`)과 실제 실행(대화형 질문 비활성·즉시 거절)이 일치하게 한다.
 - **외부 MCP (`P6`).** 외부 MCP 서버(변경형 `mutating_requires_approval` 포함)는 `effective_autonomy` 정책 결과를 그대로 소비한다. 소유자 승인으로 유효 권한이 `auto` 또는 `full`(`WorkspaceAutoEdit`, `FullBypass`, `BotWorkspaceWrite`)이거나 실시간 승인 질문 경로가 있는 프로바이더(`claude`, `agy`)의 소유자가 직접 고른 대화형 `supervised` 세션(호출마다 승인 질문)이면 첨부하고, 승인 질문을 거절로 닫는 실행(무인 실행)이나 `supervised` 이하로 좁혀진 실행에서는 변경형 외부 MCP를 첨부하지 않는다. 실시간 승인 질문 경로가 없는 `codex` 대화형 `supervised` 세션에서는 읽기 전용 외부 MCP(`read_only`)만 유지하고 변경형 외부 MCP는 제외한다(`IsolationScope::Session`·`IsolationScope::Bot` 공통; 페일오버 시도는 정책 판정 뒤 MCP를 준비하며, 내부 Desk MCP(`work-items`, `afdesk_pm`, `readonly_mcp`, `af_skills`)는 자체 가드·CAS로 통제되는 별도 범위다; `#676`).
 - **봇이 목표·결정을 읽는 길 (`#3381`).** 봇은 읽기 전용 도구 `get_bot_dashboard`로 필요할 때만 자기 목표·결정 화면의 확정된 내용을 읽는다. 턴마다 넣지 않는다.
+- 사용자가 직접 추가한 외부 MCP 서버를 대화·봇·방에 전달하려면 참고 파일(agent-config-mcp.json)을 읽지 않고 마켓플레이스 설치 경로(POST /api/mcp-marketplace/install, catalogId: "custom")로 등록한다. 직접 등록은 로컬 소유자 확인(confirmedByOwner: true), 실행 명령·URL 안전 검사, 비밀 값의 ServerVault 분리 보관(DB·참고 파일 등 영구 디스크 평문 저장 금지; StdioConfig 프로바이더 실행 시에만 턴 수명 0600 임시 설정 파일로 주입하고 턴 종료 시 삭제), 기본 위험 등급 mutating_requires_approval, 실제 연결 시험(lastTestOk == true) 통과를 거친 뒤에만 §30.5 권한 규칙으로 첨부한다.
+- **직접 등록의 형식과 다시 등록 (`#3325`).** 직접 등록에서 `spec.type`이 없으면 `transport`에 맞춰 채우고, 둘이 다르면 `400 invalid_spec`이다. `stdio`의 `args`가 없으면 `[]`로 본다. 비밀 값과 함께 다시 등록하면 연결 시험 결과를 지우고, 다시 통과할 때까지 붙이지 않는다.
 - **원격 MCP 목록의 허용 주소.** `POST /api/mcp-marketplace/refresh-remote`는 `settings.mcp.remoteRegistryHosts`를 읽는다. 목록이 비어 있으면 주소를 더 제한하지 않는다(https, 사설 주소 차단 등 기존 검사는 그대로다). 하나라도 있으면 요청 주소의 호스트 이름이 목록의 한 항목과 정확히 같을 때만 받고(하위 도메인 제외, 포트는 보지 않음), 아니면 네트워크 요청 없이 `403 remote_registry_host_not_allowed`로 거절한다. 다른 주소로 넘기는 응답(redirect)은 따라가지 않는다. 저장된 목록을 읽지 못하거나 형식이 틀리면 비어 있는 것으로 보지 않고 `409 remote_registry_hosts_unreadable`로 거절한다.
 - **소유자 전용 설정·프로젝트 키.** `POST /api/projects`·`PATCH /api/projects/:id`의 `autonomy`, `PATCH /api/settings`의 `autonomy`·`projects.*`(비객체 삭제 우회 포함)·`providers.blackboxModels`·`mcp.remoteRegistryHosts`(비객체 `mcp`로 지우는 우회 포함)는 소유자 전용이며 비소유자 요청 시 HTTP 403 `owner_required`로 거부한다. 새 설정 키와 기본값은 `settings.autonomy.ownerCap` = `"full"`, `settings.autonomy.unattendedCap` = `"full"`, `settings.providers.blackboxModels` = `[]`이다.
 - **블랙박스 노드.** 프로바이더가 제공하는 자체 오케스트레이터(하위 실행을 스스로 띄우는 모드; `role == "blackbox"`, `startMeta.blackbox`/`nodeKind`/`executionKind`, 또는 정규화·기본 모델 해석 결과가 `settings.providers.blackboxModels`에 일치하는 경우)는 안을 들여다보지 않고 밖에서만 경계 짓는 노드다. 이 절의 정지·프로바이더·모델·권한 판정을 노드 전체에 적용하고, 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않는다. 노드가 만든 저장소 변경의 완료는 `run.done`으로만 판정한다(§26.1).
@@ -4921,6 +4923,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-25 · #3316 업데이트 확인 주소가 없을 때 (`§38`)
 
 소유자 승인(2026-12-25)에 따라 업데이트 응답에 `checkConfigured`를 더했다. 확인 주소가 없는 서버를 앱이 실패로 보였기 때문이다. `error`의 뜻은 그대로다. 적용 대상은 `af-desk-server`와 네 앱이다.
+
+### 2026-12-25 · #3325 직접 추가한 외부 MCP (`§30.5`)
+
+소유자 승인(2026-12-25)에 따라 직접 추가한 외부 MCP 서버의 등록 길, `transport`와 `spec.type`의 맞춤, 다시 등록할 때의 연결 시험을 적었다. 등록·시험·실행이 빠진 값을 서로 다르게 다뤘기 때문이다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #3140 바뀐 것이 없는 대화와 스냅샷 읽기의 `304`
 

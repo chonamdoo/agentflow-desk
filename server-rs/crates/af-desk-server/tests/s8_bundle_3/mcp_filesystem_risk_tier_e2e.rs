@@ -229,6 +229,7 @@ fn sample_legacy_filesystem_install_json(
         "name": install_id,
         "riskTier": risk_tier,
         "enabled": true,
+        "ownerConfirmed": true,
         "lastTestOk": true,
         "specWithoutSecrets": {
             "type": "stdio",
@@ -252,6 +253,7 @@ fn sample_control_readonly_install_json() -> Value {
         "name": "ctrl-ro",
         "riskTier": "read_only",
         "enabled": true,
+        "ownerConfirmed": true,
         "lastTestOk": true,
         "specWithoutSecrets": {
             "type": "stdio",
@@ -609,6 +611,35 @@ async fn legacy_read_only_filesystem_install_records_migrate_idempotently_on_db_
         ];
         for (provider, isolation, perm) in runtime_cases {
             let bot_id = matches!(isolation, IsolationScope::Bot).then_some("bot-1");
+            let before_confirm = maybe_prepare_external_mcp_installs_with_class_b_off(
+                &db_arc,
+                &data_dir,
+                None,
+                ExternalMcpScope {
+                    provider,
+                    isolation,
+                    permission: perm,
+                    bot_id,
+                },
+                false,
+            )
+            .await;
+            assert!(
+                before_confirm.is_none(),
+                "unconfirmed migrated rows must stay unattached for {provider:?} {isolation:?}"
+            );
+        }
+        db_arc
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mcp_marketplace_installs SET owner_confirmed = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("confirm migrated rows");
+        for (provider, isolation, perm) in runtime_cases {
+            let bot_id = matches!(isolation, IsolationScope::Bot).then_some("bot-1");
             let prepared = maybe_prepare_external_mcp_installs_with_class_b_off(
                 &db_arc,
                 &data_dir,
@@ -678,6 +709,7 @@ async fn direct_install_and_remote_catalog_cannot_downgrade_filesystem_to_read_o
                 "riskTier": "read_only",
                 "pinnedVersion": "2025.3.28",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": "npx",
