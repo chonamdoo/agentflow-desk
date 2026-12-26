@@ -512,23 +512,173 @@ fn ensure_contained_parent_dirs(
     Ok(cursor)
 }
 
-pub fn write_project_vision_conditional(
+#[derive(Debug)]
+pub enum VisionCommitError<E> {
+    Write(VisionWriteError),
+    Commit(E),
+    RollbackFailed {
+        commit_error: E,
+        rollback_error: String,
+    },
+}
+
+fn create_hard_link_backup(
+    target_path: &Path,
+    parent_dir: &Path,
+) -> Result<Option<PathBuf>, VisionError> {
+    let meta = match fs::symlink_metadata(target_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(VisionError::Io(err.to_string())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(VisionError::SymlinkRejected(
+            target_path.display().to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(VisionError::InvalidPath(format!(
+            "Vision target is not a regular file: {}",
+            target_path.display()
+        )));
+    }
+    let file = open_read_no_follow(target_path)?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| VisionError::Io(err.to_string()))?;
+    if !fd_meta.is_file() {
+        return Err(VisionError::InvalidPath(format!(
+            "Vision target is not a regular file: {}",
+            target_path.display()
+        )));
+    }
+    let backup_path = parent_dir.join(format!(".vision.backup-{}", new_uuid()));
+    fs::hard_link(target_path, &backup_path).map_err(|err| map_open_error(target_path, err))?;
+    let backup_meta = match fs::symlink_metadata(&backup_path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let msg = match fs::remove_file(&backup_path) {
+                Ok(()) => err.to_string(),
+                Err(cleanup_err) => {
+                    eprintln!(
+                        "failed to remove vision backup {}: {cleanup_err}",
+                        backup_path.display()
+                    );
+                    format!(
+                        "{err}; failed to remove backup {}: {cleanup_err}",
+                        backup_path.display()
+                    )
+                }
+            };
+            return Err(VisionError::Io(msg));
+        }
+    };
+    let same_file = !backup_meta.file_type().is_symlink() && backup_meta.is_file() && {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            backup_meta.dev() == fd_meta.dev() && backup_meta.ino() == fd_meta.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if !same_file {
+        let mut msg = format!(
+            "Vision backup verification failed: {}",
+            target_path.display()
+        );
+        if let Err(cleanup_err) = fs::remove_file(&backup_path) {
+            eprintln!(
+                "failed to remove vision backup {}: {cleanup_err}",
+                backup_path.display()
+            );
+            msg = format!(
+                "{msg}; failed to remove backup {}: {cleanup_err}",
+                backup_path.display()
+            );
+            return Err(VisionError::Io(msg));
+        }
+        return Err(VisionError::SymlinkRejected(
+            target_path.display().to_string(),
+        ));
+    }
+    Ok(Some(backup_path))
+}
+
+fn swap_staged_vision(
+    tmp_path: &Path,
+    target_path: &Path,
+    parent_dir: &Path,
+) -> Result<Option<PathBuf>, VisionError> {
+    let backup_path = create_hard_link_backup(target_path, parent_dir)?;
+    if let Err(err) = fs::rename(tmp_path, target_path) {
+        if let Some(backup) = backup_path
+            && let Err(cleanup_err) = fs::remove_file(&backup)
+        {
+            eprintln!(
+                "failed to remove vision backup {}: {cleanup_err}",
+                backup.display()
+            );
+            return Err(VisionError::Io(format!(
+                "{err}; failed to remove backup {}: {cleanup_err}",
+                backup.display()
+            )));
+        }
+        return Err(VisionError::Io(err.to_string()));
+    }
+    Ok(backup_path)
+}
+
+#[cfg(test)]
+fn write_project_vision_conditional(
     project_root: &Path,
     configured_vision_path: &str,
     explicit_override_path: Option<&str>,
     content: &str,
     expected_rev: Option<&str>,
 ) -> Result<VisionDocument, VisionWriteError> {
+    write_project_vision_conditional_with_commit(
+        project_root,
+        configured_vision_path,
+        explicit_override_path,
+        content,
+        expected_rev,
+        |_path, rename| rename(),
+    )
+    .map_err(|err| match err {
+        VisionCommitError::Write(write_err) => write_err,
+        VisionCommitError::Commit(vision_err) => VisionWriteError::Error(vision_err),
+        VisionCommitError::RollbackFailed {
+            commit_error,
+            rollback_error,
+        } => VisionWriteError::Error(VisionError::Io(format!("{commit_error}; {rollback_error}"))),
+    })
+}
+
+pub fn write_project_vision_conditional_with_commit<E>(
+    project_root: &Path,
+    configured_vision_path: &str,
+    explicit_override_path: Option<&str>,
+    content: &str,
+    expected_rev: Option<&str>,
+    commit: impl FnOnce(&str, &mut dyn FnMut() -> Result<(), VisionError>) -> Result<(), E>,
+) -> Result<VisionDocument, VisionCommitError<E>> {
     if content.len() as u64 > MAX_VISION_BYTES {
-        return Err(VisionWriteError::Error(VisionError::TooLarge));
+        return Err(VisionCommitError::Write(VisionWriteError::Error(
+            VisionError::TooLarge,
+        )));
     }
     let normalized_expected = match expected_rev {
-        Some(raw) => {
-            Some(parse_expected_rev_token(raw).map_err(VisionWriteError::InvalidExpectedRev)?)
-        }
+        Some(raw) => Some(
+            parse_expected_rev_token(raw)
+                .map_err(|e| VisionCommitError::Write(VisionWriteError::InvalidExpectedRev(e)))?,
+        ),
         None => None,
     };
-    let canonical_root = validate_project_root(project_root)?;
+    let canonical_root =
+        validate_project_root(project_root).map_err(|e| VisionCommitError::Write(e.into()))?;
     let lock = project_vision_lock(&canonical_root);
     let mut state = lock
         .lock()
@@ -540,22 +690,32 @@ pub fn write_project_vision_conditional(
             &canonical_root,
             configured_vision_path,
             state.write_seq,
-        )?;
+        )
+        .map_err(|e| VisionCommitError::Write(e.into()))?;
         if current.rev != expected {
-            return Err(VisionWriteError::Conflict(current));
+            return Err(VisionCommitError::Write(VisionWriteError::Conflict(
+                current,
+            )));
         }
     }
 
     let target_rel = if let Some(raw_override) = explicit_override_path {
-        let explicit_rel = validate_allowed_vision_override_path(raw_override)?;
-        let _ = inspect_contained_target(project_root, &canonical_root, &explicit_rel)?;
+        let explicit_rel = validate_allowed_vision_override_path(raw_override)
+            .map_err(|e| VisionCommitError::Write(e.into()))?;
+        let _ = inspect_contained_target(project_root, &canonical_root, &explicit_rel)
+            .map_err(|e| VisionCommitError::Write(e.into()))?;
         explicit_rel
     } else {
-        let configured_rel = validate_relative_vision_path(configured_vision_path)?;
-        match inspect_contained_target(project_root, &canonical_root, &configured_rel)? {
+        let configured_rel = validate_relative_vision_path(configured_vision_path)
+            .map_err(|e| VisionCommitError::Write(e.into()))?;
+        match inspect_contained_target(project_root, &canonical_root, &configured_rel)
+            .map_err(|e| VisionCommitError::Write(e.into()))?
+        {
             InspectedFile::Exists(_) => configured_rel,
             InspectedFile::Missing => {
-                match find_case_insensitive_root_vision(project_root, &canonical_root)? {
+                match find_case_insensitive_root_vision(project_root, &canonical_root)
+                    .map_err(|e| VisionCommitError::Write(e.into()))?
+                {
                     Some((root_rel, _)) => root_rel,
                     None => configured_rel,
                 }
@@ -563,9 +723,12 @@ pub fn write_project_vision_conditional(
         }
     };
 
-    let parent_dir = ensure_contained_parent_dirs(project_root, &canonical_root, &target_rel)?;
+    let parent_dir = ensure_contained_parent_dirs(project_root, &canonical_root, &target_rel)
+        .map_err(|e| VisionCommitError::Write(e.into()))?;
     let file_name = target_rel.file_name().ok_or_else(|| {
-        VisionError::InvalidPath("Vision path must end with a file name".to_string())
+        VisionCommitError::Write(
+            VisionError::InvalidPath("Vision path must end with a file name".to_string()).into(),
+        )
     })?;
     let target_path = parent_dir.join(file_name);
 
@@ -573,40 +736,58 @@ pub fn write_project_vision_conditional(
     let existing_mode: Option<u32> = match fs::symlink_metadata(&target_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(VisionError::SymlinkRejected(target_path.display().to_string()).into());
+                return Err(VisionCommitError::Write(
+                    VisionError::SymlinkRejected(target_path.display().to_string()).into(),
+                ));
             }
             if !meta.is_file() {
-                return Err(VisionError::InvalidPath(format!(
-                    "Vision target is not a regular file: {}",
-                    target_path.display()
-                ))
-                .into());
+                return Err(VisionCommitError::Write(
+                    VisionError::InvalidPath(format!(
+                        "Vision target is not a regular file: {}",
+                        target_path.display()
+                    ))
+                    .into(),
+                ));
             }
-            let _ = open_read_no_follow(&target_path)?;
+            let _ = open_read_no_follow(&target_path)
+                .map_err(|e| VisionCommitError::Write(e.into()))?;
             use std::os::unix::fs::PermissionsExt;
             Some(meta.permissions().mode() & 0o777)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(VisionError::Io(err.to_string()).into()),
+        Err(err) => {
+            return Err(VisionCommitError::Write(
+                VisionError::Io(err.to_string()).into(),
+            ));
+        }
     };
 
     #[cfg(not(unix))]
     match fs::symlink_metadata(&target_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(VisionError::SymlinkRejected(target_path.display().to_string()).into());
+                return Err(VisionCommitError::Write(
+                    VisionError::SymlinkRejected(target_path.display().to_string()).into(),
+                ));
             }
             if !meta.is_file() {
-                return Err(VisionError::InvalidPath(format!(
-                    "Vision target is not a regular file: {}",
-                    target_path.display()
-                ))
-                .into());
+                return Err(VisionCommitError::Write(
+                    VisionError::InvalidPath(format!(
+                        "Vision target is not a regular file: {}",
+                        target_path.display()
+                    ))
+                    .into(),
+                ));
             }
-            let _ = open_read_no_follow(&target_path)?;
+            let _ = open_read_no_follow(&target_path)
+                .map_err(|e| VisionCommitError::Write(e.into()))?;
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(VisionError::Io(err.to_string()).into()),
+        Err(err) => {
+            return Err(VisionCommitError::Write(
+                VisionError::Io(err.to_string()).into(),
+            ));
+        }
     }
 
     let tmp_path = parent_dir.join(format!(".vision.tmp-{}", new_uuid()));
@@ -631,16 +812,121 @@ pub fn write_project_vision_conditional(
         })
         .map_err(|err| map_open_error(&tmp_path, err));
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+        let returned = match fs::remove_file(&tmp_path) {
+            Ok(()) => err,
+            Err(cleanup_err) => {
+                let msg = format!(
+                    "failed to remove staged vision file {}: {cleanup_err}",
+                    tmp_path.display()
+                );
+                eprintln!("{msg}");
+                VisionError::Io(format!("{err}; {msg}"))
+            }
+        };
+        return Err(VisionCommitError::Write(returned.into()));
     }
-    if let Err(err) = fs::rename(&tmp_path, &target_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(VisionError::Io(err.to_string()).into());
+
+    let path = rel_to_unix_string(&target_rel);
+    let mut renamed = false;
+    let mut backup_path: Option<PathBuf> = None;
+    let mut rename_error: Option<VisionError> = None;
+    let commit_res = commit(&path, &mut || {
+        if renamed {
+            return Ok(());
+        }
+        match swap_staged_vision(&tmp_path, &target_path, &parent_dir) {
+            Ok(backup) => {
+                backup_path = backup;
+                renamed = true;
+                Ok(())
+            }
+            Err(err) => {
+                rename_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    });
+    if let Err(err) = commit_res {
+        if !renamed {
+            let cleanup_err = fs::remove_file(&tmp_path).err().map(|e| {
+                format!(
+                    "failed to remove staged vision file {}: {e}",
+                    tmp_path.display()
+                )
+            });
+            if let Some(ref msg) = cleanup_err {
+                eprintln!("{msg}");
+            }
+            if let Some(r_err) = rename_error {
+                let returned = match cleanup_err {
+                    Some(msg) => VisionError::Io(format!("{r_err}; {msg}")),
+                    None => r_err,
+                };
+                return Err(VisionCommitError::Write(returned.into()));
+            }
+            if let Some(rollback_error) = cleanup_err {
+                return Err(VisionCommitError::RollbackFailed {
+                    commit_error: err,
+                    rollback_error,
+                });
+            }
+            return Err(VisionCommitError::Commit(err));
+        }
+        if let Some(backup) = backup_path {
+            if let Err(restore_err) = fs::rename(&backup, &target_path) {
+                let rollback_error = format!(
+                    "failed to restore previous vision file from {} to {}: {restore_err}",
+                    backup.display(),
+                    target_path.display()
+                );
+                eprintln!("{rollback_error}");
+                return Err(VisionCommitError::RollbackFailed {
+                    commit_error: err,
+                    rollback_error,
+                });
+            }
+        } else if let Err(remove_err) = fs::remove_file(&target_path) {
+            let rollback_error = format!(
+                "failed to remove newly written vision file {}: {remove_err}",
+                target_path.display()
+            );
+            eprintln!("{rollback_error}");
+            return Err(VisionCommitError::RollbackFailed {
+                commit_error: err,
+                rollback_error,
+            });
+        }
+        return Err(VisionCommitError::Commit(err));
+    }
+    if !renamed {
+        match swap_staged_vision(&tmp_path, &target_path, &parent_dir) {
+            Ok(backup) => backup_path = backup,
+            Err(err) => {
+                let returned = match fs::remove_file(&tmp_path) {
+                    Ok(()) => err,
+                    Err(cleanup_err) => {
+                        let msg = format!(
+                            "failed to remove staged vision file {}: {cleanup_err}",
+                            tmp_path.display()
+                        );
+                        eprintln!("{msg}");
+                        VisionError::Io(format!("{err}; {msg}"))
+                    }
+                };
+                return Err(VisionCommitError::Write(returned.into()));
+            }
+        }
+    }
+    if let Some(backup) = backup_path
+        && let Err(cleanup_err) = fs::remove_file(&backup)
+    {
+        eprintln!(
+            "failed to remove vision backup {}: {cleanup_err}",
+            backup.display()
+        );
     }
 
     state.write_seq = state.write_seq.saturating_add(1);
-    let path = rel_to_unix_string(&target_rel);
     let rev = compute_vision_rev(state.write_seq, &path, true, content);
 
     Ok(VisionDocument {
@@ -1191,6 +1477,314 @@ mod tests {
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn assert_no_vision_temp_files(dirs: &[&Path]) {
+        for dir in dirs {
+            let temps: Vec<_> = fs::read_dir(dir)
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(".vision.tmp-") || name.starts_with(".vision.backup-")
+                })
+                .collect();
+            assert!(
+                temps.is_empty(),
+                "temp file leaked in {}: {temps:?}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_write_with_commit_aborts_before_rename_and_cleans_temp_file() {
+        let root = unique_dir("conditional-commit-abort");
+        let base = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Initial\n",
+            None,
+        )
+        .expect("initial");
+
+        let err = write_project_vision_conditional_with_commit(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            Some("VISION.md"),
+            "# Should Not Land\n",
+            Some(&base.rev),
+            |_path, _rename| Err("project_archived"),
+        )
+        .expect_err("commit rejection must abort rename");
+        assert!(matches!(err, VisionCommitError::Commit("project_archived")));
+
+        let after = read_project_vision(&root, DEFAULT_VISION_REL_PATH).expect("read after");
+        assert_eq!(after.vision, "# Initial\n");
+        assert_eq!(after.rev, base.rev);
+        assert!(!root.join("VISION.md").exists());
+        assert_no_vision_temp_files(&[root.as_path(), root.join(".agent-flow").as_path()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conditional_write_with_commit_restores_existing_and_removes_new_file_after_rename() {
+        let root = unique_dir("conditional-commit-rollback");
+        let vision_file = root.join(".agent-flow/VISION.md");
+        let base = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Original\n",
+            None,
+        )
+        .expect("initial");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&vision_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+
+        let err_existing = write_project_vision_conditional_with_commit(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Overwritten\n",
+            Some(&base.rev),
+            |_path, rename| {
+                rename().expect("rename existing");
+                Err("db_commit_failed")
+            },
+        )
+        .expect_err("post-rename commit error must fail");
+        assert!(matches!(
+            err_existing,
+            VisionCommitError::Commit("db_commit_failed")
+        ));
+        assert_eq!(
+            fs::read_to_string(&vision_file).expect("restored"),
+            "# Original\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&vision_file)
+                    .expect("meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        let err_new = write_project_vision_conditional_with_commit(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            Some("VISION.md"),
+            "# New File\n",
+            Some(&base.rev),
+            |_path, rename| {
+                rename().expect("rename new");
+                Err("db_commit_failed")
+            },
+        )
+        .expect_err("post-rename commit error on new file must fail");
+        assert!(matches!(
+            err_new,
+            VisionCommitError::Commit("db_commit_failed")
+        ));
+        assert!(!root.join("VISION.md").exists());
+
+        assert_no_vision_temp_files(&[root.as_path(), root.join(".agent-flow").as_path()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conditional_write_with_commit_preserves_oversized_existing_file_without_reading() {
+        let root = unique_dir("conditional-commit-oversized");
+        let af_dir = root.join(".agent-flow");
+        fs::create_dir_all(&af_dir).expect("mkdir");
+        let vision_file = af_dir.join("VISION.md");
+        let oversized_len = (MAX_VISION_BYTES as usize) + 1024;
+        let mut payload = vec![b'X'; oversized_len];
+        payload[0..8].copy_from_slice(b"HEADMARK");
+        payload[oversized_len - 8..].copy_from_slice(b"TAILMARK");
+        fs::write(&vision_file, &payload).expect("write oversized");
+        #[cfg(unix)]
+        let orig_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&vision_file).expect("orig meta").ino()
+        };
+
+        let err = write_project_vision_conditional_with_commit(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Small Replacement\n",
+            None,
+            |_path, rename| {
+                rename().expect("rename oversized");
+                Err("db_commit_failed")
+            },
+        )
+        .expect_err("commit error must roll back oversized target");
+        assert!(matches!(err, VisionCommitError::Commit("db_commit_failed")));
+
+        let restored_meta = fs::metadata(&vision_file).expect("restored meta");
+        assert_eq!(restored_meta.len(), oversized_len as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(restored_meta.ino(), orig_ino);
+        }
+        let restored = fs::read(&vision_file).expect("read restored oversized");
+        assert_eq!(restored, payload);
+        assert_no_vision_temp_files(&[root.as_path(), af_dir.as_path()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conditional_write_with_commit_surfaces_rollback_restore_and_remove_errors() {
+        let root = unique_dir("conditional-commit-rollback-err");
+        let af_dir = root.join(".agent-flow");
+        let vision_file = af_dir.join("VISION.md");
+        let base = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Original\n",
+            None,
+        )
+        .expect("initial");
+
+        let restore_err = write_project_vision_conditional_with_commit(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Replaced\n",
+            Some(&base.rev),
+            |_path, rename| {
+                rename().expect("rename existing");
+                fs::remove_file(&vision_file).expect("remove replaced file");
+                fs::create_dir(&vision_file).expect("place blocking directory");
+                fs::write(vision_file.join("blocker"), b"x").expect("write blocker");
+                Err("db_commit_failed")
+            },
+        )
+        .expect_err("failed restore must surface RollbackFailed");
+        match restore_err {
+            VisionCommitError::RollbackFailed {
+                commit_error,
+                rollback_error,
+            } => {
+                assert_eq!(commit_error, "db_commit_failed");
+                assert!(
+                    rollback_error.contains("failed to restore previous vision file"),
+                    "unexpected rollback_error: {rollback_error}"
+                );
+            }
+            other => panic!("expected RollbackFailed, got {other:?}"),
+        }
+        let backups: Vec<_> = fs::read_dir(&af_dir)
+            .expect("read af_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".vision.backup-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "original backup must remain for recovery");
+        assert_eq!(
+            fs::read_to_string(backups[0].path()).expect("backup content"),
+            "# Original\n"
+        );
+        fs::remove_dir_all(&vision_file).expect("remove blocking dir");
+        fs::remove_file(backups[0].path()).expect("cleanup backup");
+
+        let root_vision = root.join("VISION.md");
+        let remove_err = write_project_vision_conditional_with_commit(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            Some("VISION.md"),
+            "# Created\n",
+            None,
+            |_path, rename| {
+                rename().expect("rename new");
+                fs::remove_file(&root_vision).expect("remove created file");
+                fs::create_dir(&root_vision).expect("place blocking dir");
+                Err("db_commit_failed")
+            },
+        )
+        .expect_err("failed removal must surface RollbackFailed");
+        match remove_err {
+            VisionCommitError::RollbackFailed {
+                commit_error,
+                rollback_error,
+            } => {
+                assert_eq!(commit_error, "db_commit_failed");
+                assert!(
+                    rollback_error.contains("failed to remove newly written vision file"),
+                    "unexpected rollback_error: {rollback_error}"
+                );
+            }
+            other => panic!("expected RollbackFailed, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conditional_write_with_commit_happy_path_replaces_file_and_cleans_backup() {
+        let root = unique_dir("conditional-commit-happy");
+        let vision_file = root.join(".agent-flow/VISION.md");
+        let base = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Before\n",
+            None,
+        )
+        .expect("initial");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&vision_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+
+        let updated = write_project_vision_conditional_with_commit(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# After\n",
+            Some(&base.rev),
+            |_path, rename| {
+                rename().expect("rename");
+                Ok::<(), &str>(())
+            },
+        )
+        .expect("happy path");
+        assert!(updated.exists);
+        assert_eq!(updated.vision, "# After\n");
+        assert_ne!(updated.rev, base.rev);
+        assert_eq!(fs::read_to_string(&vision_file).expect("read"), "# After\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&vision_file)
+                    .expect("meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_no_vision_temp_files(&[root.as_path(), root.join(".agent-flow").as_path()]);
         let _ = fs::remove_dir_all(&root);
     }
 
