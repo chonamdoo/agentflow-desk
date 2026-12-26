@@ -6,7 +6,16 @@ import {
   type UserInputInit,
 } from "@codeden/contracts";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Archive, FolderTree, GitBranch, ListPlus, Shield, Square, Zap } from "lucide-react";
+import {
+  Archive,
+  ArchiveRestore,
+  FolderTree,
+  GitBranch,
+  ListPlus,
+  Shield,
+  Square,
+  Zap,
+} from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -30,6 +39,7 @@ import {
 } from "@/lib/offline-guard";
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
+import { useSessionActions } from "@/lib/session-actions";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
@@ -415,6 +425,46 @@ function ExecutionLocationBar({ session }: { session: Session }) {
   );
 }
 
+function ArchivedSessionNotice({ session, compact }: { session: Session; compact: boolean }) {
+  const { t } = useI18n();
+  const actions = useSessionActions(session);
+  const blockedReason = actions.unarchiveBlockedReason;
+  return (
+    <div
+      className={cn(
+        "mx-auto w-full max-w-[46rem]",
+        compact ? "px-3 pb-3" : "px-3 pb-3 sm:px-6 sm:pb-5",
+      )}
+    >
+      <div
+        role="status"
+        className="flex flex-col gap-2 rounded-2xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Archive className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1">{t("composer.archivedSessionReadonly")}</span>
+          {session.role === "agent" && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={actions.unarchivePending || blockedReason !== null}
+              onClick={actions.unarchive}
+              className="shrink-0 pointer-coarse:min-h-11"
+            >
+              <ArchiveRestore className="size-3.5" />
+              {t("thread.unarchive")}
+            </Button>
+          )}
+        </div>
+        {session.role === "agent" && blockedReason && (
+          <p className="text-2xs text-muted-foreground">{blockedReason}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function SessionComposer({
   session,
   running,
@@ -462,6 +512,7 @@ export function SessionComposer({
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
+  const sessionArchived = Boolean(session.archivedAt);
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
@@ -481,6 +532,7 @@ export function SessionComposer({
   const sendLocked =
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
     !!missingContext ||
+    sessionArchived ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
   const goToSideChat = useOpenSideChat();
   const sideChatEntry = useSideChatEntry(session);
@@ -838,6 +890,9 @@ export function SessionComposer({
         </div>
       </div>
     );
+  }
+  if (sessionArchived) {
+    return <ArchivedSessionNotice session={session} compact={compact} />;
   }
 
   return (
