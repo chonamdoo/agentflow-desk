@@ -734,6 +734,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
+- **보관된 대화의 복원과 정리 (`#3382`).** `POST /api/sessions/:id/unarchive`는 역할 대화면 `409 role_session_archived`, 보관된 프로젝트면 `409 project_archived`이고 쓰기 0이다. 보관된 역할 대화에서도 중단과 줄 비우기는 된다.
 - **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
 - **읽기 전용 휴대폰의 알림 등록 (`#3382`).** `mobile:readonly`는 자기 기기의 푸시 등록과 해제(`POST`·`DELETE /api/mobile/push-token`)를 할 수 있다. 다른 기기의 것은 바꿀 수 없다.
@@ -4912,6 +4913,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-25 · #3382 읽기 전용 휴대폰의 알림 등록 (`§7.6`)
 
 소유자 승인(2026-12-25)에 따라 읽기 전용 휴대폰이 자기 기기의 푸시만 등록·해제할 수 있게 권한을 넓혔다. 읽기 전용 휴대폰에서 알림을 켤 수 없었기 때문이다. 적용 대상은 `af-desk-server`다.
+
+### 2026-12-25 · #3382 보관된 대화의 복원과 정리 (`§7.6`)
+
+소유자 승인(2026-12-25)에 따라 역할 대화와 보관된 프로젝트의 대화는 복원하지 않고, 보관된 역할 대화에서도 중단과 줄 비우기를 허용했다. PM 대화가 둘이 될 수 있었고, 남은 일을 비우지 못해 지울 수 없었기 때문이다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #3316 업데이트 확인 주소가 없을 때 (`§38`)
 

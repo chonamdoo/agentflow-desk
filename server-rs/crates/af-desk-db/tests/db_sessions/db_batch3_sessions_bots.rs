@@ -316,12 +316,25 @@ fn unarchive_keeps_updated_at_so_the_newer_role_session_stays_active() {
     assert_ne!(new.id, old.id);
     tick();
 
-    let (unarchived, _) = db
+    let before_seq = db.head_seq().expect("head seq before unarchive");
+    let err = db
         .set_session_archived(&old.id, false)
-        .expect("unarchive session");
-    assert_eq!(unarchived.status, "idle");
-    assert_eq!(unarchived.archived_at, None);
-    assert_eq!(unarchived.updated_at, archived.updated_at);
+        .expect_err("role session unarchive refused");
+    assert!(
+        matches!(
+            err,
+            DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ),
+        "{err}"
+    );
+    let after = db.get_session(&old.id).expect("old session after refusal");
+    assert_eq!(after.status, "archived");
+    assert_eq!(after.archived_at, archived.archived_at);
+    assert_eq!(after.updated_at, archived.updated_at);
+    assert_eq!(db.head_seq().expect("head seq after unarchive"), before_seq);
     assert_eq!(
         db.active_role_session_id("pm", Some("proj-unarchive"))
             .expect("active pm session"),
@@ -365,8 +378,20 @@ fn talk_to(db: &DeskDb, session_id: &str) {
 
 fn set_archived(db: &DeskDb, session_id: &str, archived: bool) {
     tick();
-    db.set_session_archived(session_id, archived)
-        .expect("set archived");
+    if archived {
+        db.set_session_archived(session_id, true)
+            .expect("set archived");
+    } else {
+        db.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET archived_at = NULL, status = 'idle' WHERE id = ?1",
+                [session_id],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("reopen role session row");
+    }
 }
 
 fn assert_project_pm(db: &DeskDb, project: &str, expected: &str) {

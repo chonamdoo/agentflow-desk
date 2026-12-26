@@ -561,14 +561,34 @@ async fn set_estop_on(h: &Harness) {
     assert_eq!(st, StatusCode::OK, "{on}");
 }
 
-fn release_estop(h: &Harness) -> i64 {
-    let db_path = ["agentflow.db", "desk.db"]
+fn server_db_path(h: &Harness) -> std::path::PathBuf {
+    ["agentflow.db", "desk.db"]
         .iter()
         .map(|name| h.data_dir.join(name))
         .find(|p| p.exists())
-        .expect("server db file");
-    let db =
-        DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+        .expect("server db file")
+}
+
+fn reopen_role_session_row(h: &Harness, sid: &str) {
+    let conn =
+        af_desk_db::rusqlite::Connection::open(server_db_path(h)).expect("open db connection");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let changed = conn
+        .execute(
+            "UPDATE sessions SET archived_at = NULL, status = 'idle' WHERE id = ?1",
+            [sid],
+        )
+        .expect("reopen role session row");
+    assert_eq!(changed, 1);
+}
+
+fn release_estop(h: &Harness) -> i64 {
+    let db = DeskDb::open(
+        &server_db_path(h),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
     db.set_estop(false).expect("release estop");
     let (_, _, epoch) = db.get_estop_state().expect("estop state");
     epoch
@@ -849,14 +869,7 @@ async fn unarchived_pm_session_does_not_take_over_project_messages() {
     assert_eq!(st, StatusCode::OK, "{sent}");
     h.wait_idle(&new_sid, 1).await;
 
-    let (st, unarchived) = h
-        .req(
-            Method::POST,
-            &format!("/api/sessions/{old_sid}/unarchive"),
-            None,
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{unarchived}");
+    reopen_role_session_row(&h, &old_sid);
     assert_eq!(h.role_sessions().await["pms"][&alpha], new_sid);
 
     let (st, delivered) = h
@@ -931,12 +944,12 @@ async fn project_messages_go_to_the_newest_created_pm_session() {
         .to_string();
     say(&h, &new_sid, 1).await;
 
-    session_action(&h, &old_sid, "unarchive").await;
+    reopen_role_session_row(&h, &old_sid);
     say(&h, &old_sid, 2).await;
     say_to_project(&h, &alpha, &new_sid, 2).await;
 
     session_action(&h, &old_sid, "archive").await;
-    session_action(&h, &old_sid, "unarchive").await;
+    reopen_role_session_row(&h, &old_sid);
     say_to_project(&h, &alpha, &new_sid, 3).await;
 
     session_action(&h, &new_sid, "archive").await;
