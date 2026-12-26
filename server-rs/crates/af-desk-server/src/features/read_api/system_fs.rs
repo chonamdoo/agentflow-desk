@@ -304,7 +304,7 @@ pub(crate) fn evaluate_codex_image_engine(
     disabled_providers: &[String],
     accounts: &[Value],
 ) -> (bool, Option<String>) {
-    if is_provider_disabled(SupportedProvider::Codex.id(), disabled_providers) {
+    if is_provider_disabled(ImageEngine::CLI.id(), disabled_providers) {
         return (
             false,
             Some("Settings -> Providers에서 Codex가 비활성화됨".to_string()),
@@ -319,7 +319,7 @@ pub(crate) fn evaluate_codex_image_engine(
                 && acc
                     .get("providerKind")
                     .and_then(Value::as_str)
-                    .is_some_and(|pk| normalize_provider_id(pk) == SupportedProvider::Codex.id())
+                    .is_some_and(|pk| normalize_provider_id(pk) == ImageEngine::CLI.id())
         })
         .collect();
 
@@ -345,7 +345,7 @@ pub(crate) fn evaluate_codex_image_engine(
         }
     }
 
-    let cli_found = find_executable("codex", probe_env).is_some();
+    let cli_found = find_executable(ImageEngine::CLI.id(), probe_env).is_some();
     if !codex_accounts.is_empty() {
         if let Some(reason) = first_probe_failure {
             return (false, Some(reason));
@@ -472,7 +472,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
 
     let engines = [
         ImageEngineDescriptor {
-            id: SupportedProvider::Codex.id(),
+            id: ImageEngine::CLI.id(),
             label: ImageEngine::CLI.label(),
             available: codex_avail,
             reason: codex_reason,
