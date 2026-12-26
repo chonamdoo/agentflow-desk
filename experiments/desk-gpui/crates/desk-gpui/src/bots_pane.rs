@@ -8678,6 +8678,8 @@ impl BotsPane {
             on_copy_command: Some(Arc::new(move |cmd, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(cmd));
             })),
+            on_relogin: None,
+            on_dismiss: None,
         }
     }
 

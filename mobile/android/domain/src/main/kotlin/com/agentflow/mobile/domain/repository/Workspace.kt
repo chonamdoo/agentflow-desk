@@ -129,4 +129,6 @@ interface Workspace {
     suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String>
     suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> =
         edit(host, WorkspaceEdit.Archive(session, restore = false)).map { SessionArchive(it, null) }
+    suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("모델 목록 새로 받기를 지원하지 않습니다."))
 }

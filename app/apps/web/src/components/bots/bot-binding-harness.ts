@@ -17,17 +17,23 @@ export function bindingHarnessChoices(
   listed: readonly HarnessId[],
   providers: readonly SnapshotProviderDescriptor[] | undefined,
 ): readonly BindingHarnessChoice[] {
-  const choices = new Map<HarnessId, BindingHarnessChoice>(
-    listed.map((harness) => [harness, { harness, label: harness, authMode: "host_cli_login" }]),
-  );
+  const listedSet = new Set(listed);
+  const choices = new Map<HarnessId, BindingHarnessChoice>();
   for (const provider of providers ?? []) {
-    const names = [provider.id, ...(provider.aliases ?? [])];
-    const harness = names.find((name) => choices.has(name)) ?? provider.id;
+    const harness =
+      provider.botBindingHarness ??
+      [provider.id, ...(provider.aliases ?? [])].find((name) => listedSet.has(name)) ??
+      provider.id;
     choices.set(harness, {
       harness,
       label: provider.displayName?.trim() || harness,
       authMode: signInMode(provider),
     });
+  }
+  for (const harness of listed) {
+    if (!choices.has(harness)) {
+      choices.set(harness, { harness, label: harness, authMode: "host_cli_login" });
+    }
   }
   return Array.from(choices.values());
 }

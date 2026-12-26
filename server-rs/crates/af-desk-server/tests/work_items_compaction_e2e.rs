@@ -590,6 +590,71 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("verify wi-1 with evidence");
     assert_eq!(st_done, StatusCode::OK);
 
+    let (st_reopen_missing_mcp, reopen_missing_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1131,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-1",
+                    "status": "open"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal reopen without expectedRevision via MCP");
+    assert_eq!(
+        st_reopen_missing_mcp,
+        StatusCode::OK,
+        "resp={reopen_missing_mcp}"
+    );
+    assert!(reopen_missing_mcp.get("result").is_none());
+    assert_eq!(reopen_missing_mcp["error"]["code"], -32009);
+    assert_eq!(
+        reopen_missing_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_reopen_stale_mcp, reopen_stale_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1132,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-1",
+                    "status": "open",
+                    "expectedRevision": 1
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal reopen with stale expectedRevision via MCP");
+    assert_eq!(
+        st_reopen_stale_mcp,
+        StatusCode::OK,
+        "resp={reopen_stale_mcp}"
+    );
+    assert!(reopen_stale_mcp.get("result").is_none());
+    assert_eq!(reopen_stale_mcp["error"]["code"], -32009);
+    assert_eq!(
+        reopen_stale_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
     let (st_reopen_mcp, reopen_mcp) = http_req(
         srv.port,
         Method::POST,
@@ -603,7 +668,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
-                    "status": "open"
+                    "status": "open",
+                    "expectedRevision": 2
                 }
             }
         })),
@@ -615,6 +681,104 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_eq!(reopen_mcp["error"]["code"], -32003, "resp={reopen_mcp}");
     assert_eq!(
         reopen_mcp["error"]["data"]["code"].as_str(),
+        Some("mcp_terminal_status_locked")
+    );
+
+    let (st_upsert_term_missing_mcp, upsert_term_missing_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1141,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-1",
+                    "title": "Missing revision terminal upsert"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal upsert without expectedRevision via MCP");
+    assert_eq!(
+        st_upsert_term_missing_mcp,
+        StatusCode::OK,
+        "resp={upsert_term_missing_mcp}"
+    );
+    assert!(upsert_term_missing_mcp.get("result").is_none());
+    assert_eq!(upsert_term_missing_mcp["error"]["code"], -32009);
+    assert_eq!(
+        upsert_term_missing_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_upsert_term_stale_mcp, upsert_term_stale_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1142,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-1",
+                    "title": "Stale revision terminal upsert",
+                    "expectedRevision": 1
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal upsert with stale expectedRevision via MCP");
+    assert_eq!(
+        st_upsert_term_stale_mcp,
+        StatusCode::OK,
+        "resp={upsert_term_stale_mcp}"
+    );
+    assert!(upsert_term_stale_mcp.get("result").is_none());
+    assert_eq!(upsert_term_stale_mcp["error"]["code"], -32009);
+    assert_eq!(
+        upsert_term_stale_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_upsert_term_match_mcp, upsert_term_match_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1143,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-1",
+                    "title": "Matching revision terminal upsert",
+                    "expectedRevision": 2
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal upsert with matching expectedRevision via MCP");
+    assert_eq!(
+        st_upsert_term_match_mcp,
+        StatusCode::OK,
+        "resp={upsert_term_match_mcp}"
+    );
+    assert!(upsert_term_match_mcp.get("result").is_none());
+    assert_eq!(upsert_term_match_mcp["error"]["code"], -32003);
+    assert_eq!(
+        upsert_term_match_mcp["error"]["data"]["code"].as_str(),
         Some("mcp_terminal_status_locked")
     );
 
@@ -633,7 +797,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "id": "wi-1",
                     "title": "Overwritten terminal title",
                     "status": "verified_done",
-                    "evidenceRef": "tampered"
+                    "evidenceRef": "tampered",
+                    "expectedRevision": 2
                 }
             }
         })),
@@ -3665,28 +3830,38 @@ async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
     .expect("missing expectedRevision on caller-chosen create");
     assert_eq!(
         st_missing_create,
-        StatusCode::CREATED,
+        StatusCode::CONFLICT,
         "resp={missing_create}"
     );
-    assert_eq!(missing_create["workItem"]["revision"], json!(1));
+    assert_eq!(
+        missing_create["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
 
     let (st_missing_patch, missing_patch) = http_req(
         srv.port,
         Method::PATCH,
-        &format!("/api/sessions/{sid}/work-items/wi-missing-rev"),
+        &format!("/api/sessions/{sid}/work-items/wi-protected"),
         Some(json!({ "title": "Missing revision on patch" })),
     )
     .await
     .expect("missing expectedRevision on patch");
-    assert_eq!(st_missing_patch, StatusCode::OK, "resp={missing_patch}");
-    assert_eq!(missing_patch["workItem"]["revision"], json!(2));
+    assert_eq!(
+        st_missing_patch,
+        StatusCode::CONFLICT,
+        "resp={missing_patch}"
+    );
+    assert_eq!(
+        missing_patch["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
 
     let (st_zero_existing, zero_existing) = http_req(
         srv.port,
         Method::POST,
         &format!("/api/sessions/{sid}/work-items"),
         Some(json!({
-            "id": "wi-missing-rev",
+            "id": "wi-protected",
             "title": "Zero rev on existing",
             "expectedRevision": 0
         })),
