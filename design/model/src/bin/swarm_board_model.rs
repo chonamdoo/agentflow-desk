@@ -1,3 +1,6 @@
+#[path = "swarm_board_model/d22_board.rs"]
+mod d22_board;
+
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
@@ -2525,6 +2528,8 @@ fn main() -> ExitCode {
         );
         tally.ok = false;
     }
+    tally.ok &= d22_board::check(show);
+    println!();
     println!(
         "결과: {}",
         if tally.ok {
