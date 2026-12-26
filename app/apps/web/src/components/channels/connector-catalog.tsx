@@ -135,6 +135,12 @@ export function ConnectorCatalog({
   const [mcpName, setMcpName] = useState("");
   const [mcpProvider, setMcpProvider] = useState<string | null>(null);
   const mcpProviderChoices = useProviderChoices({});
+  const snapshotProviders = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
+  const sseProviderIds = snapshotProviders
+    .filter((provider) => provider.capabilities?.mcpSse === true)
+    .map((provider) => provider.id);
+  const effectiveSseProvider =
+    mcpProvider && sseProviderIds.includes(mcpProvider) ? mcpProvider : (sseProviderIds[0] ?? "");
   const mcpProviderId = mcpProvider ?? mcpProviderChoices.first;
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpCommand, setMcpCommand] = useState("");
@@ -276,7 +282,9 @@ export function ConnectorCatalog({
       setMcpFormError(copy.mcpFormInvalidUrl);
       return;
     }
-    const effectiveProvider = selectedPreset.transport === "sse" ? "claude" : mcpProviderId;
+    const effectiveProvider =
+      selectedPreset.transport === "sse" ? effectiveSseProvider : mcpProviderId;
+    if (!effectiveProvider) return;
     upsertMutation.mutate({
       name: trimmedName,
       provider: effectiveProvider,
@@ -744,17 +752,20 @@ export function ConnectorCatalog({
                   <select
                     id="catalog-mcp-provider"
                     data-testid="catalog-mcp-provider-select"
-                    value={selectedPreset.transport === "sse" ? "claude" : mcpProviderId}
+                    value={
+                      selectedPreset.transport === "sse" ? effectiveSseProvider : mcpProviderId
+                    }
                     onChange={(e) => setMcpProvider(e.target.value)}
                     className="h-9 rounded-md border border-line bg-bg px-2.5 text-xs text-fg"
                   >
-                    {(selectedPreset.transport === "sse" ? ["claude"] : mcpProviderChoices.ids).map(
-                      (id) => (
-                        <option key={id} value={id}>
-                          {id}
-                        </option>
-                      ),
-                    )}
+                    {(selectedPreset.transport === "sse"
+                      ? sseProviderIds
+                      : mcpProviderChoices.ids
+                    ).map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>

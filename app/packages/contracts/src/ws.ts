@@ -282,11 +282,13 @@ export const SnapshotProviderCapabilities = z.looseObject({
   afCodingDelegation: z.boolean().optional(),
   af_coding_delegation: z.boolean().optional(),
   readOnly: z.boolean().optional(),
+  mcpSse: z.boolean().optional(),
 });
 export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
 
 export const SnapshotProviderDescriptor = z.looseObject({
   id: z.string().min(1),
+  botBindingHarness: z.string().optional(),
   displayName: z.string().optional(),
   loginDeferredToSession: z.boolean().optional(),
   aliases: z.array(z.string()).optional(),
@@ -295,6 +297,10 @@ export const SnapshotProviderDescriptor = z.looseObject({
   loginCommand: z.string().nullish(),
   cliSyncSupported: z.boolean().optional(),
   minUsageIntervalSecs: z.number().int().nonnegative().optional(),
+  skillsDir: z.string().nullish(),
+  projectSkillsDir: z.string().nullish(),
+  subagentDir: z.string().nullish(),
+  subagentFormat: z.enum(["markdown_frontmatter", "toml", "none"]).optional(),
   capabilities: SnapshotProviderCapabilities.optional(),
 });
 export type SnapshotProviderDescriptor = z.infer<typeof SnapshotProviderDescriptor>;
