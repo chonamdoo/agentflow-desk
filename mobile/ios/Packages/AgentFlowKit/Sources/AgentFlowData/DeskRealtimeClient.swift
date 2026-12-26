@@ -131,10 +131,6 @@ public enum DeskRealtimeFrameParser {
         return ResyncFrame(reason: resolvedReason, resumeSeq: resumeSeq)
     }
 
-    public static func isResyncRequired(from data: Data) -> Bool {
-        resyncFrame(from: data) != nil
-    }
-
     public static func maxEventSequence(from data: Data) -> Int64? {
         let decoder = JSONDecoder()
         if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
@@ -551,6 +547,7 @@ package enum PersonalAssistNotice: Sendable, Equatable {
     case capabilityChanged
     case disconnected
     case reconnected
+    case resync
 }
 
 public struct DeskRealtimeReconnectState: Sendable, Equatable {
@@ -585,7 +582,7 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
         return (headSeq, isReconnect)
     }
 
-    public mutating func recordFrame(maxEventSeq: Int64?, isResyncRequired: Bool) -> Bool {
+    public mutating func recordFrame(maxEventSeq: Int64?) {
         consecutiveFailures = 0
         if let maxEventSeq {
             if let current = lastSeenSeq {
@@ -596,7 +593,6 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
                 lastSeenSeq = maxEventSeq
             }
         }
-        return isResyncRequired
     }
 
     public mutating func recordResync(_ resync: DeskRealtimeFrameParser.ResyncFrame) -> Bool {
@@ -746,6 +742,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     package func streamPersonalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
         streamWebSocketFrames(
             onResync: { .reconnected },
+            onSameConnectionResync: { .resync },
             onDisconnect: { .disconnected },
             emitResyncOnInitialHello: true
         ) { data, _ in
@@ -816,6 +813,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
 
     private func streamWebSocketFrames<Element: Sendable>(
         onResync: (@Sendable () -> Element)? = nil,
+        onSameConnectionResync: (@Sendable () -> Element)? = nil,
         onDisconnect: (@Sendable () -> Element)? = nil,
         emitResyncOnInitialHello: Bool = false,
         trackConnectionId: Bool = false,
@@ -915,19 +913,19 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                                 if resync.reason == "server_restarted", let seq = resync.resumeSeq, seq >= 0 {
                                     cursor.resume(from: seq, subscribingFrom: seq, previous: previous)
                                 }
-                                if needsResync, let resyncItem = onResync?() {
-                                    continuation.yield(resyncItem)
+                                if needsResync {
+                                    let emit = resync.reason == "server_restarted"
+                                        ? onResync
+                                        : (onSameConnectionResync ?? onResync)
+                                    if let resyncItem = emit?() {
+                                        continuation.yield(resyncItem)
+                                    }
                                 }
                                 continue
                             }
-                            let needsResync = reconnectState.recordFrame(
-                                maxEventSeq: DeskRealtimeFrameParser.maxEventSequence(from: data),
-                                isResyncRequired: false
+                            reconnectState.recordFrame(
+                                maxEventSeq: DeskRealtimeFrameParser.maxEventSequence(from: data)
                             )
-                            if needsResync, let resyncItem = onResync?() {
-                                continuation.yield(resyncItem)
-                                continue
-                            }
                             for item in decode(data, &cursor) {
                                 continuation.yield(item)
                             }

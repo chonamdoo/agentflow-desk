@@ -517,18 +517,14 @@ public struct RootView: View {
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
             var sawInitialHostResync = false
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
-                switch event {
-                case .changed(let payload):
-                    stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
-                case .reconnected:
-                    stores.hostResources.send(.reconnected)
-                    if sawInitialHostResync, stores.shouldPoll {
-                        stores.refreshData()
-                    }
-                    sawInitialHostResync = true
-                case .disconnected:
-                    stores.hostResources.send(.setOffline(true))
-                }
+                Self.handleHostResourcesEvent(
+                    event,
+                    hostId: hostId,
+                    sawInitialHostResync: &sawInitialHostResync,
+                    sendHostResources: { stores.hostResources.send($0) },
+                    shouldPoll: stores.shouldPoll,
+                    refreshData: { stores.refreshData() }
+                )
             }
         }
         .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
@@ -1117,6 +1113,28 @@ public struct RootView: View {
             CapabilitiesView()
         case .resultCodes:
             ResultCodesView()
+        }
+    }
+
+    static func handleHostResourcesEvent(
+        _ event: HostResourcesRealtimeEvent,
+        hostId: String,
+        sawInitialHostResync: inout Bool,
+        sendHostResources: (HostResourcesIntent) -> Void,
+        shouldPoll: Bool,
+        refreshData: () -> Void
+    ) {
+        switch event {
+        case .changed(let payload):
+            sendHostResources(.realtimeChanged(hostId: hostId, payload: payload))
+        case .reconnected:
+            sendHostResources(.reconnected)
+            if sawInitialHostResync, shouldPoll {
+                refreshData()
+            }
+            sawInitialHostResync = true
+        case .disconnected:
+            sendHostResources(.setOffline(true))
         }
     }
 }
