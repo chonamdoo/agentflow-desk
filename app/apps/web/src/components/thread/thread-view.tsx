@@ -190,7 +190,7 @@ export function ThreadView({
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
   const { session, loading, lookupFailed } = useSessionLookup(sessionId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   // The latest turns, reaching back to the item it opens at; earlier ones load on scroll.
   const { transcript, focusedTranscript, isLoading, error } = useTranscript(sessionId, {
     item: focusItemId,
@@ -371,17 +371,22 @@ export function ThreadView({
                 <div className="rounded-[var(--r-lg)] bg-[var(--card)] px-2.5 py-1 shadow-[var(--lift-1)]">
                   <NaraRun
                     state="running"
-                    sentence={`Waiting on ${runningSubagents
+                    sentence={`${lang === "ko" ? "기다리는 중: " : "Waiting on "}${runningSubagents
                       .slice(0, 3)
-                      .map((s) => s.description || s.agentType || "Subagent")
+                      .map(
+                        (s) =>
+                          s.description ||
+                          s.agentType ||
+                          (lang === "ko" ? "하위 작업" : "Subagent"),
+                      )
                       .join(", ")}${
                       runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""
                     }`}
                     timeLabel=""
                     subtasks={runningSubagents.map((s) => ({
                       id: s.id,
-                      owner: s.agentType || "Subagent",
-                      summary: s.description || "Running",
+                      owner: s.agentType || (lang === "ko" ? "하위 작업" : "Subagent"),
+                      summary: s.description || (lang === "ko" ? "실행 중" : "Running"),
                       state: "running",
                     }))}
                   />

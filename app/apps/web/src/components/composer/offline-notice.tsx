@@ -1,6 +1,6 @@
 import { QueryClientContext } from "@tanstack/react-query";
+import { WifiOff } from "lucide-react";
 import { useContext, useState } from "react";
-import { NaraNote } from "@/components/nara";
 import { useOptionalClient } from "@/lib/api";
 import { probeHostHealth } from "@/lib/host-connection";
 import { useI18n } from "@/lib/i18n";
@@ -32,12 +32,29 @@ export function ComposerOfflineNotice({ hasDraft }: { hasDraft: boolean }) {
   }
 
   return (
-    <NaraNote
-      tone="offline"
-      title={title}
-      actionLabel={client && queryClient ? actionLabel : undefined}
-      onAction={client && queryClient && !checking ? () => void reconnect() : undefined}
-      className="mx-auto w-full max-w-[var(--sz-composer-max-width)]"
-    />
+    <div
+      data-part="note"
+      data-tone="offline"
+      role="status"
+      className="mx-auto flex w-full max-w-[var(--sz-composer-max-width)] items-center gap-3 rounded-[var(--r-lg)] bg-[var(--card)] p-3 pl-4 shadow-[var(--lift-1)]"
+    >
+      <span className="grid size-5 shrink-0 place-items-center text-[var(--fg3)]">
+        <WifiOff className="size-4" aria-hidden="true" />
+      </span>
+      <b className="min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+        {title}
+      </b>
+      {client && queryClient && (
+        <button
+          type="button"
+          onClick={() => void reconnect()}
+          disabled={checking}
+          aria-busy={checking}
+          className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-50 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+        >
+          {actionLabel}
+        </button>
+      )}
+    </div>
   );
 }

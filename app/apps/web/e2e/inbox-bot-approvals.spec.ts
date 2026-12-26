@@ -82,7 +82,7 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await page.goto(server.launchUrl);
     for (const theme of ["dark", "light"]) {
       await api("PATCH", "/settings", { appearance: { theme } });
-      for (const width of [390, 1440]) {
+      for (const width of [320, 390, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(`${server.url}/inbox`);
         await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
@@ -131,29 +131,13 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await expect(cards).toBeVisible();
     expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
 
-    await page.getByTestId("inbox-view-sift").click();
-    const siftView = page.getByTestId("inbox-sift-view").locator('[data-part="sift"]');
-    await expect(siftView).toBeVisible();
-    await expect(siftView.getByTestId("nara-sift-remaining")).toContainText("남은 수");
-    await page.screenshot({ path: info.outputPath("inbox-nara-sift-390.png"), fullPage: true });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      ),
-    ).toBeLessThanOrEqual(0);
-
-    await page.getByTestId("inbox-view-sent").click();
-    const sentView = page.getByTestId("inbox-sent-view").locator('[data-part="sent"]');
-    await expect(sentView).toBeVisible();
-    await page.screenshot({ path: info.outputPath("inbox-nara-sent-390.png"), fullPage: true });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      ),
-    ).toBeLessThanOrEqual(0);
-
-    await page.getByTestId("inbox-view-list").click();
-    await expect(cards).toBeVisible();
+    const scrollArea = page.getByTestId("inbox-scroll");
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(scrollArea).toBeVisible();
+      const overflow = await scrollArea.evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(overflow, `inbox-scroll overflow at ${width}px`).toBeLessThanOrEqual(1);
+    }
   } finally {
     await server.stop();
   }
@@ -175,7 +159,7 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
     ] as const) {
       for (const theme of ["dark", "light"]) {
         await api("PATCH", "/settings", { appearance: { language, theme } });
-        for (const width of [390, 1440]) {
+        for (const width of [320, 390, 1440]) {
           await page.setViewportSize({ width, height: 900 });
           await page.goto(`${server.url}/inbox`);
           await expect(cards).toHaveCount(1);

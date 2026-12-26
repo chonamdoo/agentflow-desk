@@ -4,7 +4,6 @@ import { useRouter } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, ArrowLeft, ShieldCheck } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
-import { toast } from "sonner";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import {
@@ -21,13 +20,7 @@ import {
   inboxEntryId,
   inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
-import {
-  NaraNote,
-  NaraSent,
-  type NaraSentItem,
-  NaraSift,
-  type NaraSiftItem,
-} from "@/components/nara";
+import { NaraNote } from "@/components/nara";
 import { ConflictCard } from "@/components/project/conflict-card";
 import {
   countWaiting,
@@ -43,7 +36,7 @@ import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { isMockMode, useClient } from "@/lib/api";
+import { isMockMode } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
@@ -54,7 +47,7 @@ import {
   recentInboxItems,
   splitForDismiss,
 } from "@/lib/inbox";
-import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
+import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
   fetchSessionToolApprovals,
   sessionToolApprovalsKey,
@@ -424,9 +417,6 @@ function InboxInspector({
 export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const { data: snapshot } = useSnapshot();
   const { lang, t } = useI18n();
-  const client = useClient();
-  const queryClient = useQueryClient();
-  const router = useRouter({ warn: false });
   const disconnected = useConnectionStore((s) => s.disconnected);
   const loaded = snapshot !== undefined;
   const sessions = snapshot?.sessions ?? [];
@@ -443,10 +433,6 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     (LIVE_BOTS && botApprovalsQuery.isPending && !botApprovalsFailed);
   const items = withToolApprovals(snapshot?.inbox ?? NO_ITEMS, pendingToolApprovals, sessions);
   const [filter, setFilter] = useState<InboxFilter>("all");
-  const [viewMode, setViewMode] = useState<"list" | "sift" | "sent">("list");
-  const [siftIndex, setSiftIndex] = useState(0);
-  const [siftDecisions, setSiftDecisions] = useState<Record<string, string>>({});
-  const [siftApplying, setSiftApplying] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(focusItemId ?? null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const lastSelectTriggerRef = useRef<HTMLElement | null>(null);
@@ -566,96 +552,6 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     if (next) setSelectedId(next.id);
   };
 
-  const siftItems: NaraSiftItem[] = viewItems.map((entry) => {
-    const spec = inboxKindMeta(entry.kind);
-    return {
-      id: entry.id,
-      title: entry.title,
-      summary: entry.body?.trim() || undefined,
-      aiGuess: spec.known ? spec.label : undefined,
-      reason: ago(entry.createdAt, lang),
-      decision: siftDecisions[entry.id],
-    };
-  });
-
-  const sentItems: NaraSentItem[] = resolved.map((entry) => {
-    const isFailed = entry.kind === "run_failed" || entry.kind === "attach_failed";
-    const status = entry.status === "dismissed" ? "recalled" : isFailed ? "failed" : "sent";
-    const sessionId = entry.sessionId;
-    return {
-      id: entry.id,
-      recipient: entry.projectId
-        ? (sessions.find((s) => s.projectId === entry.projectId)?.title ?? entry.projectId)
-        : t("inbox.global"),
-      subject: entry.title,
-      status,
-      timeLabel: ago(entry.resolvedAt ?? entry.updatedAt, lang),
-      reason: isFailed ? entry.body?.trim() || undefined : undefined,
-      recallable: false,
-      onResend:
-        isFailed && sessionId
-          ? () => {
-              void router?.navigate({
-                to: "/sessions/$sessionId",
-                params: { sessionId },
-              });
-            }
-          : undefined,
-    };
-  });
-
-  const protectedKinds: ReadonlySet<InboxItem["kind"]> = new Set([
-    "approval",
-    "spec_approval",
-    "question",
-    "pr_review",
-  ]);
-
-  const handleBulkApplySift = async () => {
-    if (disconnected || siftApplying) return;
-    const decided = viewItems.filter((entry) => {
-      const choice = siftDecisions[entry.id];
-      return choice === "고르기" || choice === "빼기";
-    });
-    if (decided.length === 0) return;
-    setSiftApplying(true);
-    const failedDecisions: Record<string, string> = {};
-    let changed = false;
-    let needsListReview: string | null = null;
-    try {
-      for (const entry of decided) {
-        const choice = siftDecisions[entry.id];
-        if (!choice) continue;
-        if (isAfInboxItem(entry) || protectedKinds.has(entry.kind)) {
-          needsListReview = entry.id;
-          continue;
-        }
-        try {
-          await client.resolveInbox(entry.id, {
-            status: choice === "빼기" ? "dismissed" : "resolved",
-          });
-          changed = true;
-        } catch (error) {
-          failedDecisions[entry.id] = choice;
-          toast.error(lang === "ko" ? "일부 항목을 반영하지 못했어요" : "Couldn't apply an item", {
-            description: error instanceof Error ? error.message : undefined,
-          });
-        }
-      }
-      if (changed) {
-        void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      }
-      setSiftDecisions(failedDecisions);
-      setSiftIndex(0);
-      if (needsListReview) {
-        setSelectedId(needsListReview);
-        setViewMode("list");
-      }
-    } finally {
-      setSiftApplying(false);
-    }
-  };
-
   return (
     <>
       {!empty && (
@@ -666,7 +562,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           actions={<DismissView items={viewItems} alsoStaying={alsoStaying} />}
         />
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+      <div
+        data-testid="inbox-scroll"
+        className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
+      >
         <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col px-4 pt-5 pb-8 sm:px-[calc(var(--s6u)+2*var(--border-hairline))] sm:pt-[calc(var(--s5u)-var(--border-hairline))]">
           {disconnected && (
             <NaraNote
@@ -683,17 +582,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           <div
             className={cn(
               "grid flex-1 gap-6",
-              viewMode === "list" &&
-                selectedItem &&
-                "xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start",
+              selectedItem && "xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start",
             )}
           >
-            <div
-              className={cn(
-                "flex min-w-0 flex-col",
-                viewMode === "list" && showMobileDetail && "hidden xl:flex",
-              )}
-            >
+            <div className={cn("flex min-w-0 flex-col", showMobileDetail && "hidden xl:flex")}>
               <div
                 className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] border-b border-[var(--line)] sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
                 data-testid="inbox-filter-bar"
@@ -721,65 +613,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                     </button>
                   );
                 })}
-                <div
-                  className="ml-auto flex items-center gap-1 py-1"
-                  data-testid="inbox-view-mode-switch"
-                >
-                  {(
-                    [
-                      { id: "list", label: lang === "ko" ? "목록" : "List" },
-                      { id: "sift", label: lang === "ko" ? "모아 정하기" : "Sift" },
-                      { id: "sent", label: lang === "ko" ? "보낸 것" : "Sent" },
-                    ] as const
-                  ).map((mode) => (
-                    <button
-                      key={mode.id}
-                      type="button"
-                      aria-pressed={viewMode === mode.id}
-                      data-testid={`inbox-view-${mode.id}`}
-                      onClick={() => setViewMode(mode.id)}
-                      className={cn(
-                        "nara-focus-inset rounded-[var(--r-md)] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium pointer-coarse:min-h-11 pointer-coarse:min-w-11",
-                        viewMode === mode.id
-                          ? "bg-[var(--sel)] text-[var(--fg)]"
-                          : "text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
-                      )}
-                    >
-                      {mode.label}
-                    </button>
-                  ))}
-                </div>
               </div>
-              {viewMode === "sift" && (
-                <div className="mb-6" data-testid="inbox-sift-view">
-                  <NaraSift
-                    items={siftItems}
-                    activeIndex={siftIndex}
-                    onActiveIndexChange={setSiftIndex}
-                    onDecide={(id, decision) => {
-                      setSiftDecisions((prev) => ({ ...prev, [id]: decision }));
-                      if (siftIndex < siftItems.length - 1) setSiftIndex((prev) => prev + 1);
-                    }}
-                    onBulkApply={() => void handleBulkApplySift()}
-                    offline={disconnected || siftApplying}
-                    emptyText={lang === "ko" ? "정할 것이 없어요." : "Nothing left to sift."}
-                  />
-                </div>
-              )}
-              {viewMode === "sent" && (
-                <div
-                  className="mb-6 rounded-[var(--r-xl)] bg-[var(--card)] p-4 shadow-[var(--lift-1)]"
-                  data-testid="inbox-sent-view"
-                >
-                  <NaraSent
-                    items={sentItems}
-                    offline={disconnected}
-                    emptyText={
-                      lang === "ko" ? "아직 보낸 결정이 없어요." : "No sent decisions yet."
-                    }
-                  />
-                </div>
-              )}
               {empty && (
                 <div
                   className={cn(
@@ -816,84 +650,83 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 </p>
               )}
 
-              {viewMode === "list" &&
-                (body === "loading" ? (
-                  <InboxLoading />
-                ) : body === "conflicts-error" ? (
-                  <EmptyState
-                    icon={<AlertTriangle />}
-                    title={t("inbox.conflictsError")}
-                    className="py-[var(--s9u)]"
-                    action={
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => void conflicts.refetch()}
-                        disabled={conflicts.isFetching}
-                      >
-                        {t("inbox.tryAgain")}
-                      </Button>
-                    }
-                  >
-                    {conflicts.error?.message}
-                  </EmptyState>
-                ) : body === "approvals-error" ? null : body === "empty" ? (
-                  <InboxEmptyState filter={filter} sessions={sessions} />
-                ) : (
-                  <div className="space-y-[var(--s7u)]">
-                    {showBotApprovals && (
-                      <InboxBotApprovals
-                        cards={botCards}
-                        failures={decisionFailures}
-                        onFailures={setDecisionFailures}
-                      />
-                    )}
-                    {showConflicts && (
-                      <section>
-                        <SectionLabel className="mb-3">
-                          {t("inbox.conflictsSection", { count: conflictList.length })}
+              {body === "loading" ? (
+                <InboxLoading />
+              ) : body === "conflicts-error" ? (
+                <EmptyState
+                  icon={<AlertTriangle />}
+                  title={t("inbox.conflictsError")}
+                  className="py-[var(--s9u)]"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void conflicts.refetch()}
+                      disabled={conflicts.isFetching}
+                    >
+                      {t("inbox.tryAgain")}
+                    </Button>
+                  }
+                >
+                  {conflicts.error?.message}
+                </EmptyState>
+              ) : body === "approvals-error" ? null : body === "empty" ? (
+                <InboxEmptyState filter={filter} sessions={sessions} />
+              ) : (
+                <div className="space-y-[var(--s7u)]">
+                  {showBotApprovals && (
+                    <InboxBotApprovals
+                      cards={botCards}
+                      failures={decisionFailures}
+                      onFailures={setDecisionFailures}
+                    />
+                  )}
+                  {showConflicts && (
+                    <section>
+                      <SectionLabel className="mb-3">
+                        {t("inbox.conflictsSection", { count: conflictList.length })}
+                      </SectionLabel>
+                      <div className="space-y-4">
+                        {conflictList.map((c) => (
+                          <div
+                            key={c.id}
+                            id={inboxEntryId(c.id)}
+                            className={cn(c.id === focusItemId && FOCUSED_ENTRY)}
+                            data-focused={c.id === focusItemId || undefined}
+                          >
+                            <ConflictCard conflict={c} />
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                  {groups.map((g) => (
+                    <section key={g.id}>
+                      <div className="mb-3 flex items-center gap-2">
+                        <SectionLabel>
+                          {t(`inbox.group.${g.id}`)} · {g.items.length}
                         </SectionLabel>
-                        <div className="space-y-4">
-                          {conflictList.map((c) => (
-                            <div
-                              key={c.id}
-                              id={inboxEntryId(c.id)}
-                              className={cn(c.id === focusItemId && FOCUSED_ENTRY)}
-                              data-focused={c.id === focusItemId || undefined}
-                            >
-                              <ConflictCard conflict={c} />
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-                    )}
-                    {groups.map((g) => (
-                      <section key={g.id}>
-                        <div className="mb-3 flex items-center gap-2">
-                          <SectionLabel>
-                            {t(`inbox.group.${g.id}`)} · {g.items.length}
-                          </SectionLabel>
-                          {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
-                        </div>
-                        <div className="space-y-5">
-                          {g.items.map((item, idx) => (
-                            <InboxEntry
-                              key={item.id}
-                              item={item}
-                              focused={item.id === focusItemId}
-                              selected={selectedItem?.id === item.id}
-                              staggerIndex={idx}
-                              onSelect={() => setSelectedId(item.id)}
-                              onOpenDetail={() => handleOpenDetail(item.id)}
-                            />
-                          ))}
-                        </div>
-                      </section>
-                    ))}
-                  </div>
-                ))}
+                        {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
+                      </div>
+                      <div className="space-y-5">
+                        {g.items.map((item, idx) => (
+                          <InboxEntry
+                            key={item.id}
+                            item={item}
+                            focused={item.id === focusItemId}
+                            selected={selectedItem?.id === item.id}
+                            staggerIndex={idx}
+                            onSelect={() => setSelectedId(item.id)}
+                            onOpenDetail={() => handleOpenDetail(item.id)}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  ))}
+                </div>
+              )}
 
-              {viewMode === "list" && resolved.length > 0 && (
+              {resolved.length > 0 && (
                 <section className="mt-12">
                   <SectionLabel className="mb-3">{t("inbox.recentlyResolved")}</SectionLabel>
                   <div className="space-y-3">
@@ -912,7 +745,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               )}
             </div>
 
-            {viewMode === "list" && loaded && selectedItem && (
+            {loaded && selectedItem && (
               <InboxInspector
                 item={selectedItem}
                 openItems={viewItems}
