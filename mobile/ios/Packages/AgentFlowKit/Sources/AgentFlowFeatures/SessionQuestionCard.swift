@@ -128,7 +128,7 @@ public struct SessionQuestionCard: View {
                     RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
                         .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                 )
-                .safeTextInputLocked(!acceptsInput) {
+                .safeTextInputLocked(!acceptsInput, isFocused: focusedQuestionId == question.id) {
                     if focusedQuestionId == question.id {
                         focusedQuestionId = nil
                     }

@@ -71,7 +71,7 @@ struct ReplyStyleSettingsView: View {
                 )
                 .textFieldStyle(.plain)
                 .focused($exampleFieldFocused)
-                .safeTextInputLocked(isInputLocked) {
+                .safeTextInputLocked(isInputLocked, isFocused: exampleFieldFocused) {
                     exampleFieldFocused = false
                 }
                 .frame(minHeight: AgentFlowComponentSize.controlMd)

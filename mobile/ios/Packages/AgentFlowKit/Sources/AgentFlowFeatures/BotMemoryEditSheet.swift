@@ -60,7 +60,7 @@ struct BotMemoryEditSheet: View {
                         axis: .vertical
                     )
                     .focused($focusedField, equals: .title)
-                    .safeTextInputLocked(viewModel.isMutating) {
+                    .safeTextInputLocked(viewModel.isMutating, isFocused: focusedField == .title) {
                         if focusedField == .title { focusedField = nil }
                     }
                     .accessibilityIdentifier("bot-memory-edit-title")
@@ -71,7 +71,7 @@ struct BotMemoryEditSheet: View {
                     )
                     .lineLimit(3...12)
                     .focused($focusedField, equals: .body)
-                    .safeTextInputLocked(viewModel.isMutating) {
+                    .safeTextInputLocked(viewModel.isMutating, isFocused: focusedField == .body) {
                         if focusedField == .body { focusedField = nil }
                     }
                     .accessibilityIdentifier("bot-memory-edit-body")

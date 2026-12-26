@@ -437,7 +437,7 @@ private struct ProjectVision: View {
                 TextEditor(text: SafeTextInput.binding($text, isLocked: isInputLocked))
                     .frame(minHeight: 200)
                     .focused($editorFocused)
-                    .safeTextInputLocked(isInputLocked) {
+                    .safeTextInputLocked(isInputLocked, isFocused: editorFocused) {
                         editorFocused = false
                     }
                     .accessibilityLabel("프로젝트 비전")

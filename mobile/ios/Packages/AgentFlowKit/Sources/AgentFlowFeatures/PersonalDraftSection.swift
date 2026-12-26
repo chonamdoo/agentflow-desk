@@ -40,7 +40,7 @@ struct PersonalDraftSection: View {
         )
         .textFieldStyle(.roundedBorder)
         .focused($inputFocused)
-        .safeTextInputLocked(editor.creating) {
+        .safeTextInputLocked(editor.creating, isFocused: inputFocused) {
             inputFocused = false
         }
         action("초안 만들기") {

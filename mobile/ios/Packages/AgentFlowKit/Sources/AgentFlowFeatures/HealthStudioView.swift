@@ -813,7 +813,7 @@ public struct HealthStudioView: View {
             .lineLimit(axis == .vertical ? 2...5 : 1...1)
             .urlInputTraits()
             .focused($focusedReproField, equals: field)
-            .safeTextInputLocked(disabled) {
+            .safeTextInputLocked(disabled, isFocused: focusedReproField == field) {
                 if focusedReproField == field {
                     focusedReproField = nil
                 }

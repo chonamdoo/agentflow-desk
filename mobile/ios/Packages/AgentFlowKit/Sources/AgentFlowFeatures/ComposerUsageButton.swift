@@ -267,7 +267,7 @@ public struct ContextUsageDetailPanel: View {
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
                                         .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                                 )
-                                .safeTextInputLocked(!canEditControls) {
+                                .safeTextInputLocked(!canEditControls, isFocused: thresholdFieldFocused) {
                                     thresholdFieldFocused = false
                                 }
                                 .accessibilityLabel("세션 자동 압축 임계값(%)")

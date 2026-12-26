@@ -259,7 +259,7 @@ struct UsageSettingsSectionView: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedField, equals: .timezone)
-                    .safeTextInputLocked(isInputLocked) {
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == .timezone) {
                         if focusedField == .timezone { focusedField = nil }
                     }
                     TextField(
@@ -268,7 +268,7 @@ struct UsageSettingsSectionView: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedField, equals: .warnPercent)
-                    .safeTextInputLocked(isInputLocked) {
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == .warnPercent) {
                         if focusedField == .warnPercent { focusedField = nil }
                     }
                     KeyValueCard(rows: [

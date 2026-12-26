@@ -286,7 +286,7 @@ public struct GenUiFrameView: View {
                     .foregroundStyle(palette.fg)
                     .focused($focusedField, equals: field.id)
                     .textFieldStyle(.plain)
-                    .safeTextInputLocked(isInputLocked) {
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == field.id) {
                         if focusedField == field.id {
                             focusedField = nil
                         }

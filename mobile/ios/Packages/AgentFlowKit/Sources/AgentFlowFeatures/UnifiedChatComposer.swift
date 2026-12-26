@@ -765,7 +765,7 @@ struct UnifiedChatComposer: View {
                 .onChange(of: text) { _, updated in
                     voiceController.handleManualEdit(updatedText: updated)
                 }
-                .safeTextInputLocked(isInputDisabled) {
+                .safeTextInputLocked(isInputDisabled, isFocused: isFocused.wrappedValue) {
                     isFocused.wrappedValue = false
                 }
                 .modifier(ComposerTypography(metrics: textMetrics))
@@ -1289,7 +1289,7 @@ private struct SelectableComposerTextField: View {
                 appliedCursorToken = cursorEndRequestToken
                 textSelection = TextSelection(insertionPoint: text.endIndex)
             }
-            .safeTextInputLocked(isInputDisabled) {
+            .safeTextInputLocked(isInputDisabled, isFocused: isFocused.wrappedValue) {
                 isFocused.wrappedValue = false
             }
             .modifier(ComposerTypography(metrics: textMetrics))

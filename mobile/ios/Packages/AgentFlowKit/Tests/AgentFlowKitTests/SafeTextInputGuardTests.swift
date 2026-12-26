@@ -10,6 +10,13 @@ final class SafeTextInputGuardTests: XCTestCase {
         XCTAssertTrue(SafeTextInput.shouldClearFocus(isLocked: true))
     }
 
+    func testShouldDisableControlWaitsUntilFocusIsCleared() {
+        XCTAssertFalse(SafeTextInput.shouldDisableControl(isLocked: false, isFocused: false))
+        XCTAssertFalse(SafeTextInput.shouldDisableControl(isLocked: false, isFocused: true))
+        XCTAssertFalse(SafeTextInput.shouldDisableControl(isLocked: true, isFocused: true))
+        XCTAssertTrue(SafeTextInput.shouldDisableControl(isLocked: true, isFocused: false))
+    }
+
     func testResolvedFocusClearsOptionalAndBoolFocusWhenLocked() {
         XCTAssertEqual(SafeTextInput.resolvedFocus(current: Optional("body"), isLocked: false), "body")
         XCTAssertNil(SafeTextInput.resolvedFocus(current: Optional("body"), isLocked: true))

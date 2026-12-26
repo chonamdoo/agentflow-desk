@@ -9,6 +9,10 @@ public enum SafeTextInput {
         isLocked
     }
 
+    public static func shouldDisableControl(isLocked: Bool, isFocused: Bool) -> Bool {
+        isLocked && !isFocused
+    }
+
     public static func resolvedFocus<Field: Equatable>(
         current: Field?,
         isLocked: Bool
@@ -52,14 +56,21 @@ public enum SafeTextInput {
 
 private struct SafeTextInputLockModifier: ViewModifier {
     let isLocked: Bool
+    let isFocused: Bool
     let clearFocus: () -> Void
 
     func body(content: Content) -> some View {
         content
+            .disabled(SafeTextInput.shouldDisableControl(isLocked: isLocked, isFocused: isFocused))
             .allowsHitTesting(!isLocked)
             .opacity(isLocked ? 0.6 : 1.0)
             .onChange(of: isLocked, initial: true) { _, locked in
                 if SafeTextInput.shouldClearFocus(isLocked: locked) {
+                    clearFocus()
+                }
+            }
+            .onChange(of: isFocused) { _, focused in
+                if SafeTextInput.shouldClearFocus(isLocked: isLocked) && focused {
                     clearFocus()
                 }
             }
@@ -69,8 +80,9 @@ private struct SafeTextInputLockModifier: ViewModifier {
 public extension View {
     func safeTextInputLocked(
         _ isLocked: Bool,
+        isFocused: Bool = false,
         clearFocus: @escaping () -> Void
     ) -> some View {
-        modifier(SafeTextInputLockModifier(isLocked: isLocked, clearFocus: clearFocus))
+        modifier(SafeTextInputLockModifier(isLocked: isLocked, isFocused: isFocused, clearFocus: clearFocus))
     }
 }
