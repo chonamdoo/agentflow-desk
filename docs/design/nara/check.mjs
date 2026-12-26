@@ -854,7 +854,8 @@ const suggestions = async () => {
   const show = device => page.evaluate(d => { HD.sxgo(SIT.findIndex(x => x.sg)); S.dev = d; draw(); }, device);
   const value = () => page.inputValue("#msg");
   await show("Mac");
-  const first = await page.innerText(".gh p");
+  const first = await page.innerText(".gh");
+  assert.equal(await page.locator(".ghn, .ghk").count(), 0);
   await page.focus("#msg");
   await page.keyboard.press("Enter");
   assert.equal(await value(), "");
@@ -877,15 +878,20 @@ const suggestions = async () => {
   }
   await page.reload();
   await show("Mac");
+  await page.click(".gh");
+  assert.equal(await value(), first);
+  await page.reload();
+  await show("Mac");
   await page.focus("#msg");
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".gh").count(), 0);
   for (const device of ["iPhone", "Android", "모바일 웹"]) {
     await page.reload();
     await show(device);
-    const box = await page.locator(".ghk").boundingBox();
+    assert.equal(await page.locator(".ghn, .ghk").count(), 0);
+    const box = await page.locator(".gh").boundingBox();
     assert.ok(box.width >= 44 && box.height >= 44);
-    await page.click(".ghk");
+    await page.click(".gh");
     assert.equal(await value(), first);
   }
   await page.close();

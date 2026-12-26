@@ -1433,6 +1433,7 @@ export function BotWorkspace({
   const [botFilesBusy, setBotFilesBusy] = useState(false);
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
+  const botThreadContentRef = useRef<HTMLDivElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
   const messageSearchRef = useRef<BotMessageSearchHandle>(null);
   const inspectorRef = useRef<HTMLElement>(null);
@@ -3602,9 +3603,13 @@ export function BotWorkspace({
       botScrollStickRef.current = Math.abs(distanceToEnd()) < 48;
     };
     scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    const contentEl =
+      botThreadContentRef.current && scrollEl.contains(botThreadContentRef.current)
+        ? botThreadContentRef.current
+        : listEl;
     const stopObserving = observeScrollEnd({
       scroller: scrollEl,
-      content: listEl,
+      content: contentEl,
       distanceToEnd,
       isFollowing: () => botScrollStickRef.current,
       onChange: setBotAwayFromEnd,
@@ -7678,7 +7683,10 @@ export function BotWorkspace({
       selectedView === "empty" ? (
         emptySectionNode
       ) : selectedView === "bot" && activeBot ? (
-        <div className="mx-auto flex min-h-full w-full max-w-[var(--sz-composer-max-width)] shrink-0 flex-col gap-[var(--s3_5u)]">
+        <div
+          ref={botThreadContentRef}
+          className="mx-auto flex min-h-full w-full max-w-[var(--sz-composer-max-width)] shrink-0 flex-col gap-[var(--s3_5u)]"
+        >
           {botThreadBeforeForm}
           {botThreadAfterForm}
         </div>
@@ -7739,7 +7747,10 @@ export function BotWorkspace({
                 {botHeaderRow}
               </div>
             </div>
-            <div className="mx-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-1 flex-col gap-[var(--s3_5u)]">
+            <div
+              ref={botThreadContentRef}
+              className="mx-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-1 flex-col gap-[var(--s3_5u)]"
+            >
               {botThreadBeforeForm}
               {botRunFormNode}
               {botThreadAfterForm}

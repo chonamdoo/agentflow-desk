@@ -61,6 +61,7 @@ export function Transcript({
   earlier,
   showTimestamps = false,
   scrollToBottomSignal,
+  hideScrollToEnd = false,
   className,
   contentClassName,
 }: {
@@ -73,6 +74,7 @@ export function Transcript({
   earlier?: EarlierTurns;
   showTimestamps?: boolean;
   scrollToBottomSignal?: number;
+  hideScrollToEnd?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -313,7 +315,7 @@ export function Transcript({
         </div>
       </div>
       <ScrollToEndPill
-        visible={awayFromEnd}
+        visible={awayFromEnd && !hideScrollToEnd}
         testId="transcript-latest-btn"
         className="bottom-2"
         onSelect={() => {

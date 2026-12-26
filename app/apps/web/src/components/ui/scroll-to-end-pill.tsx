@@ -25,9 +25,11 @@ export function ScrollToEndPill({
       <button
         type="button"
         data-testid={testId}
+        disabled={!visible}
+        tabIndex={visible ? 0 : -1}
         onClick={onSelect}
         className={cn(
-          "nara-focus-inset relative inline-flex h-8 items-center gap-1.5 rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s1)] px-[var(--s3u)] text-[length:var(--t-ui)] font-medium whitespace-nowrap text-[var(--fg)] shadow-[var(--lift-2)] hover:bg-[var(--s2)] dark:bg-[var(--s2)] dark:hover:bg-[var(--s3)] touch:after:absolute touch:after:inset-x-0 touch:after:-inset-y-1.5 touch:after:content-['']",
+          "nara-focus-inset relative inline-flex h-9 items-center gap-1.5 rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s1)] px-[var(--s3u)] text-[length:var(--t-ui)] font-medium whitespace-nowrap text-[var(--fg)] shadow-[var(--lift-2)] hover:bg-[var(--s2)] sm:h-8 dark:bg-[var(--s2)] dark:hover:bg-[var(--s3)] touch:after:absolute touch:after:inset-x-0 touch:after:-inset-y-1.5 touch:after:content-['']",
           visible && "pointer-events-auto",
         )}
       >

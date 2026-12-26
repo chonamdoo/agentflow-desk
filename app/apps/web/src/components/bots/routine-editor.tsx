@@ -157,21 +157,6 @@ function dryRunHeading(state: RoutineSafeDryRunResult["state"]): string {
   }
 }
 
-function dryRunTone(
-  state: RoutineSafeDryRunResult["state"],
-): "done" | "needs" | "failed" | "refusal" {
-  switch (state) {
-    case "DONE":
-      return "done";
-    case "FAILED":
-      return "failed";
-    case "ESTOPPED":
-      return "refusal";
-    case "NEEDS_YOU":
-      return "needs";
-  }
-}
-
 export function RoutineEditor({
   botId,
   routines,
@@ -905,7 +890,7 @@ export function RoutineEditor({
                     data-testid={`routine-confirm-delete-${routine.routineId}`}
                     disabled={viewOnly || isDeleting}
                     onClick={() => void handleDelete(routine.routineId)}
-                    className={`${AF_BTN_DANGER} px-2 py-0.5 text-[11px]`}
+                    className={`${AF_BTN_ACTION} px-2 py-0.5 text-[length:var(--t-2xs)]`}
                   >
                     삭제 확인
                   </button>

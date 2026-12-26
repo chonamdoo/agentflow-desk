@@ -4,6 +4,10 @@ const MIN_VIEWPORT_PX = 160;
 const WAITING_CARD = '[data-part="ask"][data-state="waiting"]';
 
 export function jumpToEnd(scroller: HTMLElement, scroll: (behavior: ScrollBehavior) => void) {
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    scroll("auto");
+    return;
+  }
   const controller = new AbortController();
   const { signal } = controller;
   const stop = () => controller.abort();
@@ -18,8 +22,7 @@ export function jumpToEnd(scroller: HTMLElement, scroll: (behavior: ScrollBehavi
     },
     { signal },
   );
-  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-  scroll(reduced ? "auto" : "smooth");
+  scroll("smooth");
 }
 
 export function observeScrollEnd({
@@ -39,14 +42,27 @@ export function observeScrollEnd({
   const watched = new Set<Element>();
   const onScreen = new Set<Element>();
 
-  const update = () => {
+  const update = (allowFollowingDistance = false) => {
     const distance = distanceToEnd();
     const far = visible ? distance > HIDE_DISTANCE_PX : distance >= SHOW_DISTANCE_PX;
     const next =
-      far && !isFollowing() && onScreen.size === 0 && scroller.clientHeight >= MIN_VIEWPORT_PX;
+      far &&
+      (allowFollowingDistance || !isFollowing()) &&
+      onScreen.size === 0 &&
+      scroller.clientHeight >= MIN_VIEWPORT_PX;
     if (next === visible) return;
     visible = next;
     onChange(next);
+  };
+
+  const onResize = () => {
+    if (isFollowing()) {
+      const distance = distanceToEnd();
+      if (distance > 0) {
+        scroller.scrollTop += distance;
+      }
+    }
+    update(true);
   };
 
   const cards =
@@ -80,15 +96,21 @@ export function observeScrollEnd({
   };
 
   const mutations = new MutationObserver(syncCards);
-  mutations.observe(content, { childList: true, subtree: true });
-  const sizes = new ResizeObserver(update);
+  mutations.observe(content, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["data-part", "data-state"],
+  });
+  const sizes = new ResizeObserver(onResize);
   sizes.observe(scroller);
   sizes.observe(content);
-  scroller.addEventListener("scroll", update, { passive: true });
+  const onScroll = () => update();
+  scroller.addEventListener("scroll", onScroll, { passive: true });
   syncCards();
 
   return () => {
-    scroller.removeEventListener("scroll", update);
+    scroller.removeEventListener("scroll", onScroll);
     sizes.disconnect();
     mutations.disconnect();
     cards?.disconnect();
