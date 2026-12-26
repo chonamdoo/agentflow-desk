@@ -800,3 +800,14 @@
 | 봇 개요 작업판 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-board-row` | `/bots` 목록 화면(`activeView === "list"`, `bots.tsx:2569-2612`)의 `bots-overview-summary`("한눈에") 안에서 `boardSnapshot`이 있을 때 보인다. | `하는 중 N · 확인 필요 N` 요약을 표시하며 누르면 `onOpenBoard`로 봇 작업판을 연다. |
 | 봇 개요 자료 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-library-row` | `/bots` 목록 화면(`activeView === "list"`, `bots.tsx:2569-2612`)의 `bots-overview-summary`("한눈에") 안에서 `libraryCount > 0 && onScrollToLibrary`일 때 보인다. | 자료 개수를 표시하며 누르면 `onScrollToLibrary`로 자료 목록으로 이동한다. |
 | 봇 목록 다시 시도 버튼 (`bot-list-overview.tsx`, `bot-workspace.tsx`) | `testid:bots-retry-btn` | 봇 목록 조회 실패(`loadError`) 알림(`bots-load-error`)이 표시된다. `bot-workspace.tsx` 쪽 버튼은 봇이 0개인 빈 화면 분기(`selectedView === "empty"`)에서 `onRetryLoad`가 있을 때만 보인다. `retrying` 중에는 비활성·대기 상태다. | 누르면 알림과 버튼이 사라지고 목록을 다시 불러온다(`bots.tsx:1036-1041`). 봇이 0개면 `bots-loading-state`가 보인다. 다시 실패하면 알림과 버튼이 돌아온다. |
+
+### 13.14 인라인 시각 보고서 (`report.v1`, D17 W1–W3)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 어시스턴트 메시지 인라인 보고서 묶음 (`nara-inline-report.tsx`, `messages.tsx`) | `testid:nara-inline-report-group` | `assistant_message.genuiBlocks[]`에 `presentation: "report.*"` 블록이 1개 이상 있고 유효한 보고서 또는 표 대체 표시가 가능하다. | 본문(`Markdown`) 위에 배치되며, 중복 `blockId`는 1회만 렌더된다. 결정 카드(`session-inline-decision`)와는 섞이지 않고 읽기 전용으로 표시된다. |
+| 보고서 핵심 수치 카드 (`nara-inline-report.tsx`) | `testid:nara-report-kpi` | `presentation: "report.v1"`이고 `a2ui.dataModel.report.role === "kpi"`이다. | 좁은 폭(320~390px) 2열, 넓은 폭(1440px) 최대 4열 그리드로 수치·단위·기준값·차이·증감률(`baseline <= 0` 또는 누락 시 생략)을 표시한다. |
+| 보고서 비교 막대 카드 (`nara-inline-report.tsx`) | `testid:nara-report-comparison` | `presentation: "report.v1"`이고 `role === "comparison"`이다. | 서버 `barBps`(0~10000)로 막대 폭을 그리며 기준선·최대값 기준선 마커·범례를 함께 표시한다. `barBps === 10000`이어도 완료 배지를 붙이지 않는다. |
+| 보고서 진행률 카드 (`nara-inline-report.tsx`) | `testid:nara-report-progress` | `presentation: "report.v1"`이고 `role === "progress"`이다. | `role="progressbar"`와 서버 `display` 문구를 그대로 표시한다. 2개 이상이면 다중 세그먼트 요약 막대와 범례를 함께 그리며 `current < total`일 때 `100%`로 반올림하지 않는다. |
+| 보고서 표 카드 (`nara-inline-report.tsx`) | `testid:nara-report-table` | `presentation: "report.v1"`이고 `role === "table"`이며 `block`이 유효한 1~6열·1~12행 표다. | 가로 스크롤 안전 래퍼(`overflow-x-auto`) 안에서 표를 그려 320px/390px 본문 가로 넘침을 0px로 유지한다. |
+| 보고서 미지원·오류 대체 표 (`nara-inline-report.tsx`) | `testid:nara-report-fallback-table` | `presentation`이 미지원 버전(예: `report.v2`)이거나 `role`이 미지이거나 `dataModel.report` 검증에 실패했지만 `block.kind === "table"`이 유효하다. | 크래시·메시지 유실·빈 박스 없이 본문 위에 일반 표(`"기본 표로 표시"`)와 본문을 안전하게 표시한다. |

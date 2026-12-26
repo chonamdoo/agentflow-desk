@@ -2760,7 +2760,6 @@ export const enPages = {
   "thread.queue.canceled": "Canceled the queued message.",
   "thread.turn.doneSummary": "Done · {count} tools",
   "thread.turn.stepCount": "{count} steps",
-  "thread.files.bundleTitle": "{count} files created",
   "thread.files.execGuardNote": "Executable files aren't run directly in the app.",
   "thread.files.execBadge": "Executable",
   "thread.files.execAlertTitleDesktop": "This file won't run directly",

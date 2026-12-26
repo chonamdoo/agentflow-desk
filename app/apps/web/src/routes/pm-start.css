@@ -138,7 +138,7 @@
 }
 .pm-workspace .message-tools :is(a, button):focus-visible {
   outline: var(--border-thick) solid var(--ring);
-  outline-offset: var(--s0_5u);
+  outline-offset: calc(-1 * var(--border-thick));
 }
 @media (height > 37.5rem) {
   @container writing (width > 556px) {

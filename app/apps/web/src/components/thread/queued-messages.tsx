@@ -224,9 +224,11 @@ function QueuedRow({
           )}
           {draft === null ? (
             message.input.text && (
-              <p className="ml-auto line-clamp-3 max-w-full rounded-[var(--r-lg)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] leading-relaxed whitespace-pre-wrap text-[var(--fg2)] opacity-80">
-                {message.input.text}
-              </p>
+              <div className="ml-auto max-w-full rounded-[var(--r-lg)] bg-[var(--s2)] px-3 py-2 opacity-80">
+                <p className="line-clamp-3 text-[length:var(--t-body)] leading-relaxed whitespace-pre-wrap text-[var(--fg2)]">
+                  {message.input.text}
+                </p>
+              </div>
             )
           ) : (
             <div className="space-y-1.5">
