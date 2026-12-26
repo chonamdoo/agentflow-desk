@@ -1,4 +1,6 @@
+mod bot_face;
 mod chat_parts;
+mod copy_labels;
 mod shell_parts;
 mod work_parts;
 
@@ -12,9 +14,18 @@ use crate::theme::{
     ThemePalette, border, nara_layout, opacity, radius, space, transparent, type_scale, with_alpha,
 };
 
+pub use bot_face::{
+    NARA_LIMIT_SWITCH_REASON, NaraBotFaceShape, nara_bot_face, nara_bot_face_shaped,
+    nara_bot_face_with_status, nara_group_faces, nara_group_faces_with_status,
+    nara_limit_switch_reason, resolve_bot_face_identity,
+};
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
-    nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_out, nara_run,
+    nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions, nara_out,
+    nara_run,
+};
+pub use copy_labels::{
+    NaraAutonomyLevel, NaraSentItem, NaraSentStatus, NaraStalledReason, humanize_stalled_reason,
 };
 pub use shell_parts::{
     NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, nara_dock,

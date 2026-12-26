@@ -32,16 +32,19 @@ use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
     InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer,
-    ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
-    ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider,
-    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    ModelOrchestrationEntry, ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy,
+    OrchestrationTransport, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput,
+    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    resolve_model_orchestration_from_table,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, fix_cmd,
     format_run_detail, locate_provider_binary, parse_codex_login, parse_version, run_cli_command,
 };
 pub use crate::turn_files::FileEvidence;
+use af_protocol::pm_delegation::OrchestrationCapability;
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
@@ -90,6 +93,68 @@ pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "skills.bundled.enabled=false",
     "--",
 ];
+
+fn read_codex_flag_value<'a>(
+    args: &'a [String],
+    index: usize,
+    names: &[&str],
+) -> Option<(&'a str, usize)> {
+    let token = args.get(index)?;
+    for name in names {
+        if token == name {
+            let value = args.get(index + 1)?;
+            return Some((value.as_str(), index + 1));
+        }
+        if let Some(rest) = token.strip_prefix(name)
+            && let Some(value) = rest.strip_prefix('=')
+        {
+            return Some((value, index));
+        }
+    }
+    None
+}
+
+fn unquote_codex_toml_string(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return &trimmed[1..trimmed.len() - 1];
+    }
+    trimmed
+}
+
+pub fn codex_exec_args_non_interactive(exec_args: &[String]) -> bool {
+    let mut non_interactive = false;
+    let mut i = 0usize;
+    while i < exec_args.len() {
+        let tok = exec_args[i].as_str();
+        if tok == "--dangerously-bypass-approvals-and-sandbox" {
+            non_interactive = true;
+            i += 1;
+            continue;
+        }
+        if let Some((val, next)) =
+            read_codex_flag_value(exec_args, i, &["--ask-for-approval", "-a"])
+        {
+            non_interactive = val.trim() == "never";
+            i = next + 1;
+            continue;
+        }
+        if let Some((kv, next)) = read_codex_flag_value(exec_args, i, &["--config", "-c"]) {
+            if let Some((key, val)) = kv.split_once('=')
+                && key.trim() == "approval_policy"
+            {
+                non_interactive = unquote_codex_toml_string(val) == "never";
+            }
+            i = next + 1;
+            continue;
+        }
+        i += 1;
+    }
+    non_interactive
+}
 
 /// Class B deletable string-matching fallback for Codex missing-session detection.
 ///
@@ -189,9 +254,16 @@ impl CodexPermissionPlan {
 pub struct CodexAdapter;
 
 const REGISTRATION: &ProviderRegistration = ProviderId::Codex.registration();
+const CODEX_ORCHESTRATION_DESCRIPTORS: &[ModelOrchestrationEntry] = &[];
+
+fn is_codex_orchestration_alias(raw: &str) -> bool {
+    matches!(raw.to_ascii_lowercase().as_str(), "default" | "auto")
+}
 
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
+        OrchestrationTransport::AppServerJsonRpc;
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
         af_protocol::ProviderAccountCapabilities {
             official_login: true,
@@ -218,7 +290,8 @@ impl ProviderAdapter for CodexAdapter {
             login_command: "codex login",
             login_args: &["login"],
             login_verification: LoginVerification::CliStatusCommand,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
+            sdk_required: false,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPrompt,
@@ -288,10 +361,35 @@ impl ProviderAdapter for CodexAdapter {
             history_hide: true,
             hooks: false,
             skill_switches: true,
+            mcp_sse: false,
+            forbids_supervised_mutating_mcp: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
+        af_worker: super::AfWorkerSpec {
+            exec_args: super::WorkerExecArgs {
+                workspace_auto: &[
+                    "-c",
+                    "sandbox_mode=\"workspace-write\"",
+                    "-c",
+                    "approval_policy=\"never\"",
+                ],
+                full_bypass: &["--dangerously-bypass-approvals-and-sandbox"],
+            },
+            managed_cost_unobserved: true,
+            model_flag: Some("-m"),
+            effort_arg: super::EffortArgFormat::TomlConfig("model_reasoning_effort"),
+            non_interactive_exec_args: codex_exec_args_non_interactive,
+        },
+        isolation_args: super::IsolationArgs {
+            session: CODEX_SESSION_ISOLATION_ARGS,
+            bot_extra: CODEX_BOT_ISOLATION_ARGS,
+            af_worker: CODEX_AF_WORKER_ISOLATION_ARGS,
+        },
         skills: super::SkillSpec {
+            user_dir: Some(".codex/skills"),
             project_dir: Some(".agents/skills"),
+            subagent_dir: Some(".codex/agents"),
+            subagent_format: super::SubagentFormat::Toml,
             override_store: Some(super::SkillOverrideStore::ConfigToml),
         },
         unrecorded_worker: false,
@@ -305,6 +403,18 @@ impl ProviderAdapter for CodexAdapter {
             install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
         },
     };
+
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability {
+        resolve_model_orchestration_from_table(
+            CODEX_ORCHESTRATION_DESCRIPTORS,
+            query,
+            Self::ORCHESTRATION_TRANSPORT,
+            is_codex_orchestration_alias,
+        )
+    }
 
     fn build_login_command_payload(
         &self,
@@ -2587,5 +2697,71 @@ mod tests {
                     .any(|a| a.contains("approval_policy=")),
             "AfWorker isolation must not inject interactive supervised read-only or approval_policy flags: {af_worker_args:?}"
         );
+    }
+
+    #[test]
+    fn codex_orchestration_fails_closed_for_unverified_aliases_and_unknown_models() {
+        use crate::providers::ObservedNativeOrchestrationSignal;
+
+        for (model_id, resolved_model_id, transport, probe_ok, signal) in [
+            (
+                Some("default"),
+                None,
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("auto"),
+                None,
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::AppServerJsonRpc,
+                false,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::Conflicting,
+            ),
+        ] {
+            let cap = CodexAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id,
+                resolved_model_id,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport,
+                probe_ok,
+                observed_signal: signal,
+            });
+            assert_eq!(cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+            assert!(!cap.allows_native_exclusive());
+            assert!(!cap.allows_host_exclusive());
+        }
+        assert!(super::is_codex_orchestration_alias("default"));
+        assert!(super::is_codex_orchestration_alias("auto"));
+        assert!(!super::is_codex_orchestration_alias("gpt-5.4"));
     }
 }

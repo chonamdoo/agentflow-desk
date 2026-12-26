@@ -30,6 +30,9 @@ public struct InboxState: Sendable, Equatable {
     public fileprivate(set) var denialDraftOrder: [ApprovalDraftKey] = []
     public fileprivate(set) var loadGeneration = 0
     public fileprivate(set) var connectionGeneration = 0
+    public internal(set) var outboundSends: [String: OutboundSendCard] = [:]
+    public internal(set) var outboundSendAttempt = 0
+    public internal(set) var settledSendCount = 0
     public var refusals: [String: ApprovalRefusal]
     public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
@@ -58,7 +61,7 @@ public struct InboxState: Sendable, Equatable {
         self.errorMessage = errorMessage
     }
 
-    fileprivate mutating func fetchApprovals() -> InboxEffect {
+    mutating func fetchApprovals() -> InboxEffect {
         loadGeneration += 1
         return .fetchApprovals(generation: loadGeneration)
     }
@@ -146,6 +149,7 @@ public struct InboxState: Sendable, Equatable {
         var cleared = InboxState(errorMessage: errorMessage)
         cleared.connectionGeneration = connectionGeneration + 1
         cleared.decisionAttempt = decisionAttempt
+        cleared.outboundSendAttempt = outboundSendAttempt
         return cleared
     }
 }
@@ -158,6 +162,8 @@ public enum InboxIntent: Sendable, Equatable {
     case decide(approvalId: String, decision: ApprovalResolution, reason: String? = nil)
     case decisionSubmitted(ApprovalOutcome, key: ApprovalDraftKey, connection: Int, attempt: Int)
     case decisionFailed(key: ApprovalDraftKey, message: String, connection: Int, attempt: Int)
+    case sendSettled(approvalId: String, result: OutboundSendResult, connection: Int, attempt: Int)
+    case checkSend(approvalId: String)
     case updateDenialDraft(ApprovalDraftKey, String)
     case dismissNotice
     case resetForConnectionChange
@@ -169,9 +175,20 @@ public enum InboxEffect: Sendable, Equatable {
     case observeApprovals([ApprovalRequest])
     case sessionUnauthorized
     case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution, reason: String? = nil, connection: Int, attempt: Int)
+    case executeSend(approval: ApprovalRequest, connection: Int, attempt: Int)
 }
 
 public struct InboxReducer: MviReducer {
+    private static let settledElsewhereCodes: Set<String> = [
+        "approval_already_consumed",
+        "approval_already_consumed_or_mismatched",
+        "approval_not_found",
+        "approval_not_pending",
+        "ticket_already_consumed",
+        "approval_expired",
+        "policy_epoch_mismatch"
+    ]
+
     public init() {}
 
     public func reduce(state: InboxState, intent: InboxIntent) -> ReduceResult<InboxState, InboxEffect> {
@@ -199,14 +216,17 @@ public struct InboxReducer: MviReducer {
                 next.forgetOutcome(id)
             }
             next.settleResolved(liveIds: liveIds)
+            let confirmed = OutboundSendReducer.loaded(&next)
             next.retainDenialDrafts(liveKeys: liveDraftKeys, liveIds: liveIds)
-            next.refusals = next.refusals.filter { liveIds.contains($0.key) }
+            next.refusals = next.refusals.filter {
+                liveIds.contains($0.key) || Self.settledElsewhereCodes.contains($0.value.code)
+            }
             next.pruneOutcomeKeys()
             if let selected = next.selectedApprovalId,
                !next.approvals.contains(where: { $0.id == selected }) {
                 next.selectedApprovalId = next.approvals.first?.id
             }
-            return ReduceResult(state: next, effects: [.observeApprovals(items)])
+            return ReduceResult(state: next, effects: [.observeApprovals(items.filter { !$0.awaitingSend })] + confirmed)
 
         case .loadFailed(let message, let generation, let unauthorized):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
@@ -217,6 +237,7 @@ public struct InboxReducer: MviReducer {
             }
             next.isLoading = false
             next.errorMessage = message
+            OutboundSendReducer.loadFailed(&next)
             return ReduceResult(state: next)
 
         case .select(let id):
@@ -224,13 +245,16 @@ public struct InboxReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .decide(let approvalId, let decision, let reason):
-            guard let approval = next.approvals.first(where: { $0.id == approvalId }) else {
+            guard let approval = next.approvals.first(where: { $0.id == approvalId })
+                ?? next.outboundSends[approvalId].flatMap({ $0.isRefused ? $0.approval : nil }) else {
                 return ReduceResult(state: next)
             }
             guard !next.pendingSubmissionIds.contains(approvalId),
                   next.acceptedMessages[approvalId] == nil else {
                 return ReduceResult(state: next)
             }
+            if let send = OutboundSendReducer.decide(next, approval: approval, decision: decision) { return send }
+            OutboundSendReducer.approving(&next, approval: approval, decision: decision)
             let key = ApprovalDraftKey(approval: approval)
             next.decisionAttempt += 1
             next.pendingSubmissionIds.insert(approvalId)
@@ -258,9 +282,14 @@ public struct InboxReducer: MviReducer {
                   next.ownsSubmission(key, connection: connection, attempt: attempt) else { return ReduceResult(state: next) }
             next.forgetSubmission(key.requestId)
             next.outcomeKeys[key.requestId] = key
+            if let send = OutboundSendReducer.decided(&next, outcome: outcome) { return send }
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
                 next.refusals[key.requestId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
+                if Self.settledElsewhereCodes.contains(refusalCode) {
+                    let fetch = next.fetchApprovals()
+                    return ReduceResult(state: next, effects: [fetch])
+                }
                 return ReduceResult(state: next)
             }
             next.refusals[key.requestId] = nil
@@ -276,8 +305,19 @@ public struct InboxReducer: MviReducer {
             next.outcomeKeys[key.requestId] = key
             let liveIds = Set(next.approvals.map(\.id))
             next.decisionErrors = next.decisionErrors.filter { liveIds.contains($0.key) || $0.key == next.selectedApprovalId }
-            next.decisionErrors[key.requestId] = message
+            let shown = OutboundSendReducer.undecided(&next, approvalId: key.requestId, message: message)
+            next.decisionErrors[key.requestId] = shown
             return ReduceResult(state: next)
+
+        case .sendSettled(let approvalId, let result, let connection, let attempt):
+            guard var settled = OutboundSendReducer.settled(
+                next, approvalId: approvalId, result: result, connection: connection, attempt: attempt
+            ) else { return ReduceResult(state: next) }
+            let fetch = settled.fetchApprovals()
+            return ReduceResult(state: settled, effects: [fetch])
+
+        case .checkSend(let approvalId):
+            return OutboundSendReducer.checkAgain(next, approvalId: approvalId)
 
         case .updateDenialDraft(let key, let text):
             if text.isEmpty {
@@ -342,6 +382,7 @@ public struct BotsState: Sendable, Equatable {
     public var botToggleBusyIds: Set<String>
     public var botToggleError: String?
     public var browserCapabilitiesByBotId: [String: BotBrowserCapabilities]
+    public var browserWallRequestByBotId: [String: BrowserWallRequest] = [:]
     public var workflowRuns: [WorkflowRunSummary]
     public var handoffsByRunId: [String: [WorkflowHandoffSummary]]
     public var workflowBusyRunIds: Set<String>
@@ -564,11 +605,11 @@ public enum BotsIntent: Sendable, Equatable {
     case loadTemplates(botId: String?)
     case templatesLoaded(BotTemplatesCatalog)
     case templatesFailed(String)
-    case loadConnectors
     case connectorsLoaded([ConnectorHealthSummary])
     case connectorsFailed(String)
-    case resolveBrowserWall(botId: String, action: String, runId: String?)
-    case browserWallResolved(botId: String)
+    case resolveBrowserWall(botId: String, action: String, runId: String?, wallAt: String)
+    case browserWallResolved(botId: String, runId: String?, wallAt: String)
+    case browserWallFailed(botId: String, runId: String?, wallAt: String, message: String)
     case loadResumableSessions
     case resumableSessionsLoaded([ResumableSessionSummary])
     case resumableLoadFailed(String)
@@ -618,7 +659,6 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchRooms
     case fetchBotDetail(botId: String)
     case fetchDeliverables(botId: String)
-    case fetchRunDiff(runId: String)
     case dispatchPrompt(
         botId: String,
         prompt: String,
@@ -655,7 +695,7 @@ public enum BotsEffect: Sendable, Equatable {
     case submitWorkflowHandoff(runId: String, handoffId: String, decision: ApprovalResolution, reason: String?)
     case fetchTemplates(botId: String?)
     case fetchConnectors
-    case postBrowserWallResolve(botId: String, action: String, runId: String?)
+    case postBrowserWallResolve(botId: String, action: String, runId: String?, wallAt: String)
     case fetchResumableSessions
     case postResumeRecovery(sessionId: String)
     case fetchMcpPreview(projectId: String?, botId: String)
@@ -716,13 +756,10 @@ public struct BotsReducer: MviReducer {
             next.routineError = nil
             next.botToggleError = nil
             next.workflowError = nil
-            var effects: [BotsEffect] = [
+            let effects: [BotsEffect] = [
                 .fetchBotDetail(botId: botId),
                 .fetchWorkflowRuns(botId: botId)
             ]
-            if let runId = next.bots.first(where: { $0.id == botId })?.activeRunId {
-                effects.append(.fetchRunDiff(runId: runId))
-            }
             return ReduceResult(state: next, effects: effects)
 
         case .stageHandoffDraft(let botId, let prompt):
@@ -1130,10 +1167,6 @@ public struct BotsReducer: MviReducer {
             next.templatesError = message
             return ReduceResult(state: next)
 
-        case .loadConnectors:
-            next.connectorsError = nil
-            return ReduceResult(state: next, effects: [.fetchConnectors])
-
         case .connectorsLoaded(let items):
             next.connectors = items
             next.connectorsError = nil
@@ -1143,11 +1176,25 @@ public struct BotsReducer: MviReducer {
             next.connectorsError = message
             return ReduceResult(state: next)
 
-        case .resolveBrowserWall(let botId, let action, let runId):
-            return ReduceResult(state: next, effects: [.postBrowserWallResolve(botId: botId, action: action, runId: runId)])
+        case .resolveBrowserWall(let botId, let action, let runId, let wallAt):
+            guard next.startsWallRequest(botId: botId, runId: runId, wallAt: wallAt) else {
+                return ReduceResult(state: next)
+            }
+            next.browserWallRequestByBotId[botId] = BrowserWallRequest(
+                action: action, runId: runId, wallAt: wallAt, phase: .sending
+            )
+            return ReduceResult(
+                state: next,
+                effects: [.postBrowserWallResolve(botId: botId, action: action, runId: runId, wallAt: wallAt)]
+            )
 
-        case .browserWallResolved(let botId):
+        case .browserWallResolved(let botId, let runId, let wallAt):
+            next.moveWallRequest(botId: botId, runId: runId, wallAt: wallAt, to: .accepted)
             return ReduceResult(state: next, effects: [.fetchBotDetail(botId: botId)])
+
+        case .browserWallFailed(let botId, let runId, let wallAt, let message):
+            next.moveWallRequest(botId: botId, runId: runId, wallAt: wallAt, to: .failed(message))
+            return ReduceResult(state: next)
 
         case .loadResumableSessions:
             next.resumableError = nil
@@ -1401,6 +1448,7 @@ public struct BotsReducer: MviReducer {
             next.promptErrors[botId] = nil
             next.routinesByBotId[botId] = nil
             next.browserCapabilitiesByBotId[botId] = nil
+            next.browserWallRequestByBotId[botId] = nil
             next.mcpPreviewByBotId[botId] = nil
             next.botIntegrationsByBotId[botId] = nil
             next.automationsByBotId[botId] = nil
@@ -1752,13 +1800,14 @@ public struct PendingOrchestratorPrompt: Sendable, Equatable {
         turnId: String?,
         clientMessageId: String?
     ) -> PendingOrchestratorPrompt {
-        PendingOrchestratorPrompt(
+        let moved = self.sessionId != nil && (Self.nonEmpty(sessionId) ?? self.sessionId) != self.sessionId
+        return PendingOrchestratorPrompt(
             sendToken: sendToken,
             sessionId: Self.nonEmpty(sessionId) ?? self.sessionId,
             serverItemId: Self.nonEmpty(itemId) ?? self.serverItemId,
             serverTurnId: Self.nonEmpty(turnId) ?? self.serverTurnId,
             clientMessageId: Self.nonEmpty(clientMessageId) ?? self.clientMessageId,
-            baselineCount: baselineCount,
+            baselineCount: moved ? 0 : baselineCount,
             rawText: rawText,
             attachments: attachments,
             message: message
@@ -2956,6 +3005,82 @@ public struct ProjectsReducer: MviReducer {
     }
 }
 
+public struct SessionSendFingerprint: Sendable, Equatable {
+    public let text: String
+    public let attachmentIds: [String]
+    public let materialRef: MaterialRef?
+    public let quoteRefs: [QuoteRef]
+
+    public init(
+        text: String,
+        attachmentIds: [String],
+        materialRef: MaterialRef?,
+        quoteRefs: [QuoteRef]
+    ) {
+        self.text = text
+        self.attachmentIds = attachmentIds
+        self.materialRef = materialRef
+        self.quoteRefs = quoteRefs
+    }
+}
+
+public struct PendingSessionClientMessageId: Sendable, Equatable {
+    public let fingerprint: SessionSendFingerprint
+    public let clientMessageId: String
+
+    public init(fingerprint: SessionSendFingerprint, clientMessageId: String) {
+        self.fingerprint = fingerprint
+        self.clientMessageId = clientMessageId
+    }
+}
+
+public struct SessionChoiceClientMessageKey: Sendable, Equatable, Hashable {
+    public let sessionId: String
+    public let anchorMessageId: String?
+    public let text: String
+
+    public init(sessionId: String, anchorMessageId: String?, text: String) {
+        self.sessionId = sessionId
+        self.anchorMessageId = anchorMessageId
+        self.text = text
+    }
+}
+
+public enum SessionClientMessageIdPolicy {
+    public static let maxLength = 256
+
+    public static func resolve(_ explicit: String?) -> String {
+        if let trimmed = explicit?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty,
+           trimmed.utf8.count <= maxLength {
+            return trimmed
+        }
+        return UUID().uuidString
+    }
+
+    public static func shouldPreserve(after error: Error) -> Bool {
+        if let apiError = error as? ConversationRecallApiError {
+            if apiError.statusCode == 401 {
+                return false
+            }
+            let code = apiError.code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return code != "idempotency_key_conflict" && code != "invalid_client_message_id"
+        }
+        if let domainError = error as? DomainError {
+            switch domainError {
+            case .unauthorized:
+                return false
+            case .serverRefused(let code, _):
+                let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return clean != "idempotency_key_conflict" && clean != "invalid_client_message_id"
+            default:
+                return true
+            }
+        }
+        return true
+    }
+}
+
 public struct ProjectSessionState: Sendable, Equatable {
     public static let maxAwaitingReplyIdlePolls = 4
 
@@ -2964,7 +3089,10 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var session: ProjectSessionSummary?
     public var messages: [ProjectSessionMessage]
     public var reportedTodoLists: [SessionReportedTodoList]
+    public var activeTodoPlan: ActiveTodoPlan? = nil
     public var observedSubagents: [SessionObservedSubagent]
+    public var completionChecks: [CompletionCheck]
+    public var automaticReturns: [AutomaticReturn]
     public var subagentStopPhases: [String: SubagentStopPhase]
     public var expiredSubagentControlIds: Set<String>
     public var userQuestions: [SessionUserQuestion]
@@ -2986,6 +3114,9 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var recallSendRefusal: ConversationRecallBlockReason?
     public var draftsBySessionId: [String: ComposerDraftSnapshot]
     public var pendingSubmissionsBySessionId: [String: [PendingComposerSubmission]]
+    public var pendingClientMessageIdsBySessionId: [String: PendingSessionClientMessageId]
+    public var choiceClientMessageIds: [SessionChoiceClientMessageKey: String]
+    public var clientMessageIdsBySendToken: [Int: String]
     public var isLoading: Bool
     public var isFetching: Bool
     public var hasPendingResync: Bool
@@ -3005,6 +3136,9 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeSendDefaultReset: Bool
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
+    public var movedSession: MovedSession?
+    public var deliveryBySessionId: [String: SessionDelivery] = [:]
+    public var retiredSendToken = 0
 
     public init(
         sessionId: String = "",
@@ -3012,7 +3146,10 @@ public struct ProjectSessionState: Sendable, Equatable {
         session: ProjectSessionSummary? = nil,
         messages: [ProjectSessionMessage] = [],
         reportedTodoLists: [SessionReportedTodoList] = [],
+        activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
+        completionChecks: [CompletionCheck] = [],
+        automaticReturns: [AutomaticReturn] = [],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         expiredSubagentControlIds: Set<String> = [],
         userQuestions: [SessionUserQuestion] = [],
@@ -3027,6 +3164,9 @@ public struct ProjectSessionState: Sendable, Equatable {
         recallSendRefusal: ConversationRecallBlockReason? = nil,
         draftsBySessionId: [String: ComposerDraftSnapshot] = [:],
         pendingSubmissionsBySessionId: [String: [PendingComposerSubmission]] = [:],
+        pendingClientMessageIdsBySessionId: [String: PendingSessionClientMessageId] = [:],
+        choiceClientMessageIds: [SessionChoiceClientMessageKey: String] = [:],
+        clientMessageIdsBySendToken: [Int: String] = [:],
         isLoading: Bool = false,
         isFetching: Bool = false,
         hasPendingResync: Bool = false,
@@ -3052,7 +3192,10 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.session = session
         self.messages = messages
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
+        self.completionChecks = completionChecks
+        self.automaticReturns = automaticReturns
         self.subagentStopPhases = subagentStopPhases
         self.expiredSubagentControlIds = expiredSubagentControlIds
         self.userQuestions = userQuestions
@@ -3067,6 +3210,9 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.recallSendRefusal = recallSendRefusal
         self.draftsBySessionId = draftsBySessionId
         self.pendingSubmissionsBySessionId = pendingSubmissionsBySessionId
+        self.pendingClientMessageIdsBySessionId = pendingClientMessageIdsBySessionId
+        self.choiceClientMessageIds = choiceClientMessageIds
+        self.clientMessageIdsBySendToken = clientMessageIdsBySendToken
         self.isLoading = isLoading
         self.isFetching = isFetching
         self.hasPendingResync = hasPendingResync
@@ -3153,12 +3299,14 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessageWithVerifiedQuotes([QuoteRef])
     case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
+    case messageMoved(sessionId: String, destination: String, sentText: String, sendToken: Int)
     case sendFailed(
         sessionId: String,
         message: String,
         sendToken: Int,
         refusal: MaterialSendRefusalKind? = nil,
-        recallRefusal: ConversationRecallBlockReason? = nil
+        recallRefusal: ConversationRecallBlockReason? = nil,
+        preserveClientMessageId: Bool = true
     )
     case interruptSession
     case sessionInterrupted(sessionId: String)
@@ -3204,7 +3352,8 @@ public enum ProjectSessionEffect: Sendable, Equatable {
         text: String,
         sendToken: Int,
         model: ComposerModel? = nil,
-        attachments: [ChatAttachmentDraft] = []
+        attachments: [ChatAttachmentDraft] = [],
+        clientMessageId: String
     )
     case postMessageWithMaterial(
         sessionId: String,
@@ -3212,7 +3361,8 @@ public enum ProjectSessionEffect: Sendable, Equatable {
         sendToken: Int,
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft] = [],
-        materialRef: MaterialRef
+        materialRef: MaterialRef,
+        clientMessageId: String
     )
     case postMessageWithRecall(
         sessionId: String,
@@ -3283,10 +3433,14 @@ public struct ProjectSessionReducer: MviReducer {
                 let restored = next.draftsBySessionId[sessionId] ?? .empty
                 next.sessionId = sessionId
                 next.projectName = projectName
+                next.movedSession = nil
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
+                next.activeTodoPlan = nil
                 next.observedSubagents = []
+                next.completionChecks = []
+                next.automaticReturns = []
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
                 next.userQuestions = []
@@ -3395,7 +3549,10 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.messages = detail.messages
             next.reportedTodoLists = detail.reportedTodoLists
+            next.activeTodoPlan = detail.activeTodoPlan
             next.replaceQuestions(with: detail.userQuestions)
+            next.completionChecks = detail.completionChecks
+            next.automaticReturns = detail.automaticReturns
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
             if next.session?.isActiveTurn == true {
                 next.isAwaitingReply = false
@@ -3581,6 +3738,9 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .updateComposer(let text):
+            if text != next.composerText, !next.sessionId.isEmpty {
+                next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+            }
             next.composerText = text
             if !next.sessionId.isEmpty {
                 let draft = ComposerDraftSnapshot(
@@ -3597,6 +3757,9 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .updateAttachments(let attachments):
+            if attachments != next.attachments, !next.sessionId.isEmpty {
+                next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+            }
             next.attachments = attachments
             if !next.sessionId.isEmpty {
                 let draft = ComposerDraftSnapshot(
@@ -3614,6 +3777,9 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .attachMaterial(let material):
+            if material != next.attachedMaterial, !next.sessionId.isEmpty {
+                next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+            }
             next.attachedMaterial = material
             next.materialSendRefusal = nil
             next.errorMessage = nil
@@ -3627,6 +3793,9 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .clearAttachedMaterial:
+            if next.attachedMaterial != nil, !next.sessionId.isEmpty {
+                next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+            }
             next.attachedMaterial = nil
             next.materialSendRefusal = nil
             if !next.sessionId.isEmpty {
@@ -3652,20 +3821,33 @@ public struct ProjectSessionReducer: MviReducer {
             next.recallSendRefusal = nil
             next.errorMessage = nil
             if let existingIndex = next.attachedQuotes.firstIndex(where: { $0.id == draft.id }) {
+                if next.attachedQuotes[existingIndex] != draft, !next.sessionId.isEmpty {
+                    next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+                }
                 next.attachedQuotes[existingIndex] = draft
             } else if next.attachedQuotes.count >= ConversationRecallContract.maxQuoteRefs {
                 next.recallSendRefusal = .recallBudgetExceeded
             } else {
+                if !next.sessionId.isEmpty {
+                    next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+                }
                 next.attachedQuotes.append(draft)
             }
             return ReduceResult(state: next)
 
         case .removeQuote(let sessionId, let itemId):
+            let beforeCount = next.attachedQuotes.count
             next.attachedQuotes.removeAll { $0.ref.sessionId == sessionId && $0.ref.itemId == itemId }
+            if next.attachedQuotes.count != beforeCount, !next.sessionId.isEmpty {
+                next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+            }
             next.recallSendRefusal = nil
             return ReduceResult(state: next)
 
         case .clearAttachedQuotes:
+            if !next.attachedQuotes.isEmpty, !next.sessionId.isEmpty {
+                next.pendingClientMessageIdsBySessionId.removeValue(forKey: next.sessionId)
+            }
             next.attachedQuotes = []
             next.recallSendRefusal = nil
             return ReduceResult(state: next)
@@ -3706,10 +3888,22 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = nil
             let attachedRef = next.attachedMaterial?.ref
             let quoteRefs = ConversationRecallPolicy.canonicalizeQuoteRefs(next.attachedQuotes.map(\.ref))
+            let effectiveText = attachedRef == nil ? trimmed : rawText
+            let clientMessageId = Self.resolveDraftClientMessageId(
+                in: &next,
+                sessionId: next.sessionId,
+                fingerprint: SessionSendFingerprint(
+                    text: effectiveText,
+                    attachmentIds: next.attachments.map(\.id),
+                    materialRef: attachedRef,
+                    quoteRefs: quoteRefs
+                )
+            )
+            next.clientMessageIdsBySendToken[token] = clientMessageId
             next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
                 PendingComposerSubmission(
                     sendToken: token,
-                    text: attachedRef == nil ? trimmed : rawText,
+                    text: effectiveText,
                     attachmentIds: Set(next.attachments.map(\.id)),
                     materialRef: attachedRef,
                     sentDefaultReset: isDefaultReset
@@ -3721,13 +3915,13 @@ public struct ProjectSessionReducer: MviReducer {
                     effects: [
                         .postMessageWithRecall(
                             sessionId: next.sessionId,
-                            text: attachedRef == nil ? trimmed : rawText,
+                            text: effectiveText,
                             sendToken: token,
                             model: next.selectedModel,
                             attachments: next.attachments,
                             materialRef: attachedRef,
                             quoteRefs: quoteRefs,
-                            clientMessageId: UUID().uuidString
+                            clientMessageId: clientMessageId
                         )
                     ]
                 )
@@ -3742,14 +3936,24 @@ public struct ProjectSessionReducer: MviReducer {
                             sendToken: token,
                             model: next.selectedModel,
                             attachments: next.attachments,
-                            materialRef: attachedRef
+                            materialRef: attachedRef,
+                            clientMessageId: clientMessageId
                         )
                     ]
                 )
             }
             return ReduceResult(
                 state: next,
-                effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: next.attachments)]
+                effects: [
+                    .postMessage(
+                        sessionId: next.sessionId,
+                        text: trimmed,
+                        sendToken: token,
+                        model: next.selectedModel,
+                        attachments: next.attachments,
+                        clientMessageId: clientMessageId
+                    )
+                ]
             )
 
         case .sendMessageWithVerifiedQuotes(let verifiedQuoteRefs):
@@ -3776,10 +3980,22 @@ public struct ProjectSessionReducer: MviReducer {
             next.recallSendRefusal = nil
             next.errorMessage = nil
             let attachedRef = next.attachedMaterial?.ref
+            let effectiveText = attachedRef == nil ? trimmed : rawText
+            let clientMessageId = Self.resolveDraftClientMessageId(
+                in: &next,
+                sessionId: next.sessionId,
+                fingerprint: SessionSendFingerprint(
+                    text: effectiveText,
+                    attachmentIds: next.attachments.map(\.id),
+                    materialRef: attachedRef,
+                    quoteRefs: canonicalQuotes
+                )
+            )
+            next.clientMessageIdsBySendToken[token] = clientMessageId
             next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
                 PendingComposerSubmission(
                     sendToken: token,
-                    text: attachedRef == nil ? trimmed : rawText,
+                    text: effectiveText,
                     attachmentIds: Set(next.attachments.map(\.id)),
                     materialRef: attachedRef,
                     sentDefaultReset: isDefaultReset
@@ -3791,13 +4007,13 @@ public struct ProjectSessionReducer: MviReducer {
                     effects: [
                         .postMessageWithRecall(
                             sessionId: next.sessionId,
-                            text: attachedRef == nil ? trimmed : rawText,
+                            text: effectiveText,
                             sendToken: token,
                             model: next.selectedModel,
                             attachments: next.attachments,
                             materialRef: attachedRef,
                             quoteRefs: canonicalQuotes,
-                            clientMessageId: UUID().uuidString
+                            clientMessageId: clientMessageId
                         )
                     ]
                 )
@@ -3812,14 +4028,24 @@ public struct ProjectSessionReducer: MviReducer {
                             sendToken: token,
                             model: next.selectedModel,
                             attachments: next.attachments,
-                            materialRef: attachedRef
+                            materialRef: attachedRef,
+                            clientMessageId: clientMessageId
                         )
                     ]
                 )
             }
             return ReduceResult(
                 state: next,
-                effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: next.attachments)]
+                effects: [
+                    .postMessage(
+                        sessionId: next.sessionId,
+                        text: trimmed,
+                        sendToken: token,
+                        model: next.selectedModel,
+                        attachments: next.attachments,
+                        clientMessageId: clientMessageId
+                    )
+                ]
             )
 
         case .submitChoice(let text):
@@ -3833,6 +4059,13 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.nextSendToken += 1
             let token = next.nextSendToken
+            let choiceKey = SessionChoiceClientMessageKey(
+                sessionId: next.sessionId,
+                anchorMessageId: next.messages.last?.id,
+                text: trimmed
+            )
+            let clientMessageId = Self.resolveChoiceClientMessageId(in: &next, key: choiceKey)
+            next.clientMessageIdsBySendToken[token] = clientMessageId
             next.activeSendToken = token
             next.activeSendIsChoice = true
             next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
@@ -3841,10 +4074,32 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: [])]
+                effects: [
+                    .postMessage(
+                        sessionId: next.sessionId,
+                        text: trimmed,
+                        sendToken: token,
+                        model: next.selectedModel,
+                        attachments: [],
+                        clientMessageId: clientMessageId
+                    )
+                ]
+            )
+
+        case .messageMoved(let sentSessionId, let destination, let sentText, let sendToken):
+            return moved(
+                state: state,
+                sessionId: sentSessionId,
+                destination: destination,
+                sentText: sentText,
+                sendToken: sendToken
             )
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
+            if let sentClientMessageId = next.clientMessageIdsBySendToken.removeValue(forKey: sendToken) {
+                Self.forgetClientMessageId(sentClientMessageId, in: &next)
+            }
+            next.noteDelivery(sessionId: sentSessionId, sendToken: sendToken, destination: nil)
             let reconciledPending = Self.reconcileSubmittedSessionDraft(
                 in: &next,
                 sessionId: sentSessionId,
@@ -3904,8 +4159,12 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId, generation: next.loadGeneration)])
 
-        case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal):
+        case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal, let preserveClientMessageId):
             Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
+            if let sentClientMessageId = next.clientMessageIdsBySendToken.removeValue(forKey: sendToken),
+               !preserveClientMessageId {
+                Self.forgetClientMessageId(sentClientMessageId, in: &next)
+            }
             guard next.sessionId == failedSessionId, next.activeSendToken == sendToken else {
                 return ReduceResult(state: next)
             }
@@ -4087,7 +4346,45 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
         case .resetForConnectionChange:
-            return ReduceResult(state: ProjectSessionState(), effects: [.clearRealtimeConnectionId])
+            return ReduceResult(state: state.afterConnectionChange(), effects: [.clearRealtimeConnectionId])
+        }
+    }
+
+    private static func resolveDraftClientMessageId(
+        in state: inout ProjectSessionState,
+        sessionId: String,
+        fingerprint: SessionSendFingerprint
+    ) -> String {
+        if let pending = state.pendingClientMessageIdsBySessionId[sessionId],
+           pending.fingerprint == fingerprint {
+            return pending.clientMessageId
+        }
+        let created = UUID().uuidString
+        state.pendingClientMessageIdsBySessionId[sessionId] = PendingSessionClientMessageId(
+            fingerprint: fingerprint,
+            clientMessageId: created
+        )
+        return created
+    }
+
+    private static func resolveChoiceClientMessageId(
+        in state: inout ProjectSessionState,
+        key: SessionChoiceClientMessageKey
+    ) -> String {
+        if let existing = state.choiceClientMessageIds[key] {
+            return existing
+        }
+        let created = UUID().uuidString
+        state.choiceClientMessageIds[key] = created
+        return created
+    }
+
+    private static func forgetClientMessageId(_ clientMessageId: String, in state: inout ProjectSessionState) {
+        state.pendingClientMessageIdsBySessionId = state.pendingClientMessageIdsBySessionId.filter {
+            $0.value.clientMessageId != clientMessageId
+        }
+        state.choiceClientMessageIds = state.choiceClientMessageIds.filter {
+            $0.value != clientMessageId
         }
     }
 

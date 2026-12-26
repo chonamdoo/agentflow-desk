@@ -447,6 +447,9 @@ final class PersonalDeviceRealServerTests: XCTestCase {
             XCTAssertEqual(stdStore.gate.lastDiscardReason, .permissionRevoked)
 
             await stdStore.refreshWebHandoffStatus(sessionId: "ws-not-local")
+            XCTAssertTrue(stdStore.capabilities.schemaVerified)
+            XCTAssertEqual(stdStore.capabilities.webHandoff, .unavailable)
+            XCTAssertEqual(stdStore.webHandoffStatus.state, .unavailable)
             XCTAssertFalse(stdStore.webHandoffStatus.state.isServerVerifiedActive)
 
             let largeFontView = PersonalDeviceHubView(store: stdStore)

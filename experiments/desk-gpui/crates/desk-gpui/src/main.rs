@@ -41,6 +41,7 @@ pub(crate) mod icons;
 #[allow(dead_code)]
 pub(crate) mod ime;
 pub(crate) mod inbox_pane;
+pub(crate) mod inline_report_view;
 pub(crate) mod limit_switch_modal;
 pub(crate) mod mcp_install_modal;
 pub(crate) mod mcp_marketplace_pane;
@@ -2117,6 +2118,59 @@ pub(crate) fn apply_turn_failure_auth_expiry(
     apply_turn_failure_account_auth_expiry(accounts, provider, None, error_code)
 }
 
+pub(crate) fn normalize_optional_project_id(project_id: Option<&str>) -> Option<String> {
+    project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn resolve_session_autonomy(
+    project_id: Option<&str>,
+    project_autonomies: &HashMap<String, ui_components::nara::NaraAutonomyLevel>,
+    default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
+) -> Option<ui_components::nara::NaraAutonomyLevel> {
+    project_id
+        .and_then(|pid| {
+            let trimmed = pid.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .and_then(|pid| project_autonomies.get(pid).copied())
+        .or(default_autonomy)
+}
+
+pub(crate) fn refresh_active_loaded_thread_project(
+    active_loaded_thread_project: &mut Option<(String, Option<String>)>,
+    active_session_id: Option<&str>,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+) {
+    let Some(sid) = active_session_id else {
+        *active_loaded_thread_project = None;
+        return;
+    };
+    if let Some(meta) = sessions_meta.get(sid) {
+        *active_loaded_thread_project = Some((
+            sid.to_string(),
+            normalize_optional_project_id(meta.project_id.as_deref()),
+        ));
+    }
+}
+
+pub(crate) fn resolve_active_thread_autonomy(
+    active_session_id: Option<&str>,
+    active_loaded_thread_project: Option<&(String, Option<String>)>,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+    project_autonomies: &HashMap<String, ui_components::nara::NaraAutonomyLevel>,
+    default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
+) -> Option<ui_components::nara::NaraAutonomyLevel> {
+    let sid = active_session_id?;
+    let project_id = active_loaded_thread_project
+        .filter(|(loaded_sid, _)| loaded_sid == sid)
+        .map(|(_, pid)| pid.as_deref())
+        .unwrap_or_else(|| sessions_meta.get(sid).and_then(|m| m.project_id.as_deref()));
+    resolve_session_autonomy(project_id, project_autonomies, default_autonomy)
+}
+
 pub(crate) fn apply_turn_failure_account_auth_expiry(
     accounts: &mut ProviderAccountsViewState,
     provider: &str,
@@ -2631,6 +2685,9 @@ pub struct DeskApp {
     pub project_tab: ProjectTab,
     projects: Vec<ProjectOverview>,
     project_default_accounts: HashMap<String, std::collections::BTreeMap<String, String>>,
+    default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
+    project_autonomies: HashMap<String, ui_components::nara::NaraAutonomyLevel>,
+    active_loaded_thread_project: Option<(String, Option<String>)>,
     archived_project_ids: HashSet<String>,
     pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
@@ -5675,6 +5732,9 @@ impl DeskApp {
             project_tab: ProjectTab::Chat,
             projects: Vec::new(),
             project_default_accounts: HashMap::new(),
+            default_autonomy: None,
+            project_autonomies: HashMap::new(),
+            active_loaded_thread_project: None,
             archived_project_ids: HashSet::new(),
             active_project_id: None,
             orchestrator_session_id: None,
@@ -6035,6 +6095,7 @@ impl DeskApp {
         self.sync_swarm_active_project(target_pid.clone());
         self.sync_self_improvement_project_scope();
         self.active_session_id = None;
+        self.active_loaded_thread_project = None;
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
         *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -6334,6 +6395,13 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.sessions_meta.remove(session_id);
+        if self
+            .active_loaded_thread_project
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == session_id)
+        {
+            self.active_loaded_thread_project = None;
+        }
         self.session_roles_slot
             .lock()
             .expect("session_roles")
@@ -7093,6 +7161,7 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.active_session_id = None;
+        self.active_loaded_thread_project = None;
         *session_slot.lock().expect("sid") = None;
         self.clear_thread_questions();
         self.diff_file_count = 0;
@@ -8158,6 +8227,13 @@ impl DeskApp {
             pane.begin_session_load(sid);
             cx.notify();
         });
+        if self
+            .active_loaded_thread_project
+            .as_ref()
+            .is_some_and(|(loaded_sid, _)| loaded_sid != sid)
+        {
+            self.active_loaded_thread_project = None;
+        }
         self.clear_thread_questions();
         self.sync_thread_pending_approvals(cx);
         self.sync_thread_model_picker(cx);
@@ -10473,6 +10549,7 @@ impl DeskApp {
                     self.startup_restore_applied = true;
                     self.preserved_session_id = None;
                     self.active_session_id = None;
+                    self.active_loaded_thread_project = None;
                     *session_slot.lock().expect("sid") = None;
                     *self.draft_project_slot.lock().expect("draft_project") =
                         Some(project_id.clone());
@@ -10524,6 +10601,7 @@ impl DeskApp {
                             self.startup_restore_applied = true;
                             self.preserved_session_id = None;
                             self.active_session_id = None;
+                            self.active_loaded_thread_project = None;
                             *session_slot.lock().expect("sid") = None;
                             *self.draft_project_slot.lock().expect("draft_project") =
                                 Some(project_id.clone());
@@ -11138,6 +11216,15 @@ impl DeskApp {
                             &self.archived_project_ids,
                         );
                         let payload_provider = payload.provider;
+                        let payload_project_id =
+                            normalize_optional_project_id(payload.project_id.as_deref());
+                        self.active_loaded_thread_project =
+                            Some((session_id.clone(), payload_project_id.clone()));
+                        let resolved_autonomy = resolve_session_autonomy(
+                            payload_project_id.as_deref(),
+                            &self.project_autonomies,
+                            self.default_autonomy,
+                        );
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
                         let user_questions = payload.user_questions;
@@ -11159,6 +11246,8 @@ impl DeskApp {
                                     pane.set_subagents(&session_id, projection, subagent_support);
                                 }
                                 pane.session_id = Some(session_id.clone());
+                                pane.set_session_provider(Some(payload_provider.clone()));
+                                pane.set_session_autonomy(resolved_autonomy);
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
@@ -15486,6 +15575,9 @@ impl DeskApp {
                     self.settings_document_connection
                         .store(connection, Ordering::Release);
                     self.setup_state.settings_setup_completed = doc.is_setup_completed();
+                    self.default_autonomy =
+                        ui_components::nara::NaraAutonomyLevel::from_wire(&doc.autonomy.default);
+                    self.sync_active_thread_autonomy(cx);
                     let response_style = doc.response_style.clone();
                     let factory = doc.factory.clone();
                     let self_improvement = doc.self_improvement.clone();
@@ -16593,6 +16685,27 @@ impl DeskApp {
                 }
             }
             let snap_registry = self.provider_registry.clone();
+            let default_autonomy = state.snapshot.as_ref().and_then(|snap| {
+                let doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
+                ui_components::nara::NaraAutonomyLevel::from_wire(&doc.autonomy.default)
+            });
+            let project_autonomies: HashMap<String, ui_components::nara::NaraAutonomyLevel> = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    snap.projects
+                        .iter()
+                        .filter_map(|p| {
+                            p.autonomy
+                                .as_deref()
+                                .and_then(ui_components::nara::NaraAutonomyLevel::from_wire)
+                                .map(|level| (p.id.clone(), level))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.default_autonomy = default_autonomy;
+            self.project_autonomies = project_autonomies;
             let global_autonomy_read_only = state
                 .snapshot
                 .as_ref()
@@ -17043,6 +17156,12 @@ impl DeskApp {
             }
         }
         self.sessions_meta = sessions_meta;
+        refresh_active_loaded_thread_project(
+            &mut self.active_loaded_thread_project,
+            self.active_session_id.as_deref(),
+            &self.sessions_meta,
+        );
+        self.sync_active_thread_autonomy(cx);
         if resolve_pending_auth_expired_sessions(
             &mut self.provider_accounts_state,
             &mut self.pending_auth_expired_sessions,
@@ -17462,6 +17581,32 @@ impl DeskApp {
             pane.workspace_root = project_workspace_root;
         });
         self.sync_thread_context_tokens(cx);
+    }
+
+    fn sync_active_thread_autonomy(&mut self, cx: &mut Context<Self>) {
+        if self.active_session_id.is_none() {
+            self.active_loaded_thread_project = None;
+            self.thread_pane.update(cx, |pane, cx| {
+                if pane.session_autonomy.is_some() {
+                    pane.set_session_autonomy(None);
+                    cx.notify();
+                }
+            });
+            return;
+        }
+        let resolved = resolve_active_thread_autonomy(
+            self.active_session_id.as_deref(),
+            self.active_loaded_thread_project.as_ref(),
+            &self.sessions_meta,
+            &self.project_autonomies,
+            self.default_autonomy,
+        );
+        self.thread_pane.update(cx, |pane, cx| {
+            if pane.session_autonomy != resolved {
+                pane.set_session_autonomy(resolved);
+                cx.notify();
+            }
+        });
     }
 
     fn sync_thread_context_tokens(&self, cx: &mut Context<Self>) {
@@ -20150,7 +20295,7 @@ impl DeskApp {
     ) -> gpui::Stateful<gpui::Div> {
         ui_components::render_secondary_button(id, "보관함", palette)
             .tab_index(0)
-            .focus(|s| s.border_color(palette.active_border()))
+            .focus(|s| s.border_color(rgb(palette.ring)))
             .on_click(cx.listener(|this, _, _, cx| this.open_project_archive(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -20180,11 +20325,31 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        use ui_components::nara::{
+            NaraDisplayLang, NaraHead, NaraNote, NaraNumCard, PartState, nara_head, nara_note,
+            nara_num,
+        };
         let settings = self.settings_pane.read(cx);
         let source = settings.projects.iter().find(|p| p.id == project.id);
+        let section_label = match detail {
+            ProjectDetail::Overview => "개요",
+            ProjectDetail::Environment => "실행 환경",
+            ProjectDetail::Connections => "연결",
+            ProjectDetail::Manager => "담당 PM",
+        };
+        let header = nara_head(
+            NaraHead {
+                title: project.name.clone(),
+                actions: Vec::new(),
+                has_more: false,
+                state: PartState::Idle,
+                show_brand: false,
+                left_inset_px: crate::theme::nara_layout::ZERO_PX,
+            },
+            palette,
+        );
         let mut body = div()
             .w_full()
-            .min_w_0()
             .p(px(space::S5U))
             .flex()
             .flex_col()
@@ -20193,58 +20358,141 @@ impl DeskApp {
             .text_color(rgb(palette.fg))
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(project.name.clone()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_color(rgb(palette.fg2))
-                    .child(source.map(|p| p.path.clone()).unwrap_or_default()),
-            );
-        if !self.surface_state.connection.connected {
-            body = body.child("오프라인 · 마지막으로 받은 정보입니다.");
-        }
-        if detail == ProjectDetail::Overview || detail == ProjectDetail::Manager {
-            body = body.child(
-                div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap(px(space::S2U))
                     .child(
-                        ui_components::render_secondary_button(
-                            "overview-tasks",
-                            format!(
-                                "작업과 PR · 진행 {} · 병합 준비 {}",
-                                project.working_count, project.merge_ready_count
-                            ),
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.project_overview = None;
-                            this.project_tab = ProjectTab::TasksPr;
-                            cx.notify();
-                        })),
+                        div()
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .text_size(px(type_scale::XS3))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child(section_label),
                     )
-                    .child(self.render_project_archive_button("overview-archive", palette, cx))
-                    .child(
-                        ui_components::render_secondary_button(
-                            "overview-vision",
-                            "프로젝트 비전",
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::FactoryIncidents, window, cx);
-                            this.factory_incidents_pane.update(cx, |pane, cx| {
-                                pane.set_tab(
-                                    crate::factory_incidents_pane::FactoryIncidentsTab::Vision,
-                                    cx,
-                                );
-                            });
-                        })),
+                    .when_some(
+                        source.map(|p| p.path.trim()).filter(|p| !p.is_empty()),
+                        |row, path| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(path.to_owned()),
+                            )
+                        },
                     ),
             );
+        if !self.surface_state.connection.connected {
+            body = body.child(nara_note(
+                NaraNote {
+                    title: "연결 끊김".to_owned(),
+                    reason: "오프라인 · 마지막으로 받은 정보입니다.".to_owned(),
+                    action_label: String::new(),
+                    state: PartState::Offline,
+                },
+                palette,
+            ));
+        }
+        if detail == ProjectDetail::Overview || detail == ProjectDetail::Manager {
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S2U))
+                        .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
+                            NaraNumCard {
+                                label: "진행".to_owned(),
+                                value: Some(project.working_count.to_string()),
+                                unit: "개".to_owned(),
+                                comparison: "현재 작업".to_owned(),
+                                measured_at: None,
+                                state: if project.working_count > 0 {
+                                    PartState::Running
+                                } else {
+                                    PartState::Idle
+                                },
+                                limit_ratio: None,
+                                lang: NaraDisplayLang::Ko,
+                            },
+                            palette,
+                        )))
+                        .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
+                            NaraNumCard {
+                                label: "병합 준비".to_owned(),
+                                value: Some(project.merge_ready_count.to_string()),
+                                unit: "개".to_owned(),
+                                comparison: "확인 대기 PR".to_owned(),
+                                measured_at: None,
+                                state: if project.merge_ready_count > 0 {
+                                    PartState::Waiting
+                                } else {
+                                    PartState::Idle
+                                },
+                                limit_ratio: None,
+                                lang: NaraDisplayLang::Ko,
+                            },
+                            palette,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S2U))
+                        .child(
+                            ui_components::render_secondary_button(
+                                "overview-tasks",
+                                format!(
+                                    "작업과 PR · 진행 {} · 병합 준비 {}",
+                                    project.working_count, project.merge_ready_count
+                                ),
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.project_overview = None;
+                                this.project_tab = ProjectTab::TasksPr;
+                                cx.notify();
+                            })),
+                        )
+                        .child(self.render_project_archive_button("overview-archive", palette, cx))
+                        .child(
+                            ui_components::render_secondary_button(
+                                "overview-vision",
+                                "프로젝트 비전",
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.switch_session_submode(
+                                        CenterMode::FactoryIncidents,
+                                        window,
+                                        cx,
+                                    );
+                                    this.factory_incidents_pane.update(cx, |pane, cx| {
+                                        pane.set_tab(
+                                        crate::factory_incidents_pane::FactoryIncidentsTab::Vision,
+                                        cx,
+                                    );
+                                    });
+                                },
+                            )),
+                        ),
+                );
         }
         match detail {
             ProjectDetail::Overview => {
@@ -20260,6 +20508,8 @@ impl DeskApp {
                                 "일정 보기",
                                 palette,
                             )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.switch_session_submode(CenterMode::Schedule, window, cx);
@@ -20272,6 +20522,8 @@ impl DeskApp {
                                 "생각 정리",
                                 palette,
                             )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.switch_session_submode(
@@ -20288,7 +20540,13 @@ impl DeskApp {
                 if let Some(p) = source {
                     let pid = p.id.clone();
                     body = body
-                        .child("새 세션 기본값")
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("새 세션 기본값"),
+                        )
                         .child(format!(
                             "기본 제공자 · {}",
                             p.default_provider.as_deref().unwrap_or("기본값")
@@ -20307,6 +20565,8 @@ impl DeskApp {
                                 "프로젝트 환경 편집",
                                 palette,
                             )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.open_project_environment(&pid, cx);
@@ -20326,7 +20586,13 @@ impl DeskApp {
                     None => "상태 확인 전",
                 };
                 body = body
-                    .child("프로젝트 연결")
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("프로젝트 연결"),
+                    )
                     .child(format!("GitHub · {repository}"))
                     .child(format!("GitHub CLI · {auth}"))
                     .child(
@@ -20340,6 +20606,8 @@ impl DeskApp {
                                     "다시 확인",
                                     palette,
                                 )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, _, _| {
                                         this.backend.refresh_github_connection();
@@ -20352,6 +20620,8 @@ impl DeskApp {
                                     "MCP 서버와 도구 관리",
                                     palette,
                                 )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.navigate_to_settings(None, cx);
@@ -20365,6 +20635,8 @@ impl DeskApp {
                                     "메일과 메신저 연결",
                                     palette,
                                 )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.switch_session_submode(
@@ -20386,7 +20658,12 @@ impl DeskApp {
                     .read(cx)
                     .project_pm_sessions(&project.id);
                 if sessions.is_empty() {
-                    body = body.child("진행 중인 담당 PM 대화가 없습니다.");
+                    body = body.child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg3))
+                            .child("진행 중인 담당 PM 대화가 없습니다."),
+                    );
                 }
                 for session in sessions {
                     body = body.child(
@@ -20394,8 +20671,15 @@ impl DeskApp {
                             SharedString::from(format!("overview-pm-{}", session.id)),
                             palette,
                         )
+                        .tab_index(0)
+                        .focus(|s| s.border_color(rgb(palette.ring)))
                         .max_w_full()
-                        .child(div().min_w_0().truncate().child(session.title))
+                        .child(
+                            div()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .truncate()
+                                .child(session.title),
+                        )
                         .child(session.detail)
                         .on_click(cx.listener(move |this, _, _, _| {
                             let _ = this
@@ -20411,17 +20695,21 @@ impl DeskApp {
                         "요청의 기본 모델 설정",
                         palette,
                     )
+                    .tab_index(0)
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.navigate_to_settings(Some(SettingsTab::Models), cx);
                     })),
                 );
             }
         }
-        render_fill_column().child(render_block_scroll_viewport(
-            "project-overview-scroll",
-            &self.project_overview_scroll,
-            body,
-        ))
+        render_fill_column()
+            .child(header)
+            .child(render_block_scroll_viewport(
+                "project-overview-scroll",
+                &self.project_overview_scroll,
+                body,
+            ))
     }
 
     fn render_project_body(
@@ -31850,6 +32138,189 @@ mod tests {
                 "s-deleted",
             ),
             None
+        );
+    }
+
+    #[test]
+    fn resolve_session_autonomy_tracks_projectless_snapshot_and_settings_updates() {
+        use ui_components::nara::NaraAutonomyLevel;
+
+        let make_meta = |project_id: Option<&str>| SessionModelMeta {
+            role: "worker".to_string(),
+            provider: "claude".to_string(),
+            model: None,
+            effort: None,
+            account_id: None,
+            project_id: project_id.map(str::to_string),
+            cwd: "/tmp".to_string(),
+            branch: None,
+            worktree_path: None,
+            status: "idle".to_string(),
+            archived: false,
+        };
+
+        let mut project_autonomies = HashMap::new();
+        project_autonomies.insert("proj-a".to_string(), NaraAutonomyLevel::ReadOnly);
+        project_autonomies.insert("proj-b".to_string(), NaraAutonomyLevel::Supervised);
+
+        let mut default_autonomy = Some(NaraAutonomyLevel::Auto);
+        let mut sessions_meta = HashMap::new();
+        let mut active_loaded_thread_project = Some(("sess-free".to_string(), None));
+
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-free"),
+                active_loaded_thread_project.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                default_autonomy,
+            ),
+            Some(NaraAutonomyLevel::Auto)
+        );
+
+        assert_eq!(
+            resolve_session_autonomy(Some("   "), &project_autonomies, default_autonomy),
+            Some(NaraAutonomyLevel::Auto)
+        );
+
+        default_autonomy = Some(NaraAutonomyLevel::Full);
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-free"),
+                active_loaded_thread_project.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                default_autonomy,
+            ),
+            Some(NaraAutonomyLevel::Full)
+        );
+
+        sessions_meta.insert("sess-free".to_string(), make_meta(Some("proj-b")));
+        refresh_active_loaded_thread_project(
+            &mut active_loaded_thread_project,
+            Some("sess-free"),
+            &sessions_meta,
+        );
+        assert_eq!(
+            active_loaded_thread_project,
+            Some(("sess-free".to_string(), Some("proj-b".to_string())))
+        );
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-free"),
+                active_loaded_thread_project.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                default_autonomy,
+            ),
+            Some(NaraAutonomyLevel::Supervised)
+        );
+
+        default_autonomy = Some(NaraAutonomyLevel::ReadOnly);
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-free"),
+                active_loaded_thread_project.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                default_autonomy,
+            ),
+            Some(NaraAutonomyLevel::Supervised)
+        );
+
+        sessions_meta.insert("sess-free".to_string(), make_meta(None));
+        refresh_active_loaded_thread_project(
+            &mut active_loaded_thread_project,
+            Some("sess-free"),
+            &sessions_meta,
+        );
+        assert_eq!(
+            active_loaded_thread_project,
+            Some(("sess-free".to_string(), None))
+        );
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-free"),
+                active_loaded_thread_project.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                default_autonomy,
+            ),
+            Some(NaraAutonomyLevel::ReadOnly)
+        );
+
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-other"),
+                active_loaded_thread_project.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Auto),
+            ),
+            Some(NaraAutonomyLevel::Auto)
+        );
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                None,
+                active_loaded_thread_project.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Auto),
+            ),
+            None
+        );
+
+        let mut loaded_proj = Some(("sess-stale-snap".to_string(), Some("proj-a".to_string())));
+        sessions_meta.insert("sess-stale-snap".to_string(), make_meta(None));
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-stale-snap"),
+                loaded_proj.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            Some(NaraAutonomyLevel::ReadOnly)
+        );
+        refresh_active_loaded_thread_project(
+            &mut loaded_proj,
+            Some("sess-stale-snap"),
+            &sessions_meta,
+        );
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-stale-snap"),
+                loaded_proj.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            Some(NaraAutonomyLevel::Full)
+        );
+
+        let mut cleared_proj = Some(("sess-reopen".to_string(), Some("proj-a".to_string())));
+        sessions_meta.remove("sess-reopen");
+        refresh_active_loaded_thread_project(&mut cleared_proj, None, &sessions_meta);
+        assert_eq!(cleared_proj, None);
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                None,
+                cleared_proj.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_active_thread_autonomy(
+                Some("sess-reopen"),
+                cleared_proj.as_ref(),
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            Some(NaraAutonomyLevel::Full)
         );
     }
 }

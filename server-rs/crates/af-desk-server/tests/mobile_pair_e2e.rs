@@ -146,17 +146,26 @@ async fn read_frame(ws: &mut Socket) -> Value {
 }
 
 async fn assert_revoked(ws: &mut Socket) {
-    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
         .await
         .expect("revoked socket still open");
     match next {
-        None | Some(Ok(Message::Close(_)) | Err(Error::ConnectionClosed)) => {}
-        Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
-        Some(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
-        Some(Err(err)) => panic!("unexpected websocket error: {err}"),
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(
+                frame.code,
+                CloseCode::Library(4001),
+                "unexpected close code: {frame:?}"
+            );
+            assert_eq!(frame.reason.as_str(), "session_revoked");
+        }
+        Some(Ok(Message::Close(frame))) => {
+            panic!("revoked socket closed without 4001 frame: {frame:?}");
+        }
         Some(Ok(_)) => panic!("revoked socket received data"),
+        Some(Err(err)) => panic!("unexpected websocket error: {err}"),
+        None => panic!("revoked socket closed without 4001 frame"),
     }
 }
 
@@ -2112,7 +2121,20 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
     )
     .await
     .expect("owner terminal");
-    assert_eq!(read_frame(&mut owner_shell).await["type"], "pty.ready");
+    let ready = tokio::time::timeout(Duration::from_secs(5), owner_shell.next())
+        .await
+        .expect("ready timeout")
+        .expect("ready frame")
+        .expect("ready message");
+    let ready: Value = serde_json::from_str(
+        ready
+            .to_text()
+            .expect("ready text")
+            .strip_prefix('\u{0000}')
+            .expect("ready control prefix"),
+    )
+    .expect("ready json");
+    assert_eq!(ready["type"], "pty.ready");
     let opened = tokio::time::timeout(Duration::from_secs(5), owner_shell.next())
         .await
         .expect("opened timeout")

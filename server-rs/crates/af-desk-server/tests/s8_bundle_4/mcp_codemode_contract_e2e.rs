@@ -493,7 +493,8 @@ async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
                     "id": "wi-single",
                     "originTurnSeq": 1,
                     "title": "Single strict item",
-                    "verbatimConstraint": "Must pass dual payload check"
+                    "verbatimConstraint": "Must pass dual payload check",
+                    "expectedRevision": 0
                 }
             }
         })),
@@ -522,8 +523,8 @@ async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
                 "name": MCP_TOOL_WORK_ITEMS_UPSERT,
                 "arguments": {
                     "items": [
-                        { "id": "wi-b1", "originTurnSeq": 1, "title": "Batch item 1" },
-                        { "id": "wi-b2", "originTurnSeq": 2, "title": "Batch item 2", "status": "blocked" }
+                        { "id": "wi-b1", "originTurnSeq": 1, "title": "Batch item 1", "expectedRevision": 0 },
+                        { "id": "wi-b2", "originTurnSeq": 2, "title": "Batch item 2", "status": "blocked", "expectedRevision": 0 }
                     ]
                 }
             }
@@ -556,7 +557,8 @@ async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
                 "name": MCP_TOOL_WORK_ITEMS_TRANSITION,
                 "arguments": {
                     "itemId": "wi-b1",
-                    "status": "in_progress"
+                    "status": "in_progress",
+                    "expectedRevision": 1
                 }
             }
         })),
@@ -578,7 +580,8 @@ async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
         TEST_TOKEN,
         Some(json!({
             "status": "verified_done",
-            "evidenceRef": "user_confirmed"
+            "evidenceRef": "user_confirmed",
+            "expectedRevision": 1
         })),
     )
     .await
