@@ -530,7 +530,7 @@ function readStoredWorkBoardFilter(): WorkBoardFilter {
       typeof parsed.bucket === "string" && BUCKETS.includes(parsed.bucket as WorkBoardBucket)
         ? (parsed.bucket as WorkBoardBucket)
         : null;
-    const search = typeof parsed.search === "string" ? parsed.search : "";
+    const search = typeof parsed.search === "string" ? parsed.search.trim() : "";
     return { bucket, search };
   } catch {
     return WORK_BOARD_NO_FILTER;
@@ -627,18 +627,19 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     if (queue.running) return;
     queue.running = true;
     const growLimit = () => {
-      queue.rowLimit += WORK_BOARD_PAGE_SIZE;
+      queue.rowLimit = Math.min(WORK_BOARD_MAX_ROWS, queue.rowLimit + WORK_BOARD_PAGE_SIZE);
     };
+    let refreshChunkRetried = false;
     while (queue.refresh || queue.more) {
       const requested = queue.filter;
       const cursor = queue.more ? queue.projection.nextCursor : null;
       queue.more = false;
       if (!cursor) queue.refresh = false;
+      let firstPage = true;
       try {
         let pageTarget = cursor ? WORK_BOARD_PAGE_SIZE : queue.rowLimit;
         let merged = queue.projection;
         let nextCursor = cursor;
-        let firstPage = true;
         while (pageTarget > 0) {
           const chunkLimit = Math.min(WORK_BOARD_MAX_LIMIT, pageTarget);
           const snap = await fetchWorkBoardSnapshot({
@@ -648,6 +649,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
             limit: chunkLimit,
             signal: AbortSignal.timeout(WORK_BOARD_TIMEOUT_MS),
           });
+          if (queue.filter !== requested) break;
           merged = applyWorkBoardSnapshot(merged, snap, {
             merge: !firstPage || cursor !== null,
           });
@@ -656,6 +658,8 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
           nextCursor = snap.nextCursor;
           if (!nextCursor || pageTarget <= 0 || cursor !== null) break;
         }
+        if (queue.filter !== requested) continue;
+        refreshChunkRetried = false;
         queue.projection = merged;
         if (cursor) growLimit();
         queue.moreFailed = false;
@@ -663,14 +667,27 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
         setLoadedFilter(requested);
         setFailure(null);
       } catch (err) {
-        if (queue.filter !== requested) continue;
         if (err instanceof BotApiError && err.status === 401) {
           queue.projection = createEmptyWorkBoardProjection();
           queue.rowLimit = WORK_BOARD_PAGE_SIZE;
           queue.more = false;
           queue.moreFailed = false;
+          queue.refresh = false;
+          refreshChunkRetried = false;
           setProjection(queue.projection);
           setFailure({ cause: err });
+          continue;
+        }
+        if (queue.filter !== requested) continue;
+        if (
+          !cursor &&
+          !firstPage &&
+          !refreshChunkRetried &&
+          err instanceof BotApiError &&
+          err.code === "cursor_stale"
+        ) {
+          refreshChunkRetried = true;
+          queue.refresh = true;
           continue;
         }
         if (cursor && err instanceof BotApiError && err.code === "cursor_stale") {
@@ -678,6 +695,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
           queue.refresh = true;
           continue;
         }
+        refreshChunkRetried = false;
         queue.moreFailed = cursor !== null;
         setFailure({ cause: err });
       }

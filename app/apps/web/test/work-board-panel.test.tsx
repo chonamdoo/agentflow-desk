@@ -891,13 +891,108 @@ describe("work board projection merge and panel", () => {
       await waitFor(() => expect(screen.getByTestId("work-board-row-bot:m-249")).toBeTruthy());
 
       click("trigger-refresh");
-      await replyMany(5);
-      await replyMany(6);
+      const refreshedRows = manyRows
+        .filter((item) => item.rowId !== "bot:m-249")
+        .map((item) => (item.rowId === "bot:m-0" ? { ...item, title: "Updated M0" } : item));
+      const replyRefreshed = async (index: number) => {
+        await waitFor(() => expect(requests.length).toBeGreaterThan(index));
+        const { query, send } = requests[index] as Reply;
+        const limit = Number(query.get("limit"));
+        const rawCursor = query.get("cursor");
+        const start = rawCursor ? Number(rawCursor) : 0;
+        const slice = refreshedRows.slice(start, start + limit);
+        const next = start + slice.length;
+        send(
+          Response.json(
+            makeSnapshot({
+              seq: index + 1,
+              rows: slice,
+              nextCursor: next < refreshedRows.length ? String(next) : null,
+            }),
+          ),
+        );
+      };
+      await replyRefreshed(5);
+      await replyRefreshed(6);
       expect(requests[5]?.query.get("limit")).toBe("200");
       expect(requests[5]?.query.has("cursor")).toBe(false);
       expect(requests[6]?.query.get("limit")).toBe("50");
       expect(requests[6]?.query.get("cursor")).toBe("200");
-      await waitFor(() => expect(screen.getByTestId("work-board-row-bot:m-249")).toBeTruthy());
+      await waitFor(() =>
+        expect(screen.getByTestId("work-board-row-bot:m-0").textContent).toContain("Updated M0"),
+      );
+      expect(screen.getByTestId("work-board-row-bot:m-248")).toBeTruthy();
+      expect(screen.queryByTestId("work-board-row-bot:m-249")).toBeNull();
+    });
+
+    it("clears cached rows even when HTTP 401 arrives for a stale filter and stops queued refreshes", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await answer(requests, 0);
+      await waitFor(() => expect(row(49)).toBeTruthy());
+
+      click("trigger-refresh");
+      await waitFor(() => expect(requests).toHaveLength(2));
+      click("work-board-tab-needs_you");
+      click("trigger-refresh");
+      await answer(requests, 1, refusal(401, "unauthorized"));
+      await waitFor(() => expect(screen.getByTestId("work-board-error")).toBeTruthy());
+      expect(row(49)).toBeNull();
+      expect(screen.queryByTestId("work-board-load-more")).toBeNull();
+      expect(requests).toHaveLength(2);
+    });
+
+    it("retries a multi-page refresh once without growing limit when a later chunk returns cursor_stale", async () => {
+      const manyRows = Array.from({ length: 260 }, (_, index) =>
+        makeBotRow({ rowId: `bot:s-${index}`, runId: `s-${index}`, updatedAt: 5000 - index }),
+      );
+      const requests: Reply[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(
+        (input) =>
+          new Promise<Response>((send) => {
+            requests.push({ query: new URL(String(input), "http://localhost").searchParams, send });
+          }),
+      );
+      const replyPage = async (index: number) => {
+        await waitFor(() => expect(requests.length).toBeGreaterThan(index));
+        const { query, send } = requests[index] as Reply;
+        const limit = Number(query.get("limit"));
+        const rawCursor = query.get("cursor");
+        const start = rawCursor ? Number(rawCursor) : 0;
+        const slice = manyRows.slice(start, start + limit);
+        const next = start + slice.length;
+        send(
+          Response.json(
+            makeSnapshot({
+              seq: index + 1,
+              rows: slice,
+              nextCursor: next < manyRows.length ? String(next) : null,
+            }),
+          ),
+        );
+      };
+
+      render(<HookHarness />);
+      await replyPage(0);
+      await waitFor(() => expect(screen.getByTestId("work-board-row-bot:s-49")).toBeTruthy());
+      for (let pageIdx = 1; pageIdx <= 4; pageIdx += 1) {
+        const loadMoreBtn = await screen.findByTestId("work-board-load-more");
+        fireEvent.click(loadMoreBtn);
+        await replyPage(pageIdx);
+        await waitFor(() =>
+          expect(screen.getByTestId(`work-board-row-bot:s-${pageIdx * 50 + 49}`)).toBeTruthy(),
+        );
+      }
+
+      click("trigger-refresh");
+      await replyPage(5);
+      await answer(requests, 6, refusal(409, "cursor_stale"));
+      await replyPage(7);
+      await answer(requests, 8, refusal(409, "cursor_stale"));
+      await waitFor(() => expect(screen.getByTestId("work-board-error")).toBeTruthy());
+      expect(requests[7]?.query.get("limit")).toBe("200");
+      expect(requests[8]?.query.get("limit")).toBe("50");
+      expect(requests).toHaveLength(9);
     });
   });
 });
