@@ -243,6 +243,18 @@ const DKX=()=>[['note','자원 부족 한 줄',i('warn',20),'조남두의 MacBoo
 uxs('카드 덱 접음','휴대폰에서 알릴 것이 여럿일 때',{job:'J05',mo:4,hk:'cpu'},{mb:1,v:()=>dkV(DKX(),0)})
 uxs('카드 덱 펼침','휴대폰에서 카드 덱을 펼쳤을 때',{job:'J05',mo:4,hk:'cpu',open:{dk:true}},{mb:1,v:()=>dkV(DKX(),1)})
 uxs('가로폰','휴대폰을 옆으로 눕혔을 때',{job:'J05',mo:0,wqo:0,ls:1,wq:{J05:[{t:QM,raw:QM}]}},{mb:1,log:LQ,v:()=>CP('높이가 480보다 낮으면 폭이 넓어도 휴대폰 화면 하나로 보여요.')})
+const mrs=(mr,t,x)=>{const set={job:'J05',mo:4,lv:'and',mdv:['and'],mir:0,mm:'',mt:0,me:0,mc:'',mp:'',px:0,pm:0,...x};SIT.push({g:'실행 화면',k:'chat',t,mr,set,b:()=>'',v:()=>{const k={...S};Object.assign(S,structuredClone(set),{at:'chat',pan:'',cd:'',dev:'Android'});const h=set.mir?`<div class="mvp" inert>${MIR()}</div>`:`<div inert>${PST()}</div>`;Object.assign(S,k);return h}})}
+mrs('한 개 열림','실행 화면이 하나 열렸을 때',{})
+mrs('두 개 열림','실행 화면이 두 개 열렸을 때',{mdv:['and','ios']})
+mrs('크게 · Pixel 10','휴대폰에서 실행 화면을 크게 볼 때',{mir:1})
+mrs('크게 · iPhone 17','iOS 시뮬레이터를 크게 볼 때',{mir:1,lv:'ios',mdv:['ios']})
+mrs('크게 · Chrome','Chrome 브라우저를 크게 볼 때',{mir:1,lv:'web',mdv:['web']})
+mrs('기기 바꾸기','열린 실행 화면을 바꿀 때',{mir:1,mdv:['and','ios'],mm:'sw'})
+mrs('더 보기','실행 화면에서 드문 일을 할 때',{mir:1,mdv:['and','ios'],mm:'more'})
+mrs('글자 입력','실행 화면에 글자를 넣을 때',{mir:1,mt:1,me:1})
+mrs('보기만','실행 화면을 보기만 할 수 있을 때',{mir:1,mdv:['and','ios'],mp:'ro'})
+mrs('다시 연결하는 중','실행 화면을 다시 연결하는 중',{mir:1,mc:'re'})
+mrs('끊김','실행 화면 연결이 끊겼을 때',{mir:1,mc:'off'})
 const SG=[...new Set(SIT.map(x=>x.g))]
 const qa0=(t,b)=>SIT.push({g:g12,k:'qme',t,b,nol:1})
 qa0('확인 목록이 아직 없을 때',()=>AQ('직접 볼 것을 정리할까요?','AI가 이 대화에서 고친 것을 보고 확인할 것을 적어요. AI가 한 번 더 답하는 만큼 사용량이 늘어요.',[],act(T('확인 목록을 부탁했어요'),'확인 목록 만들기','p')))
