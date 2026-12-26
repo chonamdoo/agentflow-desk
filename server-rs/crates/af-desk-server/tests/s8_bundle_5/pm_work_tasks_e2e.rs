@@ -14,6 +14,8 @@ use af_desk_db::{
     UsageInitiatorKind, WORK_SESSION_PURPOSE, WorkCompletion, plan_slice_request_id,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::orchestration::fleet_projector::{FleetProjector, FleetProjectorConfig};
+use af_desk_server::orchestration::wake_coalesce::{WakeCoalesceConfig, WakeCoalescer};
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::providers::{SupportedProvider, read_only_supported};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
@@ -153,7 +155,12 @@ case "${1:-}" in
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
     ;;
   status)
-    if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then cat "__ROOT__/board.json"; else
+    if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then
+      cat "__ROOT__/board.json"
+    elif [ "${2:-}" = "--project" ] && [ "${4:-}" = "--board" ] && [ -f "__ROOT__/project-board.json" ]; then
+      cat "__ROOT__/project-board.json"
+      printf '%s\n' "$3" >> "__ROOT__/board-polled.log"
+    else
       printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}'
     fi
     ;;
@@ -3451,4 +3458,205 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
             "{id}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
+    let fx = Fx::start("notice-parent").await;
+    let server = fx.server.as_ref().expect("server");
+    server
+        .orchestration()
+        .coalescer
+        .with_coalescer(|coalescer| {
+            *coalescer = WakeCoalescer::new(WakeCoalesceConfig {
+                window: Duration::from_secs(1),
+                ..WakeCoalesceConfig::default()
+            });
+        });
+    server.orchestration().fleet.with_projector(|projector| {
+        *projector = FleetProjector::new(FleetProjectorConfig {
+            active_interval: Duration::from_secs(1),
+            idle_initial_backoff: Duration::from_secs(1),
+            idle_max_backoff: Duration::from_secs(1),
+            ..projector.config()
+        });
+    });
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    let id = app["id"].as_str().expect("app task id");
+    fx.board(&desk, id, "run-1", json!({ "card_state": "WORKING" }));
+    fx.until(&desk, "the run on the board", |view| {
+        task(view, "app")["runId"] == "run-1"
+    })
+    .await;
+
+    let (status, created) = fx
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": desk.project_id,
+                "role": "pm",
+                "provider": "claude",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pm_new = created["session"]["id"]
+        .as_str()
+        .expect("new pm id")
+        .to_string();
+    assert_ne!(pm_new, desk.pm);
+    fx.say(&pm_new, "새 대화에서 이어서 하자").await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let detail = fx
+                .ok(Method::GET, &format!("/api/sessions/{pm_new}"), None)
+                .await;
+            if detail["turns"][0]["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the new pm conversation answers once");
+    let old_open = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    assert!(old_open["session"]["archivedAt"].is_null(), "{old_open}");
+    let active = fx
+        .ok(
+            Method::GET,
+            &format!("/api/orchestration/projects/{}/pm", desk.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(active["session"]["id"], pm_new, "{active}");
+
+    let project_board = fx.root.join("project-board.json");
+    let project_board_part = fx.root.join("project-board.part");
+    let write_project_board = |card_state: &str| {
+        let board = json!({
+            "schema": "af-board/1",
+            "runs": [{
+                "run": "run-1",
+                "origin": format!("card:{id}"),
+                "desired": "live",
+                "waiting": { "kind": "none" },
+                "card_state": card_state,
+            }],
+            "requests": [],
+            "prs": [],
+        });
+        fs::write(&project_board_part, board.to_string()).expect("project board");
+        fs::rename(&project_board_part, &project_board).expect("publish project board");
+    };
+    write_project_board("WORKING");
+    let polled_path = fx.root.join("board-polled.log");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fs::read_to_string(&polled_path)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line == desk.project_id)
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("fleet poller reads the project board");
+    write_project_board("BLOCKED");
+
+    let transition_notices = |detail: &Value| -> Vec<String> {
+        detail["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|rec| rec["item"]["kind"] == "user_message")
+            .filter_map(|rec| rec["item"]["input"]["text"].as_str())
+            .filter(|text| text.starts_with("[Worker transition] "))
+            .map(str::to_string)
+            .collect()
+    };
+    let (old_detail, new_detail, old_notices, new_notices) = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let old_detail = fx
+                .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+                .await;
+            let new_detail = fx
+                .ok(Method::GET, &format!("/api/sessions/{pm_new}"), None)
+                .await;
+            let old_notices = transition_notices(&old_detail);
+            let new_notices = transition_notices(&new_detail);
+            if !old_notices.is_empty() || !new_notices.is_empty() {
+                break (old_detail, new_detail, old_notices, new_notices);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("transition notice delivered");
+    assert_eq!(
+        old_notices.len(),
+        1,
+        "old pm: {old_detail:#}\nnew pm: {new_detail:#}"
+    );
+    assert!(old_notices[0].contains("run-1"), "{}", old_notices[0]);
+    assert!(
+        new_notices.is_empty(),
+        "active pm received notice: {new_notices:?}"
+    );
+
+    let polls_before = fs::read_to_string(&polled_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == desk.project_id)
+        .count();
+    tokio::time::timeout(TIMEOUT, async {
+        while fs::read_to_string(&polled_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == desk.project_id)
+            .count()
+            < polls_before + 3
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("fleet poller settles after first notice");
+    let settled_old_detail = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    let settled_new_detail = fx
+        .ok(Method::GET, &format!("/api/sessions/{pm_new}"), None)
+        .await;
+    let settled_old_notices = transition_notices(&settled_old_detail);
+    let settled_new_notices = transition_notices(&settled_new_detail);
+    fx.release("copy");
+
+    assert_eq!(
+        settled_old_notices.len(),
+        1,
+        "settled old pm: {settled_old_detail:#}\nsettled new pm: {settled_new_detail:#}"
+    );
+    assert!(
+        settled_old_notices[0].contains("run-1"),
+        "{}",
+        settled_old_notices[0]
+    );
+    assert!(
+        settled_new_notices.is_empty(),
+        "active pm received delayed duplicate notice: {settled_new_notices:?}"
+    );
+    assert_eq!(
+        settled_new_detail["turns"].as_array().map(Vec::len),
+        Some(1),
+        "{settled_new_detail:#}"
+    );
 }

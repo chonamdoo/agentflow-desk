@@ -862,3 +862,11 @@
 | 대화 보관 · 멈춤 재시도 (`archive-open-work-list.tsx`) | `testid:archive-retry-stop-btn` | 대화 보관 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
 | 프로젝트 제거 · 모두 멈추고 제거 (`archive-project-dialog.tsx`) | `testid:archive-project-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 프로젝트 PM 대화(보관된 대화 포함)에 열린 작업이 있다. | 누르면 `{"workTasks":"stop"}`과 함께 `DELETE /api/projects/:id`(또는 `POST /api/af/project-remove`)를 호출한다. |
 | 프로젝트 제거 · 멈춤 재시도 (`archive-project-dialog.tsx`) | `testid:archive-project-retry-stop-btn` | 프로젝트 제거 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
+
+### 13.20 실시간 기기/크롬 미러링 (`live-surface`, D21)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 입력창 위 실행 화면 칩 (`live-surface-mirror.tsx`, `session.tsx`) | `testid:live-surface-chip` | `capabilities.items["live.surface"].state === "available"`이고 세션에 열린 `live-surface`가 1개 이상이다. | `실행 화면 열림 · <name>` 또는 `실행 화면 N개 열림`(재연결·끊김 상태 포함)을 표시하며 눌러서 미러링 대화창을 연다. 닫아도 입력창 초안이 유지된다. |
+| 미러링 대화창 머리줄·메뉴 (`live-surface-mirror.tsx`) | `testid:live-surface-dialog`, `testid:live-surface-close`, `testid:live-surface-switcher`, `testid:live-surface-key-home`, `testid:live-surface-key-back`, `testid:live-surface-more`, `testid:live-surface-capture`, `testid:live-surface-text-toggle` | 미러링 대화창이 열려 있다. | `live-surface-key-home`, `live-surface-key-back`, `live-surface-text-toggle`은 서버 `actions` 플래그로 표시한다. `mobile:readonly`에서는 조작 단추를 숨긴다. |
+| 미러링 화면·텍스트 입력·제어권 (`live-surface-mirror.tsx`) | `testid:live-surface-canvas`, `testid:live-surface-sensitive-notice`, `testid:live-surface-disconnected-notice`, `testid:live-surface-reconnect`, `testid:live-surface-readonly-notice`, `testid:live-surface-device-locked-notice`, `testid:live-surface-error-notice`, `testid:live-surface-control-owner`, `testid:live-surface-last-frame-at`, `testid:live-surface-control-toggle`, `testid:live-surface-text-bar`, `testid:live-surface-text-input`, `testid:live-surface-text-send`, `testid:live-surface-text-status` | `api:/api/sessions/:sid/live-surfaces`, `api:/api/live-surfaces/:id/ticket`, `/ws/live-surface` | 탭/드래그/스크롤은 `[0,1]` 정규화 좌표로 전송하고, IME 조합 중(`isComposing`) 텍스트는 차단한다. `sensitive_screen_redacted`·끊김·읽기 전용·잠금 상태에서는 잔여 프레임을 폐기하고 안내 문구를 보인다. |
