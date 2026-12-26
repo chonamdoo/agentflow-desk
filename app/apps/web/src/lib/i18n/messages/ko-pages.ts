@@ -1887,7 +1887,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "studios.command.confirmCancel": "취소",
   "studios.command.confirmImpactCreate": "선택한 레시피로 새 스튜디오 작업 공간을 생성합니다.",
   "studios.command.confirmImpactRun":
-    "실행 중인 세션을 만들고 사람 확인 전까지 미검증 상태인 산출물 초안을 생성합니다.",
+    "세션 기록과 사람 확인 전까지 미검증 상태인 산출물 초안을 생성합니다.",
   "studios.command.confirmImpactApprove":
     "검토한 산출물 해시 기준으로 사람 확인 승인을 기록합니다.",
   "studios.command.expectedShaLabel": "검토한 산출물 SHA-256",
@@ -1900,6 +1900,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "studios.command.secretBlocked": "봇 명령에는 평문 비밀값을 넣을 수 없습니다.",
   "studios.command.runningSessionNote":
     "세션이 시작되었습니다. 생성된 산출물은 사람이 직접 확인하기 전까지 미검증 상태로 유지됩니다.",
+  "studios.command.notExecutedSessionNote":
+    "세션이 아직 실행되지 않았습니다. 생성된 산출물은 사람이 직접 확인하기 전까지 미검증 상태로 유지됩니다.",
   "studios.recipes.import": "레시피 가져오기",
   "studios.recipes.importTitle": "봇 레시피 가져오기",
   "studios.recipes.importDescription":

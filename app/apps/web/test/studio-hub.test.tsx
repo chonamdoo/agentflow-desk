@@ -298,4 +298,31 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     expect(onSendMessage).not.toHaveBeenCalled();
     expect(onStopSession).not.toHaveBeenCalled();
   });
+
+  it("hides stale model, effort, and context usage metadata when session status is not_executed", () => {
+    const { container } = render(
+      <StudioSessionView
+        studioName="스케치·유머 쇼츠"
+        session={{
+          ...SAMPLE_SESSION,
+          status: "not_executed",
+          model: "claude-sonnet-4-6",
+          provider: "anthropic",
+          effort: "high",
+          contextUsedPct: 78,
+        }}
+        availableModels={[{ id: "gpt-5", label: "GPT-5", provider: "openai" }]}
+        evidence={[]}
+        deliverables={[]}
+      />,
+    );
+
+    expect(screen.getByText("실행되지 않음")).toBeTruthy();
+    expect(screen.queryByTestId("context-window-pill")).toBeNull();
+    expect(screen.queryByLabelText("모델 선택")).toBeNull();
+    expect(screen.queryByLabelText("추론 강도")).toBeNull();
+    expect(container.textContent).not.toContain("claude-sonnet-4-6");
+    expect(container.textContent).not.toContain("GPT-5");
+    expect(container.textContent).not.toContain("문맥 78%");
+  });
 });
