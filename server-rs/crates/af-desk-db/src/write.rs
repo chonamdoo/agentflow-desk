@@ -5,7 +5,7 @@ use std::path::Path;
 
 use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -196,21 +196,14 @@ pub fn sha256_lower_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-pub(crate) fn with_write_tx<T>(
+pub fn with_write_tx<T>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    match f(conn) {
-        Ok(val) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let val = f(&tx)?;
+    tx.commit()?;
+    Ok(val)
 }
 
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
