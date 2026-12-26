@@ -395,6 +395,11 @@ final class NaraInlineReportTests: XCTestCase {
                 "blockId": "bad-secret-access-token",
                 "presentation": "report.v2",
                 "block": ["kind": "table", "title": "표", "columns": ["값"], "rows": [["access_token=fixture-dummy-token-0000"]]]
+            ],
+            [
+                "blockId": "bad-secret-crlf",
+                "presentation": "report.v2",
+                "block": ["kind": "table", "title": "표", "columns": ["값"], "rows": [["password\r\n=\r\nhunter2"]]]
             ]
         ]
         for entry in hostileCases {
@@ -486,7 +491,7 @@ final class NaraInlineReportTests: XCTestCase {
             isReplayed: false
         )
         let withRejectedId = NaraInlineReportParser.partition([report, rejectedById])
-        XCTAssertEqual(withRejectedId.reports.map(\.id), ["rep-1"])
+        XCTAssertTrue(withRejectedId.reports.isEmpty)
         XCTAssertEqual(withRejectedId.others.map(\.id), ["a2ui_rejected:invalid_block_id"])
     }
 
@@ -600,5 +605,37 @@ final class NaraInlineReportTests: XCTestCase {
         let groupFrame = try XCTUnwrap(proseScreen.frame("nara-inline-report-group"))
         XCTAssertGreaterThan(groupFrame.height, AgentFlowComponentSize.controlMd)
         #endif
+    }
+
+    func testPartitionDropsReportsWhenNormalBlockSpoofsRejectedIdPrefix() {
+        let report = CoreGenUiBlock(
+            fenceIndex: 0,
+            block: GenUiBlock(
+                id: "rep-1",
+                rawKind: "table",
+                agentName: "어시스턴트",
+                title: "요약",
+                columns: ["항목"],
+                rows: [["값"]],
+                plainTextFallback: "",
+                isSubmitted: true,
+                presentation: "report.v1",
+                inlineReport: .table(source: "시험", asOf: nil)
+            )
+        )
+        let spoofedOther = CoreGenUiBlock(
+            fenceIndex: 1,
+            block: GenUiBlock(
+                id: "a2ui_rejected:spoofed",
+                rawKind: "form",
+                agentName: "어시스턴트",
+                title: "결정",
+                plainTextFallback: "",
+                isSubmitted: false
+            )
+        )
+        let partitioned = NaraInlineReportParser.partition([report, spoofedOther])
+        XCTAssertTrue(partitioned.reports.isEmpty)
+        XCTAssertEqual(partitioned.others.count, 1)
     }
 }

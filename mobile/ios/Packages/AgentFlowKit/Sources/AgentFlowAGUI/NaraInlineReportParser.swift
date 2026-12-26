@@ -96,7 +96,7 @@ public enum NaraInlineReportParser {
             }
         }
         let hasDecisionOrOtherBlock = others.contains {
-            !$0.block.rawKind.hasPrefix("a2ui_rejected:") && !$0.block.id.hasPrefix("a2ui_rejected:")
+            !$0.block.rawKind.hasPrefix("a2ui_rejected:")
         }
         if hasDecisionOrOtherBlock {
             return ([], others)
@@ -624,7 +624,9 @@ public enum NaraInlineReportParser {
     }
 
     private static func isAsciiWhitespace(_ ch: Character) -> Bool {
-        ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "\u{0C}"
+        !ch.unicodeScalars.isEmpty && ch.unicodeScalars.allSatisfy { scalar in
+            scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" || scalar == "\u{0C}"
+        }
     }
 
     private static func parseMetricNumberEnd(in text: Substring, allowThousands: Bool) -> Substring.Index? {
