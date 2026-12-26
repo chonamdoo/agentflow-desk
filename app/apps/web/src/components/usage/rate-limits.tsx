@@ -5,7 +5,7 @@ import { NaraNum } from "@/components/nara";
 import { Meter } from "@/components/ui/design-system";
 import { ago, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useOptionalSnapshotData } from "@/lib/queries";
+import { useCachedProviders } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { resolveProviderDisplayName } from "./format";
 
@@ -174,7 +174,7 @@ function formatAccountHeading(
 }
 
 export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined }) {
-  const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
+  const providers = useCachedProviders() ?? [];
   const windows = data?.windows ?? [];
   const groups = groupRateLimitWindows(windows);
   if (!data || groups.length === 0) {

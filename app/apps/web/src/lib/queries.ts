@@ -23,14 +23,18 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient, useOptionalClient } from "./api";
 import { onLiveEvent } from "./realtime";
 import { sessionLoader } from "./session-batch";
-import { snapshotQueryOptions } from "./snapshot-inbox";
+import { snapshotKey, snapshotQueryOptions } from "./snapshot-inbox";
 import {
   hasEarlierTurns,
   type TranscriptState,
   transcriptFromSnapshot,
 } from "./transcript/reducer";
 
-export { snapshotKey } from "./snapshot-inbox";
+export { snapshotKey };
+
+export function useCachedProviders() {
+  return useQuery<Snapshot>({ queryKey: snapshotKey, queryFn: skipToken }).data?.providers;
+}
 
 /** The app snapshot (projects, sessions, inbox, automations, settings), kept live by realtime. */
 export function useSnapshot() {

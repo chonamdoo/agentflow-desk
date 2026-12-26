@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
@@ -126,6 +126,17 @@ function seedUsageDatabases(homeDir: string, projectId: string, projectPath: str
       ts,
     );
     insUsage.run("s-e2e-3", "turn-3a", projectId, "codex", "gpt-5.4", 50_000, 10_000, ts, ts);
+    insUsage.run(
+      "s-e2e-3",
+      "turn-3b",
+      projectId,
+      "claude",
+      "claude-sonnet-4",
+      40_000,
+      10_000,
+      ts,
+      ts,
+    );
   } finally {
     deskDb.close();
   }
@@ -204,15 +215,45 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
       .getByRole("tablist", { name: "Measure" })
       .getByRole("tab", { name: "Tokens" })
       .click();
+    const claudeBar = page
+      .locator('[data-testid="chart-bar-segment"][data-series="claude"]')
+      .first();
     const codexBar = page.locator('[data-testid="chart-bar-segment"][data-series="codex"]').first();
     const agyBar = page.locator('[data-testid="chart-bar-segment"][data-series="agy"]').first();
+    await expect(claudeBar).toBeVisible();
     await expect(codexBar).toBeVisible();
     await expect(agyBar).toBeVisible();
-    const codexBg = await codexBar.evaluate((el) => getComputedStyle(el).backgroundColor);
-    const agyBg = await agyBar.evaluate((el) => getComputedStyle(el).backgroundColor);
-    expect(codexBg).not.toBe(agyBg);
-    expect(codexBg).not.toBe("rgb(163, 162, 156)");
-    expect(agyBg).not.toBe("rgb(163, 162, 156)");
+    const evidenceDir = process.env.AF_EVIDENCE_DIR;
+    const neutrals = new Set(["rgb(163, 162, 156)", "rgb(107, 106, 101)"]);
+    for (const theme of ["light", "dark"] as const) {
+      await page.evaluate((mode) => {
+        document.documentElement.classList.toggle("dark", mode === "dark");
+        document.documentElement.dataset.theme = mode;
+      }, theme);
+      const colors = await Promise.all([
+        claudeBar.evaluate((el) => getComputedStyle(el).backgroundColor),
+        codexBar.evaluate((el) => getComputedStyle(el).backgroundColor),
+        agyBar.evaluate((el) => getComputedStyle(el).backgroundColor),
+      ]);
+      expect(new Set(colors).size, `${theme} provider colors must differ`).toBe(3);
+      for (const color of colors) {
+        expect(neutrals.has(color), `${theme} unexpected neutral ${color}`).toBe(false);
+      }
+      for (const width of [320, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth,
+        );
+        expect(overflow, `${theme} ${width}px overflow`).toBeLessThanOrEqual(1);
+        if (evidenceDir) {
+          mkdirSync(evidenceDir, { recursive: true });
+          await page.locator('[data-testid="daily-chart"]').scrollIntoViewIfNeeded();
+          await page.screenshot({
+            path: join(evidenceDir, `reports-provider-${theme}-${width}.png`),
+          });
+        }
+      }
+    }
 
     expect(pageErrors).toEqual([]);
   });

@@ -19,17 +19,37 @@ describe("dynamic usage provider display names and palette slots", () => {
     expect(resolveProviderDisplayName("toString", descriptors)).toBe("toString");
   });
 
-  it("assigns deterministic collision-free slots independent of provider order", () => {
-    const first = colorSlots(["alpha", "zephyr", "beta", "future-provider-x"], { stable: true });
-    const reversed = colorSlots(["future-provider-x", "beta", "zephyr", "alpha"], {
+  it("assigns adjacent palette slots from server registration order regardless of input order", () => {
+    const orderedIds = ["prov-first", "prov-second", "prov-third"];
+    const first = colorSlots(["prov-third", "prov-first", "prov-second"], {
       stable: true,
+      orderedIds,
     });
+    const reversed = colorSlots(["prov-second", "prov-third", "prov-first"], {
+      stable: true,
+      orderedIds,
+    });
+    expect(first.get("prov-first")).toBe(0);
+    expect(first.get("prov-second")).toBe(1);
+    expect(first.get("prov-third")).toBe(2);
     expect(Object.fromEntries(first)).toEqual(Object.fromEntries(reversed));
-    expect(new Set(first.values()).size).toBe(4);
-    for (const slot of first.values()) {
-      expect(slot).toBeGreaterThanOrEqual(0);
-      expect(slot).toBeLessThan(SERIES_COLORS.length);
-    }
+  });
+
+  it("assigns remaining unregistered keys free slots in deterministic ASCII order", () => {
+    const orderedIds = ["prov-first", "prov-second"];
+    const first = colorSlots(["zephyr", "alpha", "prov-second", "future-provider-x"], {
+      stable: true,
+      orderedIds,
+    });
+    const reversed = colorSlots(["future-provider-x", "alpha", "zephyr", "prov-second"], {
+      stable: true,
+      orderedIds,
+    });
+    expect(first.get("prov-second")).toBe(1);
+    expect(first.get("alpha")).toBe(0);
+    expect(first.get("future-provider-x")).toBe(2);
+    expect(first.get("zephyr")).toBe(3);
+    expect(Object.fromEntries(first)).toEqual(Object.fromEntries(reversed));
   });
 
   it("skips __other and caps stable provider slots at the eight validated palette colors", () => {

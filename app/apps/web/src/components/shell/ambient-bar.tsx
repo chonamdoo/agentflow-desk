@@ -49,7 +49,7 @@ import { useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useOptionalSnapshotData, useProject, useSession, useSnapshotData } from "@/lib/queries";
+import { useCachedProviders, useProject, useSession, useSnapshotData } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
 import { isWorkSession } from "@/lib/session-filter";
@@ -678,7 +678,7 @@ export function AmbientStatusFooter({
     enableLiveQuota ?? (import.meta.env.MODE !== "test" || client.kind === "mock");
 
   const rateLimits = useRateLimits(shouldFetchQuota);
-  const providers = useOptionalSnapshotData((s) => s.providers, undefined);
+  const providers = useCachedProviders();
 
   const quotas = useMemo(
     () =>
