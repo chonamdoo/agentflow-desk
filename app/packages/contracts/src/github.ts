@@ -347,7 +347,7 @@ export type GithubLabelRequest = z.infer<typeof GithubLabelRequest>;
 export const MergePrRequest = z.object({
   method: z.enum(["squash", "merge", "rebase"]).default("squash"),
   /** Only merge when the head is still this commit. */
-  sha: z.string().optional(),
+  sha: z.string().trim().min(1),
   commitTitle: z.string().max(256).optional(),
   commitMessage: z.string().max(65_000).optional(),
 });

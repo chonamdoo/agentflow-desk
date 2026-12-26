@@ -2423,6 +2423,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "github.mergeConflicts": "머지 충돌",
   "github.checksFailed": "검사에 실패했어요",
   "github.checksRunning": "검사가 아직 진행 중이에요",
+  "github.missingHeadSha": "PR 최신 커밋 정보를 기다리는 중이에요",
   "github.checksCount": "검사 · {count}",
   "github.noChecks": "최신 Commit에 실행된 검사가 없어요.",
   "github.reviewsCount": "리뷰 · {count}",

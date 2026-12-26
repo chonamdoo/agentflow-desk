@@ -2497,28 +2497,37 @@ fn github_port_error_response(
     };
     gh_err(st, code, &msg, ctx)
 }
-fn parse_merge_head_sha(body: &Value) -> Result<Option<String>, String> {
+enum MergeHeadShaError {
+    Missing,
+    Invalid(String),
+}
+
+fn parse_merge_head_sha(body: &Value) -> Result<String, MergeHeadShaError> {
     let opt = |k: &str| match body.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
             let t = s.trim();
-            if t.is_empty()
-                || t.starts_with('-')
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if t.starts_with('-')
                 || t.bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
             {
-                return Err(format!("{k} must be a valid commit SHA"));
+                return Err(MergeHeadShaError::Invalid(format!(
+                    "{k} must be a valid commit SHA"
+                )));
             }
             Ok(Some(t.to_string()))
         }
-        Some(_) => Err(format!("{k} must be a string")),
+        Some(_) => Err(MergeHeadShaError::Invalid(format!("{k} must be a string"))),
     };
     match (opt("sha")?, opt("headSha")?) {
-        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => {
-            Err("sha and headSha must match when both are provided".into())
-        }
-        (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
-        (None, None) => Ok(None),
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => Err(MergeHeadShaError::Invalid(
+            "sha and headSha must match when both are provided".into(),
+        )),
+        (Some(a), _) | (None, Some(a)) => Ok(a),
+        (None, None) => Err(MergeHeadShaError::Missing),
     }
 }
 fn filter_github_list(items: &mut Vec<Value>, raw_query: Option<&str>, is_pr: bool) {
@@ -2750,8 +2759,9 @@ async fn handle_github(
                 ));
             }
             let expected_sha = match parse_merge_head_sha(&body) {
-                Ok(v) => v,
-                Err(msg) => return Some(gh_bad_req(&msg, ctx)),
+                Ok(v) => Some(v),
+                Err(MergeHeadShaError::Missing) => None,
+                Err(MergeHeadShaError::Invalid(msg)) => return Some(gh_bad_req(&msg, ctx)),
             };
             let project_id_opt = body
                 .get("projectId")
@@ -2813,41 +2823,44 @@ async fn handle_github(
                     ctx,
                 ));
             };
-            if let Some(ref sha) = expected_sha {
-                match gh.pr_status(&repo, number).await {
-                    Ok(live) if live.state != PrState::Open => {
-                        return Some(gh_err(
-                            StatusCode::CONFLICT,
-                            "github_merge_conflict",
-                            "Pull request is not open",
-                            ctx,
-                        ));
-                    }
-                    Ok(live) if !live.head_sha.eq_ignore_ascii_case(sha) => {
-                        return Some(gh_err(
-                            StatusCode::CONFLICT,
-                            "head_sha_mismatch",
-                            &format!(
-                                "Pull request head SHA '{}' does not match expected '{sha}'",
-                                live.head_sha
-                            ),
-                            ctx,
-                        ));
-                    }
-                    Err(
-                        err @ (PortError::NotFound(_)
-                        | PortError::GhNotFound
-                        | PortError::GhUnauthenticated(..)),
-                    ) => {
-                        return Some(github_port_error_response(err, ctx));
-                    }
-                    _ => {}
+            let Some(sha) = expected_sha else {
+                return Some(gh_err(
+                    StatusCode::BAD_REQUEST,
+                    "missing_head_sha",
+                    "sha or headSha is required to merge a pull request",
+                    ctx,
+                ));
+            };
+            match gh.pr_status(&repo, number).await {
+                Ok(live) if live.state != PrState::Open => {
+                    return Some(gh_err(
+                        StatusCode::CONFLICT,
+                        "github_merge_conflict",
+                        "Pull request is not open",
+                        ctx,
+                    ));
                 }
+                Ok(live) if !live.head_sha.eq_ignore_ascii_case(&sha) => {
+                    return Some(gh_err(
+                        StatusCode::CONFLICT,
+                        "head_sha_mismatch",
+                        &format!(
+                            "Pull request head SHA '{}' does not match expected '{sha}'",
+                            live.head_sha
+                        ),
+                        ctx,
+                    ));
+                }
+                Err(
+                    err @ (PortError::NotFound(_)
+                    | PortError::GhNotFound
+                    | PortError::GhUnauthenticated(..)),
+                ) => {
+                    return Some(github_port_error_response(err, ctx));
+                }
+                _ => {}
             }
-            let merge_sha = match gh
-                .merge_pr(&repo, number, &merge_method, expected_sha.as_deref())
-                .await
-            {
+            let merge_sha = match gh.merge_pr(&repo, number, &merge_method, Some(&sha)).await {
                 Ok(sha_opt) => sha_opt,
                 Err(err) => return Some(github_port_error_response(err, ctx)),
             };
@@ -4682,5 +4695,64 @@ mod remote_image_tests {
                 .map(String::from),
             Some("http://img.example/e.png".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_head_sha_tests {
+    use super::{MergeHeadShaError, parse_merge_head_sha};
+    use serde_json::json;
+
+    #[test]
+    fn parse_merge_head_sha_requires_matching_non_empty_sha() {
+        for missing in [
+            json!({}),
+            json!({ "sha": null }),
+            json!({ "headSha": null }),
+            json!({ "sha": "", "headSha": "   " }),
+            json!({ "sha": "   " }),
+            json!({ "headSha": "" }),
+        ] {
+            assert!(
+                matches!(
+                    parse_merge_head_sha(&missing),
+                    Err(MergeHeadShaError::Missing)
+                ),
+                "expected Missing for {missing}"
+            );
+        }
+
+        for invalid in [
+            json!({ "sha": "--flag-injection" }),
+            json!({ "sha": "abc def" }),
+            json!({ "sha": 123 }),
+            json!({ "headSha": true }),
+            json!({ "sha": "aaa111", "headSha": "bbb222" }),
+        ] {
+            assert!(
+                matches!(
+                    parse_merge_head_sha(&invalid),
+                    Err(MergeHeadShaError::Invalid(_))
+                ),
+                "expected Invalid for {invalid}"
+            );
+        }
+
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "sha": "deadbeef" })),
+            Ok(s) if s == "deadbeef"
+        ));
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "headSha": "  cafe1234  " })),
+            Ok(s) if s == "cafe1234"
+        ));
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "sha": "DEADBEEF", "headSha": "deadbeef" })),
+            Ok(s) if s == "DEADBEEF"
+        ));
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "sha": "", "headSha": "deadbeef" })),
+            Ok(s) if s == "deadbeef"
+        ));
     }
 }

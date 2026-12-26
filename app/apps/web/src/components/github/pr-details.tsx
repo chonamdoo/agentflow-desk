@@ -56,9 +56,12 @@ function MergeButton({ pr }: { pr: GithubPrDetails }) {
   const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
+  const headSha = pr.headSha?.trim() || null;
   const merge = useMutation({
-    mutationFn: () =>
-      client.github.merge(pr.id, { method: "squash", sha: pr.headSha ?? undefined }),
+    mutationFn: () => {
+      if (!headSha) throw new Error(t("github.missingHeadSha"));
+      return client.github.merge(pr.id, { method: "squash", sha: headSha });
+    },
     onSuccess: (r) => {
       if (r.merged) toast.success(t("github.merged", { number: pr.number }));
       else toast.error(t("github.mergeRefused"));
@@ -68,11 +71,13 @@ function MergeButton({ pr }: { pr: GithubPrDetails }) {
   });
   if (pr.state !== "open") return null;
   const blocked =
+    !headSha ||
     pr.mergeable === "conflicting" ||
     pr.checks.state === "failure" ||
     pr.checks.state === "pending";
-  const why =
-    pr.mergeable === "conflicting"
+  const why = !headSha
+    ? t("github.missingHeadSha")
+    : pr.mergeable === "conflicting"
       ? t("github.hasConflicts")
       : pr.checks.state === "failure"
         ? t("github.checksFailed")
