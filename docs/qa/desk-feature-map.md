@@ -811,3 +811,13 @@
 | 보고서 진행률 카드 (`nara-inline-report.tsx`) | `testid:nara-report-progress` | `presentation: "report.v1"`이고 `role === "progress"`이다. | 항목별로 `role="progressbar"`, 서버 `barBps` 막대, 서버 `display` 문구를 그대로 표시한다. 임의 합계나 스택 막대를 만들지 않으며 `current < total`일 때 `100%`로 반올림하지 않는다. |
 | 보고서 표 카드 (`nara-inline-report.tsx`) | `testid:nara-report-table` | `presentation: "report.v1"`이고 `role === "table"`이며 `block`이 유효한 1~6열·1~12행 표다. | 가로 스크롤 안전 래퍼(`overflow-x-auto`) 안에서 표를 그려 320px/390px 본문 가로 넘침을 0px로 유지한다. |
 | 보고서 미지원·오류 대체 표 (`nara-inline-report.tsx`) | `testid:nara-report-fallback-table` | `presentation`이 미지원 버전(예: `report.v2`)이거나 `role`이 미지이거나 `dataModel.report` 검증에 실패했지만 `block.kind === "table"`이 유효하다. | 크래시·메시지 유실·빈 박스 없이 본문 위에 일반 표(`"기본 표로 표시"`)와 본문을 안전하게 표시한다. |
+
+### 13.18 열린 작업 확인 뒤 대화 보관·프로젝트 제거 (`CONTRACTS.md §54.7`)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 대화 보관 · 작업 멈추고 보관 (`project-group.tsx`) | `testid:archive-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `POST /api/sessions/:id/archive`에 `{"workTasks":"stop"}`을 보낸다. `409 work_tasks_not_stopped`가 오면 창이 유지되고 `다시 시도`·`취소`만 남는다. |
+| 대화 보관 · 작업 두고 보관 (`project-group.tsx`) | `testid:archive-keep-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `workTasks` 없이 `POST /api/sessions/:id/archive`를 보내 작업을 둔 채 대화만 보관한다. |
+| 대화 보관 · 멈춤 재시도 (`project-group.tsx`) | `testid:archive-retry-stop-btn` | 대화 보관 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
+| 프로젝트 제거 · 모두 멈추고 제거 (`archive-project-dialog.tsx`) | `testid:archive-project-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 프로젝트 PM 대화(보관된 대화 포함)에 열린 작업이 있다. | 누르면 `{"workTasks":"stop"}`과 함께 `DELETE /api/projects/:id`(또는 `POST /api/af/project-remove`)를 호출한다. |
+| 프로젝트 제거 · 멈춤 재시도 (`archive-project-dialog.tsx`) | `testid:archive-project-retry-stop-btn` | 프로젝트 제거 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |

@@ -351,7 +351,13 @@ export interface CodeDenClient extends AfCompositionsApi {
    */
   exportSession(sessionId: string): Promise<SessionTranscriptExport>;
   /** Hide a session and remove its worktree (§9); `force` drops uncommitted changes. */
-  archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResponse>;
+  archiveSession(
+    sessionId: string,
+    opts?: { force?: boolean; workTasks?: "stop" },
+  ): Promise<ArchiveSessionResponse>;
+  getSessionWorkTasks(
+    sessionId: string,
+  ): Promise<import("@codeden/contracts").WorkTasksView | null>;
   unarchiveSession(sessionId: string): Promise<Session>;
   deleteSession(sessionId: string): Promise<DeleteSessionResponse>;
   getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
@@ -423,7 +429,7 @@ export interface CodeDenClient extends AfCompositionsApi {
    * also arrives as a `project.archived` event. Refused (409 `project_has_active_sessions`)
    * while a session of the project is working or about to (`ACTIVE_SESSION_STATUSES`).
    */
-  archiveProject(projectId: string): Promise<void>;
+  archiveProject(projectId: string, opts?: { workTasks?: "stop" }): Promise<void>;
   readonly automations: AutomationsApi;
   /** Autonomy modes, the vision, the factory panel and kill switches (§10.1, experimental). */
   readonly factory: FactoryApi;

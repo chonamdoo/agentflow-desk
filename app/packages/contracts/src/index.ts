@@ -100,4 +100,5 @@ export * from "./vision";
 export * from "./voice-api";
 export * from "./work";
 export * from "./work-items";
+export * from "./work-tasks";
 export * from "./ws";

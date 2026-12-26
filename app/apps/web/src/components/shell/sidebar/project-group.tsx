@@ -6,7 +6,7 @@ import {
   type Snapshot,
 } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   Archive,
@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -42,6 +43,11 @@ import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
 import { describeWorktreePreservationReason } from "@/lib/worktree-preservation";
 import { useLayoutStore } from "@/stores/layout";
+import {
+  ArchiveOpenWorkList,
+  fetchOpenWorkTasksForSession,
+  isWorkTasksNotStoppedError,
+} from "./archive-open-work-list";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
 import { rowActive, rowBase, useIsActive } from "./nav-row";
 import { ProjectAutomations } from "./project-automations";
@@ -340,7 +346,38 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const active = useIsActive(task.href, true);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [notStoppedCount, setNotStoppedCount] = useState<number | null>(null);
+  const capabilities = useCapabilities();
+  const workTasksAvailable = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
   const snapshotSessions = useSnapshotData((s) => s.sessions, []);
+  const sessionIdForHook = task.kind === "session" ? task.sessionId : "";
+  const resolvedSessionForHook =
+    task.kind === "session"
+      ? (task.session ?? snapshotSessions.find((item) => item.id === sessionIdForHook))
+      : undefined;
+  const workTaskParentId =
+    resolvedSessionForHook &&
+    resolvedSessionForHook.role !== "pm" &&
+    "parentSessionId" in resolvedSessionForHook &&
+    typeof resolvedSessionForHook.parentSessionId === "string" &&
+    resolvedSessionForHook.parentSessionId.length > 0
+      ? resolvedSessionForHook.parentSessionId
+      : null;
+  const targetWorkSessionId = workTaskParentId ?? sessionIdForHook;
+  const openTasksQuery = useQuery({
+    queryKey: ["session-open-work-tasks", sessionIdForHook, targetWorkSessionId],
+    queryFn: () =>
+      fetchOpenWorkTasksForSession(
+        client,
+        targetWorkSessionId,
+        Boolean(
+          workTaskParentId &&
+            snapshotSessions.find((item) => item.id === workTaskParentId)?.archivedAt,
+        ),
+      ),
+    enabled: task.kind === "session" && confirming && workTasksAvailable,
+    staleTime: 0,
+  });
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
     rowBase,
@@ -350,12 +387,20 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
 
   if (task.kind === "session") {
     const { sessionId, projectId } = task;
-    const resolvedSession = task.session ?? snapshotSessions.find((item) => item.id === sessionId);
-    async function handleArchive() {
+    const resolvedSession = resolvedSessionForHook;
+    const allOpenTasks = openTasksQuery.data ?? [];
+    const openWorkTasks = workTaskParentId
+      ? allOpenTasks.filter((t) => t.sessionId === sessionId)
+      : allOpenTasks;
+    const hasOpenWorkTasks = openWorkTasks.length > 0 || notStoppedCount !== null;
+    async function handleArchive(workTasks?: "stop") {
       if (busy) return;
       setBusy(true);
       try {
-        const archived = await client.archiveSession(sessionId, { force: false });
+        const archived = await client.archiveSession(
+          sessionId,
+          workTasks ? { force: false, workTasks } : { force: false },
+        );
         const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
         queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
           s
@@ -367,6 +412,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             : s,
         );
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
+        setNotStoppedCount(null);
         setConfirming(false);
         const { worktree } = archived;
         const kept =
@@ -397,9 +443,15 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           void navigate({ to: "/projects/$projectId", params: { projectId } });
         }
       } catch (error) {
+        const notStopped = isWorkTasksNotStoppedError(error);
+        if (notStopped.matched) {
+          setNotStoppedCount(notStopped.openCount ?? 0);
+          return;
+        }
         toast.error(t("sidebar.archiveChatFailed"), {
           description: error instanceof Error ? error.message : String(error),
         });
+        setNotStoppedCount(null);
         setConfirming(false);
       } finally {
         setBusy(false);
@@ -461,7 +513,10 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         <AlertDialog
           open={confirming}
           onOpenChange={(nextOpen) => {
-            if (!busy) setConfirming(nextOpen);
+            if (!busy) {
+              if (!nextOpen) setNotStoppedCount(null);
+              setConfirming(nextOpen);
+            }
           }}
         >
           <AlertDialogContent data-testid={`delete-task-dialog-${task.sessionId}`}>
@@ -474,18 +529,62 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
                 {t("sidebar.archiveChatBody")}
               </AlertDialogDescription>
             </AlertDialogHeader>
+            {hasOpenWorkTasks && (
+              <ArchiveOpenWorkList
+                tasks={openWorkTasks}
+                notStoppedCount={notStoppedCount}
+                testId="archive-session-open-work-list"
+              />
+            )}
             <AlertDialogFooter>
               <AlertDialogCancel disabled={busy}>{t("project.modeCancel")}</AlertDialogCancel>
-              <AlertDialogAction
-                data-testid="confirm-task-delete-btn"
-                disabled={busy}
-                onClick={(event) => {
-                  event.preventDefault();
-                  void handleArchive();
-                }}
-              >
-                {t("sidebar.archiveChatConfirm")}
-              </AlertDialogAction>
+              {notStoppedCount !== null ? (
+                <AlertDialogAction
+                  data-testid="archive-retry-stop-btn"
+                  disabled={busy}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    void handleArchive("stop");
+                  }}
+                >
+                  다시 시도
+                </AlertDialogAction>
+              ) : hasOpenWorkTasks ? (
+                <>
+                  <AlertDialogAction
+                    variant="outline"
+                    data-testid="archive-keep-work-tasks-btn"
+                    disabled={busy}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      void handleArchive();
+                    }}
+                  >
+                    작업은 두고 보관하기
+                  </AlertDialogAction>
+                  <AlertDialogAction
+                    data-testid="archive-stop-work-tasks-btn"
+                    disabled={busy}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      void handleArchive("stop");
+                    }}
+                  >
+                    작업을 멈추고 보관하기
+                  </AlertDialogAction>
+                </>
+              ) : (
+                <AlertDialogAction
+                  data-testid="confirm-task-delete-btn"
+                  disabled={busy}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    void handleArchive();
+                  }}
+                >
+                  {t("sidebar.archiveChatConfirm")}
+                </AlertDialogAction>
+              )}
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
