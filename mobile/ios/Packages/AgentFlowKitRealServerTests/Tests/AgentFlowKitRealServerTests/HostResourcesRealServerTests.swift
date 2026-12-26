@@ -81,6 +81,38 @@ final class HostResourcesRealServerTests: XCTestCase {
         }
     }
 
+    func testPushTokenRoundTripsQuietHoursAndUnauthenticatedReturns401OnRealServer() async throws {
+        try await LiveDesk.run { desk in
+            var unauthRequest = URLRequest(url: desk.baseURL.appendingPathComponent("/api/mobile/push-token"))
+            unauthRequest.httpMethod = "POST"
+            unauthRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            unauthRequest.httpBody = Data(#"{"platform":"apns","token":"deadbeef01"}"#.utf8)
+            let (_, unauthResponse) = try await URLSession.shared.data(for: unauthRequest)
+            XCTAssertEqual((unauthResponse as? HTTPURLResponse)?.statusCode, 401)
+
+            let phone = try await desk.pair(.standard)
+            let repo = LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: phone.repository())
+            try await repo.registerApnsToken(
+                "0123456789abcdef0123456789abcdef",
+                quietHours: QuietHoursSchedule(
+                    enabled: true,
+                    start: "23:15",
+                    end: "06:45",
+                    timezone: "Asia/Seoul"
+                )
+            )
+            try await repo.registerApnsToken(
+                "0123456789abcdef0123456789abcdef",
+                quietHours: QuietHoursSchedule(
+                    enabled: false,
+                    start: "22:00",
+                    end: "07:00",
+                    timezone: "America/New_York"
+                )
+            )
+        }
+    }
+
     private func canonicalRealPath(_ path: String) throws -> String {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard let resolved = Darwin.realpath(path, &buffer) else {
