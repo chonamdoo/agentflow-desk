@@ -497,8 +497,8 @@ final class NaraShellAndPartsTests: XCTestCase {
         for layout in [DiffLayout.unified, DiffLayout.split] {
             let state = EvidenceState(card: card, evidence: run, layout: layout, isLoading: false)
             let store = EvidenceStore(initialState: state, reducer: EvidenceReducer()) { effect, send in
-                if case .fetchEvidence = effect {
-                    send(.loaded(run))
+                if case .fetchEvidence(_, _, _, _, let generation, _) = effect {
+                    send(.loaded(run, generation: generation))
                 }
             }
             let host = NSHostingView(rootView: AnyView(
