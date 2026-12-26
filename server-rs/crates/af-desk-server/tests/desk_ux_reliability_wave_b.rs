@@ -770,7 +770,12 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
         .await
         .expect("connect pty");
     let frame = pty_ws.next().await.expect("frame").expect("ok");
-    let ready: Value = serde_json::from_str(frame.to_text().expect("txt")).expect("json");
+    let ready_payload = frame
+        .to_text()
+        .expect("txt")
+        .strip_prefix('\u{0000}')
+        .expect("ready control prefix");
+    let ready: Value = serde_json::from_str(ready_payload).expect("json");
     assert_eq!(ready["type"], "pty.ready");
     assert_eq!(ready["accountId"], "agy-isolated");
     assert_eq!(ready["env"]["AGY_HOME"], agy_isolated.display().to_string());

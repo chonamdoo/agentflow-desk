@@ -94,6 +94,23 @@ const REGISTRATION: &ProviderRegistration = ProviderId::Agy.registration();
 
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
+    const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
+        af_protocol::ProviderAccountCapabilities {
+            official_login: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.official_login,
+            identity_verification: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES
+                .identity_verification,
+            isolated_multi_profile: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES
+                .isolated_multi_profile,
+            individual_logout: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.individual_logout,
+            concurrent_multi_account: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES
+                .concurrent_multi_account,
+            per_account_usage_source: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES
+                .per_account_usage_source,
+            latest_version_check: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES
+                .latest_version_check,
+            opt_in_auto_update: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES
+                .opt_in_auto_update,
+        };
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: REGISTRATION.id,
         aliases: REGISTRATION.aliases,
@@ -110,6 +127,7 @@ impl ProviderAdapter for AgyAdapter {
             login_args: &["acp", "--login"],
             login_verification: LoginVerification::DeferredToSession,
             legacy_account_aliases: &["default:agy", "legacy:agy"],
+            sdk_required: false,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,
@@ -185,10 +203,27 @@ impl ProviderAdapter for AgyAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            mcp_sse: false,
+            forbids_supervised_mutating_mcp: false,
             cli_memory: crate::providers::CliMemory::Unknown,
         },
+        af_worker: super::AfWorkerSpec {
+            exec_args: super::WorkerExecArgs::NONE,
+            managed_cost_unobserved: false,
+            model_flag: None,
+            effort_arg: super::EffortArgFormat::None,
+            non_interactive_exec_args: super::never_non_interactive_exec_args,
+        },
+        isolation_args: super::IsolationArgs {
+            session: &AGY_ACP_ARGS,
+            bot_extra: &[],
+            af_worker: &AGY_ACP_ARGS,
+        },
         skills: super::SkillSpec {
+            user_dir: Some(".gemini/antigravity-cli/skills"),
             project_dir: Some(".agents/skills"),
+            subagent_dir: None,
+            subagent_format: super::SubagentFormat::None,
             override_store: None,
         },
         unrecorded_worker: false,
@@ -202,6 +237,67 @@ impl ProviderAdapter for AgyAdapter {
             install_methods: crate::provider_update::AGY_INSTALL_METHODS,
         },
     };
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        let desc = &Self::DESCRIPTOR;
+        let login_command = desc.setup.sign_in_command()?;
+        let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
+        argv.push(desc.binary_name);
+        argv.extend_from_slice(desc.setup.login_args);
+        let env_key = desc.account_env.profile_dir.env_var_name();
+        if let Some(pdir) = validated_profile_dir {
+            let dir = pdir.display().to_string();
+            let env = crate::agy_account::isolated_profile_env(pdir);
+            let args = crate::agy_account::isolated_acp_args(pdir)?;
+            argv.extend(args.iter().map(String::as_str));
+            let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+            let assignments = env
+                .iter()
+                .map(|(key, value)| format!("{key}={}", quote(value)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let command = format!(
+                "{} {} {} {} {} {}",
+                assignments,
+                login_command,
+                args[0],
+                quote(&args[1]),
+                args[2],
+                args[3]
+            );
+            return Some(json!({
+                "accountId": account_id,
+                "command": command,
+                "argv": argv,
+                "envKeys": [env_key],
+                "env": env,
+                "cwd": dir,
+                "profileDir": dir,
+            }));
+        }
+        let home_dir = crate::agy_account::resolve_user_home_dir(data_dir);
+        let env_agy_home = std::env::var("AGY_HOME").ok();
+        let resolved = crate::agy_account::resolve_agy_account_env(
+            data_dir,
+            &home_dir,
+            env_agy_home.as_deref(),
+            None,
+        );
+        Some(json!({
+            "accountId": account_id,
+            "command": login_command,
+            "argv": argv,
+            "envKeys": [env_key],
+            "env": resolved.env,
+            "cwd": resolved.agy_home,
+            "profileDir": resolved.agy_home,
+        }))
+    }
 }
 
 impl PermissionMapping for AgyAdapter {

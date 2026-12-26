@@ -502,12 +502,12 @@ pub async fn handle(
                 {
                     if stage_overrides
                         .values()
-                        .any(|entry| entry.provider == SupportedProvider::Codex)
+                        .any(|entry| super::start_model::managed_cost_is_unobserved(entry.provider))
                     {
                         return Some(json_error_opts(
                             StatusCode::CONFLICT,
                             super::start_model::MANAGED_COST_UNOBSERVED,
-                            "codex 관리 모드 워커는 비용을 관측하지 않아 단계별 모델 `af start`를 부르지 않았습니다.",
+                            "비용을 관측하지 않는 관리 모드 프로바이더는 단계별 모델 `af start`를 부르지 않았습니다.",
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
@@ -2709,22 +2709,11 @@ impl WorkerAutonomyPreset {
     }
 
     pub const fn exec_args(self, provider: SupportedProvider) -> &'static [&'static str] {
-        match (self, provider) {
-            (Self::Interactive, _) => &[],
-            (Self::WorkspaceAuto, SupportedProvider::Claude) => &["--permission-mode", "auto"],
-            (Self::WorkspaceAuto, SupportedProvider::Codex) => &[
-                "-c",
-                "sandbox_mode=\"workspace-write\"",
-                "-c",
-                "approval_policy=\"never\"",
-            ],
-            (Self::FullBypass, SupportedProvider::Claude) => &["--dangerously-skip-permissions"],
-            (Self::FullBypass, SupportedProvider::Codex) => {
-                &["--dangerously-bypass-approvals-and-sandbox"]
-            }
-            (_, SupportedProvider::Agy) => &[],
-            #[cfg(feature = "synthetic-provider")]
-            _ => &[],
+        let args = provider.descriptor().af_worker.exec_args;
+        match self {
+            Self::Interactive => &[],
+            Self::WorkspaceAuto => args.workspace_auto,
+            Self::FullBypass => args.full_bypass,
         }
     }
 }
@@ -2745,7 +2734,7 @@ pub(crate) fn start_provider_from_argv(argv: &[String]) -> SupportedProvider {
         }
         i += 1;
     }
-    SupportedProvider::Claude
+    SupportedProvider::unrecorded_worker().unwrap_or(SupportedProvider::ALL[0])
 }
 
 pub(crate) fn with_host_arg(mut argv: Vec<String>, host_id: &str) -> Vec<String> {
@@ -2902,11 +2891,11 @@ pub(crate) async fn apply_factory_stage_overrides(
     }
     if overrides
         .values()
-        .any(|entry| entry.provider == SupportedProvider::Codex)
+        .any(|entry| super::start_model::managed_cost_is_unobserved(entry.provider))
     {
         return Err((
             super::start_model::MANAGED_COST_UNOBSERVED,
-            "codex 관리 모드 워커는 비용을 관측하지 않아 단계별 모델 factory start를 부르지 않았습니다.".to_string(),
+            "비용을 관측하지 않는 관리 모드 프로바이더는 단계별 모델 factory start를 부르지 않았습니다.".to_string(),
         ));
     }
     for entry in overrides.values() {

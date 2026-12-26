@@ -1051,6 +1051,25 @@ def server_workspace():
             elif has_rust_tests(path, feats):
                 resolved_standalone[rel] = (target_name, feats)
         standalone = resolved_standalone
+        standalone_mods = {}
+        for rel, (target_name, base_feats) in list(standalone.items()):
+            if not rel.endswith("/main.rs"):
+                continue
+            main_path = crate_dir / rel
+            main_feats = file_cfg_features(main_path, base_feats) if base_feats is not None else None
+            for target, mod_name, cfgs in mod_decls(main_path, is_root=True):
+                try:
+                    crel = target.relative_to(crate_dir).as_posix()
+                except ValueError:
+                    continue
+                if crel in standalone:
+                    continue
+                child_feats = file_cfg_features(target, combine_cfg_features(cfgs, main_feats))
+                if child_feats is None:
+                    if has_rust_tests(target, None):
+                        standalone_mods[crel] = (target_name, mod_name, None)
+                elif has_rust_tests(target, child_feats):
+                    standalone_mods[crel] = (target_name, mod_name, child_feats)
         sub_owners = {}
         roots = [
             ("suite", mod_name, crate_dir / rel, req_feats)
@@ -1123,6 +1142,7 @@ def server_workspace():
             "suite_mods": suite_mods,
             "src_mods": parse_src_mods(crate_dir),
             "standalone": standalone,
+            "standalone_mods": standalone_mods,
         }
     for name, info in crates.items():
         for dep in info["deps"]:
@@ -1145,6 +1165,8 @@ def reverse_dependents(crates, initial):
 def match_stem_tests(crates, candidates, stem):
     suite_hits = []
     standalone_hits = []
+    target_hits = []
+    lib_hits = []
     for name in sorted(candidates):
         info = crates[name]
         if info["suite_target"]:
@@ -1158,7 +1180,26 @@ def match_stem_tests(crates, candidates, stem):
         ):
             if target_name == stem or target_name.startswith(stem + "_"):
                 standalone_hits.append((name, target_name, req_feats))
-    return suite_hits, standalone_hits
+        for target_name, mod_name, req_feats in sorted(
+            {
+                (target, mod, feats)
+                for target, mod, feats in info["standalone_mods"].values()
+                if feats is not None
+            }
+        ):
+            if mod_name == stem or mod_name.startswith(stem + "_"):
+                target_hits.append((name, target_name, mod_name, req_feats))
+        if info["has_lib"]:
+            for rel, (parts, req_feats) in sorted(info["src_mods"].items()):
+                if not parts or parts[0] == "bin" or req_feats is None:
+                    continue
+                mod_leaf = parts[-1]
+                if mod_leaf == stem + "_tests" or (
+                    mod_leaf.startswith(stem + "_") and mod_leaf.endswith("_tests")
+                ):
+                    if has_rust_tests(info["dir"] / rel, req_feats):
+                        lib_hits.append((name, "::".join(parts) + "::", req_feats))
+    return suite_hits, standalone_hits, target_hits, lib_hits
 
 
 def select_server_steps(files):
@@ -1181,6 +1222,7 @@ def select_server_steps(files):
     unmatched = []
     lib_filters = {}
     suite_filters = {}
+    target_filters = {}
     standalone = set()
     src_stems = []
     for path in server_files:
@@ -1267,12 +1309,18 @@ def select_server_steps(files):
     check_crates = set(crates) if check_all else reverse_dependents(crates, direct)
     for path, name, stem, matched_unit in src_stems:
         candidates = reverse_dependents(crates, {name})
-        suite_hits, standalone_hits = ([], []) if stem == "tests" else match_stem_tests(crates, candidates, stem)
+        suite_hits, standalone_hits, target_hits, lib_hits = (
+            ([], [], [], []) if stem == "tests" else match_stem_tests(crates, candidates, stem)
+        )
         for target_crate, mod_name, req_feats in suite_hits:
             suite_filters.setdefault((target_crate, req_feats), set()).add(mod_name + "::")
         for target_crate, target_name, req_feats in standalone_hits:
             standalone.add((target_crate, target_name, req_feats))
-        if not (matched_unit or suite_hits or standalone_hits):
+        for target_crate, target_name, mod_name, req_feats in target_hits:
+            target_filters.setdefault((target_crate, target_name, req_feats), set()).add(mod_name + "::")
+        for target_crate, mod_filter, req_feats in lib_hits:
+            lib_filters.setdefault((target_crate, req_feats), set()).add(mod_filter)
+        if not (matched_unit or suite_hits or standalone_hits or target_hits or lib_hits):
             unmatched.append(path)
     if check_all or not check_crates:
         check_args = ["--workspace"]
@@ -1290,6 +1338,14 @@ def select_server_steps(files):
         if req_feats:
             args += ["--features", ",".join(req_feats)]
         args += ["--", *sorted(suite_filters[(name, req_feats)])]
+        steps.append(("server", args))
+    for name, target_name, req_feats in sorted(target_filters):
+        if (name, target_name, req_feats) in standalone:
+            continue
+        args = ["-p", name, "--test", target_name]
+        if req_feats:
+            args += ["--features", ",".join(req_feats)]
+        args += ["--", *sorted(target_filters[(name, target_name, req_feats)])]
         steps.append(("server", args))
     for name, target_name, req_feats in sorted(standalone):
         args = ["-p", name, "--test", target_name]

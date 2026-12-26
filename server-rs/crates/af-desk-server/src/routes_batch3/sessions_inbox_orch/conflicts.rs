@@ -345,6 +345,7 @@ mod tests {
             false,
             AuthVerifiers {
                 ws_ticket: None,
+                live_surface_ticket: None,
                 cds_bearer: None,
                 attach_cookie: Some(&verifier),
             },

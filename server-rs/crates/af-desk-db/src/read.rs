@@ -337,11 +337,32 @@ impl DeskDb {
         status: Option<&str>,
         include_archived: bool,
     ) -> Result<Vec<SessionRecord>, DbError> {
+        self.select_sessions(None, project_id, role, status, include_archived)
+    }
+
+    fn select_sessions(
+        &self,
+        ids: Option<&[String]>,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        if ids.is_some_and(<[String]>::is_empty) {
+            return Ok(Vec::new());
+        }
         self.with_conn(|conn| {
             let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
             if !include_archived {
                 clauses.push("archived_at IS NULL".to_string());
+            }
+            if let Some(ids) = ids {
+                args.push(SqlValue::Text(json!(ids).to_string()));
+                clauses.push(format!(
+                    "id IN (SELECT value FROM json_each(?{}))",
+                    args.len()
+                ));
             }
             if let Some(pid) = project_id {
                 args.push(SqlValue::Text(pid.to_string()));
@@ -378,11 +399,32 @@ impl DeskDb {
         status: Option<&str>,
         include_archived: bool,
     ) -> Result<Vec<SessionRecord>, DbError> {
+        self.select_visible_sessions(None, project_id, role, status, include_archived)
+    }
+
+    pub fn list_visible_sessions_by_ids(
+        &self,
+        ids: &[String],
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        self.select_visible_sessions(Some(ids), project_id, role, status, true)
+    }
+
+    fn select_visible_sessions(
+        &self,
+        ids: Option<&[String]>,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
         let expected_role = match role.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(crate::models::validate_session_role(raw)?),
             None => None,
         };
-        let sessions = self.list_sessions(project_id, None, status, include_archived)?;
+        let sessions = self.select_sessions(ids, project_id, None, status, include_archived)?;
         Ok(sessions
             .into_iter()
             .filter(|session| {
@@ -2876,7 +2918,11 @@ impl DeskDb {
             finalize_summary(&mut totals, usize::from(turns > 0));
             let context_usage = if let Some((canonical_bot_id, bot_row)) = bot_context {
                 let pref = if table_exists_on_conn(conn, "desk_flags")? {
-                    crate::bot_answer_source::configured_runtime_on_conn(conn, &canonical_bot_id)?
+                    crate::bot_answer_source::configured_runtime_on_conn(
+                        conn,
+                        &canonical_bot_id,
+                        crate::direct_api_binding::bot_runtime_selection_on_conn,
+                    )?
                 } else {
                     None
                 };
@@ -5076,5 +5122,75 @@ mod tests {
                 2 * total_edges
             );
         }
+    }
+
+    #[test]
+    fn list_visible_sessions_by_ids_filters_visibility_archives_and_large_json_lists() {
+        use af_protocol::providers::ProviderId;
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let provider = ProviderId::ALL[0].id();
+        db.with_conn(|conn| {
+            let insert = |id: &str, role: &str, archived: Option<&str>, deleted: Option<&str>| {
+                conn.execute(
+                    "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, model, autonomy, status, cwd, created_at, updated_at, archived_at, deleted_at)
+                     VALUES (?1, 'proj-1', ?2, 'user', 'ids lookup test', ?1, 'write', ?3, 'm1', 'standard', 'idle', '/tmp', '2026-12-10T09:00:00Z', '2026-12-10T09:00:00Z', ?4, ?5)",
+                    params![id, role, provider, archived, deleted],
+                )
+                .expect("insert session");
+            };
+            insert("s-active", "agent", None, None);
+            insert("s-archived", "agent", Some("2026-12-10T10:00:00Z"), None);
+            insert("s-unrequested", "agent", None, None);
+            insert(
+                "s-deleted",
+                "agent",
+                Some("2026-12-10T10:00:00Z"),
+                Some("2026-12-10T11:00:00Z"),
+            );
+            insert("s-unknown-role", "bogus_role", None, None);
+            Ok(())
+        })
+        .expect("seed sessions");
+
+        let default_ids: Vec<String> = db
+            .list_visible_sessions(None, None, None, false)
+            .expect("list default")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(default_ids.contains(&"s-active".to_string()));
+        assert!(default_ids.contains(&"s-unrequested".to_string()));
+        assert!(!default_ids.contains(&"s-archived".to_string()));
+
+        let mut lookup: Vec<String> = vec![
+            "s-active".to_string(),
+            "s-archived".to_string(),
+            "s-deleted".to_string(),
+            "s-unknown-role".to_string(),
+            "s-missing".to_string(),
+            "s-active' OR 1=1 --".to_string(),
+        ];
+        lookup.extend((0..1050).map(|idx| format!("s-pad-{idx}")));
+        let mut found: Vec<String> = db
+            .list_visible_sessions_by_ids(&lookup, None, None, None)
+            .expect("list by ids")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec!["s-active".to_string(), "s-archived".to_string()]
+        );
+
+        let empty = db
+            .list_visible_sessions_by_ids(&[], None, None, None)
+            .expect("empty ids");
+        assert!(empty.is_empty());
+        assert!(matches!(
+            db.list_visible_sessions_by_ids(&[], None, Some("bogus_role"), None),
+            Err(DbError::InvalidInput { .. })
+        ));
     }
 }

@@ -1,6 +1,6 @@
 # server-rs/: Rust 서버·DB·도구·린트 작업 안내
 
-> 저장소 공통 불변식(`run.done`, `af` 단일 코어, 리뷰 최대 3라운드, `lint-diff`)은 루트 [`../AGENTS.md`](../AGENTS.md)를 먼저 따른다. 이 파일은 `server-rs/` 아래 33개 Rust 크레이트(`af-desk-server`, `af-desk-db`, `af-desk-db-core`, `af-desk-db-base`, `af-desk-db-sessions`, `af-desk-db-usage`, `af-desk-db-access`, `af-desk-db-delivery`, `af-protocol`, `af-desk-tools`, `af-adr-lint`, `af-arch-lint`, `af-journey-runner` 등)를 다룰 때만 본다.
+> 저장소 공통 불변식(`run.done`, `af` 단일 코어, 리뷰 최대 3라운드, `lint-diff`)은 루트 [`../AGENTS.md`](../AGENTS.md)를 먼저 따른다. 이 파일은 `server-rs/` 아래 34개 Rust 크레이트(`af-desk-server`, `af-desk-db`, `af-desk-db-core`, `af-desk-db-base`, `af-desk-db-sessions`, `af-desk-db-bots`, `af-desk-db-usage`, `af-desk-db-access`, `af-desk-db-delivery`, `af-protocol`, `af-desk-tools`, `af-adr-lint`, `af-arch-lint`, `af-journey-runner` 등)를 다룰 때만 본다.
 
 ## 범위와 정본 `§` 포인터
 
