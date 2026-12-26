@@ -3565,6 +3565,11 @@ impl BotsDb<'_> {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let explicit_deep_drill = input.get("deepDrill").and_then(Value::as_bool);
+        let cursor_advance = input.get("cursorAdvance").and_then(|v| {
+            let sched_ver = v.get("scheduleVersion").and_then(Value::as_i64)?;
+            let eval_ms = v.get("evaluatedThroughMs").and_then(Value::as_i64)?;
+            (sched_ver >= 1 && eval_ms >= 0).then_some((sched_ver, eval_ms))
+        });
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
@@ -3803,6 +3808,26 @@ impl BotsDb<'_> {
                             estop: None,
                         },
                     )?;
+                }
+                if let (Some(canonical_rid), Some((sched_ver, eval_ms))) =
+                    (resolved_routine_id.as_deref(), cursor_advance)
+                {
+                    let updated =
+                        crate::workflow_routine_webhook::advance_routine_cursor_evaluated_through_on_tx(
+                            tx,
+                            &bid,
+                            canonical_rid,
+                            sched_ver,
+                            eval_ms,
+                        )?;
+                    if updated == 0 {
+                        return Err(DbError::Conflict {
+                            code: "routine_cursor_changed",
+                            message: format!(
+                                "Routine cursor {bid}:{canonical_rid} changed before run commit"
+                            ),
+                        });
+                    }
                 }
                 Ok(json!({
                     "runId": run_id,
@@ -7049,14 +7074,14 @@ impl BotsDb<'_> {
             self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
                     ensure_not_estopped_on_conn(tx)?;
-                    let row: Option<(String, String, i64)> = tx
+                    let row: Option<(String, String, i64, String)> = tx
                         .query_row(
-                            "SELECT bot_id, routine_id, watch_disabled FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
+                            "SELECT bot_id, routine_id, watch_disabled, watermark_json FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
                             [&watch_id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                         )
                         .optional()?;
-                    let Some((bid, routine_id, prev_disabled)) = row else {
+                    let Some((bid, routine_id, prev_disabled, wm_raw)) = row else {
                         return Err(DbError::NotFound {
                             code: "watch_not_found",
                             message: format!("Watch cursor {watch_id} not found"),
@@ -7067,11 +7092,19 @@ impl BotsDb<'_> {
                         params![watch_id, i64::from(disabled), now],
                     )?;
                     if (prev_disabled != 0) != disabled {
+                        let wm: Value =
+                            serde_json::from_str(&wm_raw).unwrap_or_else(|_| json!({}));
+                        let meta = wm
+                            .get("routineMeta")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let sched_ver =
+                            crate::workflow_routine_webhook::routine_schedule_version(&meta);
                         crate::workflow_routine_webhook::sync_routine_cursor_pause_state_on_tx(
                             tx,
                             &bid,
                             &routine_id,
-                            1,
+                            sched_ver,
                             disabled,
                             now,
                         )?;
@@ -7614,12 +7647,10 @@ impl BotsDb<'_> {
                         }
                     }
                 }
-                let next_schedule_version = meta
-                    .get("scheduleVersion")
-                    .or_else(|| meta.get("schedule_version"))
-                    .and_then(Value::as_i64)
-                    .filter(|&v| v >= 1)
-                    .unwrap_or(1);
+                let next_schedule_version =
+                    crate::workflow_routine_webhook::routine_schedule_version(&Value::Object(
+                        meta.clone(),
+                    ));
                 let prev_disabled = cur_disabled != 0;
                 if let Some(wm_obj) = wm.as_object_mut() {
                     wm_obj.insert("routineMeta".to_string(), Value::Object(meta));

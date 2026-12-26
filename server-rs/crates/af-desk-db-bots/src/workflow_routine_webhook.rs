@@ -1850,18 +1850,147 @@ impl RoutineWakeCursorStore for BotsDb<'_> {
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "UPDATE routine_wake_cursors \
-                     SET evaluated_through_ms = MAX(evaluated_through_ms, ?4), \
-                         updated_at = MAX(updated_at, ?4) \
-                     WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
-                       AND status = 'idle'",
-                    params![bot_id, routine_id, schedule_version, evaluated_through_ms],
+                let _ = advance_routine_cursor_evaluated_through_on_tx(
+                    tx,
+                    bot_id,
+                    routine_id,
+                    schedule_version,
+                    evaluated_through_ms,
                 )?;
                 Ok(())
             })
         })
     }
+}
+
+fn is_valid_dow_token(raw: &str) -> bool {
+    let upper = raw.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "SUN"
+            | "SUNDAY"
+            | "일"
+            | "MON"
+            | "MONDAY"
+            | "월"
+            | "TUE"
+            | "TUESDAY"
+            | "화"
+            | "WED"
+            | "WEDNESDAY"
+            | "수"
+            | "THU"
+            | "THURSDAY"
+            | "목"
+            | "FRI"
+            | "FRIDAY"
+            | "금"
+            | "SAT"
+            | "SATURDAY"
+            | "토"
+    ) || upper.parse::<u32>().is_ok_and(|n| n <= 7)
+}
+
+fn has_valid_days_of_week(meta: &Value) -> bool {
+    meta.get("daysOfWeek")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                if let Some(s) = item.as_str() {
+                    is_valid_dow_token(s)
+                } else {
+                    item.as_u64().is_some_and(|n| n <= 7)
+                }
+            })
+        })
+}
+
+fn has_interval_minutes(meta: &Value) -> bool {
+    let mins = meta
+        .get("intervalMinutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hours = meta
+        .get("intervalHours")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    mins.saturating_add(hours.saturating_mul(60)) > 0
+}
+
+fn has_valid_time_of_day(raw: Option<&str>) -> bool {
+    let Some((h_str, m_str)) = raw.and_then(|s| s.trim().split_once(':')) else {
+        return false;
+    };
+    let (Ok(h), Ok(m)) = (h_str.trim().parse::<u32>(), m_str.trim().parse::<u32>()) else {
+        return false;
+    };
+    h <= 23 && m <= 59
+}
+
+pub fn resolve_routine_schedule_mode(meta: &Value) -> String {
+    if let Some(mode) = meta
+        .get("scheduleMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return mode.to_ascii_lowercase();
+    }
+    if meta
+        .get("cron")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return "custom".to_string();
+    }
+    if has_interval_minutes(meta) {
+        return "interval".to_string();
+    }
+    if meta.get("dayOfMonth").and_then(Value::as_u64).is_some() {
+        return "monthly".to_string();
+    }
+    if has_valid_days_of_week(meta) {
+        return "weekly".to_string();
+    }
+    if has_valid_time_of_day(meta.get("timeOfDay").and_then(Value::as_str)) {
+        return "daily".to_string();
+    }
+    "off".to_string()
+}
+
+pub fn routine_schedule_version(meta: &Value) -> i64 {
+    let key = json!({
+        "mode": resolve_routine_schedule_mode(meta),
+        "cron": meta.get("cron"),
+        "timeOfDay": meta.get("timeOfDay"),
+        "daysOfWeek": meta.get("daysOfWeek"),
+        "dayOfMonth": meta.get("dayOfMonth"),
+        "intervalMinutes": meta.get("intervalMinutes"),
+        "timezone": meta.get("timezone"),
+        "missedPolicy": meta.get("missedPolicy"),
+    });
+    let hex = sha256_lower_hex(serde_json::to_string(&key).unwrap_or_default().as_bytes());
+    let prefix = &hex[..16];
+    let raw = u64::from_str_radix(prefix, 16).unwrap_or(1) & 0x7fff_ffff_ffff_ffff;
+    (raw as i64).max(1)
+}
+
+pub(crate) fn advance_routine_cursor_evaluated_through_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+    schedule_version: i64,
+    evaluated_through_ms: i64,
+) -> Result<usize, DbError> {
+    let updated = tx.execute(
+        "UPDATE routine_wake_cursors \
+         SET evaluated_through_ms = MAX(evaluated_through_ms, ?4), \
+             updated_at = MAX(updated_at, ?4) \
+         WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
+           AND status = 'idle'",
+        params![bot_id, routine_id, schedule_version, evaluated_through_ms],
+    )?;
+    Ok(updated)
 }
 
 pub(crate) fn sync_routine_cursor_pause_state_on_tx(
@@ -1874,13 +2003,15 @@ pub(crate) fn sync_routine_cursor_pause_state_on_tx(
 ) -> Result<(), DbError> {
     let status = if disabled { "disabled" } else { "idle" };
     let now_safe = now_ms.max(0);
+    let version = schedule_version.max(1);
     let updated = tx.execute(
         "UPDATE routine_wake_cursors \
-         SET evaluated_through_ms = MAX(evaluated_through_ms, ?3), \
+         SET schedule_version = ?5, \
+             evaluated_through_ms = MAX(evaluated_through_ms, ?3), \
              last_claimed_slot_ms = NULL, pending_slot_ms = NULL, \
              claimed_run_id = NULL, status = ?4, updated_at = MAX(updated_at, ?3) \
          WHERE bot_id = ?1 AND routine_id = ?2",
-        params![bot_id, routine_id, now_safe, status],
+        params![bot_id, routine_id, now_safe, status, version],
     )?;
     if updated == 0 {
         tx.execute(
@@ -1888,13 +2019,7 @@ pub(crate) fn sync_routine_cursor_pause_state_on_tx(
              (bot_id, routine_id, schedule_version, evaluated_through_ms, \
               last_claimed_slot_ms, pending_slot_ms, claimed_run_id, status, updated_at) \
              VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?4)",
-            params![
-                bot_id,
-                routine_id,
-                schedule_version.max(1),
-                now_safe,
-                status
-            ],
+            params![bot_id, routine_id, version, now_safe, status],
         )?;
     }
     Ok(())
