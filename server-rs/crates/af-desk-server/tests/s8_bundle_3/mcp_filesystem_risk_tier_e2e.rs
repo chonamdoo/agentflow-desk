@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "../../../../tests/property/legacy_mcp_db.rs"]
+#[path = "../../../../../tests/property/legacy_mcp_db.rs"]
 mod legacy_mcp_db;
 
 use std::collections::BTreeMap;

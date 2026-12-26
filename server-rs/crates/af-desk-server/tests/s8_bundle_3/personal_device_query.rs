@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/personal_host.rs"]
-mod host;
-#[path = "common/codemode.rs"]
-pub mod support;
+use super::personal::host;
+pub use super::support;
 
 use af_desk_server::{server::RunningServer, vault::InMemoryKeyStore};
 use af_journey_runner::sandbox::SANDBOX_TOKEN;

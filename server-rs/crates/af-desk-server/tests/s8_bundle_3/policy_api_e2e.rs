@@ -1,12 +1,7 @@
 #![forbid(unsafe_code)]
 
-pub mod common {
-    pub mod fake_provider;
-    pub mod sandbox_env;
-}
-
+use super::sandbox_env::SandboxHarness;
 use af_desk_server::config::HostMode;
-use common::sandbox_env::SandboxHarness;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-#[path = "support/fake_push.rs"]
+#[path = "../support/fake_push.rs"]
 mod fake_push;
 use fake_push::{Pushes, start_fake_push};
 

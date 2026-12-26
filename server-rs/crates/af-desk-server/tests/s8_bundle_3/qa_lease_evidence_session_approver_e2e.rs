@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "support/qa_evidence.rs"]
+#[path = "../support/qa_evidence.rs"]
 mod qa_evidence;
 
 use std::fs;
