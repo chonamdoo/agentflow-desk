@@ -3,6 +3,7 @@
   "callerMatrix": [
     {
       "caller": "local_owner",
+      "loginCopyCommand": "allow",
       "loginStart": "allow",
       "loginStatus": "allow",
       "loginCancel": "allow",
@@ -12,6 +13,7 @@
     },
     {
       "caller": "ssh_attach",
+      "loginCopyCommand": "allow",
       "loginStart": "host_terminal_or_official_only",
       "loginStatus": "allow",
       "loginCancel": "allow",
@@ -21,6 +23,7 @@
     },
     {
       "caller": "mobile_standard",
+      "loginCopyCommand": "403 forbidden",
       "loginStart": "403 forbidden",
       "loginStatus": "403 forbidden",
       "loginCancel": "403 forbidden",
@@ -30,6 +33,7 @@
     },
     {
       "caller": "mobile_readonly",
+      "loginCopyCommand": "403 forbidden",
       "loginStart": "403 forbidden",
       "loginStatus": "403 forbidden",
       "loginCancel": "403 forbidden",
@@ -39,6 +43,7 @@
     },
     {
       "caller": "remote_browser",
+      "loginCopyCommand": "403 forbidden",
       "loginStart": "403 forbidden",
       "loginStatus": "403 forbidden",
       "loginCancel": "403 forbidden",

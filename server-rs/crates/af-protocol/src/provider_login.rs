@@ -410,6 +410,8 @@ mod tests {
     );
     const STATES_FIXTURE: &str =
         include_str!("../../../../design/fixtures/provider-login/v1/03-login-session-states.json");
+    const ACCESS_CONTROL_FIXTURE: &str =
+        include_str!("../../../../design/fixtures/provider-login/v1/04-access-control-errors.json");
     const CAPABILITIES_FIXTURE: &str = include_str!(
         "../../../../design/fixtures/provider-login/v1/05-capabilities-n-account.json"
     );
@@ -491,6 +493,93 @@ mod tests {
             .expect("attempt gen");
         assert!(resp.matches_auth_generation(matching_gen));
         assert!(!resp.matches_auth_generation(stale_gen));
+
+        let mut missing_gen = resp.clone();
+        missing_gen.auth_generation = None;
+        assert!(!missing_gen.matches_auth_generation(0));
+        assert!(!missing_gen.matches_auth_generation(1));
+    }
+
+    #[test]
+    fn access_control_fixture_and_shared_constants_match_contract() {
+        for (name, raw) in [
+            ("01-legacy-copy-command.json", LEGACY_COPY_FIXTURE),
+            ("02-login-session-requests.json", REQUESTS_FIXTURE),
+            ("03-login-session-states.json", STATES_FIXTURE),
+            ("04-access-control-errors.json", ACCESS_CONTROL_FIXTURE),
+            ("05-capabilities-n-account.json", CAPABILITIES_FIXTURE),
+        ] {
+            let doc: Value = serde_json::from_str(raw).expect("fixture json");
+            assert_eq!(
+                doc["schema"].as_u64(),
+                Some(u64::from(PROVIDER_LOGIN_CONTRACT_SCHEMA)),
+                "schema mismatch in {name}"
+            );
+        }
+
+        let states: Value = serde_json::from_str(STATES_FIXTURE).expect("states json");
+        assert_eq!(
+            states["defaultTtlSecs"].as_u64(),
+            Some(PROVIDER_LOGIN_DEFAULT_TTL_SECS)
+        );
+        assert_eq!(
+            states["pollIntervalMs"]["min"].as_u64(),
+            Some(PROVIDER_LOGIN_POLL_INTERVAL_MIN_MS)
+        );
+        assert_eq!(
+            states["pollIntervalMs"]["max"].as_u64(),
+            Some(PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS)
+        );
+
+        let doc: Value = serde_json::from_str(ACCESS_CONTROL_FIXTURE).expect("access json");
+        assert_eq!(
+            doc["mobileLoginForbiddenResponse"]["status"].as_u64(),
+            Some(403)
+        );
+        assert_eq!(
+            doc["mobileLoginForbiddenResponse"]["body"]["error"]["code"].as_str(),
+            Some("forbidden")
+        );
+
+        let callers = doc["callerMatrix"].as_array().expect("callerMatrix array");
+        assert_eq!(callers.len(), 5);
+        for row in callers {
+            let caller = row["caller"].as_str().expect("caller name");
+            assert_eq!(
+                row["mirrorAuthUrlOrCode"].as_bool(),
+                Some(false),
+                "mirrorAuthUrlOrCode for {caller}"
+            );
+            let expected_copy = match caller {
+                "local_owner" | "ssh_attach" => "allow",
+                "mobile_standard" | "mobile_readonly" | "remote_browser" => "403 forbidden",
+                other => panic!("unexpected caller {other}"),
+            };
+            assert_eq!(
+                row["loginCopyCommand"].as_str(),
+                Some(expected_copy),
+                "loginCopyCommand for {caller}"
+            );
+        }
+
+        let errors = doc["accountErrorCodes"]
+            .as_array()
+            .expect("accountErrorCodes array");
+        for code in [
+            PROVIDER_ACCOUNT_ERROR_AUTO_SWITCH_FORBIDDEN,
+            PROVIDER_ACCOUNT_ERROR_RETRY_TRANSFER_FORBIDDEN,
+            PROVIDER_ACCOUNT_ERROR_NEW_SESSION_REQUIRED,
+        ] {
+            let entry = errors
+                .iter()
+                .find(|item| item["code"].as_str() == Some(code))
+                .unwrap_or_else(|| panic!("missing error code {code}"));
+            assert_eq!(entry["status"].as_u64(), Some(409));
+            assert_eq!(
+                entry["appliesTo"].as_str(),
+                Some("all_current_and_future_providers")
+            );
+        }
     }
 
     #[test]
@@ -534,7 +623,25 @@ mod tests {
                 "profile {}",
                 profile["name"].as_str().unwrap_or("unnamed")
             );
+            assert_eq!(
+                caps.supports_concurrent_multi_account(),
+                expected_multi && caps.concurrent_multi_account
+            );
+            assert_eq!(
+                caps.supports_individual_logout(),
+                caps.isolated_multi_profile && caps.individual_logout
+            );
             let accounts = profile["sampleAccounts"].as_array().expect("accounts");
+            for account in accounts {
+                let isolation: ProviderAccountIsolationStatus =
+                    serde_json::from_value(account["isolationStatus"].clone())
+                        .expect("isolationStatus parse");
+                assert_ne!(isolation, ProviderAccountIsolationStatus::Unknown);
+                let verification: ProviderLoginVerificationState =
+                    serde_json::from_value(account["verificationState"].clone())
+                        .expect("verificationState parse");
+                assert_ne!(verification, ProviderLoginVerificationState::Unknown);
+            }
             if expected_multi {
                 assert!(accounts.len() >= 3);
             } else {
