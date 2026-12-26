@@ -379,7 +379,8 @@ fun BriefingScreen(
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
         )
 
-        val showStarters = !hasConversation && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
+        val isConversationLoading = contentState == HomeContentState.Loading || (state.isLoading && state.messages.isEmpty())
+        val showStarters = !hasConversation && !isConversationLoading && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (showConnectionGuide) {
                 HomeConnectionGuide(onOpenPairing, onOpenBots)
@@ -408,7 +409,7 @@ fun BriefingScreen(
                     projects = projects,
                     heroStatusPill = heroStatusPill,
                     attentionSection = attentionSection,
-                    isLoading = contentState == HomeContentState.Loading,
+                    isLoading = isConversationLoading,
                     showStarters = showStarters,
                     hostStatus = hostStatus,
                     activeScope = activeScope,

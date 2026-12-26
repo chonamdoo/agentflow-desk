@@ -789,7 +789,7 @@ fun BotThreadScreen(
                 McpPreSendPreviewTray(servers = live.mcpPreviewServers)
             }
             BotChatComposerSlot(
-                disconnected = conversationConnection(stream.connectionStatus) == ConversationConnection.DISCONNECTED,
+                connection = conversationConnection(stream.connectionStatus),
                 onReconnect = onReconnect,
                 conversationId = live.conversationId,
                 composerStateFlow = composerStateFlow,
@@ -1981,7 +1981,7 @@ private fun genUiLockReason(hold: GenUiHold, form: GenUiGateResult.Allowed): Pro
 
 @Composable
 private fun BotChatComposerSlot(
-    disconnected: Boolean,
+    connection: ConversationConnection,
     onReconnect: () -> Unit,
     conversationId: String?,
     botId: String,
@@ -2005,8 +2005,13 @@ private fun BotChatComposerSlot(
     onStop: (() -> Unit)? = null,
 ) {
     val composer by composerStateFlow.collectAsStateWithLifecycle()
+    val disconnected = connection == ConversationConnection.DISCONNECTED
+    val reconnecting = connection == ConversationConnection.RECONNECTING
     val enabled = lockReason == null
-    val canSend = (composer.input.isNotBlank() || composer.attachments.isNotEmpty()) && !composer.isSending
+    val canSend = !disconnected &&
+        !reconnecting &&
+        (composer.input.isNotBlank() || composer.attachments.isNotEmpty()) &&
+        !composer.isSending
     val directoryTarget = if (enabled && canSelectModel && canAttach) {
         botId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Bot(it) }
     } else {
@@ -2046,7 +2051,7 @@ private fun BotChatComposerSlot(
         canSend = canSend,
         isSending = composer.isSending,
         onEdit = onEdit,
-        onSend = onSend,
+        onSend = { if (!disconnected && !reconnecting) onSend() },
         enabled = enabled,
         isRunning = isRunning,
         isStopping = isStopping,

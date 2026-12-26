@@ -110,11 +110,27 @@ internal class DistanceFromEnd {
             if (measured[item.index]?.let { it.key != item.key } == true) measured.clear()
             measured[item.index] = Measured(item.key, item.size)
         }
-        var distance = last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset
+        val averageSize = layout.visibleItemsInfo
+            .asSequence()
+            .map { it.size }
+            .filter { it > 0 }
+            .average()
+            .takeUnless { it.isNaN() }
+            ?.toFloat()
+            ?: measured.values
+                .asSequence()
+                .map { it.size }
+                .filter { it > 0 }
+                .average()
+                .takeUnless { it.isNaN() }
+                ?.toFloat()
+            ?: 0f
+        var distance = (last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset).toFloat()
         for (index in last.index + 1 until layout.totalItemsCount) {
-            distance += (measured[index]?.size ?: return Float.MAX_VALUE) + layout.mainAxisItemSpacing
+            val itemSize = measured[index]?.size?.toFloat() ?: averageSize
+            distance += itemSize + layout.mainAxisItemSpacing
         }
-        return distance.toFloat()
+        return distance
     }
 }
 

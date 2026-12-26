@@ -240,7 +240,7 @@ fun RoomThreadScreen(
         hostMode != HostMode.QUARANTINE &&
         hostMode != HostMode.ADOPTING
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
-    val connectionLost = HomeBriefingHelpers.isConnectivityError(state.errorMessage)
+    val connectionLost = state.isConnectionLost || HomeBriefingHelpers.isConnectivityError(state.errorMessage)
     var showEditMembersSheet by remember { mutableStateOf(false) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
@@ -505,11 +505,15 @@ fun RoomThreadScreen(
                 }
             }
             if (room.messages.isEmpty()) {
-                item(key = "room-empty-messages", contentType = "notice") {
-                    NoticeBox(
-                        title = "그룹 대화를 시작해 보세요",
-                        body = "@봇 이름으로 특정 봇을 지정하거나 메시지를 보내면 참여 봇들이 순서대로 답합니다.",
-                    )
+                item(key = "room-empty-messages", contentType = if (state.isLoading) "loading" else "notice") {
+                    if (state.isLoading) {
+                        ConversationLoadingSkeleton()
+                    } else {
+                        NoticeBox(
+                            title = "그룹 대화를 시작해 보세요",
+                            body = "@봇 이름으로 특정 봇을 지정하거나 메시지를 보내면 참여 봇들이 순서대로 답합니다.",
+                        )
+                    }
                 }
             } else {
                 if (state.hasMoreMessages) {
@@ -675,7 +679,12 @@ fun RoomThreadScreen(
                 input = state.composerInput,
                 attachments = state.attachments,
                 isSending = state.isSending,
-                canSend = canStartDelivery && canMutate && (state.composerInput.isNotBlank() || state.attachments.isNotEmpty()) && !state.isSending,
+                canSend = canStartDelivery &&
+                    canMutate &&
+                    !connectionLost &&
+                    !state.isLoading &&
+                    (state.composerInput.isNotBlank() || state.attachments.isNotEmpty()) &&
+                    !state.isSending,
                 isRunning = isLiveActive,
                 isStopping = state.isStopping,
                 isCompleted = room.isCompleted,

@@ -119,6 +119,18 @@ fun formatUserFacingNetworkError(raw: String): String {
     return trimmed
 }
 
+fun isConnectivityErrorMessage(raw: String?): Boolean {
+    val normalized = raw?.trim()?.lowercase() ?: return false
+    if (normalized.isEmpty()) return false
+    return RAW_NETWORK_ERROR_PATTERNS.any { it in normalized } ||
+        normalized.contains("호스트에 연결할 수 없") ||
+        normalized.contains("연결할 수 없") ||
+        normalized.contains("네트워크") ||
+        normalized.contains("오프라인") ||
+        normalized.contains("시간 초과") ||
+        normalized.contains("응답 없음")
+}
+
 fun formatUserFacingUnreachableBody(raw: String): String {
     val formatted = formatUserFacingNetworkError(raw)
     if ("데스크톱" in formatted || "다시 연결" in formatted) {

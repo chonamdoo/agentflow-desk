@@ -20,6 +20,8 @@ import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.domain.repository.RoomDeliveryDeferred
 import com.agentflow.mobile.domain.repository.RoomSubmission
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import java.io.IOException
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.coroutines.ensureActive
@@ -138,8 +140,14 @@ class RoomThreadViewModel @Inject constructor(
                     )
                 }
                 .onFailure { error ->
+                    val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 불러오지 못했습니다")
-                    mutableState.value = RoomThreadReducer.loadFailed(mutableState.value, msg, roomId = roomId)
+                    mutableState.value = RoomThreadReducer.loadFailed(
+                        state = mutableState.value,
+                        message = msg,
+                        roomId = roomId,
+                        isConnectionLost = offlineError || HomeBriefingHelpers.isConnectivityError(msg),
+                    )
                 }
         }
         if (!sameRoom || realtimeJob?.isActive != true) {
@@ -184,7 +192,7 @@ class RoomThreadViewModel @Inject constructor(
     fun refresh() {
         val current = mutableState.value
         val roomId = current.roomId ?: return
-        if (current.errorMessage != null) {
+        if (current.errorMessage != null || current.isConnectionLost) {
             mutableState.value = current.copy(isLoading = true)
         }
         openRoom(roomId, current.room)
@@ -424,7 +432,16 @@ class RoomThreadViewModel @Inject constructor(
             }
             if (error != null) {
                 val message = formatUserFacingNetworkError(error.message ?: "그룹 메시지를 보내지 못했습니다")
-                next = RoomThreadReducer.sendFailed(next, message, roomId)
+                val offlineError = error !is RoomDeliveryDeferred &&
+                    (error is IOException ||
+                        HomeBriefingHelpers.isConnectivityError(error.message) ||
+                        HomeBriefingHelpers.isConnectivityError(message))
+                next = RoomThreadReducer.sendFailed(
+                    state = next,
+                    message = message,
+                    roomId = roomId,
+                    isConnectionLost = next.isConnectionLost || offlineError,
+                )
                 if (next.roomId == roomId) {
                     if (error is RoomDeliveryDeferred) {
                         val resumableToken = error.resumableToken

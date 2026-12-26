@@ -898,8 +898,8 @@ class ProjectSessionViewModel internal constructor(
         if (sessionId != null && visibleSessionId != sessionId && mutableState.value.sessionId != sessionId) return
         visibleSessionId = null
         screenSessionId = null
-        if (mutableState.value.followSessionId != null) {
-            mutableState.value = mutableState.value.copy(followSessionId = null)
+        if (mutableState.value.followSessionId != null || mutableState.value.isReconnecting) {
+            mutableState.value = mutableState.value.copy(followSessionId = null, isReconnecting = false)
         }
         loadGeneration += 1L
         sideChatScopeGeneration += 1L
@@ -3718,12 +3718,19 @@ class ProjectSessionViewModel internal constructor(
                     errorHttpStatus = fetchErr?.httpStatus,
                     errorCode = fetchErr?.errorCode,
                     isConnectionLost = offlineError,
+                    isReconnecting = false,
                     subagents = clearedSubagents,
                 )
-            } else if (mutableState.value.isLoading || offlineError || clearedSubagents != mutableState.value.subagents) {
+            } else if (
+                mutableState.value.isLoading ||
+                mutableState.value.isReconnecting ||
+                offlineError ||
+                clearedSubagents != mutableState.value.subagents
+            ) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     isConnectionLost = offlineError || mutableState.value.isConnectionLost,
+                    isReconnecting = false,
                     subagents = clearedSubagents,
                 )
             }
@@ -3853,6 +3860,7 @@ class ProjectSessionViewModel internal constructor(
             errorHttpStatus = null,
             errorCode = null,
             isConnectionLost = false,
+            isReconnecting = false,
             starter = nextStarter,
             recall = nextRecall,
             subagents = nextSubagents,

@@ -254,23 +254,13 @@ fun SessionToolApprovalsSection(
                 }
             },
             confirmButton = {
-                if (isApprove) {
-                    PrimaryActionButton(
-                        label = "승인 실행",
-                        onClick = {
-                            pendingDecision = null
-                            onDecide(approval, decision)
-                        },
-                    )
-                } else {
-                    SecondaryActionButton(
-                        label = "거절 실행",
-                        onClick = {
-                            pendingDecision = null
-                            onDecide(approval, decision)
-                        },
-                    )
-                }
+                PrimaryActionButton(
+                    label = if (isApprove) "승인 실행" else "거절 실행",
+                    onClick = {
+                        pendingDecision = null
+                        onDecide(approval, decision)
+                    },
+                )
             },
             dismissButton = {
                 SecondaryActionButton(

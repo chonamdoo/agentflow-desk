@@ -65,6 +65,7 @@ import com.agentflow.mobile.core.model.BotBrowserWallAlert
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
@@ -465,7 +466,8 @@ private fun BotBrowserWallCard(
                 highlightColor = tokens.hl,
                 shape = shape,
                 borderColor = tokens.line,
-            ),
+            )
+            .hidesScrollToEnd(true),
     ) {
         Column(
             modifier = Modifier

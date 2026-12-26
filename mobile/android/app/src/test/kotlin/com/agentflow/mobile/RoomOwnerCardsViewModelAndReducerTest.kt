@@ -50,10 +50,12 @@ import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.ui.screens.formatTokenBudgetLabel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -1412,5 +1414,74 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
         val afterStopDone = RoomThreadReducer.stopSucceeded(afterUpdateDone, room1, roomId = "room-1")
         assertFalse(afterStopDone.isStopping)
+    }
+
+    @Test
+    fun roomConnectionLostFlagSurvivesEditInputAndClearsOnLoadOrReconnect() = runTest(mainDispatcher) {
+        val room1 = RoomSummary(
+            roomId = "room-conn",
+            name = "연결 테스트 방",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+        )
+        var failOpen = false
+        val realtime = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 4)
+        val repo = object : TestRoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> =
+                if (failOpen) Result.failure(IOException("Failed to connect")) else Result.success(room1)
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
+                Result.success(RoomSendResult(room = room1))
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> = Result.success(room1)
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = realtime
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom("room-conn", room1)
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        failOpen = true
+        vm.refresh()
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+
+        vm.editInput("연결 끊긴 상태에서 작성")
+        assertTrue(vm.state.value.isConnectionLost)
+        assertNull(vm.state.value.errorMessage)
+        assertEquals("연결 끊긴 상태에서 작성", vm.state.value.composerInput)
+
+        val reconnectedState = RoomThreadReducer.applyRealtime(
+            vm.state.value,
+            DeskRealtimeEvent.Reconnected(reason = "ws", timestampEpochMs = 1_000L),
+        )
+        assertFalse(reconnectedState.isConnectionLost)
+
+        failOpen = false
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+        assertEquals("연결 끊긴 상태에서 작성", vm.state.value.composerInput)
     }
 }
