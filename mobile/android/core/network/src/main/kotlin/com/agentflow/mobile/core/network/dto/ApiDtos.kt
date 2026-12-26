@@ -332,10 +332,21 @@ data class SessionThreadDto(
 )
 
 @Serializable
+data class QueuedMessageDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val input: JsonElement? = null,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val queuedMessages: List<QueuedMessageDto> = emptyList(),
 )
 
 @Serializable
@@ -353,6 +364,18 @@ data class StopSubagentResponseDto(
 data class OrchestratorSessionResponseDto(
     val session: SessionDto? = null,
     val seq: Long = 0L,
+)
+
+@Serializable
+data class DismissInboxRequestDto(
+    val ids: List<String>,
+)
+
+@Serializable
+data class DismissInboxResponseDto(
+    val ok: Boolean = false,
+    val updated: Int = 0,
+    val skippedAfIds: List<String> = emptyList(),
 )
 
 @Serializable

@@ -42,6 +42,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.InboxDismissResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.usecase.GenUiThread
@@ -75,6 +76,29 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         approvalFeedStore = ApprovalFeedStateStore(),
         dispatchLedger = ApprovalDispatchLedger(),
     )
+
+    override suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("보기만 권한에서는 알림을 정리할 수 없어요.")
+        }
+        val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return@runSuspendCatching InboxDismissResult(updated = 0)
+        val response = apiService.dismissInboxItems(
+            com.agentflow.mobile.core.network.dto.DismissInboxRequestDto(ids = cleanIds),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            val fallback = when (response.code()) {
+                403 -> "이 알림을 정리할 권한이 없어요."
+                else -> "알림을 정리하지 못했어요 (HTTP ${response.code()})"
+            }
+            throw IllegalStateException(err?.message?.takeIf { it.isNotBlank() } ?: fallback)
+        }
+        InboxDismissResult(updated = body.updated, skippedAfIds = body.skippedAfIds)
+    }
 
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
         val requestHost = hostRepository.activeProfile.value

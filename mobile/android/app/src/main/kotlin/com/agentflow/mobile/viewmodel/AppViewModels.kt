@@ -2462,6 +2462,7 @@ class GlobalHaltViewModel @Inject constructor(
 @HiltViewModel
 class NotificationsViewModel @Inject constructor(
     private val readStore: NotificationReadStore,
+    private val snapshotRepository: com.agentflow.mobile.domain.repository.DeskSnapshotRepository,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(NotificationsUiState())
     val state: StateFlow<NotificationsUiState> = mutableState.asStateFlow()
@@ -2472,6 +2473,59 @@ class NotificationsViewModel @Inject constructor(
     }
 
     fun markAllRead() = readStore.markAllRead(System.currentTimeMillis())
+
+    fun onSnapshotRefreshed() {
+        val current = mutableState.value
+        if (current.dismissedIds.isNotEmpty()) {
+            mutableState.value = current.copy(dismissedIds = emptySet())
+        }
+    }
+
+    fun dismissNotification(id: String, onSuccess: () -> Unit = {}) {
+        val repo = snapshotRepository
+        val current = mutableState.value
+        if (id in current.dismissingIds || id in current.dismissedIds) return
+        mutableState.value = current.copy(
+            dismissingIds = current.dismissingIds + id,
+            dismissNotice = null,
+        )
+        viewModelScope.launch {
+            repo.dismissInboxItems(listOf(id))
+                .onSuccess { result ->
+                    val latest = mutableState.value
+                    when {
+                        result.updated > 0 && id !in result.skippedAfIds -> {
+                            mutableState.value = latest.copy(
+                                dismissingIds = latest.dismissingIds - id,
+                                dismissedIds = latest.dismissedIds + id,
+                                dismissNotice = "알림을 정리했어요.",
+                            )
+                            onSuccess()
+                        }
+                        id in result.skippedAfIds -> {
+                            mutableState.value = latest.copy(
+                                dismissingIds = latest.dismissingIds - id,
+                                dismissNotice = "치울 수 없는 항목이에요.",
+                            )
+                        }
+                        else -> {
+                            mutableState.value = latest.copy(
+                                dismissingIds = latest.dismissingIds - id,
+                                dismissNotice = "이미 처리됐거나 치울 수 없는 항목이에요.",
+                            )
+                        }
+                    }
+                }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    val latest = mutableState.value
+                    mutableState.value = latest.copy(
+                        dismissingIds = latest.dismissingIds - id,
+                        dismissNotice = error.message ?: "알림을 정리하지 못했어요.",
+                    )
+                }
+        }
+    }
 }
 
 @HiltViewModel
