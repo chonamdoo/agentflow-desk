@@ -29,7 +29,7 @@ struct RunActionsSection: View {
             } else {
                 RefusalNoticeBanner(title: "실행하지 못했습니다", detail: error)
             }
-        } else if state.attempt?.result?.afExit == .remoteUnreachable, state.attempt?.isOutcomeUnknown == true {
+        } else if state.attempt?.isOutcomeUnknown == true {
             InlineNotice(
                 tone: .needs,
                 icon: "clock",

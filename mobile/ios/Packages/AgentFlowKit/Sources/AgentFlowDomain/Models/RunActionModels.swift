@@ -80,27 +80,25 @@ public struct RunActionAttempt: Sendable, Equatable {
     public var phase: RunActionPhase
     public var result: ActionResult?
     public var error: String?
+    public var outcomeUnknown: Bool
 
     public var isWaiting: Bool { phase != .finished }
-    public var isOutcomeUnknown: Bool {
-        switch phase {
-        case .confirming, .unconfirmed: return true
-        case .sending, .finished: return false
-        }
-    }
+    public var isOutcomeUnknown: Bool { outcomeUnknown && phase != .finished }
 
     public init(
         action: RunAction,
         cardState: CardState,
         phase: RunActionPhase = .sending,
         result: ActionResult? = nil,
-        error: String? = nil
+        error: String? = nil,
+        outcomeUnknown: Bool = false
     ) {
         self.action = action
         self.cardState = cardState
         self.phase = phase
         self.result = result
         self.error = error
+        self.outcomeUnknown = outcomeUnknown
     }
 
     public func isReflected(in evidence: RunEvidence) -> Bool {
@@ -112,7 +110,14 @@ public enum RunActionGate {
     public static func awaitsChange(after error: any Error) -> Bool {
         switch error as? DomainError {
         case .serverRefused(let code, _)?: return code == "action_unavailable"
-        case .unauthorized?, .invalidInput?: return false
+        case .unauthorized?, .invalidInput?, .noActiveProfile?: return false
+        default: return true
+        }
+    }
+
+    public static func isOutcomeUnknown(after error: any Error) -> Bool {
+        switch error as? DomainError {
+        case .serverRefused?, .unauthorized?, .invalidInput?, .noActiveProfile?: return false
         default: return true
         }
     }

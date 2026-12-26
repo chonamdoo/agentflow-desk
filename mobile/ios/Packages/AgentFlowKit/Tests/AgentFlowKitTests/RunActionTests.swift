@@ -174,7 +174,7 @@ final class RunActionTests: XCTestCase {
         XCTAssertEqual(done.effects, read(done.state))
         XCTAssertTrue(done.state.isLoading)
         XCTAssertNotNil(done.state.lastResult)
-        let refused = reduce(sent, .performFailed(run: "r1", message: "작업 상태가 바뀌었어요", awaitsChange: false))
+        let refused = reduce(sent, .performFailed(run: "r1", message: "작업 상태가 바뀌었어요", awaitsChange: false, isOutcomeUnknown: false))
         XCTAssertEqual(refused.effects, read(refused.state))
         let loaded = reduce(refused.state, .loaded(evidence(), generation: refused.state.generation))
         XCTAssertFalse(loaded.state.isLoading)
@@ -232,25 +232,28 @@ final class RunActionTests: XCTestCase {
     func testAnUnknownOutcomeWaitsWhileARefusalOpensTheButtons() {
         let sent = self.sent([approve])
         for unknown in [
-            EvidenceIntent.performFailed(run: "r1", message: "HTTP 504", awaitsChange: true),
+            EvidenceIntent.performFailed(run: "r1", message: "HTTP 504", awaitsChange: true, isOutcomeUnknown: true),
             .performed(run: "r1", ActionResult(exitCode: 75, stderr: "")),
             .performed(run: "r1", ActionResult(exitCode: 4, stderr: ""))
         ] {
             XCTAssertEqual(reduce(sent, unknown).state.attempt?.isWaiting, true)
         }
         for refusal in [
-            EvidenceIntent.performFailed(run: "r1", message: "거절", awaitsChange: false),
+            EvidenceIntent.performFailed(run: "r1", message: "거절", awaitsChange: false, isOutcomeUnknown: false),
             .performed(run: "r1", ActionResult(exitCode: 3, stderr: ""))
         ] {
             XCTAssertEqual(reduce(sent, refusal).state.attempt?.isWaiting, false)
         }
-        for unknown in [
-            DomainError.networkFailure("HTTP 504"), .noActiveProfile, .serverRefused(code: "action_unavailable", message: "")
-        ] {
-            XCTAssertTrue(RunActionGate.awaitsChange(after: unknown))
-        }
+        XCTAssertTrue(RunActionGate.awaitsChange(after: DomainError.networkFailure("HTTP 504")))
+        XCTAssertTrue(RunActionGate.isOutcomeUnknown(after: DomainError.networkFailure("HTTP 504")))
+        XCTAssertTrue(RunActionGate.awaitsChange(after: DomainError.serverRefused(code: "action_unavailable", message: "")))
+        XCTAssertFalse(RunActionGate.isOutcomeUnknown(after: DomainError.serverRefused(code: "action_unavailable", message: "")))
+        XCTAssertFalse(RunActionGate.awaitsChange(after: DomainError.noActiveProfile))
+        XCTAssertFalse(RunActionGate.isOutcomeUnknown(after: DomainError.noActiveProfile))
         XCTAssertFalse(RunActionGate.awaitsChange(after: DomainError.serverRefused(code: "owner_approval_required", message: "")))
+        XCTAssertFalse(RunActionGate.isOutcomeUnknown(after: DomainError.serverRefused(code: "owner_approval_required", message: "")))
         XCTAssertFalse(RunActionGate.awaitsChange(after: DomainError.unauthorized))
+        XCTAssertFalse(RunActionGate.isOutcomeUnknown(after: DomainError.unauthorized))
     }
 
     func testLateAnswersOfOneRunDoNotTouchTheRunOnTheScreen() {
@@ -268,7 +271,7 @@ final class RunActionTests: XCTestCase {
         }
         for late in [
             EvidenceIntent.performed(run: "r1", ActionResult(exitCode: 0, stderr: "x")),
-            .performFailed(run: "r1", message: "HTTP 504", awaitsChange: true)
+            .performFailed(run: "r1", message: "HTTP 504", awaitsChange: true, isOutcomeUnknown: true)
         ] {
             let result = reduce(other, late)
             XCTAssertTrue(result.effects.isEmpty)
@@ -357,7 +360,7 @@ final class RunActionTests: XCTestCase {
         let answer = RunActionAnswer(choice: choice)
         let sent = EvidenceReducer().reduce(state: EvidenceState(evidence: evidence()), intent: .perform(action, answer: answer))
         XCTAssertEqual(sent.effects, [.runAction(project: "p1", run: "r1", action: action, answer: answer)])
-        let failed = EvidenceReducer().reduce(state: sent.state, intent: .performFailed(run: "r1", message: "작업 상태가 바뀌었어요", awaitsChange: false))
+        let failed = EvidenceReducer().reduce(state: sent.state, intent: .performFailed(run: "r1", message: "작업 상태가 바뀌었어요", awaitsChange: false, isOutcomeUnknown: false))
         XCTAssertEqual(failed.state.actionError, "작업 상태가 바뀌었어요")
         XCTAssertNil(failed.state.errorMessage)
         XCTAssertEqual(failed.state.attempt?.isWaiting, false)
@@ -371,18 +374,40 @@ final class RunActionTests: XCTestCase {
         let sending = sent([approve])
         XCTAssertEqual(sending.attempt?.isOutcomeUnknown, false)
 
-        let unknownFailed = reduce(sending, .performFailed(run: "r1", message: "HTTP 504", awaitsChange: true)).state
-        XCTAssertEqual(unknownFailed.actionError, "HTTP 504")
+        let unknownFailed = reduce(sending, .performFailed(run: "r1", message: "서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.", awaitsChange: true, isOutcomeUnknown: true)).state
         XCTAssertEqual(unknownFailed.attempt?.isOutcomeUnknown, true)
 
-        let settled = reduce(unknownFailed, .loaded(evidence(state: .idle, actions: []), generation: unknownFailed.generation)).state
-        XCTAssertEqual(settled.attempt?.phase, .finished)
-        XCTAssertNil(settled.actionError)
-        XCTAssertEqual(settled.attempt?.isOutcomeUnknown, false)
+        let settledUnknown = reduce(unknownFailed, .loaded(evidence(state: .idle, actions: []), generation: unknownFailed.generation)).state
+        XCTAssertEqual(settledUnknown.attempt?.phase, .finished)
+        XCTAssertNil(settledUnknown.actionError)
+        XCTAssertEqual(settledUnknown.attempt?.isOutcomeUnknown, false)
+
+        let unavailable = reduce(sending, .performFailed(run: "r1", message: "지금은 이 조치를 실행할 수 없어요.", awaitsChange: true, isOutcomeUnknown: false)).state
+        XCTAssertEqual(unavailable.attempt?.isOutcomeUnknown, false)
+        XCTAssertEqual(unavailable.attempt?.isWaiting, true)
+
+        let settledUnavailable = reduce(unavailable, .loaded(evidence(state: .idle, actions: []), generation: unavailable.generation)).state
+        XCTAssertEqual(settledUnavailable.attempt?.phase, .finished)
+        XCTAssertEqual(settledUnavailable.actionError, "지금은 이 조치를 실행할 수 없어요.")
 
         let exit75 = reduce(sending, .performed(run: "r1", ActionResult(exitCode: 75, stderr: ""))).state
         XCTAssertEqual(exit75.attempt?.result?.afExit, .remoteUnreachable)
         XCTAssertEqual(exit75.attempt?.isOutcomeUnknown, true)
+    }
+
+    func testStaleGenerationForSameRunDoesNotOverwriteNewerEvidence() {
+        let opened = reduce(EvidenceState(), .open(card("r1"))).state
+        let firstGen = opened.generation
+        let firstShown = reduce(opened, .loaded(evidence("r1", actions: [approve]), generation: firstGen)).state
+        let reread = reduce(firstShown, .reread).state
+        let secondGen = reread.generation
+        XCTAssertGreaterThan(secondGen, firstGen)
+
+        let newer = evidence("r1", state: .working, actions: [write(at: 0)])
+        let updated = reduce(reread, .loaded(newer, generation: secondGen)).state
+        let stale = reduce(updated, .loaded(evidence("r1", state: .needsYou, actions: [approve]), generation: firstGen)).state
+        XCTAssertEqual(stale.evidence, newer)
+        XCTAssertEqual(stale.generation, secondGen)
     }
 
     func testResetForConnectionChangeIncrementsGenerationMonotonically() {

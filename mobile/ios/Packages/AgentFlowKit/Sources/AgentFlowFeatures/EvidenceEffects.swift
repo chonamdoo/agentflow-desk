@@ -27,7 +27,10 @@ func makeEvidenceStore(
                     dispatch(.performed(run: run, result))
                 } catch {
                     dispatch(.performFailed(
-                        run: run, message: UserFacingCopy.errorMessageKo(error), awaitsChange: RunActionGate.awaitsChange(after: error)
+                        run: run,
+                        message: UserFacingCopy.errorMessageKo(error),
+                        awaitsChange: RunActionGate.awaitsChange(after: error),
+                        isOutcomeUnknown: RunActionGate.isOutcomeUnknown(after: error)
                     ))
                 }
             }

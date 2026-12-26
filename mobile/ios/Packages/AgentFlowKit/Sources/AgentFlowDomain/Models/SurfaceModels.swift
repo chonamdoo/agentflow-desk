@@ -2085,7 +2085,7 @@ public enum EvidenceIntent: Sendable, Equatable {
     case setLayout(DiffLayout)
     case perform(RunAction, answer: RunActionAnswer = RunActionAnswer())
     case performed(run: String, ActionResult)
-    case performFailed(run: String, message: String, awaitsChange: Bool)
+    case performFailed(run: String, message: String, awaitsChange: Bool, isOutcomeUnknown: Bool)
     case resetForConnectionChange
 }
 
@@ -2121,7 +2121,10 @@ public struct EvidenceReducer: MviReducer {
                 return Self.confirming(next, run: evidence.runId, readsLeft: readsLeft)
             case .confirming?, .unconfirmed?:
                 next.attempts[evidence.runId]?.phase = .finished
-                next.attempts[evidence.runId]?.error = nil
+                if next.attempts[evidence.runId]?.outcomeUnknown == true {
+                    next.attempts[evidence.runId]?.error = nil
+                    next.attempts[evidence.runId]?.outcomeUnknown = false
+                }
             case .sending?, .finished?, nil:
                 break
             }
@@ -2149,10 +2152,12 @@ public struct EvidenceReducer: MviReducer {
         case .performed(let run, let result):
             guard next.attempts[run]?.phase == .sending else { return ReduceResult(state: next) }
             next.attempts[run]?.result = result
+            next.attempts[run]?.outcomeUnknown = result.afExit == .remoteUnreachable
             return Self.answered(next, run: run, awaitsChange: result.awaitsChange)
-        case .performFailed(let run, let message, let awaitsChange):
+        case .performFailed(let run, let message, let awaitsChange, let isOutcomeUnknown):
             guard next.attempts[run]?.phase == .sending else { return ReduceResult(state: next) }
             next.attempts[run]?.error = message
+            next.attempts[run]?.outcomeUnknown = isOutcomeUnknown
             return Self.answered(next, run: run, awaitsChange: awaitsChange)
         case .resetForConnectionChange:
             return ReduceResult(state: EvidenceState(layout: next.layout, generation: next.generation + 1))
