@@ -285,7 +285,7 @@ test.describe("Studio tools real server E2E", () => {
           const overflow = await page.evaluate(
             () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
           );
-          expect(overflow, `session ${theme} ${width}px overflow`).toBeLessThanOrEqual(1);
+          expect(overflow, `session ${theme} ${width}px overflow`).toBe(0);
           await page.screenshot({
             path: `${evidenceDir}/session-${theme}-${width}.png`,
             fullPage: false,
@@ -329,7 +329,7 @@ test.describe("Studio tools real server E2E", () => {
           const overflow = await page.evaluate(
             () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
           );
-          expect(overflow, `command ${theme} ${width}px overflow`).toBeLessThanOrEqual(1);
+          expect(overflow, `command ${theme} ${width}px overflow`).toBe(0);
           await page.screenshot({
             path: `${evidenceDir}/command-${theme}-${width}.png`,
             fullPage: false,
@@ -344,6 +344,18 @@ test.describe("Studio tools real server E2E", () => {
   test("resolves Nara SSOT tokens without overflow across light/dark and 320/1280px", async ({
     page,
   }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("response", (res) => {
+      if (res.status() >= 400) {
+        unexpectedHttpErrors.push(`${res.status()} ${new URL(res.url()).pathname}`);
+      }
+    });
     await openAppAndNavigateToStudios(page, server);
     const outDir = process.env.AF_CAPTURE_DIR;
     for (const theme of ["light", "dark"] as const) {
@@ -378,7 +390,7 @@ test.describe("Studio tools real server E2E", () => {
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
         );
-        expect(overflow, `${theme} ${width}px overflow`).toBeLessThanOrEqual(1);
+        expect(overflow, `${theme} ${width}px overflow`).toBe(0);
         if (outDir) {
           await page.screenshot({
             path: `${outDir}/studios-${theme}-${width}.png`,
@@ -388,5 +400,8 @@ test.describe("Studio tools real server E2E", () => {
         }
       }
     }
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(unexpectedHttpErrors).toEqual([]);
   });
 });
