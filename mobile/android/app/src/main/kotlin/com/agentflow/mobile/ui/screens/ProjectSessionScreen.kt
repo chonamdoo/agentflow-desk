@@ -417,8 +417,8 @@ fun ProjectSessionScreen(
                         userQuestion = userQuestion,
                         disabledReason = when {
                             lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
-                            lockReason != null -> projectSessionLockNoticeText(lockReason)
                             session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                            lockReason != null -> projectSessionLockNoticeText(lockReason)
                             onAnswerQuestion == null ->
                                 projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
                             else -> null
