@@ -8,14 +8,14 @@ struct Answer {
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Choice {
+pub enum Choice {
     Left,
     Right,
     Wait,
     Stop,
 }
 
-pub(crate) fn parse_choice(raw: &str) -> Option<Choice> {
+pub fn parse_choice(raw: &str) -> Option<Choice> {
     if !raw.trim_start().starts_with('{') {
         return None;
     }

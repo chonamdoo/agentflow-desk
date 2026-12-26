@@ -769,7 +769,7 @@ final class CloudDeskQaTests: XCTestCase {
         let draft = makeRequest(requestId: "req-bot", state: .draft)
         let failAttempt = makeAttempt(platform: .android, attempt: 1, state: .reported, verdict: .fail, failedStep: "pairing.reconnect")
         let failedReq = makeRequest(requestId: "req-bot-res", state: .approved, attempts: [failAttempt])
-        XCTAssertEqual(BotThreadQaCardView.appSourceBadgeText, "AgentFlow가 만든 카드")
+        XCTAssertEqual(BotThreadQaCardView.appSourceBadgeText, "Nara가 만든 카드")
 
         _ = BotThreadQaCardView(request: draft, canMutate: true)
         _ = BotThreadQaCardView(request: failedReq, canMutate: false)

@@ -221,7 +221,7 @@ export function SpecApprovalCard({ item, projectId }: { item: FactoryItem; proje
     <section data-testid="spec-approval">
       <SectionLabel className="mb-2">Spec approval</SectionLabel>
       {waiting ? (
-        <div className="space-y-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] p-4 text-[13px] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+        <div className="space-y-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] p-4 text-[length:var(--t-body)] shadow-[var(--lift-1)]">
           <p className="leading-relaxed">
             <span className="font-medium">The spec waits for you</span>
             <span className="text-muted-foreground">

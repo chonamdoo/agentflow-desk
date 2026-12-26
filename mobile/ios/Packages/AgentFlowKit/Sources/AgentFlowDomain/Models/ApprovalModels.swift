@@ -139,18 +139,7 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
     }
 
     public var kindDisplayLabelKo: String {
-        switch kind.lowercased() {
-        case "slack": return "Slack"
-        case "telegram": return "Telegram"
-        case "discord": return "Discord"
-        case "whatsapp": return "WhatsApp"
-        case "gmail": return "Gmail"
-        case "imap_smtp": return "IMAP / SMTP"
-        case "x": return "X"
-        case "threads": return "Threads"
-        case "linkedin": return "LinkedIn"
-        default: return kind
-        }
+        UserFacingCopy.channelName(kind)
     }
 
     public var formattedRecipientsTarget: String {
@@ -167,6 +156,10 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
 }
 
 public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public static func sessionToolId(_ approvalId: String) -> String {
+        "tool-approval:\(approvalId)"
+    }
+
     public let id: String
     public let cardId: String?
     public let source: ApprovalSource

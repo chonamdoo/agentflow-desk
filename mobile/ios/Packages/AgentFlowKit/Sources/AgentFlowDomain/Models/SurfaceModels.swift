@@ -36,6 +36,18 @@ public enum NotificationKind: String, Sendable, Equatable, Hashable {
 }
 
 public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
+    public static let protectedKinds: Set<String> = [
+        "approval",
+        "question",
+        "triage",
+        "setup_change",
+        "conflict",
+        "handover",
+        "escalated",
+        "spec_approval",
+        "attach_stalled"
+    ]
+
     public let id: String
     public let title: String
     public let kind: NotificationKind
@@ -44,8 +56,34 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let createdAt: Date?
     /// The server's own `kind` when this app does not know it; shown instead of being hidden.
     public let rawKind: String?
+    public let isApproval: Bool
+    public let sessionId: String?
+    public let projectId: String?
 
-    public init(id: String, title: String, kind: NotificationKind, isError: Bool, createdAt: Date?, rawKind: String? = nil) {
+    public var isProtectedForSift: Bool {
+        if isApproval || kind == .needsYou { return true }
+        if id.hasPrefix("af:") { return true }
+        guard let raw = rawKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        return Self.protectedKinds.contains(raw)
+    }
+
+    public init(
+        id: String,
+        title: String,
+        kind: NotificationKind,
+        isError: Bool,
+        createdAt: Date?,
+        rawKind: String? = nil,
+        isApproval: Bool = false,
+        sessionId: String? = nil,
+        projectId: String? = nil
+    ) {
+        self.isApproval = isApproval
+        self.sessionId = sessionId
+        self.projectId = projectId
         self.rawKind = rawKind
         self.id = id
         self.title = title
@@ -69,12 +107,25 @@ public enum NotificationFilter: Sendable, Equatable, Hashable {
     }
 }
 
+public struct InboxDismissResult: Sendable, Equatable {
+    public let updated: Int
+    public let skippedAfIds: [String]
+
+    public init(updated: Int, skippedAfIds: [String] = []) {
+        self.updated = updated
+        self.skippedAfIds = skippedAfIds
+    }
+}
+
 public struct NotificationsState: Sendable, Equatable {
     public var items: [NotificationItem]
     public var readIds: Set<String>
     public var filter: NotificationFilter
     public var isLoading: Bool
     public var errorMessage: String?
+    public var dismissingIds: Set<String> = []
+    public var dismissNotice: String?
+    public fileprivate(set) var snapshotRevision: Int = 0
     public fileprivate(set) var loadGeneration = 0
 
     public init(
@@ -122,15 +173,21 @@ public enum NotificationsIntent: Sendable, Equatable {
     case loaded([NotificationItem])
     case loadFailed(String)
     case loadDiscarded(generation: Int)
+    case resetForConnectionChange
     case select(NotificationFilter)
     case markRead(String)
     case markAllRead
+    case dismiss(String)
+    case dismissed(id: String, result: InboxDismissResult)
+    case dismissFailed(id: String, message: String)
+    case clearDismissNotice
 }
 
 public enum NotificationsEffect: Sendable, Equatable {
     case restoreReadIds
     case fetchNotifications(generation: Int)
     case persistReadIds(Set<String>)
+    case dismissNotification(id: String)
 }
 
 public struct NotificationsReducer: MviReducer {
@@ -161,6 +218,8 @@ public struct NotificationsReducer: MviReducer {
                 }
             }
             next.readIds = next.readIds.intersection(Set(items.map(\.id)))
+            next.dismissingIds = next.dismissingIds.intersection(Set(items.map(\.id)))
+            next.snapshotRevision += 1
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
         case .loadFailed(let message):
@@ -170,6 +229,10 @@ public struct NotificationsReducer: MviReducer {
         case .loadDiscarded(let generation):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
+            return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            next = NotificationsState()
+            next.loadGeneration = state.loadGeneration + 1
             return ReduceResult(state: next)
         case .select(let filter):
             next.filter = filter
@@ -185,6 +248,36 @@ public struct NotificationsReducer: MviReducer {
             next.readIds = Set(next.items.map(\.id))
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
+        case .dismiss(let id):
+            guard next.items.contains(where: { $0.id == id }),
+                  !next.dismissingIds.contains(id) else {
+                return ReduceResult(state: next)
+            }
+            next.dismissingIds.insert(id)
+            next.dismissNotice = nil
+            return ReduceResult(state: next, effects: [.dismissNotification(id: id)])
+        case .dismissed(let id, let result):
+            next.dismissingIds.remove(id)
+            if result.skippedAfIds.contains(id) {
+                next.dismissNotice = "치울 수 없는 항목이에요."
+                return ReduceResult(state: next)
+            }
+            guard result.updated > 0 else {
+                next.dismissNotice = "이미 처리됐거나 치울 수 없는 항목이에요."
+                return ReduceResult(state: next)
+            }
+            next.items.removeAll { $0.id == id }
+            next.readIds.remove(id)
+            next.dismissNotice = nil
+            if !next.visibleFilters.contains(next.filter) { next.filter = .all }
+            return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
+        case .dismissFailed(let id, let message):
+            next.dismissingIds.remove(id)
+            next.dismissNotice = message
+            return ReduceResult(state: next)
+        case .clearDismissNotice:
+            next.dismissNotice = nil
+            return ReduceResult(state: next)
         }
     }
 }
@@ -338,6 +431,7 @@ public enum UsageIntent: Sendable, Equatable {
     case load
     case loaded(UsageOverview)
     case loadFailed(String)
+    case resetForConnectionChange
 }
 
 public enum UsageEffect: Sendable, Equatable {
@@ -358,6 +452,8 @@ public struct UsageReducer: MviReducer {
             next.isLoading = false
             next.overview = overview
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: UsageState())
         case .loadFailed(let message):
             next.isLoading = false
             next.errorMessage = message
@@ -467,6 +563,7 @@ public enum IncidentsIntent: Sendable, Equatable {
     case load
     case loaded(IncidentOverview)
     case loadFailed(String)
+    case resetForConnectionChange
 }
 
 public enum IncidentsEffect: Sendable, Equatable {
@@ -487,6 +584,8 @@ public struct IncidentsReducer: MviReducer {
             next.isLoading = false
             next.overview = overview
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: IncidentsState())
         case .loadFailed(let message):
             next.isLoading = false
             next.errorMessage = message
@@ -1036,6 +1135,21 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
         return .pending
     }
 
+    public var displayKindLabelKo: String {
+        if kind == .haltedLoop && UserFacingCopy.isManualHaltReason(reason) {
+            return "직접 멈춤"
+        }
+        return kind.labelKo
+    }
+
+    public var displayReasonKo: String? {
+        if kind == .haltedLoop || kind == .haltedBudget {
+            return UserFacingCopy.roomHaltReasonLabelKo(reason)
+        }
+        let written = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return written.isEmpty ? nil : written
+    }
+
     public func isActionable(at now: Date) -> Bool {
         !effectiveStatus(at: now).isSettled
     }
@@ -1363,6 +1477,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             || normalizedState == "ESTOPPED"
     }
 
+    public var isManualHalt: Bool {
+        isHalted && UserFacingCopy.isManualHaltReason(haltReason)
+    }
+
     public var isHaltedBudget: Bool {
         normalizedState == "HALTED_BUDGET"
     }
@@ -1447,7 +1565,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var metaLine: String {
-        "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state))"
+        "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state, haltReason: haltReason))"
     }
 
     public func applying(_ patch: RoomSummaryPatch) -> RoomSummary {
@@ -1795,9 +1913,9 @@ public struct PairedDevice: Identifiable, Sendable, Equatable, Hashable {
     public var scopeLabel: String? {
         guard let scope else { return nil }
         switch MobileScope(rawValue: scope) {
-        case .standard?: return "승인·검토 (\(scope))"
-        case .readonly?: return "보기만 (\(scope))"
-        case nil: return scope
+        case .standard?: return "승인·검토"
+        case .readonly?: return "보기 전용"
+        case nil: return "권한 확인 필요"
         }
     }
 }
@@ -1974,6 +2092,7 @@ public enum EvidenceIntent: Sendable, Equatable {
     case perform(RunAction)
     case performed(ActionResult)
     case performFailed(String)
+    case resetForConnectionChange
 }
 
 public enum EvidenceEffect: Sendable, Equatable {
@@ -2024,6 +2143,8 @@ public struct EvidenceReducer: MviReducer {
             next.pendingActionIndex = nil
             next.errorMessage = message
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: EvidenceState(layout: next.layout))
         }
     }
 }

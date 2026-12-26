@@ -62,7 +62,7 @@ related: design/SPEC/notes/af-review-parallel-subscription-aware.md (H5의 출�
 같은 범위에서 더 확인한 것:
 
 - **세션 수준 코딩은 이미 된다.** `WriteWorker` 프로필에 `WorkspaceAutoEdit`나 `FullBypass` 정책이면 `--sandbox` 없이 돈다(`providers/agy.rs:120-125`). 빠져 있는 것은 af run(원장, 검사, `run.done`) 수준의 코딩이다. Desk는 agy의 `af start`를 `unsupported_af_coding_provider`로 거절한다(`features/af_cli/cli.rs:836-847`, `providers/agy.rs:103`).
-- **구독 봇의 채널 연결은 이미 소유자 전용이다.** 구독 로그인을 쓰는 봇의 채널 바인딩은 `ownerOnlyChat=true`가 아니면 DB 층에서 `subscription_owner_only_required`로 거절된다(`af-desk-db/src/write_bots.rs:1457-1488`, `read_bots.rs:542-613`).
+- **구독 봇의 채널 연결은 이미 소유자 전용이다.** 구독 로그인을 쓰는 봇의 채널 바인딩은 `ownerOnlyChat=true`가 아니면 DB 층에서 `subscription_owner_only_required`로 거절된다(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:1455-1486`, `server-rs/crates/af-desk-db-bots/src/read_bots.rs:585-656`).
 - **계정은 명시로만 고른다.** 확인한 두 경로(`session_runner.rs:2775-2820`, `bot_chat_runner.rs:1989-2035`)는 지정한 계정을 못 찾거나 바뀌었으면 실패한다. 다른 경로에 자동 전환이 있는지는 `[미확인]`이다. agy의 프로바이더 자동 대체는 꺼져 있다(`providers/agy.rs:101`).
 - **한 번 묻고 글만 받는 호출은 agy에 없다.** `text_only_one_shot: false`(`providers/agy.rs:104`).
 - **`FullBypass`는 `allow_always`를 고를 수 있다.** 후보 순서가 `allow_once`, `allow_always`, `reject_once`라서 `allow_once`가 제시되면 그것을 고르고, 없을 때만 `allow_always`로 간다(`agy_acp.rs:79`, `:680-687`, `:1050`). af 코어는 어떤 경우에도 `allow_always`를 고르지 않는다(af 정본 `:411`).
@@ -326,7 +326,7 @@ ADR-0002 §2.3의 구분이다. Desk 쪽 B는 `AFDESK_B_OFF=1`로 꺼진다. af 
 | ADR-0024의 권한 해석, 3중 방어, 작업 폴더 격리, 단일 쓰기 잠금 | `providers/agy.rs:115-128`, `agy_acp.rs:945-1057`, `:2741-2813` (ADR-0024 §4가 이미 A로 분류) |
 | 닫힌 argv와 환경 목록, 정직한 `clientInfo` (T1, T2, T6) | `agy_acp.rs:36-53`, 새 검사 규칙 |
 | 응답 글로 실행을 정하지 않는 규칙 (T3) | ADR-0011, `agy_routing.rs` |
-| 구독 프로바이더의 소유자 전용 실행 (T4) | `af-desk-db/src/write_bots.rs:1457-1488`, 실행 시점 검사 |
+| 구독 프로바이더의 소유자 전용 실행 (T4) | `server-rs/crates/af-desk-db-bots/src/write_bots.rs:1455-1486`, 실행 시점 검사 |
 | af의 OS 샌드박스 프로필, 호출자 HOME의 열거 집합, 그룹 정지, 빌드 게이트 | af 코어 (정본 §8.1) |
 | 기능 표지의 관문과 거절 응답 | ADR-0027 §3 (병합되면) |
 
@@ -935,7 +935,7 @@ Linux cgroups v2 역할 범위는 그대로 유지한다. 코딩 워커 스코�
 | 2 | (a) H5를 번복한다. agy 리뷰어를 조건부로 넣는다: ACP 런처, OS 샌드박스의 리뷰어 프로필, 호출자 HOME 예외. R-1~R-6이 통과하고 kit에 `afdesk/8`이 있는 저장소에서만 풀에 든다. 그 전에는 풀 밖이다. `agy -p` 리뷰어는 만들지 않는다 | §6, af 정본 `:433` |
 | 3 | (a) 프로필에 리뷰어 선언이 없고 독립 단위가 셋이면, 그 run의 워커 프로바이더를 맨 뒤로 보낸 순서에서 앞의 2개만 띄운다. 셋째 슬롯은 프로필에 적을 때만 뜬다 | §4.4, `af:crates/af-cli/src/review.rs:421-445` |
 | 4 | (a) agy 리뷰어 슬롯의 모델은 `gemini-` 접두만 받는다. H6(같은 프로바이더의 모델 2개, 계정 2개는 승인 2로 세지 않는다)은 그대로다 | §4.4, 측정 O-1 |
-| 5 | (a) 구독 로그인 프로바이더의 소유자 전용 실행과 계정 자동 전환 금지를 계약(`CONTRACTS.md` §26.7)에 올리고 실행 시점에도 검사한다. 범위는 구독 로그인 프로바이더 전부다 | §8 T4, `af-desk-db/src/write_bots.rs:1457-1488` |
+| 5 | (a) 구독 로그인 프로바이더의 소유자 전용 실행과 계정 자동 전환 금지를 계약(`CONTRACTS.md` §26.7)에 올리고 실행 시점에도 검사한다. 범위는 구독 로그인 프로바이더 전부다 | §8 T4, `server-rs/crates/af-desk-db-bots/src/write_bots.rs:1455-1486` |
 | 6 | (a) `agy usage --json` 프로브를 채택한다(수동 새로 고침과 300초 캐시). `agy -p`는 제품의 에이전트 실행에 쓰지 않는다. P-1~P-3이 먼저다 | §7, §4.2 |
 
 이 결정으로 함께 정해진 것:

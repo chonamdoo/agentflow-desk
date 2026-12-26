@@ -21,7 +21,7 @@ export function PageHeader({
   return (
     <header
       data-slot="page-header"
-      className="ph min-h-[52px] shrink-0 flex-wrap gap-y-1.5 bg-[var(--bg)] px-4 py-1.5 sm:min-h-[52px] sm:px-6 sm:py-1.5"
+      className="ph min-h-[52px] shrink-0 flex-wrap gap-y-1.5 bg-[var(--paper)] px-4 py-1.5 sm:min-h-[52px] sm:px-6 sm:py-1.5"
     >
       <MobileNavButton />
       {onBack && (

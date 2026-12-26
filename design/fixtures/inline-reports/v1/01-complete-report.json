@@ -1,0 +1,690 @@
+{
+  "fixtureId": "inline-report-01-complete",
+  "description": "KPI·비교 막대·진행률·표 4종이 모두 포함된 정상 보고서와 표준 A2UI v1.0 와이어 계약",
+  "input": {
+    "version": 1,
+    "title": "성능 개선 중간보고",
+    "source": "동일 조건의 회귀 시험(설계 예시)",
+    "asOf": "2026-12-26T10:00:00+09:00",
+    "kpis": [
+      {
+        "label": "응답 시간",
+        "value": 80,
+        "unit": "ms",
+        "baseline": 120
+      },
+      {
+        "label": "처리량",
+        "value": 1500,
+        "unit": "건/초",
+        "baseline": 1000
+      }
+    ],
+    "comparison": {
+      "title": "응답 시간 비교",
+      "unit": "ms",
+      "items": [
+        {
+          "label": "변경 전",
+          "value": 120
+        },
+        {
+          "label": "변경 후",
+          "value": 80
+        }
+      ]
+    },
+    "progress": [
+      {
+        "label": "검증 항목",
+        "current": 6,
+        "total": 8
+      }
+    ],
+    "table": {
+      "columns": [
+        "항목",
+        "변경 전",
+        "변경 후"
+      ],
+      "rows": [
+        [
+          "응답 시간",
+          "120 ms",
+          "80 ms"
+        ],
+        [
+          "처리량",
+          "1000 건/초",
+          "1500 건/초"
+        ]
+      ]
+    }
+  },
+  "mcpResponse": {
+    "schema": "afdesk.inline-report/1",
+    "ok": true,
+    "error": null,
+    "data": {
+      "state": "staged",
+      "sectionCount": 4
+    }
+  },
+  "wire": {
+    "id": "item-rep-001",
+    "kind": "assistant_message",
+    "status": "completed",
+    "text": "응답 시간이 120 ms에서 80 ms로 줄었고, 검증 항목은 8개 중 6개를 마쳤습니다.",
+    "genuiBlocks": [
+      {
+        "blockId": "item-rep-001:0",
+        "fenceIndex": 0,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "성능 개선 중간보고 — 핵심 수치",
+          "columns": [
+            "지표",
+            "값",
+            "기준값",
+            "차이",
+            "증감률"
+          ],
+          "rows": [
+            [
+              "응답 시간",
+              "80 ms",
+              "120 ms",
+              "-40 ms",
+              "-33.3%"
+            ],
+            [
+              "처리량",
+              "1500 건/초",
+              "1000 건/초",
+              "+500 건/초",
+              "+50.0%"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-001:0",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "지표"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "값"
+            },
+            {
+              "id": "af_hdr_2",
+              "component": "Text",
+              "text": "기준값"
+            },
+            {
+              "id": "af_hdr_3",
+              "component": "Text",
+              "text": "차이"
+            },
+            {
+              "id": "af_hdr_4",
+              "component": "Text",
+              "text": "증감률"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1",
+                "af_hdr_2",
+                "af_hdr_3",
+                "af_hdr_4"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "응답 시간"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "80 ms"
+            },
+            {
+              "id": "af_cell_0_2",
+              "component": "Text",
+              "text": "120 ms"
+            },
+            {
+              "id": "af_cell_0_3",
+              "component": "Text",
+              "text": "-40 ms"
+            },
+            {
+              "id": "af_cell_0_4",
+              "component": "Text",
+              "text": "-33.3%"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1",
+                "af_cell_0_2",
+                "af_cell_0_3",
+                "af_cell_0_4"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "처리량"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "1500 건/초"
+            },
+            {
+              "id": "af_cell_1_2",
+              "component": "Text",
+              "text": "1000 건/초"
+            },
+            {
+              "id": "af_cell_1_3",
+              "component": "Text",
+              "text": "+500 건/초"
+            },
+            {
+              "id": "af_cell_1_4",
+              "component": "Text",
+              "text": "+50.0%"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1",
+                "af_cell_1_2",
+                "af_cell_1_3",
+                "af_cell_1_4"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "성능 개선 중간보고 — 핵심 수치",
+            "report": {
+              "role": "kpi",
+              "source": "동일 조건의 회귀 시험(설계 예시)",
+              "asOf": "2026-12-26T10:00:00+09:00",
+              "items": [
+                {
+                  "label": "응답 시간",
+                  "value": 80,
+                  "unit": "ms",
+                  "baseline": 120,
+                  "delta": -40,
+                  "deltaPct": -33.3
+                },
+                {
+                  "label": "처리량",
+                  "value": 1500,
+                  "unit": "건/초",
+                  "baseline": 1000,
+                  "delta": 500,
+                  "deltaPct": 50.0
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "blockId": "item-rep-001:1",
+        "fenceIndex": 1,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "응답 시간 비교",
+          "columns": [
+            "항목",
+            "값"
+          ],
+          "rows": [
+            [
+              "변경 전",
+              "120 ms"
+            ],
+            [
+              "변경 후",
+              "80 ms"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-001:1",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "항목"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "값"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "변경 전"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "120 ms"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "변경 후"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "80 ms"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "응답 시간 비교",
+            "report": {
+              "role": "comparison",
+              "source": "동일 조건의 회귀 시험(설계 예시)",
+              "asOf": "2026-12-26T10:00:00+09:00",
+              "unit": "ms",
+              "barBps": [
+                10000,
+                6667
+              ],
+              "items": [
+                {
+                  "label": "변경 전",
+                  "value": 120,
+                  "barBps": 10000
+                },
+                {
+                  "label": "변경 후",
+                  "value": 80,
+                  "barBps": 6667
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "blockId": "item-rep-001:2",
+        "fenceIndex": 2,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "성능 개선 중간보고 — 진행률",
+          "columns": [
+            "항목",
+            "진행"
+          ],
+          "rows": [
+            [
+              "검증 항목",
+              "6/8 · 75%"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-001:2",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "항목"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "진행"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "검증 항목"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "6/8 · 75%"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "성능 개선 중간보고 — 진행률",
+            "report": {
+              "role": "progress",
+              "source": "동일 조건의 회귀 시험(설계 예시)",
+              "asOf": "2026-12-26T10:00:00+09:00",
+              "barBps": [
+                7500
+              ],
+              "items": [
+                {
+                  "label": "검증 항목",
+                  "current": 6,
+                  "total": 8,
+                  "barBps": 7500,
+                  "display": "6/8 · 75%",
+                  "isComplete": false
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "blockId": "item-rep-001:3",
+        "fenceIndex": 3,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "성능 개선 중간보고 — 세부 표",
+          "columns": [
+            "항목",
+            "변경 전",
+            "변경 후"
+          ],
+          "rows": [
+            [
+              "응답 시간",
+              "120 ms",
+              "80 ms"
+            ],
+            [
+              "처리량",
+              "1000 건/초",
+              "1500 건/초"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-001:3",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "항목"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "변경 전"
+            },
+            {
+              "id": "af_hdr_2",
+              "component": "Text",
+              "text": "변경 후"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1",
+                "af_hdr_2"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "응답 시간"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "120 ms"
+            },
+            {
+              "id": "af_cell_0_2",
+              "component": "Text",
+              "text": "80 ms"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1",
+                "af_cell_0_2"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "처리량"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "1000 건/초"
+            },
+            {
+              "id": "af_cell_1_2",
+              "component": "Text",
+              "text": "1500 건/초"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1",
+                "af_cell_1_2"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "성능 개선 중간보고 — 세부 표",
+            "report": {
+              "role": "table",
+              "source": "동일 조건의 회귀 시험(설계 예시)",
+              "asOf": "2026-12-26T10:00:00+09:00"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "placement": "above_prose",
+    "groupAsSingleReport": true,
+    "blockCount": 4,
+    "roles": [
+      "kpi",
+      "comparison",
+      "progress",
+      "table"
+    ],
+    "showCompletionBadge": false,
+    "showReadyToMerge": false,
+    "showServerVerifiedBadge": false,
+    "sourceLabelMode": "agent_provided_text",
+    "sideEffects": {
+      "botApprovals": 0,
+      "afMutations": 0,
+      "toolReinvocations": 0
+    }
+  }
+}

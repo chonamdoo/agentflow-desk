@@ -12,7 +12,7 @@ public enum AppTab: String, CaseIterable, Hashable, Sendable {
 
     public var title: String {
         switch self {
-        case .home: return "홈"
+        case .home: return "대화"
         case .confirmations: return "확인"
         case .projects: return "프로젝트"
         case .bots: return "봇"

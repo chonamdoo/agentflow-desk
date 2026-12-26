@@ -242,7 +242,7 @@ CREATE_V4_ARGS=(
   --source-ranges=0.0.0.0/0
   --target-tags="$NETWORK_TAG"
   --priority="$PRIORITY"
-  --description="AgentFlow Desk zero public ingress (Tailscale only)"
+  --description="Nara zero public ingress (Tailscale only)"
 )
 
 CREATE_V6_ARGS=(
@@ -255,7 +255,7 @@ CREATE_V6_ARGS=(
   --source-ranges=::/0
   --target-tags="$NETWORK_TAG"
   --priority="$PRIORITY"
-  --description="AgentFlow Desk zero public IPv6 ingress (Tailscale only)"
+  --description="Nara zero public IPv6 ingress (Tailscale only)"
 )
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -302,9 +302,9 @@ apply_deny_rule() {
   fi
 }
 
-apply_deny_rule "$RULE_NAME" "0.0.0.0/0" "AgentFlow Desk zero public ingress (Tailscale only)"
+apply_deny_rule "$RULE_NAME" "0.0.0.0/0" "Nara zero public ingress (Tailscale only)"
 if [ "$INCLUDE_IPV6" -eq 1 ]; then
-  apply_deny_rule "${RULE_NAME}-v6" "::/0" "AgentFlow Desk zero public IPv6 ingress (Tailscale only)"
+  apply_deny_rule "${RULE_NAME}-v6" "::/0" "Nara zero public IPv6 ingress (Tailscale only)"
 fi
 
 TMP_JSON=$(mktemp)

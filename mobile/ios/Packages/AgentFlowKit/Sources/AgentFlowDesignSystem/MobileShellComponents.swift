@@ -158,7 +158,7 @@ public struct AgentFlowSegmentedTabs<Item: Hashable>: View {
                         .background(active ? palette.accentTint : inactiveFill, in: shape)
                         .overlay {
                             if separated {
-                                shape.strokeBorder(active ? palette.accent : palette.line, lineWidth: AgentFlowBorder.hairline)
+                                shape.strokeBorder(active ? palette.line2 : palette.line, lineWidth: AgentFlowBorder.hairline)
                             }
                         }
                         .contentShape(Rectangle())

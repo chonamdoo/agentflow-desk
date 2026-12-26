@@ -146,7 +146,7 @@ public struct ThreadsView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(
-                            title: "연결된 Desk가 없습니다",
+                            title: "연결된 Nara가 없습니다",
                             detail: "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
                             actionTitle: "기기 연결",
                             action: onPair
@@ -255,7 +255,7 @@ public struct ThreadsView: View {
                         )
                     }
                     if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
-                        EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
+                        EmptyStateCard(title: "봇이 없습니다", detail: "Nara에 등록된 봇이 생기면 여기에 표시됩니다.")
                     } else if connection.state.activeProfile != nil, !trimmedQuery.isEmpty, visibleBots.isEmpty && visibleRooms.isEmpty {
                         EmptyStateCard(title: "일치하는 봇이 없습니다", detail: "다른 봇이나 그룹 이름으로 검색해 보세요.")
                     }
@@ -498,7 +498,7 @@ public struct ThreadsView: View {
                 pendingDeleteBot = nil
             }
         } message: { bot in
-            Text("\(bot.displayName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
+            Text(UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName))
         }
         .onAppear {
             if connection.state.activeProfile != nil {
@@ -571,6 +571,7 @@ public struct BotLiveRunView: View {
     private let attachedMaterial: AttachedMaterialDraft?
     private let materialSendRefusal: MaterialSendRefusalKind?
     private let onClearAttachedMaterial: (() -> Void)?
+    private let materialAccess: ComposerMaterialAccess?
     private let onLoadResultChecklist: ((String) -> Void)?
     private let onToggleResultChecklistItem: ((String, String, Bool, String?) -> Void)?
     private let mcpInstalls: [McpInstallSummary]
@@ -653,6 +654,7 @@ public struct BotLiveRunView: View {
     @State private var deepDrill: Bool
     @State private var attachments: [ChatAttachmentDraft] = []
     @State private var attachmentError: String?
+    @State private var choosingMaterial = false
     @State private var diagnosticsExpanded = false
     @State private var runStartedAt: Date?
     @State private var lastEventAt: Date?
@@ -707,6 +709,7 @@ public struct BotLiveRunView: View {
         attachedMaterial: AttachedMaterialDraft? = nil,
         materialSendRefusal: MaterialSendRefusalKind? = nil,
         onClearAttachedMaterial: (() -> Void)? = nil,
+        materialAccess: ComposerMaterialAccess? = nil,
         onLoadResultChecklist: ((String) -> Void)? = nil,
         onToggleResultChecklistItem: ((String, String, Bool, String?) -> Void)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
@@ -804,6 +807,7 @@ public struct BotLiveRunView: View {
         self.attachedMaterial = attachedMaterial
         self.materialSendRefusal = materialSendRefusal
         self.onClearAttachedMaterial = onClearAttachedMaterial
+        self.materialAccess = materialAccess
         self.onLoadResultChecklist = onLoadResultChecklist
         self.onToggleResultChecklistItem = onToggleResultChecklistItem
         self.mcpInstalls = mcpInstalls
@@ -963,6 +967,14 @@ public struct BotLiveRunView: View {
         return (.idle, .idle)
     }
 
+    nonisolated static func headerBadge(for card: CardState, isKnownBot: Bool) -> CardState? {
+        card == .idle && !isKnownBot ? nil : card
+    }
+
+    nonisolated static func composerPlaceholder(botName: String, isKnownBot: Bool) -> String {
+        isKnownBot ? "\(botName)에게 말하기" : "봇에게 말하기"
+    }
+
     public nonisolated static func shouldAnchorToBottom(
         persistedCount: Int,
         streamCount: Int,
@@ -982,6 +994,7 @@ public struct BotLiveRunView: View {
             hasInterrupt: state.activeInterrupt != nil,
             isRunning: state.isRunning
         )
+        let badge = Self.headerBadge(for: header.card, isKnownBot: botSummary != nil)
         let transcript = ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
@@ -990,16 +1003,19 @@ public struct BotLiveRunView: View {
                         preset: botSummary?.avatarPreset,
                         state: header.character,
                         size: 38,
-                        groundColor: palette.bg
+                        groundColor: palette.bg,
+                        showPip: badge != nil
                     )
                     VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                         Text(botName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
-                        Text(connectionLabel(state.connectionStatus))
+                        Text(Self.connectionLabel(state.connectionStatus))
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
                     Spacer(minLength: 0)
-                    CardStateBadge(state: header.card)
+                    if let badge {
+                        CardStateBadge(state: badge)
+                    }
                 }
 
                 if let botSummary {
@@ -1395,8 +1411,8 @@ public struct BotLiveRunView: View {
                     AttachedMaterialBar(
                         material: attachedMaterial,
                         refusal: materialSendRefusal,
-                        onRefreshMaterial: nil,
-                        onSwitchTarget: nil,
+                        onRefreshMaterial: openMaterialPicker,
+                        onSwitchTarget: openMaterialPicker,
                         onUnlink: { onClearAttachedMaterial?() }
                     )
                     .padding(.horizontal, AgentFlowSpace.u4)
@@ -1424,7 +1440,7 @@ public struct BotLiveRunView: View {
                 UnifiedChatComposer(
                     text: $draft,
                     voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
-                    placeholder: "\(botName)에게 말하기",
+                    placeholder: Self.composerPlaceholder(botName: botName, isKnownBot: botSummary != nil),
                     compactPlaceholder: "봇과 대화",
                     isSending: sending,
                     canSend: canSend,
@@ -1434,6 +1450,8 @@ public struct BotLiveRunView: View {
                     onStop: stopActionIfAllowed,
                     isFocused: $composerFocused,
                     directoryTarget: .bot(botId),
+                    quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),
+                    onQuickAction: { _ in openMaterialPicker?() },
                     attachments: $attachments,
                     onAttachmentError: { attachmentError = $0 },
                     modelConfig: modelRepository.map { repo in
@@ -1460,6 +1478,7 @@ public struct BotLiveRunView: View {
                         composerFocused = false
                     }
                 )
+                .composerMaterialPicker(isPresented: $choosingMaterial, access: materialAccess)
             }
         }
         .screenBackground(palette)
@@ -1470,13 +1489,13 @@ public struct BotLiveRunView: View {
         }
         .onChange(of: draft) { _, updated in
             guard syncedDraftBotId == botId else { return }
-            let nextSnapshot = ComposerDraftSnapshot(text: updated, attachments: attachments)
+            let nextSnapshot = ComposerDraftSnapshot(text: updated, attachments: attachments, attachedMaterial: attachedMaterial)
             guard nextSnapshot != storedDraft else { return }
             onUpdateDraft?(nextSnapshot)
         }
         .onChange(of: attachments) { _, updated in
             guard syncedDraftBotId == botId else { return }
-            let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated)
+            let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated, attachedMaterial: attachedMaterial)
             guard nextSnapshot != storedDraft else { return }
             onUpdateDraft?(nextSnapshot)
         }
@@ -1541,7 +1560,7 @@ public struct BotLiveRunView: View {
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("\(botName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
+            Text(UserFacingCopy.deleteBotConfirmMessage(botName: botName))
         }
         .sheet(item: $workspaceSheetPresentation) { presentation in
             let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(
@@ -1649,7 +1668,7 @@ public struct BotLiveRunView: View {
                 consume: { onConsumeInitialDraft?() }
             )
             if storedDraft.text.isEmpty && !draft.isEmpty {
-                onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: attachments))
+                onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: attachments, attachedMaterial: attachedMaterial))
             }
             if state.isRunning, runStartedAt == nil {
                 runStartedAt = Date()
@@ -1963,6 +1982,14 @@ public struct BotLiveRunView: View {
         }
     }
 
+    private var openMaterialPicker: (() -> Void)? {
+        guard canCompose, materialAccess?.canAttach == true else { return nil }
+        return {
+            composerFocused = false
+            choosingMaterial = true
+        }
+    }
+
     private var canCompose: Bool {
         sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
             && MobileBotActionGate.allowsPrompt(state: botSummary?.state, toggling: botToggleBusy)
@@ -1983,13 +2010,14 @@ public struct BotLiveRunView: View {
         }
     }
 
-    private func connectionLabel(_ status: AgUiStreamConnectionStatus) -> String {
+    nonisolated static func connectionLabel(_ status: AgUiStreamConnectionStatus) -> String {
         switch status {
         case .disconnected: return "연결 끊김"
         case .connecting: return "연결 중"
         case .connected: return "연결됨"
         case .reconnecting(let attempt): return "다시 연결 중… (\(attempt)회)"
-        case .failed(let message): return "연결 실패 · \(message)"
+        case .failed(let message):
+            return "연결 실패 · \(UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "서버가 이 대화를 열지 않았습니다."))"
         }
     }
 
@@ -2243,7 +2271,7 @@ public struct BotLiveRunView: View {
                                     .foregroundStyle(palette.badgeTextColor(for: .running, isDark: colorScheme == .dark))
                             }
                             if let nextRun = routine.nextRunDate {
-                                Text("다음: \(nextRun.formatted(date: .abbreviated, time: .shortened))")
+                                Text("다음: \(UserFacingCopy.formatDateTimeKo(nextRun, dateStyle: .abbreviated))")
                                     .font(AgentFlowFont.monoXxs)
                                     .foregroundStyle(palette.fg3)
                             } else if let cron = routine.cron, !cron.isEmpty {
@@ -2527,7 +2555,6 @@ public enum WorkingCardMapper {
                     id: "\(bot.id)-active",
                     kind: .command,
                     label: stage.defaultStepLabelKo,
-                    detail: bot.activeRunId,
                     status: .running
                 )
             case .blocked:
@@ -2537,7 +2564,6 @@ public enum WorkingCardMapper {
                     id: "\(bot.id)-failed",
                     kind: .command,
                     label: "명령 실행 실패",
-                    detail: bot.activeRunId,
                     status: .failed
                 )
             case .paused:
@@ -2808,7 +2834,7 @@ public struct BotThreadQaCardView: View {
         self.onOpenDetail = onOpenDetail
     }
 
-    public static let appSourceBadgeText = "AgentFlow가 만든 카드"
+    public static let appSourceBadgeText = "Nara가 만든 카드"
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -2820,7 +2846,7 @@ public struct BotThreadQaCardView: View {
                     Image(systemName: "checkmark")
                         .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
                         .foregroundStyle(palette.fg3)
-                    Text("\(approvedBy) 승인함 · \(request.shortPayloadSha)")
+                    Text("\(UserFacingCopy.actorLabelKo(approvedBy)) 승인함 · \(request.shortPayloadSha)")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)

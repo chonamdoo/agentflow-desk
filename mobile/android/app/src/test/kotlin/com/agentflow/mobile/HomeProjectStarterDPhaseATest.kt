@@ -351,8 +351,8 @@ class HomeProjectStarterDPhaseATest {
             assertEquals(98f, (first.bottom - first.top).value, 0.5f)
             assertEquals(8f, (next.top - first.bottom).value, 0.5f)
             assertTrue(label.top - first.top >= 60.dp)
-            assertEquals(28f, plus.left.value, 0.5f)
-            assertEquals(692f, send.right.value, 0.5f)
+            assertEquals(29f, plus.left.value, 0.5f)
+            assertEquals(691f, send.right.value, 0.5f)
         }
     }
 

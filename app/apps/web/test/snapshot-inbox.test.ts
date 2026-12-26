@@ -1,12 +1,13 @@
 import type { Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
-import { snapshotKey, useSnapshot } from "@/lib/queries";
+import { snapshotKey, useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
+import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import {
   approvalItem,
   createMockWebSocketClass,
@@ -339,4 +340,94 @@ describe("snapshot inbox refetch", () => {
       }
     },
   );
+
+  it("skips rerendering unrelated snapshot selectors when another session updates", async () => {
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    const target = baseSnapshot.sessions[0];
+    const other = baseSnapshot.sessions[1];
+    if (!target || !other) throw new Error("Expected at least two sessions");
+    const initial: Snapshot = { ...baseSnapshot, af: undefined };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(snapshotKey, initial);
+    const wrapper = snapshotHookWrapper(client, queryClient);
+
+    let projectsRenders = 0;
+    let filteredRenders = 0;
+    let optionalCapsRenders = 0;
+    let loadedUndefinedRenders = 0;
+    let otherTitleRenders = 0;
+
+    const projectsHook = renderHook(
+      () => {
+        projectsRenders += 1;
+        return useSnapshotData((s) => s.projects, []);
+      },
+      { wrapper },
+    );
+    const filteredHook = renderHook(
+      () => {
+        filteredRenders += 1;
+        return useSnapshotData((s) => s.sessions.filter((x) => x.id === target.id), []);
+      },
+      { wrapper },
+    );
+    const optionalCapsHook = renderHook(
+      () => {
+        optionalCapsRenders += 1;
+        return useOptionalSnapshotData((s) => s.capabilities, undefined);
+      },
+      { wrapper },
+    );
+    const loadedUndefinedHook = renderHook(
+      () => {
+        loadedUndefinedRenders += 1;
+        return useSnapshotData((s) => s.af?.hold, null);
+      },
+      { wrapper },
+    );
+    const otherTitleHook = renderHook(
+      () => {
+        otherTitleRenders += 1;
+        return useSnapshotData((s) => s.sessions.find((x) => x.id === other.id)?.title, undefined);
+      },
+      { wrapper },
+    );
+
+    try {
+      const projectsBefore = projectsRenders;
+      const filteredBefore = filteredRenders;
+      const optionalCapsBefore = optionalCapsRenders;
+      const loadedUndefinedBefore = loadedUndefinedRenders;
+      const otherTitleBefore = otherTitleRenders;
+
+      act(() => {
+        queryClient.setQueryData<Snapshot>(snapshotKey, (prev) =>
+          prev
+            ? applyDomainEvent(prev, {
+                seq: prev.seq + 1,
+                sessionId: other.id,
+                ts: prev.generatedAt,
+                type: "session.updated",
+                payload: { session: { ...other, title: "Updated session title" } },
+              })
+            : prev,
+        );
+      });
+
+      await waitFor(() => expect(otherTitleHook.result.current).toBe("Updated session title"));
+      expect(projectsRenders).toBe(projectsBefore);
+      expect(filteredRenders).toBe(filteredBefore);
+      expect(optionalCapsRenders).toBe(optionalCapsBefore);
+      expect(loadedUndefinedRenders).toBe(loadedUndefinedBefore);
+      expect(loadedUndefinedHook.result.current).toBeUndefined();
+      expect(otherTitleRenders).toBe(otherTitleBefore + 1);
+    } finally {
+      projectsHook.unmount();
+      filteredHook.unmount();
+      optionalCapsHook.unmount();
+      loadedUndefinedHook.unmount();
+      otherTitleHook.unmount();
+    }
+  });
 });

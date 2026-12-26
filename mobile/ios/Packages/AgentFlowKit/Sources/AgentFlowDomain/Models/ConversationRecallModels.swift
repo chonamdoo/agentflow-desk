@@ -627,7 +627,7 @@ public enum ConversationRecallBlockReason: Error, LocalizedError, Sendable, Equa
         case .revisionChanged, .sourceRevisionMismatch:
             return "원문이 바뀌었습니다. 원문을 다시 확인하고 선택해 주세요."
         case .hostContextChanged:
-            return "연결된 Desk 호스트나 프로젝트가 바뀌어 선택을 초기화했습니다."
+            return "연결된 Nara 호스트나 프로젝트가 바뀌어 선택을 초기화했습니다."
         case .sourceItemNotFound:
             return "원문이 삭제됐거나 찾을 수 없습니다."
         case .approvalRevoked:
@@ -869,7 +869,7 @@ public enum ConversationRecallPolicy {
                 return .requestFailed(domainError.userFacingMessageKo)
             }
         }
-        return .requestFailed(error.localizedDescription)
+        return .requestFailed(UserFacingCopy.errorMessageKo(error))
     }
 
     public static func classifyCode(

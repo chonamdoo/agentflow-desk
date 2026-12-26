@@ -171,7 +171,7 @@ mod tests {
     struct DataDir(PathBuf);
 
     impl DataDir {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("af-run-start-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("mkdir");
             fake_retro::install(&dir);

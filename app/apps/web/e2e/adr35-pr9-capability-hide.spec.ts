@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
+import { buildSkillZip } from "./support/skill-zip";
 
 const AVAILABLE_CAPABILITY_IDS = [
   "bots.workflow_handoff_steps",
@@ -20,6 +21,8 @@ const DISABLED_CAPABILITY_IDS = [
   "af.effort_max",
   "af.unverified_start_models",
 ] as const;
+
+const PINNED_SKILL_ID = "pr9-verify-skill";
 
 async function api<T>(server: E2eServer, page: Page, method: string, path: string, body?: unknown) {
   const res = await page.request.fetch(`${server.url}/api${path}`, {
@@ -66,7 +69,7 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
     const projectId = createdProject.project?.id ?? createdProject.id ?? "";
     expect(projectId).toBeTruthy();
 
-    const projDb = new DatabaseSync(join(server.home, "projection.db"));
+    const projDb = new DatabaseSync(join(server.home, "projection.db"), { timeout: 5_000 });
     try {
       projDb.exec(`
         CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT);
@@ -170,6 +173,23 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
         },
       ],
     });
+    const skillZip = buildSkillZip([
+      {
+        path: `${PINNED_SKILL_ID}/SKILL.md`,
+        content: `---\nname: ${PINNED_SKILL_ID}\nversion: 1.0.0\ndescription: Verify workflow skills section\n---\n# PR9 Verify Skill\n`,
+      },
+    ]);
+    await api(server, page, "POST", `/bots/${encodeURIComponent(pr9BotId)}/skills/import`, {
+      zipBase64: skillZip.toString("base64"),
+      fileName: `${PINNED_SKILL_ID}.zip`,
+    });
+    const botSkills = await api<{
+      skills?: Array<{ skillId?: string; name?: string; pinnedBy?: string }>;
+    }>(server, page, "GET", `/bots/${encodeURIComponent(pr9BotId)}/skills`);
+    expect(botSkills.skills).toHaveLength(1);
+    expect(botSkills.skills?.[0]?.skillId).toBe(PINNED_SKILL_ID);
+    expect(botSkills.skills?.[0]?.name).toBe(PINNED_SKILL_ID);
+    expect(botSkills.skills?.[0]?.pinnedBy).toBe("owner");
 
     await test.step("Settings shows the prFeedback row, the utility section and its picker and command palette entries", async () => {
       await page.goto(`${server.url}/settings/general`);
@@ -181,6 +201,7 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
         .evaluateAll((links) => links.map((link) => link.getAttribute("data-section")));
       expect(pickerValues).toContain("general");
       expect(pickerValues).toContain("utility");
+      expect(pickerValues).not.toContain("code-review");
       await expect(page.getByTestId("settings-pr-feedback-row")).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({
@@ -223,13 +244,14 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
 
     await test.step("Bots inspector shows delegate steps, trigger/skills sections, and the run_once_on_wake routine default", async () => {
       await page.goto(`${server.url}/bots`);
-      await expect(page.getByTestId("bot-workspace")).toBeVisible();
+      await expect(page.getByTestId("bots-page")).toBeVisible();
       const botLink = page
         .getByTestId("sidebar-bots-section")
         .getByRole("link", { name: /PR9 Verify Bot/ })
         .first();
       await expect(botLink).toBeVisible();
       await botLink.click();
+      await expect(page.getByTestId("bot-workspace")).toBeVisible();
       const toggleInspectorBtn = page.getByTestId("toggle-inspector-btn");
       await expect(toggleInspectorBtn).toBeVisible();
       await expect(toggleInspectorBtn).toHaveAttribute("aria-expanded", "false");
@@ -258,6 +280,11 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
       expect(stepKinds).toContain("delegate_af");
       await expect(inspector.getByTestId("workflow-trigger-section")).toBeVisible();
       await expect(inspector.getByTestId("workflow-skills-section")).toBeVisible();
+      await expect(
+        inspector
+          .getByTestId("workflow-skills-section")
+          .getByRole("button", { name: PINNED_SKILL_ID, exact: true }),
+      ).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-bots-workflow.png"),
@@ -313,29 +340,31 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
         return item.automation.guards;
       };
       const policies = [
-        { label: "Skip if running", value: "skip-if-running" },
-        { label: "Queue behind", value: "queue" },
-        { label: "Run anyway", value: "run-anyway" },
+        { label: "건너뛰기", value: "skip-if-running" },
+        { label: "뒤에 줄 서기", value: "queue" },
+        { label: "그대로 실행", value: "run-anyway" },
       ];
       for (const [index, policy] of policies.entries()) {
         await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/automations/new`);
-        await page.getByRole("textbox", { name: "Name" }).fill(`Guards ${policy.value}`);
+        await page
+          .getByRole("textbox", { name: "이름", exact: true })
+          .fill(`Guards ${policy.value}`);
         await page.locator('[contenteditable="true"]').first().click();
         await page.keyboard.type("Run deterministic check.");
         await page.getByTestId("advanced").locator("summary").click();
         await page.getByRole("button", { name: policy.label, exact: true }).click();
         const custom = index > 0;
         if (custom) {
-          await page.getByLabel("Concurrent runs").fill("2");
-          await page.getByLabel("Most runs per day").fill("3");
-          await page.getByRole("switch", { name: "Quiet hours" }).click();
-          await page.getByRole("switch", { name: "Catch up a missed run" }).click();
+          await page.getByLabel("동시 실행 수").fill("2");
+          await page.getByLabel("하루 최대 실행 수").fill("3");
+          await page.getByRole("switch", { name: "조용한 시간" }).click();
+          await page.getByRole("switch", { name: "놓친 실행 따라잡기" }).click();
         }
         const created = page.waitForResponse(
           (res) =>
             new URL(res.url()).pathname === "/api/automations" && res.request().method() === "POST",
         );
-        await page.getByRole("button", { name: /^Save$/i }).click();
+        await page.getByRole("button", { name: "저장", exact: true }).click();
         const response = await created;
         expect(response.status()).toBe(201);
         const { automation } = (await response.json()) as { automation: { id: string } };

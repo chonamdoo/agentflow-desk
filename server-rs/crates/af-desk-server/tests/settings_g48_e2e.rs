@@ -140,6 +140,10 @@ async fn g48_image_engines_reports_real_availability_overrides_and_daily_usage()
         .expect("project id")
         .to_string();
 
+    let (st, fresh) = api_req(h.port(), Method::GET, "/api/secrets", None).await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["keys"], json!([]));
+
     let (st, initial) = api_req(h.port(), Method::GET, "/api/images/engines", None).await;
     assert_eq!(st, StatusCode::OK, "{initial}");
     let engines = initial["engines"].as_array().expect("engines array");
@@ -299,6 +303,73 @@ async fn g48_image_engines_reports_real_availability_overrides_and_daily_usage()
             json!("images.connection_test")
         );
     }
+
+    let fake_values = [
+        "gem-test-key-0001",
+        "sk-test-openai-0001",
+        "sk-fake-novel-never-echo",
+    ];
+    let saved_secret_keys = [
+        "gemini.apiKey",
+        "openai.apiKey",
+        "provider.novel-test-9.apiKey",
+    ];
+
+    let (st, _) = api_req(
+        h.port(),
+        Method::PUT,
+        "/api/secrets/provider.novel-test-9.apiKey",
+        Some(json!({ "value": fake_values[2] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, saved) = api_req(h.port(), Method::GET, "/api/secrets", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let saved_str = saved.to_string();
+    for val in fake_values {
+        assert!(!saved_str.contains(val));
+    }
+    assert_eq!(saved["backend"], "file");
+    let saved_secrets = saved["secrets"].as_array().expect("secrets");
+    for k in saved_secret_keys {
+        assert!(
+            saved_secrets
+                .iter()
+                .any(|item| item["key"] == k && item["configured"] == true),
+            "missing {k}: {saved}"
+        );
+    }
+    assert_eq!(
+        saved["keys"],
+        json!([
+            { "key": "openai.apiKey", "set": true },
+            { "key": "gemini.apiKey", "set": true }
+        ])
+    );
+    assert_eq!(
+        saved["providerKeys"],
+        json!([{ "key": "provider.novel-test-9.apiKey", "set": true }])
+    );
+
+    for k in saved_secret_keys {
+        let (st, _) = api_req(h.port(), Method::DELETE, &format!("/api/secrets/{k}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, cleared) = api_req(h.port(), Method::GET, "/api/secrets", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cleared_str = cleared.to_string();
+    for val in fake_values {
+        assert!(!cleared_str.contains(val));
+    }
+    assert_eq!(cleared["backend"], "file");
+    let cleared_secrets = cleared["secrets"].as_array().expect("secrets");
+    for k in saved_secret_keys {
+        assert!(!cleared_secrets.iter().any(|item| item["key"] == k));
+    }
+    assert_eq!(cleared["keys"], json!([]));
+    assert_eq!(cleared["providerKeys"], json!([]));
 
     h.shutdown().await;
 }

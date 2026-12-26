@@ -118,12 +118,16 @@ struct ProjectWorkspace: View {
             case .archive:
                 ArchivedSessions(project: project, store: store, connection: connection)
             case .environment:
+                let autonomyLabel = UserFacingCopy.sessionAutonomyLabelKo(project.autonomy) ?? (project.autonomy ?? "기본값")
                 KeyValueCard(rows: [
                     ("제공자", project.defaultProvider ?? "작업 공간 기본값"),
                     ("모델", project.defaultModel ?? "작업 공간 기본값"),
                     ("추론 강도", project.defaultEffort ?? "기본값"),
-                    ("권한", project.autonomy ?? "기본값")
+                    ("권한", autonomyLabel)
                 ])
+                if let autonomyDescription = UserFacingCopy.sessionAutonomyDescriptionKo(project.autonomy) {
+                    Text(autonomyDescription).font(.footnote)
+                }
                 Text("변경한 기본값은 새 세션에만 적용됩니다. 실행 권한은 서버가 결정합니다.").font(.footnote)
                 Button("프로젝트 환경 편집") { editingEnvironment = true }
                     .disabled(!connection.state.canEditWorkspace)
@@ -140,13 +144,14 @@ struct ProjectWorkspace: View {
                 if project.githubRepository != nil {
                     Button("GitHub 연결 해제", role: .destructive) { disconnecting = true }
                         .disabled(!connection.state.canEditWorkspace || action.busy)
-                        .confirmationDialog("\(project.name)의 GitHub 연결을 해제할까요?", isPresented: $disconnecting, titleVisibility: .visible) {
+                        .alert("\(project.name)의 GitHub 연결을 해제할까요?", isPresented: $disconnecting) {
                             Button("연결 해제", role: .destructive) { refreshGit(disconnect: true) }
+                            Button("취소", role: .cancel) {}
                         }
                 }
             case .pm:
                 if let session = project.visibleManager(fallback: pm) {
-                    KeyValueCard(rows: [("담당 PM", session.title), ("제공자", session.provider ?? "정보 없음"), ("모델", session.model ?? "정보 없음"), ("상태", session.statusLabelKo)])
+                    KeyValueCard(rows: [("담당 PM", session.title), ("제공자", session.provider.map { ComposerModelFormatters.providerDisplayName($0) } ?? "정보 없음"), ("모델", session.model ?? "정보 없음"), ("상태", session.statusLabelKo)])
                     Button("담당 PM과 대화 열기") { open?(session, project) }
                 } else {
                     Text("연결된 PM 대화가 없습니다.")
@@ -312,8 +317,9 @@ struct SessionActions: View {
                 } else if !effectivelyArchived {
                     Button("보관") { confirming = true }
                         .disabled(session.isActiveTurn)
-                        .confirmationDialog("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming, titleVisibility: .visible) {
+                        .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming) {
                             Button("보관", role: .destructive) { archive(true) }
+                            Button("취소", role: .cancel) {}
                         } message: {
                             Text("실행 중인 작업은 중단되며, 전용 작업 폴더가 삭제될 수 있습니다. 대화를 복원해도 작업 폴더는 복구되지 않습니다.")
                         }

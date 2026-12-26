@@ -1,13 +1,13 @@
 mod home;
 
 use super::fair_limits::StartPermit;
-use crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use af_desk_db::{
     DbError, DeskDb, NewPmSwarmSlice, NewPmWorkTask, PmSwarmSlice, PmWorkPlanInput, SliceMode,
@@ -29,7 +29,9 @@ use super::pm_work_plan::{
     extend_slice_schema, move_rejected_dependents, new_work_task, stored_slice_json,
 };
 use super::pm_workflow::{self, PlanComposition};
-use super::role_wake::{RoleTarget, WakeGrant};
+use super::role_wake::{HomeWakePort, RoleTarget, WakeGrant};
+use crate::http_primitives::run_db;
+use crate::mcp_caller::redact_mcp_output;
 use crate::mcp_contract::{
     ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
 };
@@ -38,8 +40,6 @@ use crate::readonly_brief_mcp::{
     MCP_PATH, McpResponse, PROTOCOL_VERSIONS, TempMcpConfigFile, accept_connections,
     handle_mcp_request, random_bearer_token, respond_jsonrpc,
 };
-use crate::routes_batch1::run_db;
-use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
 
 /// Canonical MCP server name for the per-turn PM board server.
 pub const PM_MCP_SERVER_NAME: &str = "afdesk_pm";
@@ -68,8 +68,7 @@ pub const PM_WORKER_DIGEST_SCHEMA_ID: &str = "afdesk.pm-worker-digest/1";
 /// Hard byte ceiling for the `data` object of every bounded `afdesk_pm` read result.
 pub const PM_MCP_OUTPUT_LIMIT_BYTES: usize = 4096;
 
-/// Default per-turn call cap shared by `afdesk_ro` and the `afdesk_pm` read tools.
-pub const MAX_SHARED_READS_PER_TURN: usize = 12;
+pub use crate::role_turn_types::{MAX_SHARED_READS_PER_TURN, SharedReadBudget};
 
 /// Fixed label prefixed to every worker digest so the PM treats it as unverified.
 pub const WORKER_DIGEST_LABEL: &str = "[에이전트 보고(미검증)]";
@@ -83,75 +82,6 @@ const MAX_PROMPT_LEN: usize = 8000;
 const MAX_MESSAGE_LEN: usize = 4000;
 const MAX_ERROR_MESSAGE_LEN: usize = 512;
 const INVALID_PARAMS_CODE: &str = "invalid_params";
-
-/// Per-turn read-call counter shared between `afdesk_ro` and `afdesk_pm` read tools.
-#[derive(Clone, Debug)]
-pub struct SharedReadBudget {
-    max: usize,
-    used: Arc<AtomicUsize>,
-    started_at: Instant,
-}
-
-impl SharedReadBudget {
-    pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            used: Arc::new(AtomicUsize::new(0)),
-            started_at: Instant::now(),
-        }
-    }
-
-    pub fn default_turn() -> Self {
-        Self::new(MAX_SHARED_READS_PER_TURN)
-    }
-
-    pub fn try_reserve(&self) -> Result<(), (&'static str, &'static str)> {
-        loop {
-            let current = self.used.load(Ordering::Acquire);
-            if current >= self.max {
-                return Err((
-                    "call_cap_reached",
-                    "Read tool call limit reached for this turn.",
-                ));
-            }
-            if self
-                .used
-                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-    }
-
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-
-    pub fn max(&self) -> usize {
-        self.max
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.max.saturating_sub(self.used())
-    }
-
-    pub fn elapsed_secs(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
-    }
-
-    pub fn budget_meta(&self) -> Value {
-        let used = self.used();
-        json!({
-            "com.agentflow.desk/budget": {
-                "sharedReadsUsed": used,
-                "sharedReadsRemaining": self.max.saturating_sub(used),
-                "sharedReadLimit": self.max,
-                "elapsedSecs": self.elapsed_secs(),
-            }
-        })
-    }
-}
 
 fn with_budget_meta(mut result: Value, meta: Value) -> Value {
     if let Some(obj) = result.as_object_mut() {
@@ -416,7 +346,7 @@ impl std::fmt::Debug for PmMcpAttachment {
 }
 
 struct PmShared {
-    home: Option<EnvRoleWakePort>,
+    home: Option<Box<dyn HomeWakePort>>,
     token: String,
     port: u16,
     turn: PmMcpTurn,
@@ -508,7 +438,7 @@ pub async fn start_pm_mcp_server(turn: PmMcpTurn) -> std::io::Result<PmMcpHandle
 
 pub(super) async fn start_home_mcp_server(
     turn: PmMcpTurn,
-    port: EnvRoleWakePort,
+    port: Box<dyn HomeWakePort>,
 ) -> std::io::Result<PmMcpHandle> {
     start_server(
         turn,
@@ -521,7 +451,7 @@ pub(super) async fn start_home_mcp_server(
 
 async fn start_server(
     turn: PmMcpTurn,
-    home: Option<EnvRoleWakePort>,
+    home: Option<Box<dyn HomeWakePort>>,
     #[cfg(test)] after_claim_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> std::io::Result<PmMcpHandle> {
     let grant_project = match turn.grant.target() {
@@ -627,8 +557,33 @@ fn tool_descriptor(
     })
 }
 
+pub(crate) fn coding_provider_ids() -> Vec<&'static str> {
+    crate::providers::SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| provider.descriptor().capabilities.af_coding_delegation)
+        .map(crate::providers::SupportedProvider::id)
+        .collect()
+}
+
+pub(crate) fn coding_providers_label() -> String {
+    coding_provider_ids().join(", ")
+}
+
+fn coding_provider_schema() -> Value {
+    let ids = coding_provider_ids();
+    let label = ids.join(", ");
+    json!({
+        "type": "string",
+        "description": format!("Worker provider: {label}."),
+        "minLength": 1,
+        "maxLength": 32,
+        "enum": ids,
+    })
+}
+
 /// Returns the canonical `tools/list` definitions for the `afdesk_pm` server.
 pub fn pm_tool_definitions() -> Vec<Value> {
+    let providers_label = coding_providers_label();
     let status = tool_descriptor(
         PM_TOOL_GET_PROJECT_STATUS,
         "Read the bounded, paged status rows of this PM's project (cards, runs, slices).",
@@ -665,12 +620,14 @@ pub fn pm_tool_definitions() -> Vec<Value> {
     );
     let start = tool_descriptor(
         PM_TOOL_START_SESSION,
-        "Start one coding worker (af run) for this project; only claude or codex, at most one start per user turn.",
+        &format!(
+            "Start one coding worker (af run) for this project; only {providers_label}, at most one start per user turn."
+        ),
         ToolAnnotations::local_write(false),
         object_schema(
             json!({
                 "requestId": string_schema("Caller-chosen unique request id.", MAX_ID_LEN),
-                "provider": string_schema("Worker provider: claude or codex.", 32),
+                "provider": coding_provider_schema(),
                 "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                 "effort": string_schema("Optional pinned reasoning effort.", 32),
                 "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. Omit it to start as usual.", MAX_ID_LEN),
@@ -735,7 +692,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                             "ownedPaths": string_array_schema("Paths the slice owns.", MAX_OWNED_PATHS, 512),
                             "task": string_schema("Self-contained instructions delivered verbatim to the worker. Include its path scope and acceptance command.", MAX_PROMPT_LEN),
                             "acceptanceCommand": string_schema("Acceptance command for the slice.", 512),
-                            "provider": string_schema("Worker provider: claude or codex.", 32),
+                            "provider": coding_provider_schema(),
                             "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                             "effort": string_schema("Optional pinned reasoning effort.", 32),
                             "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. The person who approves the plan sees it.", MAX_ID_LEN),
@@ -983,7 +940,7 @@ fn digest_page(lines: Vec<String>) -> Value {
     })
 }
 
-fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), PmToolError> {
+pub fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), PmToolError> {
     match args.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(PmToolError::invalid(format!(
             "unknown argument `{}`",
@@ -1059,7 +1016,10 @@ fn require_supported_provider(provider: &str) -> Result<String, PmToolError> {
         }
         _ => Err(PmToolError::new(
             "unsupported_af_coding_provider",
-            "af coding workers support only claude or codex; the pinned provider is never substituted",
+            format!(
+                "af coding workers support only {}; the pinned provider is never substituted",
+                coding_providers_label()
+            ),
         )),
     }
 }
@@ -1151,7 +1111,7 @@ impl PmShared {
 
     async fn run_tool(&self, name: &str, args: &Map<String, Value>) -> Result<Value, PmToolError> {
         if let Some(port) = &self.home {
-            return home::call(self, port, name, args).await;
+            return home::call(self, port.as_ref(), name, args).await;
         }
         match name {
             PM_TOOL_GET_PROJECT_STATUS => self.get_project_status(args).await,
@@ -3140,6 +3100,42 @@ mod tests {
             start["inputSchema"]["properties"]["ownedPaths"]["minItems"],
             1
         );
+    }
+
+    #[test]
+    fn tool_schema_and_validation_derive_coding_providers_from_registry() {
+        let expected: Vec<Value> = coding_provider_ids().into_iter().map(Value::from).collect();
+        let defs = pm_tool_definitions();
+        let start = defs
+            .iter()
+            .find(|d| d["name"] == PM_TOOL_START_SESSION)
+            .unwrap();
+        assert_eq!(
+            start["inputSchema"]["properties"]["provider"]["enum"],
+            Value::Array(expected.clone())
+        );
+        let plan = defs
+            .iter()
+            .find(|d| d["name"] == PM_TOOL_PLAN_SLICES)
+            .unwrap();
+        assert_eq!(
+            plan["inputSchema"]["properties"]["slices"]["items"]["properties"]["provider"]["enum"],
+            Value::Array(expected)
+        );
+        for provider in crate::providers::SupportedProvider::ALL {
+            let res = require_supported_provider(provider.id());
+            if provider.descriptor().capabilities.af_coding_delegation {
+                assert_eq!(res.as_deref(), Ok(provider.id()));
+            } else {
+                let err = res.expect_err("non-delegating provider must fail");
+                assert_eq!(err.code, "unsupported_af_coding_provider");
+                assert!(err.message.contains(&coding_providers_label()));
+            }
+        }
+        for bad in ["", " ", "../evil", "never-registered"] {
+            let err = require_supported_provider(bad).expect_err("invalid provider must fail");
+            assert_eq!(err.code, "unsupported_af_coding_provider");
+        }
     }
 
     fn decided(f: &Fixture) -> Vec<Value> {

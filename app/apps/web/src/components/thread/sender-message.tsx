@@ -2,6 +2,8 @@ import type { MessageSender } from "@codeden/contracts";
 import { Factory, Hexagon, type LucideIcon, Workflow } from "lucide-react";
 import { useMemo, useState } from "react";
 import { badgePill, RoleBadge } from "@/components/orchestration/role-badge";
+import { APP_SENDER } from "@/lib/app-sender";
+import { APP_TITLE } from "@/lib/attention/title";
 import { messageTimestamp } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { separateTagLines } from "@/lib/markdown-tags";
@@ -19,7 +21,7 @@ const others: Record<
 > = {
   factory: { label: "Factory", icon: Factory },
   automation: { label: "Automation", icon: Workflow },
-  codeden: { label: "AgentFlow", icon: Hexagon },
+  [APP_SENDER]: { label: APP_TITLE, icon: Hexagon },
 };
 
 const senderName: Record<Sender, string> = {
@@ -27,7 +29,7 @@ const senderName: Record<Sender, string> = {
   orchestrator: "home",
   factory: "the factory",
   automation: "an automation",
-  codeden: "AgentFlow",
+  [APP_SENDER]: APP_TITLE,
 };
 
 /** Messages longer than this many lines (or characters) are collapsed with "Show more". */
@@ -73,7 +75,7 @@ export function SenderMessage({
       data-testid="sender-message"
       data-sender={from}
       className={cn(
-        "border-shimmer max-w-[80%] min-w-0 rounded-2xl rounded-br-md bg-primary/[0.035] px-3.5 pt-2 pb-2.5",
+        "border-shimmer max-w-[80%] min-w-0 rounded-[var(--r-lg)] bg-[var(--s2)] px-3.5 pt-2 pb-2.5",
         !reducedMotion && "animate-border-shimmer",
       )}
     >

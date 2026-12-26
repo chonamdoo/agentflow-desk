@@ -17,9 +17,11 @@ const NO_PROJECTS: readonly Project[] = [];
 
 export function ProjectTitleMenu({
   project,
+  subLabel,
   className,
 }: {
   readonly project: Project;
+  readonly subLabel?: string;
   readonly className?: string;
 }) {
   const { t } = useI18n();
@@ -37,14 +39,21 @@ export function ProjectTitleMenu({
           data-touch-target="true"
           title={t("ambient.projectMenuCurrent", { project: project.name })}
           className={cn(
-            "inline-flex h-[var(--sz-control-md)] min-w-0 max-w-64 items-center gap-[var(--s1u)] rounded-[var(--r-md)] px-[var(--s1_5u)] font-bold tracking-[-0.02em] text-[var(--fg)] transition-colors hover:bg-[var(--s2)] focus-visible:outline-2 focus-visible:outline-[var(--ring)] pointer-coarse:h-[var(--sz-control-lg)]",
+            "inline-flex h-[var(--sz-control-md)] max-w-64 shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-md)] px-[var(--s2u)] font-bold tracking-[-0.02em] text-[var(--fg)] transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-md:h-[var(--sz-control-lg)] pointer-coarse:h-[var(--sz-control-lg)]",
             className,
           )}
         >
-          <span className="min-w-0 truncate" title={project.name}>
-            {project.name}
+          <span className="chat-head-project-row flex min-w-0 max-w-full items-center gap-[var(--s1u)]">
+            <span data-project-name="true" className="min-w-0 truncate" title={project.name}>
+              {project.name}
+            </span>
+            {subLabel ? (
+              <span className="chat-head-project-status hidden shrink-0 whitespace-nowrap">
+                · {subLabel}
+              </span>
+            ) : null}
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--fg3)]" />
           </span>
-          <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--fg3)]" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent

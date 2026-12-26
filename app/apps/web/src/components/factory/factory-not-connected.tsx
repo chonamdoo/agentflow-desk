@@ -1,4 +1,4 @@
-import type { FactoryStartThrottle } from "@codeden/contracts";
+import type { FactoryStartThrottle, FactoryWorkerRefusal } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Factory } from "lucide-react";
 import { EmptyState } from "@/components/common/bits";
@@ -7,13 +7,18 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 import { StartThrottleNotice } from "./start-throttle-notice";
+import { WorkerRefusalNotice } from "./worker-refusal-notice";
 
 export function FactoryNotConnectedNotice({
+  projectId,
   startThrottle,
+  workerRefusal,
   backToProjectId,
   className,
 }: {
+  projectId: string;
   startThrottle?: FactoryStartThrottle | null;
+  workerRefusal?: FactoryWorkerRefusal | null;
   backToProjectId?: string;
   className?: string;
 }) {
@@ -26,6 +31,13 @@ export function FactoryNotConnectedNotice({
     >
       {startThrottle && (
         <StartThrottleNotice throttle={startThrottle} testId="factory-start-throttle" />
+      )}
+      {workerRefusal && (
+        <WorkerRefusalNotice
+          refusal={workerRefusal}
+          projectId={projectId}
+          testId="factory-worker-refusal"
+        />
       )}
       <EmptyState
         icon={<Factory />}

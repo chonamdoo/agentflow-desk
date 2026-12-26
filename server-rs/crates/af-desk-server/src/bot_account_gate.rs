@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::session_runner::CliTurnError;
 
-pub(crate) fn usable_account<'a>(
+pub fn usable_account<'a>(
     account: Option<&'a Value>,
     account_id: &str,
     provider: &str,

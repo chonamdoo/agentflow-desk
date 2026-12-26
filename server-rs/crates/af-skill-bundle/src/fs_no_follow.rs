@@ -144,7 +144,7 @@ fn collect_desk_skill_tree_no_follow(
             if out.len() >= MAX_FILES {
                 return Err(SkillBundleError::rejected(
                     "too_many_files",
-                    format!("Desk skill release exceeds {MAX_FILES} files"),
+                    format!("Nara skill release exceeds {MAX_FILES} files"),
                 ));
             }
             let max_for_file = if rel == "SKILL.md" {
@@ -157,7 +157,7 @@ fn collect_desk_skill_tree_no_follow(
             if *total_bytes > MAX_TOTAL_BYTES {
                 return Err(SkillBundleError::rejected(
                     "release_too_large",
-                    format!("Desk skill release exceeds {MAX_TOTAL_BYTES} bytes"),
+                    format!("Nara skill release exceeds {MAX_TOTAL_BYTES} bytes"),
                 ));
             }
             out.push((rel, bytes));
@@ -378,7 +378,7 @@ fn collect_desk_skill_fd_no_follow(
                 if out.len() >= MAX_FILES {
                     return Err(SkillBundleError::rejected(
                         "too_many_files",
-                        format!("Desk skill release exceeds {MAX_FILES} files"),
+                        format!("Nara skill release exceeds {MAX_FILES} files"),
                     ));
                 }
                 let max_for_file = if rel == "SKILL.md" {
@@ -413,7 +413,7 @@ fn collect_desk_skill_fd_no_follow(
                 if *total_bytes > MAX_TOTAL_BYTES {
                     return Err(SkillBundleError::rejected(
                         "release_too_large",
-                        format!("Desk skill release exceeds {MAX_TOTAL_BYTES} bytes"),
+                        format!("Nara skill release exceeds {MAX_TOTAL_BYTES} bytes"),
                     ));
                 }
                 out.push((rel, bytes));

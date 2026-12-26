@@ -32,8 +32,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,7 +50,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
@@ -58,6 +62,10 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraBackHandler
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
@@ -129,8 +137,8 @@ internal fun AttachedQuotesComposerBanner(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(14.dp),
-                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+                    strokeWidth = AgentFlowBorder.thick,
                     color = tokens.running,
                 )
                 Text(
@@ -181,7 +189,7 @@ private fun AttachedQuoteChip(
     val shape = RoundedCornerShape(AgentFlowRadius.md)
     Row(
         modifier = Modifier
-            .widthIn(max = 260.dp)
+            .widthIn(max = AgentFlowComponentSize.composerPanel)
             .clip(shape)
             .background(tokens.s2, shape)
             .border(AgentFlowBorder.hairline, tokens.line2, shape)
@@ -210,7 +218,7 @@ private fun AttachedQuoteChip(
             )
         }
         val removeModifier = Modifier
-            .size(24.dp)
+            .size(NaraTouchMetrics.brandIconSize)
             .clip(RoundedCornerShape(AgentFlowRadius.sm))
             .testTag("recall-remove-quote-${draft.ref.itemId}")
             .then(
@@ -236,7 +244,7 @@ private fun AttachedQuoteChip(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = "인용 제거",
                 tint = if (canRemove) tokens.fg2 else tokens.fg4,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
             )
         }
     }
@@ -465,8 +473,28 @@ internal fun OwnerRecallSearchSheet(
         scope = scope,
     )
 
+    val controller = LocalNaraSheetController.current
+    val currentOnDismiss by rememberUpdatedState(actions.onDismissSearchSheet)
+    val sheetId = "recall-search"
+    var admitted by remember(controller, sheetId) { mutableStateOf(controller == null) }
+    DisposableEffect(controller, sheetId) {
+        if (controller != null) {
+            admitted = controller.openSheet(sheetId) { currentOnDismiss() }
+        }
+        onDispose {
+            if (controller != null && admitted) {
+                controller.clearSheetSlot(sheetId)
+            }
+        }
+    }
+    if (!admitted) return
+    val dismissAction: () -> Unit = {
+        if (controller != null) controller.closeSheet(sheetId) else currentOnDismiss()
+    }
+    LocalNaraBackHandler.current?.invoke(true, dismissAction)
+
     AgentFlowModalBottomSheet(
-        onDismissRequest = actions.onDismissSearchSheet,
+        onDismissRequest = dismissAction,
         modifier = Modifier.testTag("recall-search-sheet"),
     ) {
         Column(
@@ -508,8 +536,8 @@ internal fun OwnerRecallSearchSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        strokeWidth = AgentFlowBorder.thick,
                         color = tokens.running,
                     )
                     Text(
@@ -718,8 +746,8 @@ private fun OwnerSourceInspectionPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    strokeWidth = AgentFlowBorder.thick,
                     color = tokens.running,
                 )
                 Text(
@@ -794,7 +822,7 @@ private fun OwnerSourceInspectionPanel(
                         color = tokens.fg,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 48.dp)
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
                             .testTag("recall-source-verbatim-text"),
                     )
                 }

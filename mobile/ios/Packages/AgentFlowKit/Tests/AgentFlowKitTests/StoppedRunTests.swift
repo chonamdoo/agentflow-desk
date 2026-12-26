@@ -1,7 +1,9 @@
 #if os(macOS)
 @testable import AgentFlowData
+import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
+import AppKit
 import SwiftUI
 import XCTest
 
@@ -302,6 +304,74 @@ final class StoppedRunTests: XCTestCase {
         XCTAssertEqual(korean.cancel, "실행 취소")
         XCTAssertEqual(english.notice, "This run stopped when it was moved to another computer or restored from a backup. To continue, ask the bot again.")
         XCTAssertEqual(english.cancel, "Cancel run")
+    }
+
+    func testCaptureStoppedRunCardSnapshotsIfRequested() throws {
+        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_STOPPED_RUN_DIR"],
+              !outputDir.isEmpty else {
+            return
+        }
+        let dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        let withProse = ApprovalRequest(
+            id: "needs_you:r1",
+            cardId: "needs_you:r1",
+            source: .stoppedRun,
+            botId: "bot-1",
+            botName: "멈춘 봇",
+            runId: "r1",
+            actionId: "needs_you:r1",
+            actionClass: .writeExternal,
+            title: "멈춘 봇",
+            authorityTool: "custom",
+            authorityTarget: "r1",
+            payloadSha256: "",
+            botExplanation: "결제 직전에 멈췄어요.",
+            reversible: true,
+            tainted: false,
+            policyEpoch: 1,
+            createdAt: Date(timeIntervalSince1970: 1_764_115_200),
+            expiresAt: .distantFuture
+        )
+        let refusal = ApprovalRefusal(code: "needs_you_run_not_found", message: "No matching NEEDS_YOU bot run found")
+
+        for (schemeName, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            for width: CGFloat in [320, 375] {
+                let view = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    StoppedRunCard(
+                        approval: withProse,
+                        phase: .idle,
+                        refusal: nil,
+                        viewOnly: false,
+                        english: false,
+                        cancel: {}
+                    )
+                    StoppedRunCard(
+                        approval: withProse,
+                        phase: .refused(code: "needs_you_run_not_found"),
+                        refusal: refusal,
+                        viewOnly: true,
+                        english: false,
+                        cancel: {}
+                    )
+                }
+                .padding(AgentFlowSpace.u3_5)
+                .frame(width: width, alignment: .leading)
+                .background(palette.bg)
+                .environment(\.colorScheme, scheme)
+
+                let renderer = ImageRenderer(content: view)
+                renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+                renderer.scale = 2.0
+                let image = try XCTUnwrap(renderer.cgImage)
+                let rep = NSBitmapImageRep(cgImage: image)
+                let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                let file = dirURL.appendingPathComponent("stopped-run-\(schemeName)-\(Int(width)).png")
+                try data.write(to: file)
+            }
+        }
     }
 }
 #endif

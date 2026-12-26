@@ -274,7 +274,7 @@ fn last_json_object(text: &str) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-fn non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = val
             .get(*key)
@@ -478,6 +478,12 @@ pub fn parse_board_snapshot(stdout: &str) -> Result<BoardSnapshot, PortError> {
         let waiting = parse_waiting_kind(entry)?;
         let card_state = require_non_empty_str(entry, "card_state", "board run")?;
         runs.push(BoardRunEntry {
+            provider: entry
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
             run: RunId::new(run_id),
             origin: optional_nullable_str(entry, "origin", "board run")?,
             request_id: optional_nullable_str(entry, "request_id", "board run")?,
@@ -1098,20 +1104,19 @@ impl AfPort for AfInvokerPort {
                     "start title must not be empty".to_string(),
                 ));
             }
+            let provider = req.provider.trim();
+            if provider.is_empty() {
+                return Err(PortError::InvalidInput(
+                    "start provider must not be empty".to_string(),
+                ));
+            }
             let task = format_start_task(title, req.issue_body.as_deref(), &req.protected_paths);
             let mut body = Map::new();
             body.insert("request_id".to_string(), json!(request_id));
             body.insert("origin".to_string(), json!(origin));
             body.insert("title".to_string(), json!(title));
             body.insert("task".to_string(), json!(task));
-            if let Some(provider) = req
-                .provider
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                body.insert("provider".to_string(), json!(provider));
-            }
+            body.insert("provider".to_string(), json!(provider));
             if let Some(composition) = req
                 .composition
                 .as_deref()
@@ -1133,7 +1138,7 @@ impl AfPort for AfInvokerPort {
                     isolation_active: self.publish_credential.is_some(),
                     probe: &self.af_cli_probe,
                     composition: req.composition.as_deref(),
-                    provider: req.provider.as_deref(),
+                    provider: Some(provider),
                 },
                 argv,
             )

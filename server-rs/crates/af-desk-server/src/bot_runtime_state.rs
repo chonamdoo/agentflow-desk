@@ -1,0 +1,130 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use crate::runtime_state::{ActiveBotTurnMap, ActiveRoomRunHandle, ExecEnvState};
+
+pub trait RoomDeviceRoster: Send + Sync {
+    fn has_room_mobile_sender(&self, valid: &dyn Fn(&str) -> bool) -> bool;
+}
+
+struct NoRoomDevices;
+
+impl RoomDeviceRoster for NoRoomDevices {
+    fn has_room_mobile_sender(&self, _valid: &dyn Fn(&str) -> bool) -> bool {
+        false
+    }
+}
+
+pub struct BotRuntimeState {
+    pub env: Arc<ExecEnvState>,
+    pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
+    pub active_bot_turns: Mutex<ActiveBotTurnMap>,
+    pub room_devices: Weak<dyn RoomDeviceRoster>,
+    pub room_attach: OnceLock<Weak<crate::ssh_attach::SshAttachManager>>,
+    pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
+    pub active_routine_run_ids: Mutex<HashSet<String>>,
+    pub workflow_notify: Arc<tokio::sync::Notify>,
+    pub webhook_wake_notify: Arc<tokio::sync::Notify>,
+    pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
+}
+
+impl BotRuntimeState {
+    pub fn cancel_all_active_room_runs(&self) -> usize {
+        let handles: Vec<ActiveRoomRunHandle> = {
+            let mut guard = self
+                .active_room_runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, handle)| handle).collect()
+        };
+        let count = handles.len();
+        for handle in handles {
+            let _ = handle.cancel_tx.send(());
+        }
+        count
+    }
+
+    pub fn new(env: Arc<ExecEnvState>) -> Self {
+        let room_devices: Weak<dyn RoomDeviceRoster> = Weak::<NoRoomDevices>::new();
+        Self {
+            env,
+            active_room_runs: Mutex::default(),
+            active_bot_turns: Mutex::default(),
+            room_devices,
+            room_attach: OnceLock::new(),
+            room_locks: Mutex::default(),
+            power_gate: Mutex::default(),
+            active_routine_run_ids: Mutex::default(),
+            workflow_notify: Arc::default(),
+            webhook_wake_notify: Arc::default(),
+            direct_api: Arc::default(),
+        }
+    }
+
+    pub fn current_host_mode(&self) -> af_protocol::host_mode::HostMode {
+        self.env.current_host_mode()
+    }
+
+    pub fn progress_heartbeat_interval(&self) -> Duration {
+        self.env.progress_heartbeat_interval()
+    }
+
+    pub fn subscribe_estop_sweep(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.env.subscribe_estop_sweep()
+    }
+
+    pub fn vault(&self) -> Option<Arc<crate::vault::ServerVault>> {
+        self.env.vault()
+    }
+
+    pub fn lsp_manager(&self) -> Option<Arc<crate::lsp_manager::LspManager>> {
+        self.env.lsp_manager()
+    }
+
+    pub fn room_lock(&self, room_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .room_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            guard
+                .entry(room_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub fn set_power_gate(&self, power_gate: Option<Arc<crate::power_gate::PowerGate>>) {
+        if let Ok(mut guard) = self.power_gate.lock() {
+            *guard = power_gate;
+        }
+    }
+
+    pub fn power_gate(&self) -> Option<Arc<crate::power_gate::PowerGate>> {
+        self.power_gate.lock().ok().and_then(|guard| guard.clone())
+    }
+}
+
+pub fn current_room_owner(state: &BotRuntimeState, room: &str, principal: &str) -> bool {
+    let matches = |actor: &str, session: Option<&str>| {
+        serde_json::to_vec(&("room-send-v1", actor, session, room))
+            .is_ok_and(|b| af_desk_db::write::sha256_lower_hex(&b) == principal)
+    };
+    matches("desktop_owner:local-human", None)
+        || state
+            .room_devices
+            .upgrade()
+            .is_some_and(|b2| b2.has_room_mobile_sender(&|id| matches("mobile:standard", Some(id))))
+        || state
+            .room_attach
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|manager| {
+                manager.list_active_device_records(None).iter().any(|d| {
+                    d["id"]
+                        .as_str()
+                        .is_some_and(|id| matches(&format!("ssh_attach:{id}"), None))
+                })
+            })
+}

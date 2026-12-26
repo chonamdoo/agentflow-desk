@@ -32,6 +32,14 @@ impl FactoryStartThrottle {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryWorkerRefusal {
+    pub provider: Option<String>,
+    pub code: String,
+    pub missing: Option<String>,
+    pub message: String,
+}
+
 pub const SPOT_CHECK_NOTE_MAX: usize = 4_000;
 
 pub fn is_spot_check_blank_char(ch: char) -> bool {

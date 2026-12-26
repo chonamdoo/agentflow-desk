@@ -155,6 +155,9 @@ test("an answer in progress and a running factory are named, then the answer sto
     await page.getByTestId("ambient-estop-btn").click();
     const dialog = page.getByRole("dialog", { name: "전체 봇 멈춤" });
     await expect(dialog.getByRole("button", { name: "취소" })).toBeFocused();
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect(actions).toBeFocused();
@@ -169,6 +172,64 @@ test("an answer in progress and a running factory are named, then the answer sto
     await expect.poll(status).not.toBe("running");
     await expect(answering).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("answer-stopped.png"), animations: "disabled" });
+  } finally {
+    await server.stop();
+  }
+});
+
+test("command palette opens the shared stop-all dialog and reflects stopped state", async ({
+  page,
+}) => {
+  const server = await startE2eServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const stopped = async () => (await api("GET", "/bots/status")).estop;
+
+    await page.goto(server.launchUrl);
+    const trigger = page.getByTestId("ambient-palette-trigger");
+    await trigger.click();
+    await page.getByTestId("palette-global-estop").click();
+    const dialog = page.getByRole("dialog", { name: "전체 봇 멈춤" });
+    await expect(dialog.getByRole("button", { name: "취소" })).toBeFocused();
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+
+    await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "팔레트를 닫은 사이에 생긴 대화",
+      cwd: server.repo,
+    });
+    await trigger.click();
+    await expect(
+      page.getByRole("option", { name: /팔레트를 닫은 사이에 생긴 대화/ }).first(),
+    ).toBeVisible();
+    await page.getByTestId("palette-global-estop").click();
+    await dialog.getByTestId("ambient-estop-confirm").click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByTestId("ambient-estop-latched")).toBeVisible();
+    expect(await stopped()).toBe(true);
+
+    await trigger.click();
+    await page.getByTestId("palette-global-estop").click();
+    const halted = page.getByRole("dialog", { name: "전체 봇 멈춤이 켜져 있어요" });
+    await expect(halted).toContainText("에 멈췄어요.");
+    await expect(halted.getByTestId("ambient-estop-step1")).toBeVisible();
+    expect(await stopped()).toBe(true);
   } finally {
     await server.stop();
   }

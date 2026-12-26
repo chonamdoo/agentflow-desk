@@ -1,11 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-  extractA2UiFences,
-  scanA2UiSentinelBlocks,
-  stripA2UiFencesByIndex,
-} from "@/lib/a2ui-fences";
+import { scanA2UiSentinelBlocks, stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
 
 interface FenceCase {
   id: string;
@@ -28,11 +24,14 @@ const fixture = JSON.parse(
 
 describe("a2ui fence extraction shared fixture", () => {
   it.each(fixture.cases.map((c) => [c.id, c] as const))("%s", (_id, fenceCase) => {
-    const result = extractA2UiFences(fenceCase.text);
-    expect(result.fences.map(({ index, json }) => ({ index, json }))).toEqual(
-      fenceCase.expected.fences,
-    );
-    expect(result.textWithoutTargetFences).toBe(fenceCase.expected.textWithoutTargetFences);
+    const { fences, textWithoutTargetFences } = fenceCase.expected;
+    const indexes = fences.map(({ index }) => index);
+    expect(stripA2UiFencesByIndex(fenceCase.text, new Set(indexes))).toBe(textWithoutTargetFences);
+    const untouched = stripA2UiFencesByIndex(fenceCase.text, new Set([fences.length]));
+    expect(untouched).toBe(fenceCase.text.replaceAll("\r\n", "\n"));
+    for (const index of indexes) {
+      expect(stripA2UiFencesByIndex(fenceCase.text, new Set([index]))).not.toBe(untouched);
+    }
   });
 
   it("removes only the fences whose index was rendered", () => {
@@ -56,9 +55,12 @@ describe("a2ui fence extraction shared fixture", () => {
     for (const id of required) expect(ids).toContain(id);
     const finalCr = fixture.cases.find((c) => c.id === "final_line_cr_without_lf_is_kept");
     expect(finalCr?.text.endsWith("\r")).toBe(true);
-    const result = extractA2UiFences(finalCr?.text ?? "");
-    expect(result.textWithoutTargetFences).toBe(finalCr?.expected.textWithoutTargetFences);
-    expect(result.textWithoutTargetFences.endsWith("\r")).toBe(true);
+    const stripped = stripA2UiFencesByIndex(
+      finalCr?.text ?? "",
+      new Set(finalCr?.expected.fences.map(({ index }) => index)),
+    );
+    expect(stripped).toBe(finalCr?.expected.textWithoutTargetFences);
+    expect(stripped.endsWith("\r")).toBe(true);
   });
 
   it("strips outside-fence Express and DirectJson sentinels using legacy_fence_count + offset", () => {

@@ -81,6 +81,7 @@ export const ErrorInfo = z.object({
   kind: ErrorKind.optional(),
   /** For `usage_limit`: when the limit resets, if the provider said. */
   retryAt: Timestamp.optional(),
+  resetsAt: Timestamp.nullable().optional(),
 });
 export type ErrorInfo = z.infer<typeof ErrorInfo>;
 

@@ -112,48 +112,126 @@ export function useAfScopeDiagnostics(
   };
 }
 
-export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
+export type AfScopeStatus = "problem" | "unreadable" | "known_ok" | "unchecked";
+
+export function classifyAfScopeStatus(
+  info: AfScopeHeaderInfo,
+  options: {
+    hasAfState: boolean;
+    disconnected: boolean;
+    diagnosticsFailed: boolean;
+    stateRootMismatch?: boolean;
+  },
+): AfScopeStatus {
+  const hasProblem =
+    isBestEffortGrade(info.grade) ||
+    info.containment === "none" ||
+    info.timer === false ||
+    Boolean(options.stateRootMismatch);
+  if (hasProblem) return "problem";
+  if (options.disconnected || !options.hasAfState || options.diagnosticsFailed) {
+    return "unreadable";
+  }
+  if (info.grade !== null || info.containment !== null || info.timer !== null) {
+    return "known_ok";
+  }
+  return "unchecked";
+}
+
+export function AfScopeHeaderBadge({
+  info,
+  status,
+  stateRootMismatch = false,
+}: {
+  info: AfScopeHeaderInfo;
+  status?: AfScopeStatus;
+  stateRootMismatch?: boolean;
+}) {
   const bestEffort = isBestEffortGrade(info.grade);
   const { t } = useI18n();
   const unknown = t("project.unknown");
+  const resolvedStatus: AfScopeStatus =
+    status ??
+    classifyAfScopeStatus(info, {
+      hasAfState: true,
+      disconnected: false,
+      diagnosticsFailed: false,
+      stateRootMismatch,
+    });
+
+  if (resolvedStatus === "unchecked") return null;
+
+  if (resolvedStatus === "unreadable") {
+    return (
+      <div
+        data-testid="af-scope-header-badge"
+        data-scope-status="unreadable"
+        role="status"
+        className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-[var(--s1_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]"
+      >
+        <Shield className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+        <span data-testid="af-scope-unreadable" className="[overflow-wrap:anywhere]">
+          {t("project.scopeUnreadable")}
+        </span>
+      </div>
+    );
+  }
+
   const timerText =
     info.timer === null ? unknown : t(info.timer ? "project.timerOn" : "project.timerOff");
-  const Icon = bestEffort ? ShieldAlert : info.grade === "A" ? ShieldCheck : Shield;
+  const hasProblem = resolvedStatus === "problem";
+  const Icon = hasProblem ? ShieldAlert : info.grade === "A" ? ShieldCheck : Shield;
+  const showTimer = info.timer !== null || hasProblem;
 
   return (
     <div
       data-testid="af-scope-header-badge"
+      data-scope-status={resolvedStatus}
       title={bestEffort ? BEST_EFFORT_NOTICE : undefined}
-      className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5 font-mono text-3xs font-medium"
+      className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-[var(--s2u)] gap-y-[var(--s1u)] text-[length:var(--t-2xs)] font-medium"
     >
-      <span
-        data-testid="af-header-grade"
-        data-grade={info.grade ?? ""}
-        data-tone={bestEffort ? "" : undefined}
-        style={bestEffort ? ({ "--tone": "var(--needs)" } as CSSProperties) : undefined}
-        className="chip t-3xs py-0.5"
-      >
-        <Icon className="size-3 shrink-0" />
-        {t("project.scopeGrade")}: {info.grade ?? unknown}
-      </span>
-      <span
-        data-testid="af-header-containment"
-        data-containment={info.containment ?? ""}
-        data-tone=""
-        style={{ "--tone": "var(--idle)" } as CSSProperties}
-        className="chip t-3xs py-0.5"
-      >
-        {t("project.containment")}: {info.containment ?? unknown}
-      </span>
-      <span
-        data-testid="af-header-recovery-timer"
-        data-recovery-timer={info.timer === null ? "" : String(info.timer)}
-        data-tone={info.timer === true ? "" : undefined}
-        style={info.timer === true ? ({ "--tone": "var(--done)" } as CSSProperties) : undefined}
-        className="chip t-3xs py-0.5"
-      >
-        {t("project.recoveryTimer")}: {timerText}
-      </span>
+      <Icon
+        className={
+          hasProblem
+            ? "size-3.5 shrink-0 text-[var(--needs)]"
+            : "size-3.5 shrink-0 text-[var(--fg3)]"
+        }
+        aria-hidden="true"
+      />
+      {info.grade !== null && (
+        <span
+          data-testid="af-header-grade"
+          data-grade={info.grade}
+          data-tone={bestEffort ? "" : undefined}
+          style={bestEffort ? ({ "--tone": "var(--needs)" } as CSSProperties) : undefined}
+          className={bestEffort ? "text-[var(--needs)]" : "text-[var(--fg2)]"}
+        >
+          {t("project.scopeGrade")}: {info.grade}
+        </span>
+      )}
+      {info.containment !== null && (
+        <span
+          data-testid="af-header-containment"
+          data-containment={info.containment}
+          className={info.containment === "none" ? "text-[var(--needs)]" : "text-[var(--fg3)]"}
+        >
+          {t("project.containment")}: {info.containment}
+        </span>
+      )}
+      {showTimer && (
+        <span
+          data-testid="af-header-recovery-timer"
+          data-recovery-timer={info.timer === null ? "" : String(info.timer)}
+          className={info.timer === false ? "text-[var(--needs)]" : "text-[var(--fg3)]"}
+        >
+          {t("project.recoveryTimer")}: {timerText}
+        </span>
+      )}
+      {stateRootMismatch && (
+        <span data-testid="af-header-state-root-mismatch" className="text-[var(--needs)]">
+          {t("project.scopeStateRootMismatch")}
+        </span>
+      )}
     </div>
   );
 }

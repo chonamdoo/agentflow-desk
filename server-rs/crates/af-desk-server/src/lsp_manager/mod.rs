@@ -426,7 +426,7 @@ struct InFlightSpawn {
 }
 
 impl InFlightSpawn {
-    fn new(identity: Arc<WorktreeIdentity>) -> Self {
+    pub fn new(identity: Arc<WorktreeIdentity>) -> Self {
         Self {
             identity,
             retired: watch::Sender::new(false),
@@ -767,7 +767,7 @@ impl LspManager {
     pub fn check_estop_active(&self) -> bool {
         self.db
             .as_deref()
-            .is_some_and(crate::policy_shadow::read_estop_fail_closed)
+            .is_some_and(crate::stop_guard::read_estop_fail_closed)
     }
 
     pub async fn status(&self) -> LspManagerStatus {
@@ -855,7 +855,7 @@ impl LspManager {
         let policy_disabled = self.is_policy_disabled();
         let estop_active = self.check_estop_active();
         let manager_enabled = !disabled && !policy_disabled && !estop_active;
-        let class_b_off = crate::capability::misc::is_lsp_class_b_off();
+        let class_b_off = crate::mcp_schema_compat::is_class_b_off();
         let lsp_off = crate::capability::misc::is_lsp_off_flag();
         let direct_download_enabled = manager_enabled && self.is_direct_download_enabled();
         let servers = if !manager_enabled {
@@ -1716,7 +1716,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server is shutting down",
+                "Nara server is shutting down",
             ));
         }
         if self.is_disabled() {
@@ -1877,7 +1877,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server is shutting down",
+                "Nara server is shutting down",
             ));
         }
         let (binary, args) = self
@@ -1898,7 +1898,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server is shutting down",
+                "Nara server is shutting down",
             ));
         }
         if let Some(existing) = self.instances.lock().await.get(key).cloned()
@@ -2001,7 +2001,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server shutting down during LSP spawn; child reaped",
+                "Nara server shutting down during LSP spawn; child reaped",
             ));
         }
 

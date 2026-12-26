@@ -1,0 +1,916 @@
+use gpui::{
+    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, rgb, rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
+
+use super::{
+    ConversationFilter, FilterCapsuleCounts, HostResourceNotice, NaraDisplayLang, PartState,
+    RowState, RunningServerItem, apply_nara_row_style, render_action_button,
+    render_nara_brand_mark, render_scroll_fade_overlay, render_skeleton_bar, resolve_rstack_layout,
+    scroll_fade_edges, server_subtitle,
+};
+
+pub struct NaraShellFrame {
+    pub sidebar: Option<AnyElement>,
+    pub sidebar_width_px: f32,
+    pub main_area: AnyElement,
+    pub dock: Option<AnyElement>,
+    pub state: PartState,
+    pub notice_line: Option<String>,
+}
+
+pub fn nara_shell(frame: NaraShellFrame, palette: &ThemePalette) -> Div {
+    let mut root = div()
+        .w_full()
+        .h_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .min_h(px(nara_layout::ZERO_PX))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(palette.bg))
+        .text_color(rgb(palette.fg));
+
+    if let Some(notice) = frame.notice_line {
+        root = root.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .py(px(space::S1_5U))
+                .bg(rgb(palette.s1))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(notice),
+        );
+    }
+
+    let mut columns = div()
+        .flex_1()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .min_h(px(nara_layout::ZERO_PX))
+        .flex()
+        .flex_row()
+        .overflow_hidden();
+
+    if let Some(sidebar) = frame.sidebar {
+        columns = columns.child(
+            div()
+                .w(px(frame.sidebar_width_px))
+                .h_full()
+                .min_h(px(nara_layout::ZERO_PX))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(palette.sidebar_bg())
+                .border_r_1()
+                .border_color(rgba(palette.line))
+                .child(sidebar),
+        );
+    }
+
+    let center_content = match frame.state {
+        PartState::Loading => div()
+            .flex_1()
+            .p(px(space::S4U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .child(render_skeleton_bar(palette))
+            .child(render_skeleton_bar(palette))
+            .into_any_element(),
+        _ => frame.main_area,
+    };
+
+    columns = columns.child(
+        div()
+            .flex_1()
+            .h_full()
+            .min_w(px(nara_layout::ZERO_PX))
+            .min_h(px(nara_layout::ZERO_PX))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(center_content),
+    );
+
+    if let Some(dock) = frame.dock {
+        columns = columns.child(dock);
+    }
+
+    root.child(columns)
+}
+
+pub struct NaraHead {
+    pub title: String,
+    pub actions: Vec<String>,
+    pub has_more: bool,
+    pub state: PartState,
+    pub show_brand: bool,
+    pub left_inset_px: f32,
+}
+
+pub fn nara_head(head: NaraHead, palette: &ThemePalette) -> Div {
+    let mut row = div()
+        .w_full()
+        .h(px(nara_layout::HEADER_HEIGHT_PX))
+        .flex_shrink_0()
+        .pl(px(head.left_inset_px.max(space::S4U)))
+        .pr(px(space::S4U))
+        .bg(palette.workspace_header_bg(false))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U));
+
+    let mut left = div()
+        .flex_1()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex()
+        .items_center()
+        .gap(px(space::S2_5U))
+        .overflow_hidden();
+
+    if head.show_brand {
+        left = left.child(render_nara_brand_mark(palette, true));
+    }
+
+    let title_node = if head.state == PartState::Loading {
+        div()
+            .w(px(nara_layout::HOST_ALERT_WIDTH_PX))
+            .child(render_skeleton_bar(palette))
+    } else {
+        div()
+            .flex_1()
+            .min_w(px(nara_layout::ZERO_PX))
+            .truncate()
+            .whitespace_nowrap()
+            .text_size(px(type_scale::TITLE))
+            .line_height(px(type_scale::LH_TITLE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .child(head.title)
+    };
+    left = left.child(title_node);
+
+    let mut right = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U));
+
+    for label in head.actions.iter().take(nara_layout::MAX_HEAD_ACTIONS) {
+        right = right.child(render_action_button(label, false, false, palette));
+    }
+    if head.has_more || head.actions.len() > nara_layout::MAX_HEAD_ACTIONS {
+        right = right.child(
+            div()
+                .size(px(component_size::CONTROL_SM))
+                .rounded(px(radius::SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_svg(
+                    IconName::Dots,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.fg3)),
+                )),
+        );
+    }
+
+    row = row.child(left).child(right);
+    row
+}
+
+pub struct NaraDockPanel {
+    pub title: String,
+    pub body: AnyElement,
+    pub state: PartState,
+    pub width_px: f32,
+}
+
+pub fn nara_dock(panel: NaraDockPanel, palette: &ThemePalette) -> Div {
+    let mut col = div()
+        .w(px(panel.width_px.max(nara_layout::HOST_ALERT_WIDTH_PX)))
+        .h_full()
+        .min_h(px(nara_layout::ZERO_PX))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(palette.s1))
+        .border_l_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .w_full()
+                .h(px(nara_layout::HEADER_HEIGHT_PX))
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(panel.title),
+                ),
+        );
+
+    let body = match panel.state {
+        PartState::Loading => div()
+            .p(px(space::S3U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(render_skeleton_bar(palette))
+            .child(render_skeleton_bar(palette))
+            .into_any_element(),
+        _ => panel.body,
+    };
+
+    col = col.child(
+        div()
+            .flex_1()
+            .min_h(px(nara_layout::ZERO_PX))
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(body),
+    );
+    col
+}
+
+pub fn nara_rstack(
+    overview: AnyElement,
+    pip: Option<AnyElement>,
+    stack_height: f32,
+    content_height: f32,
+    scroll_offset_y: f32,
+    pip_collapsed: bool,
+    palette: &ThemePalette,
+) -> Div {
+    let layout = resolve_rstack_layout(
+        stack_height,
+        pip.is_some(),
+        nara_layout::PIP_DEFAULT_HEIGHT_PX,
+        pip_collapsed,
+    );
+    let fade = scroll_fade_edges(scroll_offset_y, content_height, layout.overview_max_height);
+    let mut overview_box = div()
+        .relative()
+        .w_full()
+        .min_h(px(nara_layout::ZERO_PX))
+        .max_h(px(layout.overview_max_height))
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .p(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .child(overview);
+
+    for overlay in render_scroll_fade_overlay(fade, palette) {
+        overview_box = overview_box.child(overlay);
+    }
+
+    let mut stack = div()
+        .w(px(nara_layout::HOST_ALERT_WIDTH_PX + space::S4U))
+        .h_full()
+        .min_h(px(nara_layout::ZERO_PX))
+        .flex()
+        .flex_col()
+        .gap(px(layout.gap))
+        .overflow_hidden()
+        .child(overview_box);
+
+    if let Some(pip_el) = pip {
+        stack = stack.child(
+            div()
+                .w_full()
+                .h(px(layout.pip_height))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(pip_el),
+        );
+    }
+    stack
+}
+
+pub type PipToggleHandler = std::sync::Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + Send + Sync>;
+
+pub struct NaraPipSpec {
+    pub device_name: String,
+    pub device_kind: String,
+    pub user_collapsed: bool,
+    pub body: Option<AnyElement>,
+    pub on_toggle: Option<PipToggleHandler>,
+}
+
+pub fn nara_rstack_with_pip(
+    overview: AnyElement,
+    pip: Option<NaraPipSpec>,
+    stack_height: f32,
+    content_height: f32,
+    scroll_offset_y: f32,
+    palette: &ThemePalette,
+) -> Div {
+    let user_collapsed = pip.as_ref().is_some_and(|p| p.user_collapsed);
+    let layout = resolve_rstack_layout(
+        stack_height,
+        pip.is_some(),
+        nara_layout::PIP_DEFAULT_HEIGHT_PX,
+        user_collapsed,
+    );
+    let pip_el = pip.map(|spec| {
+        nara_pip_frame_interactive(
+            &spec.device_name,
+            &spec.device_kind,
+            layout.pip_collapsed,
+            spec.body,
+            spec.on_toggle,
+            palette,
+        )
+        .into_any_element()
+    });
+    nara_rstack(
+        overview,
+        pip_el,
+        stack_height,
+        content_height,
+        scroll_offset_y,
+        layout.pip_collapsed,
+        palette,
+    )
+}
+
+pub fn nara_pip_frame_interactive(
+    device_name: &str,
+    device_kind: &str,
+    collapsed: bool,
+    body: Option<AnyElement>,
+    on_toggle: Option<PipToggleHandler>,
+    palette: &ThemePalette,
+) -> Div {
+    use gpui::{InteractiveElement, StatefulInteractiveElement, prelude::FluentBuilder};
+    let header_base = div()
+        .id("nara-pip-toggle")
+        .w_full()
+        .h(px(nara_layout::PIP_COLLAPSED_HEIGHT_PX))
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .when_some(on_toggle, |el, handler| {
+            el.cursor_pointer()
+                .on_click(move |_, window, cx| handler(window, cx))
+        })
+        .child(
+            div()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(device_name.to_string()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(device_kind.to_string()),
+                ),
+        )
+        .child(icon_svg(
+            if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            },
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.fg3)),
+        ));
+    let mut frame = div()
+        .w_full()
+        .h_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .child(header_base);
+    if !collapsed && let Some(content) = body {
+        frame = frame.child(
+            div()
+                .flex_1()
+                .min_h(px(nara_layout::ZERO_PX))
+                .w_full()
+                .overflow_hidden()
+                .child(content),
+        );
+    }
+    frame
+}
+
+pub fn nara_pip_frame(
+    device_name: &str,
+    device_kind: &str,
+    collapsed: bool,
+    body: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut frame = div()
+        .w_full()
+        .h_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .w_full()
+                .h(px(nara_layout::PIP_COLLAPSED_HEIGHT_PX))
+                .flex_shrink_0()
+                .px(px(space::S3U))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::LH_UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(device_name.to_string()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(device_kind.to_string()),
+                        ),
+                )
+                .child(icon_svg(
+                    if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    },
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.fg3)),
+                )),
+        );
+    if !collapsed && let Some(content) = body {
+        frame = frame.child(
+            div()
+                .flex_1()
+                .min_h(px(nara_layout::ZERO_PX))
+                .w_full()
+                .overflow_hidden()
+                .child(content),
+        );
+    }
+    frame
+}
+
+pub struct NaraSheet {
+    pub title: String,
+    pub body: String,
+    pub primary_label: Option<String>,
+    pub secondary_label: Option<String>,
+    pub state: PartState,
+    pub is_alert: bool,
+}
+
+pub fn nara_sheet(sheet: NaraSheet, palette: &ThemePalette) -> Div {
+    let disabled = sheet.state == PartState::Offline;
+    let mut actions = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(space::S2U));
+    let mut count = 0usize;
+    if let Some(secondary) = sheet.secondary_label {
+        actions = actions.child(render_action_button(&secondary, false, false, palette));
+        count += 1;
+    }
+    if let Some(primary) = sheet.primary_label
+        && count < nara_layout::MAX_ALERT_BUTTONS
+    {
+        actions = actions.child(render_action_button(&primary, true, disabled, palette));
+    }
+
+    div()
+        .w_full()
+        .max_w(px(if sheet.is_alert {
+            nara_layout::DOCK_WIDTH_PX
+        } else {
+            nara_layout::HOST_BAR_MAX_WIDTH_PX
+        }))
+        .p(px(space::S4U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .text_size(px(type_scale::TITLE))
+                .line_height(px(type_scale::LH_TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(sheet.title),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(rgb(palette.fg2))
+                .child(sheet.body),
+        )
+        .child(actions)
+}
+
+pub fn nara_filter_capsule_grid(
+    selected: ConversationFilter,
+    focused: Option<ConversationFilter>,
+    counts: FilterCapsuleCounts,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
+    let make_capsule = |filter: ConversationFilter| {
+        let state = match (selected == filter, focused == Some(filter)) {
+            (true, true) => RowState::FocusedSelected,
+            (true, false) => RowState::Selected,
+            (false, true) => RowState::Focused,
+            (false, false) => RowState::Normal,
+        };
+        let count_text = counts.count_for(filter).to_string();
+        let base = div()
+            .flex_1()
+            .min_w(px(nara_layout::ZERO_PX))
+            .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
+            .rounded(px(radius::PILL))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .truncate()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(if selected == filter {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .child(filter.label(lang)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(if selected == filter {
+                        rgb(palette.fg2)
+                    } else {
+                        rgb(palette.fg4)
+                    })
+                    .child(count_text),
+            );
+        apply_nara_row_style(base, state, palette)
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(make_capsule(ConversationFilter::All))
+                .child(make_capsule(ConversationFilter::Running)),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(make_capsule(ConversationFilter::Waiting))
+                .child(make_capsule(ConversationFilter::Unread)),
+        )
+}
+
+pub fn nara_host_notice_box(
+    notice: &HostResourceNotice,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
+    let mut text = div()
+        .w(px(nara_layout::HOST_ALERT_WIDTH_PX - space::S8U))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S0_5U))
+        .child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(notice.title.clone()),
+        );
+    if let Some(reason) = &notice.reason {
+        text = text.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(reason.clone()),
+        );
+    }
+    if !notice.metrics.is_empty() {
+        text = text.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(notice.metrics.clone()),
+        );
+    }
+    let mut outer = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .max_w(px(nara_layout::HOST_ALERT_WIDTH_PX))
+        .flex_shrink_0()
+        .p(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgba(palette.hov))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .items_start()
+                .gap(px(space::S3U))
+                .child(
+                    div()
+                        .size(px(component_size::ICON_LG))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::Alert,
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                )
+                .child(text),
+        );
+    if notice.can_free_disk {
+        outer = outer.child(
+            div()
+                .w_full()
+                .pl(px(space::S7U))
+                .pt(px(space::S1U))
+                .flex()
+                .child(render_action_button(
+                    lang.text("공간 비우기", "Free space"),
+                    false,
+                    false,
+                    palette,
+                )),
+        );
+    }
+    outer
+}
+
+pub fn nara_host_notice_bar(
+    notice: &HostResourceNotice,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
+    div()
+        .w_full()
+        .max_w(px(nara_layout::HOST_BAR_MAX_WIDTH_PX))
+        .h(px(nara_layout::HOST_BAR_HEIGHT_PX))
+        .px(px(space::S4U))
+        .rounded(px(radius::LG))
+        .bg(rgba(palette.hov))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(icon_svg(
+                    IconName::Alert,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(notice.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(notice.bar_metrics.clone()),
+                ),
+        )
+        .child(render_action_button(
+            lang.text("보기", "View"),
+            false,
+            false,
+            palette,
+        ))
+}
+
+pub fn nara_running_servers_section(
+    servers: &[RunningServerItem],
+    expanded: bool,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
+    let header_value = if servers.is_empty() {
+        lang.text("없음", "None").to_string()
+    } else {
+        servers.len().to_string()
+    };
+    let mut section = div().w_full().flex().flex_col().gap(px(space::S1U)).child(
+        div()
+            .w_full()
+            .h(px(nara_layout::HOST_SERVER_HEADER_HEIGHT_PX))
+            .px(px(space::S2U))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text("실행 중인 서버", "Running servers")),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg4))
+                    .child(header_value),
+            ),
+    );
+
+    let make_row = |srv: &RunningServerItem| {
+        let subtitle = server_subtitle(srv, lang);
+        let addr = format!("{}:{}", srv.host, srv.port);
+        div()
+            .w_full()
+            .h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
+            .px(px(space::S2U))
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(nara_layout::ZERO_PX))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .child(addr),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .size(px(nara_layout::HOST_COPY_BUTTON_PX))
+                    .flex_shrink_0()
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_svg(
+                        IconName::Link,
+                        component_size::ICON_SM,
+                        Hsla::from(rgb(palette.fg3)),
+                    )),
+            )
+    };
+
+    for srv in servers.iter().take(nara_layout::PREVIEW_VISIBLE_ROWS) {
+        section = section.child(make_row(srv));
+    }
+
+    if servers.len() > nara_layout::PREVIEW_VISIBLE_ROWS {
+        let hidden = servers.len() - nara_layout::PREVIEW_VISIBLE_ROWS;
+        let toggle = if expanded {
+            lang.text("접기", "Collapse").to_string()
+        } else {
+            format!("{} ({hidden})", lang.text("더 보기", "Show more"))
+        };
+        section = section.child(
+            div()
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(toggle),
+        );
+        if expanded {
+            for srv in servers.iter().skip(nara_layout::PREVIEW_VISIBLE_ROWS) {
+                section = section.child(make_row(srv));
+            }
+        }
+    }
+    section
+}

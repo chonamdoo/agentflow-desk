@@ -1,4 +1,4 @@
-import type { Project, Session } from "@codeden/contracts";
+import type { InboxItem, Project, Session, SessionToolApprovalRecord } from "@codeden/contracts";
 import {
   type Announcements,
   closestCenter,
@@ -18,9 +18,35 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { useMemo } from "react";
 import { useProjectActions } from "@/lib/project-actions";
+import { useSnapshotData } from "@/lib/queries";
 import { ProjectGroup } from "./project-group";
 import type { GroupPosition } from "./project-menu";
+import {
+  countWaiting,
+  useOpenConflicts,
+  usePendingToolApprovals,
+  withToolApprovals,
+} from "./sidebar-bots";
+
+const NO_SESSIONS: Session[] = [];
+const NO_INBOX: InboxItem[] = [];
+const NO_APPROVALS: readonly SessionToolApprovalRecord[] = [];
+const NO_CONFLICTS: readonly { readonly id: string; readonly projectId: string | null }[] = [];
+
+function groupByProject<T extends { readonly projectId: string | null }>(
+  items: readonly T[],
+): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  for (const item of items) {
+    if (!item.projectId) continue;
+    const list = map.get(item.projectId);
+    if (list) list.push(item);
+    else map.set(item.projectId, [item]);
+  }
+  return map;
+}
 
 /** Drags move up and down only. */
 const verticalOnly: Modifier = ({ transform }) => ({ ...transform, x: 0 });
@@ -33,13 +59,17 @@ const screenReaderInstructions = {
 function SortableProject({
   project,
   sessions,
+  waitingCount,
   position,
   fixedOrder,
+  forceExpand,
 }: {
   project: Project;
   sessions: Session[];
+  waitingCount: number;
   position: GroupPosition;
   fixedOrder: boolean;
+  forceExpand?: boolean;
 }) {
   const sortable = useSortable({ id: project.id, disabled: fixedOrder });
   const drag = {
@@ -57,8 +87,10 @@ function SortableProject({
     <ProjectGroup
       project={project}
       sessions={sessions}
+      waitingCount={waitingCount}
       drag={fixedOrder ? undefined : drag}
       position={position}
+      forceExpand={forceExpand}
     />
   );
 }
@@ -74,6 +106,7 @@ export function SortableProjectGroup({
   label,
   fixedOrder = false,
   visible,
+  forceExpand = false,
 }: {
   projects: Project[];
   visible?: (project: Project, index: number) => boolean;
@@ -81,8 +114,29 @@ export function SortableProjectGroup({
   /** Group name for screen reader announcements. */
   label: string;
   fixedOrder?: boolean;
+  forceExpand?: boolean;
 }) {
   const actions = useProjectActions();
+  const inbox = useSnapshotData((s) => s.inbox, NO_INBOX);
+  const toolApprovals = usePendingToolApprovals().data ?? NO_APPROVALS;
+  const conflicts = useOpenConflicts().data ?? NO_CONFLICTS;
+  const sessionsByProject = useMemo(() => groupByProject(sessions), [sessions]);
+  const waitingCountByProject = useMemo(() => {
+    const itemsByProject = groupByProject(withToolApprovals(inbox, toolApprovals, sessions));
+    const conflictsByProject = groupByProject(conflicts);
+    const counts = new Map<string, number>();
+    for (const project of projects) {
+      counts.set(
+        project.id,
+        countWaiting(
+          itemsByProject.get(project.id) ?? NO_INBOX,
+          conflictsByProject.get(project.id) ?? NO_CONFLICTS,
+          0,
+        ),
+      );
+    }
+    return counts;
+  }, [inbox, toolApprovals, sessions, conflicts, projects]);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
@@ -123,9 +177,11 @@ export function SortableProjectGroup({
             <SortableProject
               key={project.id}
               project={project}
-              sessions={sessions.filter((s) => s.projectId === project.id)}
+              sessions={sessionsByProject.get(project.id) ?? NO_SESSIONS}
+              waitingCount={waitingCountByProject.get(project.id) ?? 0}
               position={{ index, count: projects.length }}
               fixedOrder={fixedOrder}
+              forceExpand={forceExpand}
             />
           );
         })}

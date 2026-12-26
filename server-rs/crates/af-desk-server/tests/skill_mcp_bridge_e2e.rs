@@ -131,7 +131,7 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         TurnPermissionPolicy::Supervised,
         false,
     );
-    let prompt = "Implement a Rust parser module with tdd unit tests and security-audit review";
+    let prompt = "Implement a Rust parser module with codebase-design and security-audit review";
     let prepared = prepare_session_turn_context_with_skill_mcp_options(
         &db,
         &data_dir,
@@ -192,29 +192,28 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         assert_eq!(raw.len() as u64, entry["bytes"].as_u64().expect("bytes"));
     }
 
-    let tdd = manifest_skills
+    let design = manifest_skills
         .iter()
-        .find(|entry| entry["name"] == "tdd")
-        .expect("tdd");
-    let sha = tdd["sha256"].as_str().expect("tdd sha");
-    let bytes = tdd["bytes"].as_u64().expect("tdd bytes");
+        .find(|entry| entry["name"] == "codebase-design")
+        .expect("codebase-design");
+    let sha = design["sha256"].as_str().expect("codebase-design sha");
+    let bytes = design["bytes"].as_u64().expect("codebase-design bytes");
     let receipt = prepared
         .loaded_receipt
         .iter()
-        .find(|entry| entry.slug == "tdd")
-        .expect("tdd receipt");
-    let release = find_reviewed_release("tdd", &receipt.version)
+        .find(|entry| entry.slug == "codebase-design")
+        .expect("codebase-design receipt");
+    let release = find_reviewed_release("codebase-design", &receipt.version)
         .expect("reviewed")
-        .expect("tdd release");
+        .expect("codebase-design release");
     assert_eq!(receipt.sha256, release.release.tree.sha256);
     assert_ne!(receipt.sha256, sha);
     assert!(prepared.effective_prompt.contains(&receipt.pinned_ref));
-    assert!(
-        prepared
-            .effective_prompt
-            .contains(&format!("<<<skill-mcp tdd {} {bytes}>>>", &sha[..12]))
-    );
-    assert_skill_rpc(active, "tdd", sha);
+    assert!(prepared.effective_prompt.contains(&format!(
+        "<<<skill-mcp codebase-design {} {bytes}>>>",
+        &sha[..12]
+    )));
+    assert_skill_rpc(active, "codebase-design", sha);
 
     assert!(prepared.effective_prompt.contains(SKILL_MCP_INDEX_RULE));
     assert!(prepared.effective_prompt.contains(&format!(
@@ -253,17 +252,22 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
 fn session_mcp_index_falls_back_when_the_release_is_missing_or_the_tree_pin_differs() {
     let tmp = TempDirGuard::new("af-skill-mcp-missing");
     let ws = create_rust_workspace(&tmp.root);
-    let mut resolution =
-        resolve_auto_skills(&ws, AutoSkillTaskKind::Coding, Some("rust tdd"), 6).expect("resolve");
+    let mut resolution = resolve_auto_skills(
+        &ws,
+        AutoSkillTaskKind::Coding,
+        Some("rust codebase-design"),
+        6,
+    )
+    .expect("resolve");
     let ix = resolution
         .skills
         .iter()
-        .position(|skill| skill.id == "tdd")
-        .expect("tdd");
+        .position(|skill| skill.id == "codebase-design")
+        .expect("codebase-design");
     let render = |resolution: &_| {
         format_auto_skills_mcp_compact_section(resolution, &[], MAX_AUTO_SKILLS_PROMPT_BYTES).0
     };
-    assert!(render(&resolution).contains("<<<skill-mcp tdd "));
+    assert!(render(&resolution).contains("<<<skill-mcp codebase-design "));
     let prepare = |resolution: &_| {
         maybe_prepare_session_skill_mcp_with_af_bin(
             &tmp.root,
@@ -276,7 +280,7 @@ fn session_mcp_index_falls_back_when_the_release_is_missing_or_the_tree_pin_diff
     let original = resolution.skills[ix].clone();
     resolution.skills[ix].sha256 = format!("sha256:{}", original.sha256);
     assert!(prepare(&resolution).is_some());
-    assert!(render(&resolution).contains("<<<skill-mcp tdd "));
+    assert!(render(&resolution).contains("<<<skill-mcp codebase-design "));
     resolution.skills[ix].version = "missing".into();
     assert!(render(&resolution).is_empty());
     assert!(prepare(&resolution).is_none());
@@ -364,7 +368,7 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
     assert!(!probe_af_supports_skill_mcp(&old_af));
 
     let (db, session) = open_test_db_with_session(&data_dir, &ws, "claude");
-    let prompt = "Implement a Rust state machine with tdd and security-audit checks";
+    let prompt = "Implement a Rust state machine with codebase-design and security-audit checks";
     let supervised = ResolvedPermission::from_parts(
         ToolProfile::WriteWorker,
         TurnPermissionPolicy::Supervised,
@@ -398,7 +402,11 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
             .effective_prompt
             .contains("coding-and-review-principles@sha256:")
     );
-    assert!(baseline_staged.effective_prompt.contains("tdd@sha256:"));
+    assert!(
+        baseline_staged
+            .effective_prompt
+            .contains("codebase-design@sha256:")
+    );
 
     let no_tools_perm =
         ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
@@ -611,6 +619,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
             readonly_mcp: None,
             session_work_items_mcp: Some(wi),
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: Some(claude_active.attachment.clone()),
             external_mcp: None,
             attachments: &[],
@@ -654,6 +663,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
             readonly_mcp: Some(ro),
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: Some(claude_active.attachment.clone()),
             external_mcp: None,
             attachments: &[],
@@ -691,6 +701,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: Some(claude_active.attachment.clone()),
                 external_mcp: None,
                 attachments: &[],
@@ -724,6 +735,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: Some(codex_active.attachment.clone()),
             external_mcp: None,
             attachments: &[],
@@ -777,6 +789,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: Some(codex_active.attachment.clone()),
             external_mcp: None,
             attachments: &[],
@@ -809,6 +822,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: Some(agy_active.attachment.clone()),
             external_mcp: None,
             attachments: &[],
@@ -852,6 +866,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: Some(agy_active.attachment.clone()),
             external_mcp: None,
             attachments: &[],
@@ -890,6 +905,7 @@ fn assert_bot_skill_transport(
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: Some(active.attachment.clone()),
         external_mcp: None,
         attachments: &[],
@@ -1061,12 +1077,18 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
         .expect("create bot");
     let bot_id = bot["botId"].as_str().expect("botId");
 
-    let rel = find_reviewed_release("tdd", "1.0.0")
+    let rel = find_reviewed_release("codebase-design", "1.0.0")
         .expect("reviewed releases")
-        .expect("tdd@1.0.0");
+        .expect("codebase-design@1.0.0");
     let bots_root = data_dir.join("bots");
-    db.install_bot_skill_release(bot_id, &bots_root, "tdd", "1.0.0", &rel.release.tree.sha256)
-        .expect("install tdd release");
+    db.install_bot_skill_release(
+        bot_id,
+        &bots_root,
+        "codebase-design",
+        "1.0.0",
+        &rel.release.tree.sha256,
+    )
+    .expect("install codebase-design release");
 
     for provider in SupportedProvider::ALL {
         let active = maybe_prepare_bot_skill_mcp_with_af_bin(
@@ -1080,26 +1102,39 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
         .await
         .expect("bot skill_mcp must attach for verified pinned release");
         assert_eq!(active.skill_count, 1);
-        assert_bot_skill_transport(provider, &active, &data_dir, "tdd 스킬 적용해 줘");
+        assert_bot_skill_transport(
+            provider,
+            &active,
+            &data_dir,
+            "codebase-design 스킬 적용해 줘",
+        );
         assert!(
             !active
                 .compact_index_section
                 .contains(&rel.parsed.instructions_md)
         );
-        assert_skill_rpc(&active, "tdd", &sha256_lower_hex(rel.raw_skill_md));
-        assert!(active.compact_index_section.contains("<<<skill-mcp tdd "));
+        assert_skill_rpc(
+            &active,
+            "codebase-design",
+            &sha256_lower_hex(rel.raw_skill_md),
+        );
+        assert!(
+            active
+                .compact_index_section
+                .contains("<<<skill-mcp codebase-design ")
+        );
         assert!(active.compact_index_section.contains(SKILL_MCP_INDEX_RULE));
 
         let manifest: Value =
             serde_json::from_slice(&fs::read(&active.manifest_path).expect("read manifest"))
                 .expect("parse manifest");
-        assert_eq!(manifest["skills"][0]["name"], json!("tdd"));
+        assert_eq!(manifest["skills"][0]["name"], json!("codebase-design"));
         assert!(
             !manifest["skills"][0]["files"]
                 .as_array()
                 .expect("companion files")
                 .is_empty(),
-            "multi-file reviewed release tdd@1.0.0 must expose verified companions"
+            "multi-file reviewed release codebase-design@1.0.0 must expose verified companions"
         );
     }
 
@@ -1120,7 +1155,7 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
     let pinned_skill_md = bots_root
         .join(bot_id)
         .join("skills")
-        .join("tdd")
+        .join("codebase-design")
         .join("SKILL.md");
     #[cfg(unix)]
     {
@@ -1416,7 +1451,7 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
     let ws = create_rust_workspace(&tmp.root);
     let pin_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     let old_af = create_old_af_bin(&tmp.root);
-    let task_prompt = "Implement a Rust state machine with tdd unit tests";
+    let task_prompt = "Implement a Rust state machine with codebase-design";
 
     let mut captures: BTreeMap<&str, (Value, bool)> = BTreeMap::new();
     let matrix = [
@@ -1516,7 +1551,7 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
     assert!(ref_cap["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_none());
     assert!(ref_prompt.contains(AUTO_SKILLS_SECTION_HEADER));
     assert!(!ref_prompt.contains("coding-and-review-principles@sha256:"));
-    assert!(ref_prompt.contains("tdd@sha256:"));
+    assert!(ref_prompt.contains("codebase-design@sha256:"));
     assert!(!ref_prompt.contains("<<<skill-mcp "));
     assert!(ref_inst.contains("CLASS_A_SHARED_SENTINEL_V1"));
     assert!(*ref_receipt, "old_af reference must persist skill receipts");
@@ -1527,7 +1562,7 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
         pin_cap["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_some(),
         "pin-aware af must attach af_skills MCP server"
     );
-    assert!(pin_prompt.contains("<<<skill-mcp tdd "));
+    assert!(pin_prompt.contains("<<<skill-mcp codebase-design "));
     assert!(!pin_prompt.contains("coding-and-review-principles@sha256:"));
     assert!(*pin_receipt);
 

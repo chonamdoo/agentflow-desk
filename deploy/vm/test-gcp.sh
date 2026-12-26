@@ -612,8 +612,9 @@ fi
 
 DEPLOY_REPO="$TMP_DIR/deploy-repo"
 DEPLOY_CONFIG="server-rs/crates/af-desk-server/src/config.rs"
-mkdir -p "$DEPLOY_REPO/deploy" "$DEPLOY_REPO/skills" "$DEPLOY_REPO/$(dirname "$DEPLOY_CONFIG")"
+mkdir -p "$DEPLOY_REPO/deploy" "$DEPLOY_REPO/skills" "$DEPLOY_REPO/.cargo" "$DEPLOY_REPO/$(dirname "$DEPLOY_CONFIG")"
 cp -R "$SCRIPT_DIR" "$DEPLOY_REPO/deploy/vm"
+cp "$SCRIPT_DIR/../../.cargo/config.toml" "$DEPLOY_REPO/.cargo/config.toml"
 cp "$SCRIPT_DIR/../../$DEPLOY_CONFIG" "$DEPLOY_REPO/$DEPLOY_CONFIG"
 printf 'x\n' > "$DEPLOY_REPO/skills/x"
 deploy_git() {
@@ -677,6 +678,8 @@ if bash -n "$TMP_DIR/deploy-remote.sh" && \
    grep -q "^/usr/local/sbin/afdesk-hostctl deploy --release " "$TMP_DIR/deploy-remote.sh" && \
    grep -q "RELEASE_SHA='$DEPLOY_SHA'" "$MOCK_LOG" && \
    grep -q '^./vm/afdesk-release.py$' "$TMP_DIR/deploy-files.txt" && \
+   grep -q '^./desk/.cargo/config.toml$' "$TMP_DIR/deploy-files.txt" && \
+   grep -Fq '(cd "$WORK/desk" && cargo +"$RUST_VERSION" build ' "$TMP_DIR/deploy-remote.sh" && \
    ! grep -q 'install .*/usr/local/bin' "$TMP_DIR/deploy-remote.sh"; then
   pass "mocked gcloud: cloud-host.sh deploy builds the main commit and hands the bundle to hostctl"
 else

@@ -276,8 +276,8 @@ decision: 2026-12-06 사용자가 §10의 Q1~Q8을 모두 추천안으로 정했
 | S10 | `attach_retry_blocked_in_boot_hold` | boot-hold에서 409 `host_boot_hold` | `boot_hold.rs`의 목록 |
 | S11 | `ws_inbox_frame_on_attach_change` | 멈추는 순간 `type == "inbox"` 프레임이 오고 `items`에 항목과 열린 DB 항목이 함께 있다. 푼 뒤 프레임에는 항목이 없다. 두 프레임의 `serverId`가 같고 `revision`이 늘었다. 스냅숏의 `revision`도 프레임보다 뒤면 더 크다 | 방송, revision |
 | S12 | `stall_cap_reads_host_setting` | `maxStalledTurns: 2`면 2턴 뒤 멈춘다. 0이면 6턴째도 붙인다 | 설정 읽기(5로 고정하면 실패) |
-| S13 | `settings_patch_validates_af_attach` (`af-desk-db`) | `-1`, `1.5`, `"5"`, `101`을 400 `invalid_settings_patch`로 거절하고 `0`과 `100`을 받는다. 기존 세 키의 음수도 거절한다 | 검증 |
-| S14 | `af_attach_settings_default_and_recover` (`af-desk-db`) | 빈 설정과 틀린 값이 든 파일에서 `read_af_attach_settings`가 `10000, 3, 300000, 5`를 낸다. `GET /api/settings`에 네 키가 있다 | 읽기 함수, 기본값 |
+| S13 | `settings_patch_validates_af_attach` (퇴역, 상위 대체: `af_attach_loop_e2e.rs`의 `g49_af_attach_fast_exit_threshold_and_max_exits_mutations_change_backoff`, `contract_s12_stall_cap_reads_host_setting`) | `-1`, `1.5`, `"5"`, `101`을 400 `invalid_settings_patch`로 거절하고 `0`과 `100`을 받는다. 기존 세 키의 음수도 거절한다 | 검증 |
+| S14 | `af_attach_settings_default_and_recover` (퇴역, 상위 대체: `af_attach_loop_e2e.rs`의 `contract_s12_stall_cap_reads_host_setting`, `g49_af_attach_fast_exit_threshold_and_max_exits_mutations_change_backoff`) | 빈 설정과 틀린 값이 든 파일에서 `read_af_attach_settings`가 `10000, 3, 300000, 5`를 낸다. `GET /api/settings`에 네 키가 있다 | 읽기 함수, 기본값 |
 | S15 | 계약 패키지 | `AfStateSchema`가 `attach`를 보존한다(스키마에서 빼면 값이 사라진다). `InboxItemKind`가 `attach_stalled`를 받는다. `Settings.parse({}).af.attach.maxStalledTurns === 5`이고 `-1`, `1.5`, `101`을 거절한다 | 스키마 세 곳 |
 | S16 | `desk-protocol` | `AfState`가 `attach.blocked[].code`를 읽는다. `"attach_stalled"`가 `Other`가 아니라 `AttachStalled`다. `retry_af_attach`가 `POST /api/af/attach/retry`에 `project`, `card`를 보낸다 | 타입, 열거형, 호출 |
 | S17 | `desk-gpui`, 웹 | `attach_stalled`와 `attach_failed` 항목에만 "다시 붙이기"가 보이고 누르면 새 경로를 부른다. 다른 `af:` 항목에는 없다 | 버튼 조건 |

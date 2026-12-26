@@ -6,16 +6,13 @@ import {
   CalendarClock,
   CircleDot,
   FileText,
-  FolderGit2,
   FolderX,
-  GitBranch,
   GitPullRequest,
   ListChecks,
   MessageSquarePlus,
   PanelRightClose,
   PanelRightOpen,
   RotateCcw,
-  Settings2,
   WifiOff,
   X,
 } from "lucide-react";
@@ -28,11 +25,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { AfCardList } from "@/components/af/af-card-list";
-import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
+import { AfCancelHoldDialog, AfHoldBanner, useAfProjectHold } from "@/components/af/af-hold-banner";
 import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
 import { AfRunPanel } from "@/components/af/af-run-panel";
 import {
-  AfScopeHeaderBadge,
+  classifyAfScopeStatus,
   resolveAfScopeHeader,
   useAfScopeDiagnostics,
 } from "@/components/af/af-scope-badge";
@@ -46,19 +43,29 @@ import {
 } from "@/components/af/af-task-navigation";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
-import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
-import { OpenFactoryViewButton } from "@/components/factory/factory-actions";
+import { QueryErrorAlert } from "@/components/common/query-error-alert";
 import { FactoryPanel } from "@/components/factory/factory-panel";
 import { ProjectGithub } from "@/components/github/project-github";
-import { usePmWorkspace } from "@/components/orchestration/role-chat";
+import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
 import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
 import { NowNext } from "@/components/project/now-next";
 import { ProjectExecution } from "@/components/project/project-execution";
+import { ProjectHeader, ProjectShellFallbackHeader } from "@/components/project/project-header";
+import {
+  collectProjectDecisions,
+  ProjectAssetsSection,
+  ProjectDecideSection,
+  ProjectMoreDialog,
+  ProjectMoreSection,
+  ProjectPmRow,
+  ProjectSectionLabel,
+  ProjectWorkSummaryRows,
+} from "@/components/project/project-nara-sections";
 import { ProjectSettings } from "@/components/project/project-settings";
+import { SelfImprovementSection } from "@/components/project/self-improvement";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
-import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
-import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
+import { RowSkeleton } from "@/components/ui/design-system";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
 import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -75,7 +82,6 @@ import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
-import { PageHeader } from "./page-header";
 import { PmPage } from "./pm";
 
 export type ProjectTab = "chat" | "work" | "overview" | "github" | "settings";
@@ -124,7 +130,8 @@ export function ProjectPage({
   focusPm?: boolean;
 }) {
   const { starterProject } = usePmWorkspace(focusPm ? projectId : undefined);
-  const { data } = useSnapshot();
+  const pmSession = useRoleSession("pm", projectId);
+  const { data, isError, error, isFetching, errorUpdateCount, refetch } = useSnapshot();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -175,6 +182,8 @@ export function ProjectPage({
   const setWorkScrollTop = useAfTaskNavStore((s) => s.setScrollTop);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [cancelHoldOpen, setCancelHoldOpen] = useState(false);
   const [detailRetrying, setDetailRetrying] = useState(false);
   const [detailRetryError, setDetailRetryError] = useState<string | null>(null);
   const showArchived = sessionView === "archived";
@@ -200,11 +209,14 @@ export function ProjectPage({
   );
   const effectiveAfProjId = afProject?.id ?? projectId;
   const diagnostics = useAfScopeDiagnostics(data?.af, afProject, disconnected);
+  const projectHoldState = useAfProjectHold(effectiveAfProjId);
 
   if (trackedScope.projectId !== projectId || trackedScope.tab !== tab) {
     setTrackedScope({ projectId, tab });
     setSelectedRunId(null);
     setDrawerOpen(false);
+    setMoreOpen(false);
+    setCancelHoldOpen(false);
     setDetailRetrying(false);
     setDetailRetryError(null);
     originTriggerRef.current = null;
@@ -237,10 +249,26 @@ export function ProjectPage({
     queryFn: () => client.github.prs(projectId, prsState),
     enabled: githubCountsEnabled,
   });
+  const openIssuesCountQuery = useQuery({
+    queryKey: ["github", "issues", projectId, "open"],
+    queryFn: () => client.github.issues(projectId, "open"),
+    enabled: githubCountsEnabled,
+  });
+  const openPrsCountQuery = useQuery({
+    queryKey: ["github", "prs", projectId, "open"],
+    queryFn: () => client.github.prs(projectId, "open"),
+    enabled: githubCountsEnabled,
+  });
   const syncedIssuesCount = (issuesCountQuery.data?.issues ?? []).filter(
     (item) => item.projectId === projectId,
   ).length;
   const syncedPrsCount = (prsCountQuery.data?.prs ?? []).filter(
+    (item) => item.projectId === projectId,
+  ).length;
+  const openIssuesCount = (openIssuesCountQuery.data?.issues ?? []).filter(
+    (item) => item.projectId === projectId,
+  ).length;
+  const openPrsCount = (openPrsCountQuery.data?.prs ?? []).filter(
     (item) => item.projectId === projectId,
   ).length;
 
@@ -551,10 +579,60 @@ export function ProjectPage({
     if (showArchived) sessionsRef.current?.scrollIntoView({ block: "start" });
   }, [showArchived]);
 
-  if (!data) return null;
+  const canCancelHold =
+    !projectHoldState.isGlobalOnly &&
+    (!projectHoldState.projectHold || projectHoldState.projectHold.mode === "pause");
+  if (cancelHoldOpen && !canCancelHold) {
+    setCancelHoldOpen(false);
+  }
+
+  if (!data && (isError || errorUpdateCount > 0)) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col" data-testid="project-load-error-view">
+        <ProjectShellFallbackHeader title={t("project.loadErrorTitle")} />
+        <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col justify-center gap-[var(--s4u)] px-[var(--s4u)] py-[var(--s6u)] md:px-[var(--s6u)]">
+          <QueryErrorAlert
+            testId="project-load-error"
+            title={t("project.loadErrorTitle")}
+            hint={error instanceof Error ? error.message : t("project.loadErrorHint")}
+            retryLabel={t("project.loadErrorRetry")}
+            retrying={isFetching}
+            onRetry={() => void refetch()}
+          />
+          <div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="max-md:min-h-[var(--sz-control-lg)]"
+              asChild
+            >
+              <Link to="/">{t("nav.lastConversation")}</Link>
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (!data) {
+    return (
+      <div
+        className="flex min-h-0 flex-1 flex-col"
+        data-testid="project-loading"
+        role="status"
+        aria-busy="true"
+        aria-label={t("project.loading")}
+      >
+        <ProjectShellFallbackHeader loading />
+        <div className="mx-auto w-full max-w-6xl flex-1 space-y-[var(--s4u)] px-[var(--s4u)] py-[var(--s6u)] md:px-[var(--s6u)]">
+          <RowSkeleton count={4} />
+        </div>
+      </div>
+    );
+  }
   if (!project) {
     return (
       <div className="flex min-h-0 flex-1 flex-col" data-testid="project-not-found">
+        <ProjectShellFallbackHeader title={t("nav.projects")} />
         <EmptyState
           icon={<FolderX />}
           title={t("newSession.notFoundTitle")}
@@ -597,6 +675,25 @@ export function ProjectPage({
   scopeHeaderInfo.grade ??= diagnostics.report?.scope?.grade ?? null;
   scopeHeaderInfo.containment ??= diagnostics.report?.scope?.containment ?? null;
   scopeHeaderInfo.timer ??= diagnostics.report?.recovery?.timer ?? null;
+  const stateRootMismatch = Boolean(data.af?.state_root_mismatch || afProject?.state_root_mismatch);
+  const scopeStatus = classifyAfScopeStatus(scopeHeaderInfo, {
+    hasAfState: Boolean(data.af),
+    disconnected,
+    diagnosticsFailed: diagnostics.failed,
+    stateRootMismatch,
+  });
+  const decisionItems = collectProjectDecisions({
+    projectId,
+    inbox: data.inbox,
+    activeSessions: active,
+    cards,
+  });
+  const pmProviderLabel = pmSession?.provider
+    ? (data.providers?.find((p) => p.id === pmSession.provider)?.displayName ?? pmSession.provider)
+    : null;
+  const projectAutomations = data.automations.filter(
+    (item) => item.target.type === "project" && item.target.projectId === projectId,
+  );
 
   const handleSelectRun = (runId: string | null, trigger?: TaskDetailTrigger) => {
     if (!runId) {
@@ -645,92 +742,27 @@ export function ProjectPage({
 
   return (
     <>
-      <PageHeader
-        icon={<ProjectTile project={project} className="size-5 text-2xs" />}
-        title={
-          phone ? (
-            <ProjectTitleMenu project={project} className="max-w-full" />
-          ) : (
-            <span className="block truncate" title={project.name}>
-              {project.name}
-            </span>
-          )
-        }
-        badges={
-          <>
-            <AfScopeHeaderBadge info={scopeHeaderInfo} />
-            {needsDiagnostics && diagnostics.check && (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={diagnostics.checking}
-                pending={diagnostics.checking}
-                onClick={() => void diagnostics.check?.()}
-              >
-                <RotateCcw />
-                {t(diagnostics.failed ? "project.retryScope" : "project.checkScope")}
-              </Button>
-            )}
-            {project.kind === "github" && (
-              <span
-                className="flex min-w-0 items-center gap-1 font-mono text-2xs text-fg3"
-                data-testid="project-github-repo"
-              >
-                <GitBranch className="size-3 shrink-0" />
-                <span className="[overflow-wrap:anywhere]">
-                  {project.github.owner}/{project.github.repo}
-                </span>
-                {project.remoteWarning && (
-                  <button
-                    type="button"
-                    onClick={() => go({ tab: "work" })}
-                    title={t("project.remoteMissingTitle")}
-                    aria-label={t("project.remoteMissingAria")}
-                    className="text-status-waiting"
-                  >
-                    <AlertTriangle className="size-3" />
-                  </button>
-                )}
-              </span>
-            )}
-          </>
-        }
-        meta={
-          <span className="flex items-center gap-2">
-            {project.kind !== "github" && (
-              <span className="flex items-center gap-1">
-                <FolderGit2 className="size-3" /> {t("project.localFolder")}
-              </span>
-            )}
-            <AutonomyModeButton project={project} />
-          </span>
-        }
-        actions={
-          <>
-            <AfHoldButton projectId={effectiveAfProjId} />
-            {factory && <OpenFactoryViewButton projectId={projectId} />}
-            <Button
-              size="sm"
-              variant={isSettingsView ? "secondary" : "ghost"}
-              data-testid="project-settings-btn"
-              onClick={() => go(isSettingsView ? {} : { tab: "settings" })}
-            >
-              <Settings2 /> {t("project.settingsBtn")}
-            </Button>
-            <Button
-              size="sm"
-              className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
-              asChild
-            >
-              <Link to="/projects/$projectId/new" params={{ projectId }}>
-                <MessageSquarePlus /> {t("project.newSession")}
-              </Link>
-            </Button>
-          </>
-        }
+      <ProjectHeader
+        project={project}
+        isPhone={phone}
+        isSettingsView={isSettingsView}
+        factory={factory}
+        scopeHeaderInfo={scopeHeaderInfo}
+        scopeStatus={scopeStatus}
+        needsDiagnostics={needsDiagnostics}
+        diagnostics={diagnostics}
+        stateRootMismatch={stateRootMismatch}
+        onOpenWork={() => {
+          setProjectWorkSection(projectId, "issues");
+          setWorkSection("issues");
+          go({ tab: "work" });
+        }}
+        onToggleSettings={() => go(isSettingsView ? {} : { tab: "settings" })}
+        onOpenMore={() => setMoreOpen(true)}
+        onOpenScopeDetails={() => setMoreOpen(true)}
       />
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s1)]/60 px-4 py-[var(--s1u)] sm:py-[var(--s2u)] md:px-6">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--s1)]/60 px-[var(--s3u)] py-[var(--s1_5u)] sm:py-[var(--s2u)] md:px-[var(--s6u)]">
         <div
           className="seg"
           role="tablist"
@@ -748,8 +780,8 @@ export function ProjectPage({
                 aria-selected={selected}
                 className={
                   selected
-                    ? "ds-press bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)] max-sm:min-h-11"
-                    : "ds-press max-sm:min-h-11"
+                    ? "ds-press bg-[var(--sel)] font-semibold text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] max-md:min-h-[var(--sz-control-lg)]"
+                    : "ds-press hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] max-md:min-h-[var(--sz-control-lg)]"
                 }
                 onClick={() => go(tabId === "chat" ? {} : { tab: "work" })}
               >
@@ -766,7 +798,7 @@ export function ProjectPage({
             aria-controls="project-work-drawer"
             aria-expanded={drawerOpen}
             data-testid="project-work-drawer-toggle"
-            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] max-sm:min-h-11"
+            className="focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] max-md:min-h-[var(--sz-control-lg)]"
             onClick={(event) => {
               if (drawerOpen) {
                 closeDrawer("top", true);
@@ -844,6 +876,7 @@ export function ProjectPage({
             </div>
             <ProjectSettings project={project} />
             <ProjectExecution project={project} />
+            <SelfImprovementSection projectId={project.id} />
             <section id="automations">
               <div className="mb-2 flex items-center gap-2">
                 <SectionLabel>{t("project.schedules")}</SectionLabel>
@@ -873,86 +906,84 @@ export function ProjectPage({
           data-testid="project-work-view"
         >
           <div ref={workPaneRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div className="shrink-0 border-b border-[var(--line)] bg-[var(--bg)]">
-              <div className="mx-auto flex w-full max-w-[1120px] flex-wrap items-center justify-between gap-2 px-4 py-2.5 md:px-6">
-                <div
-                  className="seg"
-                  role="tablist"
-                  aria-label={isKo ? "작업 · 이슈 · PR 목록" : "Tasks, issues, and PR lists"}
-                  data-testid="project-work-section-tabs"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    data-testid="work-section-tab-tasks"
-                    aria-selected={effectiveWorkSection === "tasks"}
-                    onClick={() => handleWorkSectionChange("tasks")}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
-                      effectiveWorkSection === "tasks" &&
-                        "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
-                    )}
+            {project.kind === "github" && (
+              <div className="shrink-0 border-b border-[var(--line)] bg-[var(--bg)]">
+                <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s4u)] py-[var(--s2_5u)] md:px-[var(--s6u)]">
+                  <div
+                    className="seg"
+                    role="tablist"
+                    aria-label={isKo ? "작업 · 이슈 · PR 목록" : "Tasks, issues, and PR lists"}
+                    data-testid="project-work-section-tabs"
                   >
-                    <ListChecks className="size-3.5 shrink-0" />
-                    <span>{isKo ? "작업" : "Tasks"}</span>
-                    <span
-                      data-testid="work-section-count-tasks"
-                      className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="work-section-tab-tasks"
+                      aria-selected={effectiveWorkSection === "tasks"}
+                      onClick={() => handleWorkSectionChange("tasks")}
+                      className={cn(
+                        "inline-flex items-center gap-[var(--s1_5u)] hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] max-md:min-h-[var(--sz-control-lg)]",
+                        effectiveWorkSection === "tasks" &&
+                          "bg-[var(--sel)] font-semibold text-[var(--fg)]",
+                      )}
                     >
-                      {cards.length.toLocaleString("en-US")}
-                    </span>
-                  </button>
-                  {project.kind === "github" && (
-                    <>
-                      <button
-                        type="button"
-                        role="tab"
-                        data-testid="github-tab-issues"
-                        data-work-section="issues"
-                        aria-selected={effectiveWorkSection === "issues"}
-                        onClick={() => handleWorkSectionChange("issues")}
-                        className={cn(
-                          "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
-                          effectiveWorkSection === "issues" &&
-                            "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
-                        )}
+                      <ListChecks className="size-3.5 shrink-0" />
+                      <span>{isKo ? "작업" : "Tasks"}</span>
+                      <span
+                        data-testid="work-section-count-tasks"
+                        className="rounded-[var(--r-xs)] bg-[var(--s1)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-sans text-[length:var(--t-2xs)] tabular-nums"
                       >
-                        <CircleDot className="size-3.5 shrink-0" />
-                        <span>{isKo ? "이슈" : "Issues"}</span>
-                        <span
-                          data-testid="github-tab-issues-count"
-                          className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
-                        >
-                          {syncedIssuesCount.toLocaleString("en-US")}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        data-testid="github-tab-prs"
-                        data-work-section="prs"
-                        aria-selected={effectiveWorkSection === "prs"}
-                        onClick={() => handleWorkSectionChange("prs")}
-                        className={cn(
-                          "inline-flex items-center gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11",
-                          effectiveWorkSection === "prs" &&
-                            "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
-                        )}
+                        {cards.length.toLocaleString("en-US")}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="github-tab-issues"
+                      data-work-section="issues"
+                      aria-selected={effectiveWorkSection === "issues"}
+                      onClick={() => handleWorkSectionChange("issues")}
+                      className={cn(
+                        "inline-flex items-center gap-[var(--s1_5u)] hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] max-md:min-h-[var(--sz-control-lg)]",
+                        effectiveWorkSection === "issues" &&
+                          "bg-[var(--sel)] font-semibold text-[var(--fg)]",
+                      )}
+                    >
+                      <CircleDot className="size-3.5 shrink-0" />
+                      <span>{isKo ? "이슈" : "Issues"}</span>
+                      <span
+                        data-testid="github-tab-issues-count"
+                        className="rounded-[var(--r-xs)] bg-[var(--s1)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-sans text-[length:var(--t-2xs)] tabular-nums"
                       >
-                        <GitPullRequest className="size-3.5 shrink-0" />
-                        <span>PR</span>
-                        <span
-                          data-testid="github-tab-prs-count"
-                          className="rounded-[var(--r-xs)] bg-[var(--s1)] px-1.5 py-0.5 font-mono text-3xs tabular-nums"
-                        >
-                          {syncedPrsCount.toLocaleString("en-US")}
-                        </span>
-                      </button>
-                    </>
-                  )}
+                        {syncedIssuesCount.toLocaleString("en-US")}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="github-tab-prs"
+                      data-work-section="prs"
+                      aria-selected={effectiveWorkSection === "prs"}
+                      onClick={() => handleWorkSectionChange("prs")}
+                      className={cn(
+                        "inline-flex items-center gap-[var(--s1_5u)] hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] max-md:min-h-[var(--sz-control-lg)]",
+                        effectiveWorkSection === "prs" &&
+                          "bg-[var(--sel)] font-semibold text-[var(--fg)]",
+                      )}
+                    >
+                      <GitPullRequest className="size-3.5 shrink-0" />
+                      <span>PR</span>
+                      <span
+                        data-testid="github-tab-prs-count"
+                        className="rounded-[var(--r-xs)] bg-[var(--s1)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-sans text-[length:var(--t-2xs)] tabular-nums"
+                      >
+                        {syncedPrsCount.toLocaleString("en-US")}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
             <div
               ref={workScrollRefCallback}
               data-testid="project-work-scroll"
@@ -975,32 +1006,18 @@ export function ProjectPage({
 
                 {effectiveWorkSection === "tasks" ? (
                   <>
-                    <NowNext work={work} projectId={projectId} titleOf={titleOf} />
-                    <section className="space-y-3" aria-label={t("project.tab.work")}>
-                      <div className="flex items-center justify-between">
-                        <SectionLabel>{t("project.tab.work")}</SectionLabel>
-                      </div>
-                      <AfCardList
-                        key={effectiveAfProjId}
-                        projectId={effectiveAfProjId}
-                        diagnosedScope={diagnostics.report?.scope}
-                        selectedRunId={selectedRunId}
-                        onSelectRun={handleSelectRun}
-                        onFilterChange={() => {
-                          if (drawerOpen) {
-                            closeDrawer("filter", false);
-                          }
-                        }}
-                      />
-                    </section>
-                    {factory && <FactoryPanel project={project} />}
+                    <ProjectDecideSection items={decisionItems} onSelectRun={handleSelectRun} />
+
+                    <ProjectPmRow providerLabel={pmProviderLabel} onOpenChat={() => go({})} />
+
                     <section
                       ref={sessionsRef}
-                      className="scroll-mt-6"
+                      data-testid="project-section-conversations"
+                      className="scroll-mt-6 space-y-[var(--s3u)]"
                       aria-label={t("project.sessions")}
                     >
-                      <div className="mb-3 flex flex-wrap items-center gap-3">
-                        <SectionLabel>{t("project.sessions")}</SectionLabel>
+                      <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+                        <ProjectSectionLabel>{t("project.sectionChats")}</ProjectSectionLabel>
                         <div className="seg" role="tablist" aria-label={t("project.showAria")}>
                           {(["active", "archived"] as const).map((view) => (
                             <button
@@ -1010,8 +1027,8 @@ export function ProjectPage({
                               aria-selected={sessionView === view}
                               className={
                                 sessionView === view
-                                  ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
-                                  : undefined
+                                  ? "bg-[var(--sel)] font-semibold text-[var(--fg)] max-md:min-h-[var(--sz-control-lg)]"
+                                  : "max-md:min-h-[var(--sz-control-lg)]"
                               }
                               onClick={() => {
                                 setProjectWorkSection(projectId, "tasks");
@@ -1030,6 +1047,17 @@ export function ProjectPage({
                             </button>
                           ))}
                         </div>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-testid="project-new-chat-link"
+                          className="ml-auto max-md:min-h-[var(--sz-control-lg)] px-[var(--s3u)]"
+                          asChild
+                        >
+                          <Link to="/projects/$projectId/new" params={{ projectId }}>
+                            <MessageSquarePlus aria-hidden="true" /> {t("project.newChat")}
+                          </Link>
+                        </Button>
                       </div>
                       {showArchived ? (
                         <ArchivedSessionsList projectId={projectId} />
@@ -1037,22 +1065,81 @@ export function ProjectPage({
                         <SessionsList sessions={active} />
                       ) : (
                         <div
-                          className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]"
+                          className="flex flex-col items-center gap-[var(--s3u)] rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s4u)] py-[var(--s6u)] text-center text-[length:var(--t-2xs)] text-[var(--fg3)]"
                           data-testid="sessions-empty"
                         >
                           <p>{t("project.noActiveSessions")}</p>
                           <Button
                             size="sm"
-                            className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
+                            className="max-md:min-h-[var(--sz-control-lg)] bg-[var(--action)] px-[var(--s3u)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
                             asChild
                           >
                             <Link to="/projects/$projectId/new" params={{ projectId }}>
-                              <MessageSquarePlus /> {t("project.startSession")}
+                              <MessageSquarePlus aria-hidden="true" /> {t("project.startSession")}
                             </Link>
                           </Button>
                         </div>
                       )}
                     </section>
+
+                    <section
+                      data-testid="project-section-work"
+                      className="space-y-[var(--s4u)]"
+                      aria-label={t("project.tab.work")}
+                    >
+                      <ProjectSectionLabel>{t("project.sectionWork")}</ProjectSectionLabel>
+                      <ProjectWorkSummaryRows
+                        project={project}
+                        factory={factory}
+                        issuesCount={openIssuesCount}
+                        prsCount={openPrsCount}
+                        githubLoading={
+                          openIssuesCountQuery.isPending || openPrsCountQuery.isPending
+                        }
+                        githubError={openIssuesCountQuery.isError || openPrsCountQuery.isError}
+                        automations={projectAutomations}
+                        onOpenGithub={() => handleWorkSectionChange("issues")}
+                      />
+                      <NowNext work={work} projectId={projectId} titleOf={titleOf} />
+                      <AfCardList
+                        key={effectiveAfProjId}
+                        projectId={effectiveAfProjId}
+                        diagnosedScope={diagnostics.report?.scope}
+                        selectedRunId={selectedRunId}
+                        onSelectRun={handleSelectRun}
+                        onFilterChange={() => {
+                          if (drawerOpen) {
+                            closeDrawer("filter", false);
+                          }
+                        }}
+                      />
+                      {factory && <FactoryPanel project={project} />}
+                    </section>
+
+                    <ProjectAssetsSection
+                      project={project}
+                      onOpenSettings={() => go({ tab: "settings" })}
+                      onOpenIssues={() => handleWorkSectionChange("issues")}
+                    />
+
+                    <ProjectMoreSection
+                      project={project}
+                      effectiveAfProjId={effectiveAfProjId}
+                      archivedCount={counts.archived}
+                      scopeHeaderInfo={scopeHeaderInfo}
+                      scopeStatus={scopeStatus}
+                      stateRootMismatch={stateRootMismatch}
+                      needsDiagnostics={needsDiagnostics}
+                      diagnostics={diagnostics}
+                      disconnected={disconnected}
+                      readOnly={readOnly}
+                      onOpenArchived={() => {
+                        setProjectWorkSection(projectId, "tasks");
+                        setWorkSection("tasks");
+                        go({ tab: "work", archived: true });
+                      }}
+                      onRequestCancelHold={() => setCancelHoldOpen(true)}
+                    />
                   </>
                 ) : (
                   project.kind === "github" && (
@@ -1099,7 +1186,7 @@ export function ProjectPage({
                       variant="ghost"
                       aria-label="상세 닫기"
                       data-testid="af-run-panel-close"
-                      className="min-h-11 min-w-11 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] md:size-8 md:min-h-8 md:min-w-8"
+                      className="min-h-[var(--sz-control-lg)] min-w-[var(--sz-control-lg)] shrink-0 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] md:size-8 md:min-h-8 md:min-w-8"
                       onClick={() => closeDrawer("x", true)}
                     >
                       <X className="size-4" />
@@ -1169,7 +1256,7 @@ export function ProjectPage({
                       variant="ghost"
                       aria-label="상세 닫기"
                       data-testid="af-run-panel-close"
-                      className="min-h-11 min-w-11 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)] md:size-8 md:min-h-8 md:min-w-8"
+                      className="min-h-[var(--sz-control-lg)] min-w-[var(--sz-control-lg)] shrink-0 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] md:size-8 md:min-h-8 md:min-w-8"
                       onClick={() => closeDrawer("x", true)}
                     >
                       <X className="size-4" />
@@ -1205,7 +1292,7 @@ export function ProjectPage({
                       size="xs"
                       variant="outline"
                       data-testid="project-work-drawer-topbar-close"
-                      className="min-h-11 px-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ember)]"
+                      className="min-h-[var(--sz-control-lg)] px-[var(--s3u)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]"
                       onClick={() => closeDrawer("top", true)}
                     >
                       <PanelRightClose className="size-3.5" />
@@ -1229,6 +1316,41 @@ export function ProjectPage({
               );
             })()}
         </div>
+      )}
+
+      <ProjectMoreDialog
+        open={moreOpen}
+        onOpenChange={setMoreOpen}
+        project={project}
+        effectiveAfProjId={effectiveAfProjId}
+        scopeHeaderInfo={scopeHeaderInfo}
+        scopeStatus={scopeStatus}
+        stateRootMismatch={stateRootMismatch}
+        needsDiagnostics={needsDiagnostics}
+        diagnostics={diagnostics}
+        disconnected={disconnected}
+        readOnly={readOnly}
+        onOpenGithub={() => {
+          setProjectWorkSection(projectId, "issues");
+          setWorkSection("issues");
+          go({ tab: "work" });
+        }}
+        onOpenArchived={() => {
+          setProjectWorkSection(projectId, "tasks");
+          setWorkSection("tasks");
+          go({ tab: "work", archived: true });
+        }}
+        onOpenSettings={() => go({ tab: "settings" })}
+        onRequestCancelHold={() => setCancelHoldOpen(true)}
+      />
+
+      {canCancelHold && (
+        <AfCancelHoldDialog
+          open={cancelHoldOpen}
+          onOpenChange={setCancelHoldOpen}
+          busy={projectHoldState.busy}
+          onConfirm={() => projectHoldState.applyHold("cancel")}
+        />
       )}
     </>
   );

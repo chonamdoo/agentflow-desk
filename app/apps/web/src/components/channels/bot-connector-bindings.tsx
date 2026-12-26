@@ -1,5 +1,6 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link2, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -33,48 +34,55 @@ function talkerKey(ownerOnlyChat: unknown): MessageKey {
 
 export function BotConnectorBindings({ botId, connectors }: BotConnectorBindingsProps) {
   const { t } = useI18n();
-  const [bindings, setBindings] = useState<BotChannelBinding[]>([]);
+  const queryClient = useQueryClient();
+  const trimmedBotId = botId.trim();
   const [selectedConnectorId, setSelectedConnectorId] = useState("");
   const [mode, setMode] = useState<BotChannelBindingMode>("read_only");
   const [ownerOnlyChat, setOwnerOnlyChat] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ key: MessageKey } | { text: string } | null>(null);
 
-  const reload = useCallback(async () => {
-    if (!botId.trim()) return;
-    try {
-      const res = await fetchBotChannelBindings(botId.trim());
-      setBindings(Array.isArray(res?.bindings) ? res.bindings : []);
-    } catch (err) {
-      console.warn("Failed to load bot channel bindings", err);
-    }
-  }, [botId]);
+  const queryKey = ["bot-channel-bindings", trimmedBotId];
+  const bindingsQuery = useQuery({
+    queryKey,
+    queryFn: async ({ signal }) => {
+      const res = await fetchBotChannelBindings(trimmedBotId, signal);
+      return Array.isArray(res?.bindings) ? res.bindings : [];
+    },
+    enabled: trimmedBotId.length > 0,
+    retry: false,
+  });
+  const bindings: readonly BotChannelBinding[] = bindingsQuery.data ?? [];
+  const reload = async () => {
+    await queryClient.cancelQueries({ queryKey });
+    await queryClient.invalidateQueries({ queryKey });
+  };
 
-  useEffect(() => {
-    void reload();
-  }, [reload]);
+  if (selectedConnectorId === "" && connectors[0]) setSelectedConnectorId(connectors[0].id);
+  const targetId = connectors.some((c) => c.id === selectedConnectorId) ? selectedConnectorId : "";
 
   const handleSave = async () => {
-    const targetId = selectedConnectorId.trim() || connectors[0]?.id || "";
     if (!targetId) return;
     setError(null);
     setBusy(true);
     try {
-      await upsertBotChannelBinding(botId.trim(), targetId, {
+      await upsertBotChannelBinding(trimmedBotId, targetId, {
         mode,
         ownerOnlyChat,
       });
       await reload();
     } catch (err) {
       if (err instanceof ConnectorApiError && err.code === "direct_api_owner_only_chat_required") {
-        setError(t("channels.binding.error.directApi"));
+        setError({ key: "channels.binding.error.directApi" });
       } else if (
         err instanceof ConnectorApiError &&
         err.code === "subscription_owner_only_required"
       ) {
-        setError(t("channels.binding.error.subscription"));
+        setError({ key: "channels.binding.error.subscription" });
       } else {
-        setError(err instanceof Error ? err.message : t("channels.binding.error.save"));
+        setError(
+          err instanceof Error ? { text: err.message } : { key: "channels.binding.error.save" },
+        );
       }
     } finally {
       setBusy(false);
@@ -82,9 +90,13 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   };
 
   const handleDelete = async (connectorId: string) => {
+    setError(null);
     setBusy(true);
     try {
-      await deleteBotChannelBinding(botId.trim(), connectorId);
+      await deleteBotChannelBinding(trimmedBotId, connectorId);
+      await reload();
+    } catch {
+      setError({ key: "channels.binding.error.delete" });
       await reload();
     } finally {
       setBusy(false);
@@ -103,7 +115,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
 
       {error ? (
         <p data-testid="binding-error-banner" className="text-xs text-[var(--failed)]">
-          {error}
+          {"key" in error ? t(error.key) : error.text}
         </p>
       ) : null}
 
@@ -112,12 +124,18 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
           <Label className="text-xs">{t("channels.binding.connector")}</Label>
           <select
             data-testid="binding-connector-select"
-            value={selectedConnectorId || connectors[0]?.id || ""}
+            value={targetId}
             onChange={(e) => setSelectedConnectorId(e.target.value)}
             className="h-8 rounded-md border border-[var(--line)] bg-[var(--sunk)] px-2 text-xs text-foreground"
           >
-            {connectors.length === 0 ? (
-              <option value="">{t("channels.binding.noConnector")}</option>
+            {targetId === "" ? (
+              <option value="">
+                {t(
+                  connectors.length === 0
+                    ? "channels.binding.noConnector"
+                    : "channels.binding.chooseConnector",
+                )}
+              </option>
             ) : null}
             {connectors.map((c) => (
               <option key={c.id} value={c.id}>
@@ -155,7 +173,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
             type="button"
             size="sm"
             data-testid="binding-save-btn"
-            disabled={busy || connectors.length === 0}
+            disabled={busy || targetId === ""}
             onClick={() => void handleSave()}
           >
             {t("channels.binding.connect")}

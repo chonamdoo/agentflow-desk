@@ -1,8 +1,7 @@
-import { BookOpen, CircleHelp, ExternalLink, ListTree } from "lucide-react";
-import { type ComponentProps, type ReactNode, useEffect } from "react";
+import { BookOpen, ExternalLink, ListTree } from "lucide-react";
+import { type ComponentProps, useEffect } from "react";
 import type { ExtraProps } from "streamdown";
 import { Markdown, type MarkdownOptions } from "@/components/thread/markdown";
-import { Button } from "@/components/ui/button";
 import {
   Sheet,
   SheetContent,
@@ -121,6 +120,7 @@ export function FactoryGuideSheet() {
   const open = useFactoryGuideStore((s) => s.open);
   const section = useFactoryGuideStore((s) => s.section);
   const hide = useFactoryGuideStore((s) => s.hide);
+  const restoreOpener = useFactoryGuideStore((s) => s.restoreOpener);
   const guide = FACTORY_GUIDE;
 
   // Opened at a section: jump there once the sheet's content is in the page.
@@ -136,6 +136,7 @@ export function FactoryGuideSheet() {
         side="right"
         className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-3xl"
         data-testid="factory-guide"
+        onCloseAutoFocus={restoreOpener}
       >
         <SheetHeader className="shrink-0 border-b border-border pr-12">
           <SheetTitle className="flex items-center gap-2 text-[15px]">
@@ -210,56 +211,5 @@ export function FactoryGuideSheet() {
         </div>
       </SheetContent>
     </Sheet>
-  );
-}
-
-/** The (?) "How it works" button in the factory panel's and the Factory view's headers. */
-export function FactoryGuideButton({
-  section,
-  className,
-}: {
-  section?: string;
-  className?: string;
-}) {
-  const show = useFactoryGuideStore((s) => s.show);
-  return (
-    <Button
-      size="sm"
-      variant="ghost"
-      onClick={() => show(section)}
-      title="How the factory loop works"
-      aria-label="How it works"
-      className={className}
-      data-testid="factory-guide-open"
-    >
-      <CircleHelp />
-      <span className="hidden sm:inline">How it works</span>
-    </Button>
-  );
-}
-
-/** A quiet text link into the guide, for empty states and lanes. */
-export function FactoryGuideLink({
-  section,
-  children,
-  className,
-}: {
-  section?: string;
-  children: ReactNode;
-  className?: string;
-}) {
-  const show = useFactoryGuideStore((s) => s.show);
-  return (
-    <button
-      type="button"
-      onClick={() => show(section)}
-      className={cn(
-        "text-primary/90 underline decoration-primary/30 underline-offset-2 hover:text-primary hover:decoration-primary",
-        className,
-      )}
-      data-testid="factory-guide-link"
-    >
-      {children}
-    </button>
   );
 }

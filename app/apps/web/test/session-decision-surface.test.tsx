@@ -4,6 +4,7 @@ import { AssistantMessageItem } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantMessage } from "@/components/thread/messages";
+import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -58,7 +59,7 @@ function mount(
   genuiBlocks: unknown,
   opts: { current?: boolean; sendMessage?: () => Promise<void>; text?: string } = {},
 ) {
-  const sendMessage = vi.fn(opts.sendMessage ?? (async () => {}));
+  const sendMessage = vi.fn<CodeDenClient["sendMessage"]>(opts.sendMessage ?? (async () => {}));
   const client = { ...createMockClient(), sendMessage };
   renderWithClient(
     <AssistantMessage
@@ -103,6 +104,7 @@ describe("session inline decision surface from core genuiBlocks", () => {
         "s-1",
         { text: "준비한 것\n장소 예약: 예\n안내문: 예\n다과: 아니요\n몇 명이 오나요: 12명" },
         "send",
+        { clientMessageId: expect.any(String) },
       ),
     );
   });
@@ -118,7 +120,11 @@ describe("session inline decision surface from core genuiBlocks", () => {
     const shown = option.textContent ?? "";
     fireEvent.click(option);
     fireEvent.click(confirmOf(surface));
-    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: shown }, "send"));
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: shown }, "send", {
+        clientMessageId: expect.any(String),
+      }),
+    );
   });
 
   it("is read-only when the item is not the current assistant turn", () => {
@@ -149,6 +155,9 @@ describe("session inline decision surface from core genuiBlocks", () => {
     fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
     fireEvent.click(confirmOf(surface));
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+    expect(sendMessage.mock.calls[1]?.[3]?.clientMessageId).toBe(
+      sendMessage.mock.calls[0]?.[3]?.clientMessageId,
+    );
     release?.();
     await waitFor(() => expect(surface.textContent).toContain("전송됨"));
   });
