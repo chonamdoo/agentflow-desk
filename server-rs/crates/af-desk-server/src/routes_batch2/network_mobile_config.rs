@@ -3037,7 +3037,7 @@ async fn handle_mcp_marketplace(
                     .install
                     .get("installId")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| crate::mcp_marketplace_runtime::is_valid_mcp_id(s))
                     .map(|s| format!("mcp.{s}."));
                 crate::mcp_marketplace_runtime::cleanup_orphan_vault_keys(
                     owner_prefix.as_deref(),

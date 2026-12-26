@@ -489,8 +489,12 @@ async fn mcp_marketplace_preview_install_vault_and_real_stdio_jsonrpc_probe_end_
         .as_str()
         .expect("slack vaultRef string");
     let slack_key = slack_vref.strip_prefix("vault:").expect("vault: prefix");
+    let slack_suffix = format!(
+        ".{}",
+        &af_desk_db::write::sha256_lower_hex(b"SLACK_BOT_TOKEN")[..24]
+    );
     assert!(
-        slack_key.starts_with("mcp.slack-team.env.") && slack_key.ends_with(".SLACK_BOT_TOKEN"),
+        slack_key.starts_with("mcp.slack-team.env.") && slack_key.ends_with(&slack_suffix),
         "unexpected slack vault key: {slack_key}"
     );
     assert!(

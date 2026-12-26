@@ -879,9 +879,13 @@ async fn spawn_session_turn_end_to_end_delivers_external_mcp_for_claude_codex_an
     let vault = Arc::new(af_desk_server::vault::ServerVault::new_for_runtime(Some(
         dir.clone(),
     )));
+    let e2e_tok_key = format!(
+        "mcp.ext-e2e.env.0123456789abcdef.{}",
+        &af_desk_db::write::sha256_lower_hex(b"E2E_TOKEN")[..24]
+    );
     vault
         .set_secret(
-            "mcp.ext-e2e.env.0123456789abcdef.E2E_TOKEN",
+            &e2e_tok_key,
             "live-turn-vault-secret-999",
             af_desk_server::vault::PersistenceMode::MemoryOnly,
         )
@@ -906,7 +910,7 @@ async fn spawn_session_turn_end_to_end_delivers_external_mcp_for_claude_codex_an
             "command": "echo",
             "args": ["ok"]
         },
-        "vaultRefs": { "E2E_TOKEN": "vault:mcp.ext-e2e.env.0123456789abcdef.E2E_TOKEN" },
+        "vaultRefs": { "E2E_TOKEN": format!("vault:{e2e_tok_key}") },
         "targetProviders": ["claude", "codex", "agy"],
         "targetBotIds": []
     }))
@@ -2433,9 +2437,13 @@ async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier(
         .expect("explicit vaultRef")
         .strip_prefix("vault:")
         .expect("vault: prefix");
+    let explicit_suffix = format!(
+        ".{}",
+        &af_desk_db::write::sha256_lower_hex(b"EXPLICIT_TOKEN")[..24]
+    );
     assert!(
         explicit_key.starts_with("mcp.custom-stdio-secret.env.")
-            && explicit_key.ends_with(".EXPLICIT_TOKEN"),
+            && explicit_key.ends_with(&explicit_suffix),
         "{explicit_key}"
     );
     let inline_key = stdio_resp["install"]["vaultRefs"]["INLINE_API_TOKEN"]
@@ -2443,9 +2451,13 @@ async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier(
         .expect("inline vaultRef")
         .strip_prefix("vault:")
         .expect("vault: prefix");
+    let inline_suffix = format!(
+        ".{}",
+        &af_desk_db::write::sha256_lower_hex(b"INLINE_API_TOKEN")[..24]
+    );
     assert!(
         inline_key.starts_with("mcp.custom-stdio-secret.env.")
-            && inline_key.ends_with(".INLINE_API_TOKEN"),
+            && inline_key.ends_with(&inline_suffix),
         "{inline_key}"
     );
     assert_eq!(
@@ -2488,9 +2500,12 @@ async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier(
         .expect("auth vaultRef")
         .strip_prefix("vault:")
         .expect("vault: prefix");
+    let auth_suffix = format!(
+        ".{}",
+        &af_desk_db::write::sha256_lower_hex(b"Authorization")[..24]
+    );
     assert!(
-        auth_key.starts_with("mcp.custom-http-secret.header.")
-            && auth_key.ends_with(".Authorization"),
+        auth_key.starts_with("mcp.custom-http-secret.header.") && auth_key.ends_with(&auth_suffix),
         "{auth_key}"
     );
 
@@ -2975,7 +2990,12 @@ async fn custom_mcp_round1_legacy_gate_stale_probe_cas_secret_cleanup_and_catalo
             "transport": "stdio",
             "ownerConfirmed": true,
             "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true", "args": [] },
-            "vaultRefs": { "TOK": "vault:mcp.non-custom-secret-reset.env.abcdef0123456789.TOK" },
+            "vaultRefs": {
+                "TOK": format!(
+                    "vault:mcp.non-custom-secret-reset.env.abcdef0123456789.{}",
+                    &af_desk_db::write::sha256_lower_hex(b"TOK")[..24]
+                )
+            },
             "targetProviders": ["claude"],
             "targetBotIds": []
         }))

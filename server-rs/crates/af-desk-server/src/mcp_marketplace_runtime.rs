@@ -229,7 +229,7 @@ pub fn is_valid_mcp_secret_name(name: &str) -> bool {
 
 const MCP_VAULT_NONCE_HEX_LEN: usize = 16;
 const MCP_VAULT_MAX_KEY_LEN: usize = 128;
-const MCP_VAULT_FIELD_HASH_LEN: usize = 16;
+const MCP_VAULT_FIELD_HASH_LEN: usize = 24;
 
 fn sanitize_mcp_vault_field(env_or_header: &str) -> String {
     env_or_header
@@ -251,22 +251,8 @@ fn is_valid_mcp_vault_nonce(nonce: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn mcp_vault_field_suffix(env_or_header: &str, max_suffix: usize) -> String {
-    let safe_field = sanitize_mcp_vault_field(env_or_header);
-    if safe_field.len() <= max_suffix {
-        return safe_field;
-    }
-    let hash = sha256_lower_hex(env_or_header.as_bytes());
-    let hash16 = &hash[..MCP_VAULT_FIELD_HASH_LEN];
-    if max_suffix <= MCP_VAULT_FIELD_HASH_LEN {
-        return hash[..max_suffix].to_string();
-    }
-    let keep = max_suffix - (MCP_VAULT_FIELD_HASH_LEN + 1);
-    if keep == 0 {
-        hash16.to_string()
-    } else {
-        format!("{}_{hash16}", &safe_field[..keep])
-    }
+fn mcp_vault_field_hash(env_or_header: &str) -> String {
+    sha256_lower_hex(env_or_header.as_bytes())[..MCP_VAULT_FIELD_HASH_LEN].to_string()
 }
 
 pub fn mcp_vault_secret_key(
@@ -276,10 +262,8 @@ pub fn mcp_vault_secret_key(
     env_or_header: &str,
 ) -> String {
     let short_nonce: String = nonce.chars().take(MCP_VAULT_NONCE_HEX_LEN).collect();
-    let prefix = format!("mcp.{install_id}.{target}.{short_nonce}.");
-    let max_suffix = MCP_VAULT_MAX_KEY_LEN.saturating_sub(prefix.len());
-    let suffix = mcp_vault_field_suffix(env_or_header, max_suffix);
-    format!("{prefix}{suffix}")
+    let field_hash = mcp_vault_field_hash(env_or_header);
+    format!("mcp.{install_id}.{target}.{short_nonce}.{field_hash}")
 }
 
 /// Builds a previewed MCP marketplace install intent and response payload.
@@ -630,7 +614,6 @@ pub fn cleanup_install_vault_secrets(install: &Value, vault: Option<&ServerVault
     let Some(owner_prefix) = install
         .get("installId")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| is_valid_mcp_id(s))
         .map(|s| format!("mcp.{s}."))
     else {
@@ -658,6 +641,13 @@ pub fn cleanup_orphan_vault_keys(
     let (Some(vault), Some(prefix)) = (vault, owner_prefix) else {
         return;
     };
+    let valid_prefix = prefix
+        .strip_prefix("mcp.")
+        .and_then(|rest| rest.strip_suffix('.'))
+        .is_some_and(is_valid_mcp_id);
+    if !valid_prefix {
+        return;
+    }
     for key in keys {
         if !key.starts_with(prefix) {
             continue;
@@ -2874,6 +2864,7 @@ fn store_mcp_secrets_in_vault(
     let nonce_full = new_uuid().replace('-', "");
     let nonce = &nonce_full[..MCP_VAULT_NONCE_HEX_LEN];
     let mut written_keys: Vec<String> = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     for (name, val) in secrets {
         if !is_valid_mcp_secret_name(name) {
             for key in written_keys {
@@ -2892,6 +2883,18 @@ fn store_mcp_secrets_in_vault(
             continue;
         }
         let vault_key = mcp_vault_secret_key(install_id, target, nonce, name);
+        if vault_key.len() > MCP_VAULT_MAX_KEY_LEN || !seen_keys.insert(vault_key.clone()) {
+            for key in written_keys {
+                if let Err(err) = vault.delete_secret(&key) {
+                    eprintln!("warning: failed to rollback MCP vault secret '{key}': {err}");
+                }
+            }
+            return Err((
+                500,
+                "vault_key_collision",
+                format!("Failed to allocate unique vault key for MCP secret '{name}'"),
+            ));
+        }
         let outcome = match vault.set_secret(&vault_key, trimmed, mode) {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -3145,12 +3148,11 @@ fn resolve_scoped_install_vault_secrets_for_probe(
     let install_id = install
         .get("installId")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_mcp_id(s))
         .ok_or_else(|| {
             (
                 "config_validation",
-                "MCP installId is required to resolve vault secrets".to_string(),
+                "MCP installId must be a valid identifier to resolve vault secrets".to_string(),
             )
         })?;
     let owner_confirmed = install.get("ownerConfirmed").and_then(Value::as_bool) == Some(true);
@@ -3169,14 +3171,12 @@ fn resolve_scoped_install_vault_secrets_for_probe(
                 format!("Secret '{env_or_header}' vault reference must start with 'vault:'"),
             ));
         };
+        let expected_field_hash = mcp_vault_field_hash(env_or_header);
         let matches_scoped_format = secret_key
             .strip_prefix(&expected_prefix)
             .and_then(|rest| rest.split_once('.'))
             .is_some_and(|(nonce, suffix)| {
-                let prefix_len = expected_prefix.len() + nonce.len() + 1;
-                let max_suffix = MCP_VAULT_MAX_KEY_LEN.saturating_sub(prefix_len);
-                is_valid_mcp_vault_nonce(nonce)
-                    && suffix == mcp_vault_field_suffix(env_or_header, max_suffix)
+                is_valid_mcp_vault_nonce(nonce) && suffix == expected_field_hash
             });
         let expected_legacy_key = format!(
             "mcp.{install_id}.{}",
@@ -4129,12 +4129,12 @@ mod tests {
     #[tokio::test]
     async fn round1_cross_transport_secret_target_fails_closed() {
         let vault = ServerVault::new_for_runtime(None);
+        let cross_key = format!(
+            "mcp.cross-id.env.0123456789abcdef.{}",
+            mcp_vault_field_hash("ENV_ONLY")
+        );
         vault
-            .set_secret(
-                "mcp.cross-id.env.0123456789abcdef.ENV_ONLY",
-                "secret-env-val",
-                PersistenceMode::MemoryOnly,
-            )
+            .set_secret(&cross_key, "secret-env-val", PersistenceMode::MemoryOnly)
             .expect("seed secret");
         let tampered_http = json!({
             "installId": "cross-id",
@@ -4149,7 +4149,7 @@ mod tests {
                 "type": "http",
                 "url": "https://mcp.example.com/mcp"
             },
-            "vaultRefs": { "ENV_ONLY": "vault:mcp.cross-id.env.0123456789abcdef.ENV_ONLY" },
+            "vaultRefs": { "ENV_ONLY": format!("vault:{cross_key}") },
             "targetProviders": ["claude"],
             "targetBotIds": [],
             "discoveredTools": []
@@ -4202,8 +4202,9 @@ mod tests {
             .as_str()
             .expect("vault ref string");
         let key = vref.strip_prefix("vault:").expect("vault: prefix");
+        let auth_suffix = format!(".{}", mcp_vault_field_hash("Authorization"));
         assert!(
-            key.starts_with("mcp.no-spec-http.header.") && key.ends_with(".Authorization"),
+            key.starts_with("mcp.no-spec-http.header.") && key.ends_with(&auth_suffix),
             "expected header vault key for streamable-http, got {key}"
         );
         assert_eq!(
@@ -4440,6 +4441,13 @@ mod tests {
             }),
             Some(&vault),
         );
+        cleanup_install_vault_secrets(
+            &json!({
+                "installId": " other-inst ",
+                "vaultRefs": { "OTHER": "vault:mcp.other-inst.TOKEN" }
+            }),
+            Some(&vault),
+        );
         assert_eq!(
             vault
                 .get_secret("mcp.other-inst.TOKEN")
@@ -4447,5 +4455,82 @@ mod tests {
                 .map(String::as_str),
             Some("other-keep")
         );
+    }
+
+    #[test]
+    fn invalid_dotted_install_id_cannot_read_other_install_versioned_key() {
+        let vault = ServerVault::new_for_runtime(None);
+        let field_hash = mcp_vault_field_hash("API_KEY");
+        let victim_key = format!("mcp.other.env.0123456789abcdef.{field_hash}");
+        vault
+            .set_secret(&victim_key, "victim-secret", PersistenceMode::MemoryOnly)
+            .expect("seed victim");
+        let forged = json!({
+            "installId": "other.env.0123456789abcdef",
+            "ownerConfirmed": true,
+            "vaultRefs": { "API_KEY": format!("vault:{victim_key}") }
+        });
+        assert!(
+            resolve_scoped_install_vault_secrets_for_probe(&forged, "stdio", Some(&vault)).is_err()
+        );
+        let padded = json!({
+            "installId": " other ",
+            "ownerConfirmed": true,
+            "vaultRefs": { "API_KEY": format!("vault:{victim_key}") }
+        });
+        assert!(
+            resolve_scoped_install_vault_secrets_for_probe(&padded, "stdio", Some(&vault)).is_err()
+        );
+    }
+
+    #[test]
+    fn colliding_raw_and_truncated_field_names_produce_distinct_vault_keys() {
+        let long_id = format!("a{}", "b".repeat(62));
+        let f1 = "CUSTOM_LONG_ENV_YYYYYYYYYYYYYYYYYYYYYYYYYYYYYY";
+        let f2 = "CUSTOM_LONG_ENV_YYYYYY_a604e274a0bc7c07";
+        let f3 = "A-B";
+        let f4 = "A_B";
+        let intents = McpInstallIntentStore::default();
+        let vault = ServerVault::new_for_runtime(None);
+        let (payload, _) = prepare_install_payload(
+            &json!({
+                "installId": long_id,
+                "catalogId": "custom",
+                "transport": "stdio",
+                "confirmedByOwner": true,
+                "spec": { "type": "stdio", "command": "/usr/bin/true" },
+                "secrets": {
+                    f1: "val-1",
+                    f2: "val-2",
+                    f3: "val-3",
+                    f4: "val-4"
+                }
+            }),
+            &intents,
+            Some(&vault),
+        )
+        .expect("all four field names must install without collision");
+        let mut keys = BTreeSet::new();
+        for f in [f1, f2, f3, f4] {
+            let key = payload["vaultRefs"][f]
+                .as_str()
+                .expect("vault ref string")
+                .strip_prefix("vault:")
+                .expect("vault: prefix");
+            assert!(
+                key.len() <= MCP_VAULT_MAX_KEY_LEN,
+                "len={} key={key}",
+                key.len()
+            );
+            assert!(af_vault::is_valid_secret_key(key), "invalid key={key}");
+            assert!(keys.insert(key.to_string()), "duplicate vault key={key}");
+        }
+        let resolved =
+            resolve_scoped_install_vault_secrets_for_probe(&payload, "stdio", Some(&vault))
+                .expect("resolve all four secrets");
+        assert_eq!(resolved.get(f1).map(String::as_str), Some("val-1"));
+        assert_eq!(resolved.get(f2).map(String::as_str), Some("val-2"));
+        assert_eq!(resolved.get(f3).map(String::as_str), Some("val-3"));
+        assert_eq!(resolved.get(f4).map(String::as_str), Some("val-4"));
     }
 }

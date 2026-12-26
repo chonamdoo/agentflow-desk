@@ -498,9 +498,13 @@ done
         .expect("rotated vaultRef")
         .strip_prefix("vault:")
         .expect("vault: prefix");
+    let api_token_suffix = format!(
+        ".{}",
+        &af_desk_db::write::sha256_lower_hex(b"API_TOKEN")[..24]
+    );
     assert!(
         rotated_key.starts_with("mcp.custom-unseen-gate.env.")
-            && rotated_key.ends_with(".API_TOKEN"),
+            && rotated_key.ends_with(&api_token_suffix),
         "{rotated_key}"
     );
     assert_eq!(
