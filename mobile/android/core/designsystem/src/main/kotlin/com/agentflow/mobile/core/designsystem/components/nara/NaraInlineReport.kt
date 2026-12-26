@@ -41,7 +41,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -58,15 +57,6 @@ import kotlinx.collections.immutable.toImmutableList
 private const val REPORT_MESSAGE_ID_PREFIX = "genui:"
 private const val KPI_GRID_COLUMNS = 2
 private const val REPORT_GROUP_MAX_SECTIONS = 4
-
-private fun monochromeSegmentColor(tokens: AgentFlowColors, index: Int): Color = when (index % 6) {
-    0 -> tokens.fg
-    1 -> tokens.fg2
-    2 -> tokens.fg3
-    3 -> tokens.line2
-    4 -> tokens.fg4
-    else -> tokens.s3
-}
 
 fun partitionInlineReportBlocks(
     blocks: List<GenUiGateResult>,
@@ -374,6 +364,7 @@ private fun ReportLabelValueRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
@@ -468,52 +459,9 @@ private fun ReportProgressSection(items: ImmutableList<NaraInlineReportProgressI
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
     ) {
-        if (items.size > 1) {
-            val totalSum = items.sumOf { it.total.coerceAtLeast(1L) }.coerceAtLeast(1L)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(AgentFlowSpacing.s2u)
-                    .clip(barShape)
-                    .background(tokens.s3)
-                    .testTag("nara-inline-report-progress-segments"),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowBorder.hairline),
-            ) {
-                items.forEachIndexed { index, item ->
-                    val segWeight = (item.total.toFloat() / totalSum.toFloat()).coerceAtLeast(0.01f)
-                    val segFraction = NaraInlineReportParser.barFraction(item.barBps)
-                    val segColor = monochromeSegmentColor(tokens, index)
-                    Box(
-                        modifier = Modifier
-                            .weight(segWeight)
-                            .fillMaxHeight()
-                            .background(tokens.s2),
-                    ) {
-                        if (segFraction > 0f) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(segFraction)
-                                    .fillMaxHeight()
-                                    .background(segColor),
-                            )
-                        }
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                items.forEachIndexed { index, item ->
-                    LegendItem(color = monochromeSegmentColor(tokens, index), label = item.label)
-                }
-            }
-        }
-        items.forEachIndexed { index, item ->
+        items.forEach { item ->
             val clampedBps = NaraInlineReportParser.clampBarBps(item.barBps)
             val fraction = NaraInlineReportParser.barFraction(clampedBps)
-            val fillColor = if (items.size > 1) monochromeSegmentColor(tokens, index) else tokens.fg2
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -540,7 +488,7 @@ private fun ReportProgressSection(items: ImmutableList<NaraInlineReportProgressI
                                 .fillMaxWidth(fraction)
                                 .fillMaxHeight()
                                 .clip(barShape)
-                                .background(fillColor),
+                                .background(tokens.fg2),
                         )
                     }
                 }

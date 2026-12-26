@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NaraInlineReport
 import com.agentflow.mobile.core.model.NaraInlineReportComparisonItem
 import com.agentflow.mobile.core.model.NaraInlineReportParser
+import com.agentflow.mobile.core.model.NaraInlineReportProgressItem
 import com.agentflow.mobile.core.model.NaraInlineReportRole
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
@@ -423,7 +424,7 @@ class NaraInlineReportTest {
                 }
             }
         }
-        composeRule.onNodeWithTag("nara-inline-report-progress-segments").assertIsDisplayed()
+        composeRule.onNodeWithTag("nara-inline-report-progress").assertIsDisplayed()
         composeRule.onNodeWithText("999/1000 · 99.9%").assertIsDisplayed()
         composeRule.onNodeWithText("99999/100000 · 99.99%").assertIsDisplayed()
         composeRule.onAllNodesWithText("READY_TO_MERGE", substring = true).assertCountEquals(0)
@@ -462,6 +463,89 @@ class NaraInlineReportTest {
             val cellLeft = composeRule.onNodeWithTag("nara-inline-report-cell-0-$col").getUnclippedBoundsInRoot().left
             assertEquals("header and row cell left must match for col $col", headerLeft.value, cellLeft.value, 0.5f)
         }
+    }
+
+    @Test
+    fun variableLengthCellsOver92dpKeepSharedColumnLeftAlignmentAcrossRows() {
+        val variableTable = GenUiGateResult.Allowed(
+            id = "genui:var-table:0",
+            botDisplayName = "세션",
+            kind = GenUiAllowedKind.DATA_TABLE,
+            title = "가변 폭 표",
+            payload = GenUiPayload(
+                tableHeaders = persistentListOf("항목", "측정", "설명"),
+                tableRows = persistentListOf(
+                    persistentListOf("짧음", "10 ms", "기준"),
+                    persistentListOf(
+                        "매우 긴 첫 번째 열 문구로 구십이 dp 폭을 훌쩍 넘는 정렬 검증 텍스트",
+                        "123456789012 건/초",
+                        "가변 길이 두 번째 행 설명",
+                    ),
+                    persistentListOf("중간 길이", "99.9%", "마지막 행"),
+                ),
+            ),
+            blockId = "var-table:0",
+            presentation = "report.v1",
+            inlineReport = NaraInlineReport.Table(source = "정렬 변이 시험"),
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(320.dp).background(AgentFlowTokens.colors.bg)) {
+                    NaraInlineReportGroup(blocks = persistentListOf(variableTable))
+                }
+            }
+        }
+        for (col in 0 until 3) {
+            val headerLeft = composeRule.onNodeWithTag("nara-inline-report-col-header-$col").getUnclippedBoundsInRoot().left
+            for (row in 0 until 3) {
+                val cellLeft = composeRule.onNodeWithTag("nara-inline-report-cell-$row-$col").getUnclippedBoundsInRoot().left
+                assertEquals("col $col row $row left must match header", headerLeft.value, cellLeft.value, 0.5f)
+            }
+        }
+    }
+
+    @Test
+    fun sixFullProgressItemsRenderAt320dpInLightAndDark() {
+        val sixItems = (1..6).map { idx ->
+            NaraInlineReportProgressItem(
+                label = "단계 $idx",
+                current = 10L,
+                total = 10L,
+                barBps = 10000,
+                display = "10/10 · 100%",
+                isComplete = true,
+            )
+        }.toImmutableList()
+        val sixBlock = GenUiGateResult.Allowed(
+            id = "genui:six-progress:0",
+            botDisplayName = "세션",
+            kind = GenUiAllowedKind.DATA_TABLE,
+            title = "6개 항목 진행률",
+            payload = GenUiPayload(),
+            blockId = "six-progress:0",
+            presentation = "report.v1",
+            inlineReport = NaraInlineReport.Progress(
+                source = "대비 검증",
+                barBps = List(6) { 10000 }.toImmutableList(),
+                items = sixItems,
+            ),
+        )
+        var darkMode by mutableStateOf(false)
+        var hostView: View? = null
+        composeRule.setContent {
+            hostView = LocalView.current
+            AgentFlowTheme(darkTheme = darkMode) {
+                Box(Modifier.width(320.dp).background(AgentFlowTokens.colors.bg)) {
+                    NaraInlineReportGroup(blocks = persistentListOf(sixBlock))
+                }
+            }
+        }
+        composeRule.onNodeWithText("단계 6").assertIsDisplayed()
+        composeRule.runOnIdle { hostView?.let { saveScreenshot(it, "progress-6items-light-320.png") } }
+        composeRule.runOnIdle { darkMode = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("단계 6").assertIsDisplayed()
+        composeRule.runOnIdle { hostView?.let { saveScreenshot(it, "progress-6items-dark-320.png") } }
     }
 
     @Test
@@ -730,10 +814,11 @@ class NaraInlineReportTest {
                 ),
             ),
         )
+        var darkMode by mutableStateOf(false)
         var hostView: View? = null
         composeRule.setContent {
             hostView = LocalView.current
-            AgentFlowTheme(darkTheme = false) {
+            AgentFlowTheme(darkTheme = darkMode) {
                 BriefingScreen(
                     home = HomeUiState(activeHost = host),
                     state = briefingState,
@@ -753,10 +838,43 @@ class NaraInlineReportTest {
                 )
             }
         }
-        val groupBounds = composeRule.onNodeWithTag("nara-inline-report-group").getUnclippedBoundsInRoot()
-        val proseBounds = composeRule.onNodeWithText(mapped.displayContent).getUnclippedBoundsInRoot()
-        assertTrue("BriefingScreen report group must render above prose", groupBounds.top < proseBounds.top)
+        val lightGroup = composeRule.onNodeWithTag("nara-inline-report-group").getUnclippedBoundsInRoot()
+        val lightProse = composeRule.onNodeWithText(mapped.displayContent).getUnclippedBoundsInRoot()
+        assertTrue("BriefingScreen light report group must render above prose", lightGroup.top < lightProse.top)
         composeRule.runOnIdle { hostView?.let { saveScreenshot(it, "briefing-report-light-320.png") } }
+        composeRule.runOnIdle { darkMode = true }
+        composeRule.waitForIdle()
+        val darkGroup = composeRule.onNodeWithTag("nara-inline-report-group").getUnclippedBoundsInRoot()
+        val darkProse = composeRule.onNodeWithText(mapped.displayContent).getUnclippedBoundsInRoot()
+        assertTrue("BriefingScreen dark report group must render above prose", darkGroup.top < darkProse.top)
+        composeRule.runOnIdle { hostView?.let { saveScreenshot(it, "briefing-report-dark-320.png") } }
+    }
+
+    private fun countPastelTilePixels(view: View): Int {
+        val width = view.width.takeIf { it > 0 } ?: return 0
+        val height = view.height.takeIf { it > 0 } ?: return 0
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return try {
+            view.draw(Canvas(bitmap))
+            val xStart = width / 4
+            val xEnd = (width * 3) / 4
+            val yStart = height / 4
+            val yEnd = (height * 3) / 4
+            var chromatic = 0
+            for (y in yStart until yEnd step 2) {
+                for (x in xStart until xEnd step 2) {
+                    val px = bitmap.getPixel(x, y)
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    val spread = maxOf(r, g, b) - minOf(r, g, b)
+                    if (spread >= 20) chromatic += 1
+                }
+            }
+            chromatic
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test
@@ -795,10 +913,18 @@ class NaraInlineReportTest {
             }
         }
         composeRule.onNodeWithTag("home-loading-state").assertIsDisplayed()
-        composeRule.runOnIdle { hostView?.let { saveScreenshot(it, "briefing-loading-light-320.png") } }
+        composeRule.runOnIdle {
+            val view = requireNotNull(hostView)
+            assertTrue("light loading BrandLogo must render colored tile pixels, not monochrome black", countPastelTilePixels(view) >= 40)
+            saveScreenshot(view, "briefing-loading-light-320.png")
+        }
         composeRule.runOnIdle { darkMode = true }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("home-loading-state").assertIsDisplayed()
-        composeRule.runOnIdle { hostView?.let { saveScreenshot(it, "briefing-loading-dark-320.png") } }
+        composeRule.runOnIdle {
+            val view = requireNotNull(hostView)
+            assertTrue("dark loading BrandLogo must render colored tile pixels", countPastelTilePixels(view) >= 40)
+            saveScreenshot(view, "briefing-loading-dark-320.png")
+        }
     }
 }
