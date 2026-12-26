@@ -91,7 +91,7 @@ export function SchedulesPage() {
                   data-testid="schedules-retry"
                   disabled={upcomingQuery.isFetching}
                   onClick={() => void upcomingQuery.refetch()}
-                  className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-40 pointer-coarse:min-h-[var(--sz-control-lg)]"
+                  className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-40 pointer-coarse:min-h-[var(--sz-control-lg)]!"
                 >
                   <RefreshCw className="size-3.5" aria-hidden="true" />
                   {t("update.retry")}
@@ -124,7 +124,7 @@ export function SchedulesPage() {
                   data-testid="schedules-bot-retry"
                   disabled={calendarQuery.isFetching}
                   onClick={() => void calendarQuery.refetch()}
-                  className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-40 pointer-coarse:min-h-[var(--sz-control-lg)]"
+                  className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-40 pointer-coarse:min-h-[var(--sz-control-lg)]!"
                 >
                   <RefreshCw className="size-3.5" aria-hidden="true" />
                   {t("update.retry")}
