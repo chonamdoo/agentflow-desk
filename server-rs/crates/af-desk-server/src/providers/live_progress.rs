@@ -195,7 +195,11 @@ impl NormalizedTodoPlanChange {
                 let native_ids: Vec<Option<String>> = self
                     .entries
                     .iter()
-                    .map(|entry| entry.id.as_deref().and_then(sanitize_todo_native_id))
+                    .map(|entry| {
+                        entry.id.as_deref().and_then(|raw| {
+                            passthrough_or_sanitize_todo_token(raw, MAX_TODO_ID_CHARS)
+                        })
+                    })
                     .collect();
                 let mut reserved = HashSet::with_capacity(native_ids.len());
                 for id in native_ids.iter().flatten() {
@@ -263,7 +267,7 @@ impl NormalizedTodoPlanChange {
                     let native_id = entry
                         .id
                         .as_deref()
-                        .and_then(sanitize_todo_native_id)
+                        .and_then(|raw| passthrough_or_sanitize_todo_token(raw, MAX_TODO_ID_CHARS))
                         .ok_or(TodoEnvelopeError::MissingPatchEntryId)?;
                     entries.push(TodoPlanEntry {
                         entry_id: native_id.clone(),
@@ -279,7 +283,7 @@ impl NormalizedTodoPlanChange {
                 let mut seen_remove = HashSet::new();
                 let mut remove = Vec::new();
                 for raw in &self.remove_ids {
-                    let id = sanitize_todo_native_id(raw)
+                    let id = passthrough_or_sanitize_todo_token(raw, MAX_TODO_ID_CHARS)
                         .ok_or(TodoEnvelopeError::MissingPatchEntryId)?;
                     if seen_remove.insert(id.clone()) {
                         remove.push(id);
@@ -296,10 +300,9 @@ impl NormalizedTodoPlanChange {
             generation: ctx.generation,
             plan_id: ctx.plan_id.to_string(),
             source: ctx.source,
-            source_cursor: self
-                .source_cursor
-                .as_deref()
-                .and_then(sanitize_todo_source_cursor),
+            source_cursor: self.source_cursor.as_deref().and_then(|raw| {
+                passthrough_or_sanitize_todo_token(raw, SESSION_TODO_MAX_CURSOR_CHARS)
+            }),
             operation_id: ctx.operation_id.to_string(),
             base_revision: ctx.base_revision,
             semantics,
@@ -1110,7 +1113,7 @@ impl LiveProgressParser {
                 }
 
                 let result_status = claude_tool_result_status(tool_use_result);
-                if !is_error && result_status.as_deref() == Some("async_launched") {
+                if !is_error && matches_any_ascii_ci(result_status, &["async_launched"]) {
                     if let Some(tracked) = self.claude_subagents.get_mut(&child_id)
                         && !tracked.started
                     {
@@ -1132,7 +1135,7 @@ impl LiveProgressParser {
 
                 let content_text = extract_tool_result_text(block.get("content"));
                 let status =
-                    if is_error || matches!(result_status.as_deref(), Some("failed" | "error")) {
+                    if is_error || matches_any_ascii_ci(result_status, &["failed", "error"]) {
                         if content_text
                             .as_deref()
                             .is_some_and(looks_like_permission_denial)
@@ -1141,9 +1144,9 @@ impl LiveProgressParser {
                         } else {
                             NormalizedItemStatus::Failed
                         }
-                    } else if matches!(
-                        result_status.as_deref(),
-                        Some("stopped" | "cancelled" | "canceled" | "interrupted")
+                    } else if matches_any_ascii_ci(
+                        result_status,
+                        &["stopped", "cancelled", "canceled", "interrupted"],
                     ) {
                         NormalizedItemStatus::Cancelled
                     } else {
@@ -1272,32 +1275,44 @@ impl LiveProgressParser {
                     }
                     None => self.allocate_unique_task_id(),
                 };
-                let entry = NormalizedTodoEntry {
-                    id: Some(task_id.clone()),
-                    text: text.clone(),
-                    status,
-                };
-                if let Some(existing) = self
+                let plan_change_entry = if let Some(existing) = self
                     .claude_todos
                     .iter_mut()
                     .find(|item| item.id.as_deref() == Some(task_id.as_str()))
                 {
+                    let entry = plan_changes.is_some().then(|| NormalizedTodoEntry {
+                        id: Some(task_id),
+                        text: text.clone(),
+                        status,
+                    });
                     existing.text = text;
                     existing.status = status;
+                    entry
                 } else if self.claude_todos.len() < MAX_TODO_ENTRIES {
                     if plan_changes.is_some() {
+                        let entry = NormalizedTodoEntry {
+                            id: Some(task_id),
+                            text,
+                            status,
+                        };
                         self.claude_todos.push(entry.clone());
+                        Some(entry)
                     } else {
-                        self.claude_todos.push(entry);
-                        out.push(NormalizedProgressEvent::TodoList {
-                            provider_item_id: None,
-                            status: NormalizedItemStatus::InProgress,
-                            todos: self.claude_todos.clone(),
+                        self.claude_todos.push(NormalizedTodoEntry {
+                            id: Some(task_id),
+                            text,
+                            status,
                         });
-                        return;
+                        None
                     }
-                }
-                if let Some(changes) = plan_changes {
+                } else {
+                    plan_changes.is_some().then_some(NormalizedTodoEntry {
+                        id: Some(task_id),
+                        text,
+                        status,
+                    })
+                };
+                if let (Some(changes), Some(entry)) = (plan_changes, plan_change_entry) {
                     changes.push(NormalizedTodoPlanChange {
                         provider_item_id: None,
                         item_status: NormalizedItemStatus::InProgress,
@@ -1612,15 +1627,23 @@ impl LiveProgressParser {
 pub fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
     item.get("todos")
         .and_then(Value::as_array)
-        .map(|arr| parse_todo_entries_with_completeness(arr, false).todos)
+        .map(|arr| parse_todo_entries_inner(arr, false, true).todos)
         .unwrap_or_default()
 }
 
-fn claude_tool_result_status(tool_use_result: Option<&Value>) -> Option<String> {
+fn claude_tool_result_status(tool_use_result: Option<&Value>) -> Option<&str> {
     tool_use_result
         .and_then(|r| r.get("status"))
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(str::trim)
+}
+
+fn matches_any_ascii_ci(raw: Option<&str>, candidates: &[&str]) -> bool {
+    raw.is_some_and(|value| {
+        candidates
+            .iter()
+            .any(|candidate| value.eq_ignore_ascii_case(candidate))
+    })
 }
 
 fn is_failed_claude_tool_result(is_error: bool, tool_use_result: Option<&Value>) -> bool {
@@ -1634,22 +1657,46 @@ fn is_failed_claude_tool_result(is_error: bool, tool_use_result: Option<&Value>)
     {
         return true;
     }
-    matches!(
-        claude_tool_result_status(tool_use_result).as_deref(),
-        Some(
-            "failed"
-                | "error"
-                | "errored"
-                | "rejected"
-                | "declined"
-                | "denied"
-                | "stopped"
-                | "cancelled"
-                | "canceled"
-                | "interrupted"
-                | "aborted"
-        )
+    matches_any_ascii_ci(
+        claude_tool_result_status(tool_use_result),
+        &[
+            "failed",
+            "error",
+            "errored",
+            "rejected",
+            "declined",
+            "denied",
+            "stopped",
+            "cancelled",
+            "canceled",
+            "interrupted",
+            "aborted",
+        ],
     )
+}
+
+fn is_generated_todo_token(raw: &str) -> bool {
+    let rest = raw
+        .strip_prefix("alias-")
+        .or_else(|| raw.strip_prefix("redacted-"));
+    rest.is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+
+fn domain_tagged_hash(prefix: &str, domain: &str, value: &str, max_chars: usize) -> String {
+    let mut material = String::with_capacity(domain.len() + 1 + value.len());
+    material.push_str(domain);
+    material.push(':');
+    material.push_str(value);
+    truncate_utf8_chars(
+        &format!("{prefix}-{}", sha256_hex(material.as_bytes())),
+        max_chars,
+    )
+    .to_string()
 }
 
 fn sanitize_bounded_todo_token(raw: &str, max_chars: usize) -> Option<String> {
@@ -1662,24 +1709,26 @@ fn sanitize_bounded_todo_token(raw: &str, max_chars: usize) -> Option<String> {
         || contains_known_plaintext_secret_prefix(trimmed)
         || redact_sensitive_text_untruncated(trimmed) != trimmed
     {
-        return Some(
-            truncate_utf8_chars(
-                &format!("redacted-{}", sha256_hex(trimmed.as_bytes())),
-                max_chars,
-            )
-            .to_string(),
-        );
+        return Some(domain_tagged_hash("redacted", "sec", trimmed, max_chars));
     }
     if trimmed.chars().count() > max_chars {
-        return Some(
-            truncate_utf8_chars(
-                &format!("alias-{}", sha256_hex(trimmed.as_bytes())),
-                max_chars,
-            )
-            .to_string(),
-        );
+        return Some(domain_tagged_hash("alias", "len", trimmed, max_chars));
+    }
+    if trimmed.starts_with("alias-") || trimmed.starts_with("redacted-") {
+        return Some(domain_tagged_hash("alias", "lit", trimmed, max_chars));
     }
     Some(trimmed.to_string())
+}
+
+fn passthrough_or_sanitize_todo_token(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= max_chars && is_generated_todo_token(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    sanitize_bounded_todo_token(raw, max_chars)
 }
 
 pub(crate) fn sanitize_todo_native_id(raw: &str) -> Option<String> {
@@ -1742,11 +1791,11 @@ fn resolve_tool_use_result<'a>(
         return Some(local);
     }
     let top = top?;
-    if tool_result_count <= 1 {
-        return Some(top);
-    }
     match top {
         Value::Object(map) => {
+            if let Some(scoped) = map.get(tool_use_id).filter(|v| v.is_object()) {
+                return Some(scoped);
+            }
             let matches_self = map
                 .get("tool_use_id")
                 .or_else(|| map.get("toolUseId"))
@@ -1755,16 +1804,29 @@ fn resolve_tool_use_result<'a>(
             if matches_self {
                 return Some(top);
             }
-            map.get(tool_use_id).filter(|v| v.is_object())
+            (tool_result_count <= 1).then_some(top)
         }
-        Value::Array(items) => items.iter().find(|entry| {
-            entry
-                .get("tool_use_id")
-                .or_else(|| entry.get("toolUseId"))
-                .and_then(value_to_id)
-                .is_some_and(|id| id == tool_use_id)
-        }),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => None,
+        Value::Array(items) => {
+            if let Some(matched) = items.iter().find(|entry| {
+                entry
+                    .get("tool_use_id")
+                    .or_else(|| entry.get("toolUseId"))
+                    .and_then(value_to_id)
+                    .is_some_and(|id| id == tool_use_id)
+            }) {
+                return Some(matched);
+            }
+            let has_keyed_entries = items.iter().any(|entry| {
+                entry
+                    .get("tool_use_id")
+                    .or_else(|| entry.get("toolUseId"))
+                    .is_some()
+            });
+            (tool_result_count <= 1 && !has_keyed_entries).then_some(top)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            (tool_result_count <= 1).then_some(top)
+        }
     }
 }
 
@@ -1868,6 +1930,14 @@ pub(super) fn parse_todo_entries_with_completeness(
     entries: &[Value],
     filter_skipped: bool,
 ) -> ParsedTodoBatch {
+    parse_todo_entries_inner(entries, filter_skipped, false)
+}
+
+fn parse_todo_entries_inner(
+    entries: &[Value],
+    filter_skipped: bool,
+    allow_generated_tokens: bool,
+) -> ParsedTodoBatch {
     let raw_count = entries.len();
     let explicit_empty = raw_count == 0;
     let mut todos = Vec::new();
@@ -1901,7 +1971,19 @@ pub(super) fn parse_todo_entries_with_completeness(
             malformed_count = malformed_count.saturating_add(1);
             continue;
         };
-        let id = entry.get("id").and_then(value_to_todo_id);
+        let id = entry.get("id").and_then(|val| {
+            if allow_generated_tokens {
+                match val {
+                    Value::String(s) => passthrough_or_sanitize_todo_token(s, MAX_TODO_ID_CHARS),
+                    Value::Number(n) => {
+                        passthrough_or_sanitize_todo_token(&n.to_string(), MAX_TODO_ID_CHARS)
+                    }
+                    Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+                }
+            } else {
+                value_to_todo_id(val)
+            }
+        });
         let status = match entry.get("status") {
             Some(Value::String(raw_status)) => normalize_todo_status(raw_status),
             Some(Value::Null) | None => match entry.get("completed") {
@@ -3459,5 +3541,169 @@ mod tests {
             .expect("collision-free envelope");
         let ids: Vec<&str> = env.entries.iter().map(|e| e.entry_id.as_str()).collect();
         assert_eq!(ids, vec!["step-1", "step-2", "a", "a-1", "a-2", "step-5"]);
+    }
+
+    #[test]
+    fn r3_single_tool_result_resolves_keyed_map_and_array_before_fallback() {
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-seed",
+                "name": "TodoWrite",
+                "input": { "todos": [{ "id": "keep-1", "content": "Keep", "status": "pending" }] }
+            }] }
+        }));
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-seed",
+                "is_error": false,
+                "content": "ok"
+            }] }
+        }));
+
+        for (tu_id, tool_use_result) in [
+            ("tu-1", json!({ "tu-1": { "status": "failed" } })),
+            (
+                "tu-2",
+                json!([{ "tool_use_id": "tu-2", "status": "REJECTED" }]),
+            ),
+        ] {
+            let _ = parser.observe_value_with_plan_changes(&json!({
+                "type": "assistant",
+                "message": { "content": [{
+                    "type": "tool_use",
+                    "id": tu_id,
+                    "name": "TodoWrite",
+                    "input": { "todos": [] }
+                }] }
+            }));
+            let (evs, changes) = parser.observe_value_with_plan_changes(&json!({
+                "type": "user",
+                "message": { "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tu_id,
+                    "is_error": false,
+                    "content": "failed"
+                }] },
+                "tool_use_result": tool_use_result
+            }));
+            assert!(evs.is_empty(), "{tu_id}");
+            assert!(changes.is_empty(), "{tu_id}");
+        }
+
+        assert_eq!(parser.claude_todos.len(), 1);
+        assert_eq!(parser.claude_todos[0].id.as_deref(), Some("keep-1"));
+    }
+
+    #[test]
+    fn r3_generated_aliases_are_domain_separated_and_idempotent_in_to_envelope() {
+        let long_raw = format!("{}-end", "x".repeat(MAX_TODO_ID_CHARS + 16));
+        let long_alias = sanitize_todo_native_id(&long_raw).expect("long alias");
+        assert!(long_alias.starts_with("alias-"));
+
+        let secret_raw = ["ghp", "_0123456789abcdef0123456789abcdef0123"].concat();
+        let secret_alias = sanitize_todo_native_id(&secret_raw).expect("secret alias");
+        assert!(secret_alias.starts_with("redacted-"));
+
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let mut created_ids = Vec::new();
+        for (tu_id, raw_id, subject, raw_cursor) in [
+            ("tu-long", long_raw.as_str(), "Long task", long_raw.as_str()),
+            (
+                "tu-lit-long",
+                long_alias.as_str(),
+                "Literal alias task",
+                long_alias.as_str(),
+            ),
+            (
+                "tu-sec",
+                secret_raw.as_str(),
+                "Secret task",
+                secret_raw.as_str(),
+            ),
+            (
+                "tu-lit-sec",
+                secret_alias.as_str(),
+                "Literal redacted task",
+                secret_alias.as_str(),
+            ),
+        ] {
+            let _ = parser.observe_value_with_plan_changes(&json!({
+                "type": "assistant",
+                "message": { "content": [{
+                    "type": "tool_use",
+                    "id": tu_id,
+                    "name": "TaskCreate",
+                    "input": { "subject": subject }
+                }] }
+            }));
+            let (_, changes) = parser.observe_value_with_plan_changes(&json!({
+                "type": "user",
+                "message": { "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tu_id,
+                    "is_error": false,
+                    "content": "created"
+                }] },
+                "tool_use_result": { "taskId": raw_id, "sourceCursor": raw_cursor }
+            }));
+            assert_eq!(changes.len(), 1);
+            let env_once = changes[0]
+                .to_envelope(&test_envelope_ctx(tu_id))
+                .expect("first envelope");
+            let env_twice = changes[0]
+                .to_envelope(&test_envelope_ctx(tu_id))
+                .expect("second envelope");
+            assert_eq!(env_once, env_twice);
+            let id = env_once.entries[0].entry_id.clone();
+            let cur = env_once.source_cursor.clone().expect("cursor");
+            created_ids.push((id, cur));
+        }
+
+        assert_eq!(created_ids[0].0, long_alias);
+        assert_ne!(created_ids[0].0, created_ids[1].0);
+        assert_ne!(created_ids[0].1, created_ids[1].1);
+        assert_eq!(created_ids[2].0, secret_alias);
+        assert_ne!(created_ids[2].0, created_ids[3].0);
+        assert_ne!(created_ids[2].1, created_ids[3].1);
+        assert_eq!(parser.claude_todos.len(), 4);
+
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-upd-lit",
+                "name": "TaskUpdate",
+                "input": { "taskId": long_alias, "status": "completed" }
+            }] }
+        }));
+        let (_, upd_changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-upd-lit",
+                "is_error": false,
+                "content": "updated"
+            }] }
+        }));
+        assert_eq!(upd_changes.len(), 1);
+        assert_eq!(
+            upd_changes[0].entries[0].id.as_deref(),
+            Some(created_ids[1].0.as_str())
+        );
+        let long_entry = parser
+            .claude_todos
+            .iter()
+            .find(|e| e.id.as_deref() == Some(long_alias.as_str()))
+            .expect("long task untouched");
+        assert_eq!(long_entry.status, NormalizedTodoStatus::Pending);
+        let persisted = parse_persisted_todo_entries(&json!({
+            "todos": parser.claude_todos.iter().map(NormalizedTodoEntry::to_wire_json).collect::<Vec<_>>()
+        }));
+        assert_eq!(persisted, parser.claude_todos);
     }
 }
