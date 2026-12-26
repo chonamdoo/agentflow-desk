@@ -633,6 +633,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - 호출마다 `<home>/af-calls.jsonl`에 `{"seq","kind","argv","exe","code","human"}` 한 줄(읽기·쓰기·스트리밍 watch 호출 모두 `cli.rs` 단일 호출기를 거쳐 기록하며, 메모리 캐시로 O(1) 단조 `seq`를 유지하고 10 MiB 초과 시 `af-calls.jsonl.1`로 회전해 무한 증가를 막는다).
 - **`publish` 전용 Git 자격 주입 (#135, K3).** 헤드리스 호스트에서 호출기는 `af publish` 호출에 한해 GitHub 쓰기 자격을 자식 환경(`GH_TOKEN` 및 인라인 git credential helper, `credential.helper=` 비움)에 싣는다. 토큰은 루트 볼륨(`/etc/afdesk/git-credential`, 소유자 `afdesk`, `0400`)에서 서버 기동 시 읽어 **서버 메모리에만** 보관하며 `process.env`, 러너(별도 유닛)·워커 환경, 로그, `af-calls.jsonl`, 원격 URL, `.git/config`, 데이터 볼륨에는 두지 않는다. 자격 파일 경로가 데이터 볼륨이나 저장소 아래면 서버는 뜨지 않는다.
 - **스킬 동기화 호출(#178, ADR-0010 §2.6).** `server-rs`의 동기화기(`af-skills-sync`)는 `af`를 직접 실행하지 않고 호출기를 거쳐 호출 하나씩만 낸다: `skill user put <name> --from <dir> --signature <file>`, `skill user remove <name>`(둘 다 `human` 없음, cwd `<home>`, 쓰기 기한 60초), 소유자 화면 조작 `POST /api/skills/sync/trust-key`가 부르는 `skill user trust-key add <file>`(`human: true`, 빌드에 들어 있는 신뢰 키 id만, 모바일 세션 거절). 상태를 바꾸는 것은 이 `af` 동사뿐이고 동기화기는 코어 사용자 계층을 직접 쓰지 않는다. 기능은 삭제 가능한 B 장치이며 새 비활성화 스위치는 없다: `AFDESK_B_OFF=1`, `<home>/skills-sync.json`의 `enabled: false`, 파일 없음이 끈다. 릴리스 검증은 한 주기 안에서 전부 아니면 전무이지만 적용은 `af` 호출 단위라, 한 주기에 `put`이 여러 건이면 일부만 적용될 수 있고 적용 실패는 `GET /api/skills/sync/status`의 `rejected[]`에 남는다. 되감기 방지 기록(마지막으로 받은 채널 revision과 상태 해시)과 철회된 적이 있는 릴리스의 집합은 서명 키나 전송 설정과 무관하게 채널 이름별로 하나만 두며, 어느 신뢰 키가 서명했든 새 상태의 revision은 기록보다 커야 하거나(같으면 상태 해시가 같아야 하거나) 거절된다. 키를 바꿔 서명하는 정상적인 교체는 더 큰 revision으로만 받아들이고, 서명 키는 상태 표시용 정보(`lastSigner`)로만 남는다. 한 번 철회된 릴리스는 이후 상태에서 철회 표시가 빠져도 다시 적용하지 않는다. 철회를 받았는데 동기화기의 적용 기록에 그 이름이 없으면(기록이 뒤처졌을 수 있다) 코어의 목록 동사가 생기기 전까지는 이름만으로 `skill user remove <name>`을 한 번 부른다. 이 호출은 같은 이름의 사람이 서명해 설치한 사본이나 더 새로운 정상 사본도 지울 수 있으며, `GET /api/skills/sync/status`의 `removed[]`에 `reason: "lag_removal"`로 남는다(적용 기록으로 지운 것은 `"revoked"`). 코어의 기록을 비교하는 방식은 후속이다. 캐시 정리는 활성·보존·적용된 릴리스만 남기고 나머지와 철회된 릴리스를 지운다(봇 고정본 기준은 후속).
+- **조합 지우기의 겹침 검사 (`#3380`).** `DELETE /api/af/compositions/:id`는 선택 값 `expectedSha256`을 받는다. 디스크 파일과 다르면 지우지 않고 `409 composition_conflict`와 `currentSha256`을 준다.
 
 ### 7.2 변환표
 
@@ -695,6 +696,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
 - **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
+
+- **보관된 대화의 줄 선 말 (`#3380`).** 보관된 대화의 `PATCH /api/sessions/:id/queue/:messageId`와 `POST /api/sessions/:id/queue/:messageId/send-now`는 `409 session_archived`(역할 대화는 `409 role_session_archived`)이고 쓰기 0이다. `DELETE`는 `queued_messages` 항목은 보관하기 전과 같은 사람이 지울 수 있고, `turn-` 대기 턴 삭제는 역할 대화에서만 허용된다(§7.6, `#3844`). 어느 경우든 대화는 보관된 채로 남는다.
 
 - **저절로 나가는 줄 선 말의 권한 (`#3409`).** 저절로 나가는 줄 선 말은 그 말의 대기 권한 기록으로만 돈다. 기록이 없으면(멈추기·긴급 정지·정책 중단 등으로 지워진 뒤) 따로 남긴 보낸 사람 기록을 쓰지 않고 가장 좁은 권한으로 돈다(`ElevationGrant::Absent`, 지켜보는 사람 없음). 승인을 묻는 대화에서도 승인 요청 없이 거절될 수 있다. `지금 보내기`는 보낸 쪽과 누른 쪽 가운데 좁은 쪽 권한으로 돈다.
 
@@ -791,6 +794,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **작업자 거절 (`workerRefusal`, §53, ADR-0039, 구현 전).** 공장 루프는 정지 판정을 모두 지난 뒤, `af start`를 부르기 전에 §53.3의 선택 함수를 부른다. 거절이면 `af start`를 0회 부르고 항목을 `queued`에 둔다. 연속 실패로 세지 않고 `startThrottle`도 바꾸지 않는다. `GET /api/projects/:id/factory`의 `workerRefusal`은 `null` 또는 `{"provider", "code", "missing", "message"}`다. `provider`는 `code`가 `provider_not_selected`일 때만 `null`이다. `pausedReason`이 있으면 화면은 정지 이유를 먼저 보인다. 고른 프로바이더는 `request_id`와 함께 항목에 먼저 적고 재시도와 복구에서 같은 값을 쓴다. 알림은 공장 INBOX의 `message` 한 건이고 키는 (프로젝트, 프로바이더, `code`)다. 같은 키로 다시 만들지 않고 거절이 풀리면 닫는다. §20.3의 계산 항목이 아니다. §52의 감시와 되돌리기에는 적용하지 않는다.
 - **공장 장부는 사본이 아니다 (§20.2 해석).** 서버 DB(`<home>/agentflow.db`)의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 접수·게이트 검사·감사 장부다. run에 달린 판단(`desired`, `waiting.kind`, `prs[]`, `card_state`)은 pass마다 `af status --board`에서 새로 읽고 DB 행만으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지우고 다시 띄워도 이슈 재접수와 board의 동일 `origin`(`issue:<번호>`) 매칭으로 중복 없이 이어 간다(T6b). §9의 서버 DB 열 이름 금지 규칙은 그대로 유지한다.
 - **부류 경계 (`ADR-0002` §2.3).** 항목 상태 기계와 불변식(I1–I6), 문지기(`boot-hold`·`estop`·`kill switch`), 예산·크기·보호 경로·신뢰 작성자 가드의 존재, `request_id` 선기록, 토큰 비접촉 `GithubPort`는 영구 코어(Class A)다. 30초 폴링 pass, `GhCli` 출력 해석, 키워드 유형 분류, Desk 일일 예산 집계는 삭제 가능한 하네스(Class B)다.
+- **보관한 프로젝트의 공장 쓰기 (`#3380`).** 보관한 프로젝트의 공장 쓰기(자율 모드, 다시 켜기, 한 번 돌리기, 할 일 추가·다시·닫기, 비전 저장 등)는 `409 project_archived`이고 쓰기 0이다. 멈추기(`kill-switch` 켜기)는 된다. 이미 돌던 일의 끝 기록은 막지 않는다.
 
 ---
 
@@ -1332,6 +1336,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **알림.** 계산 항목이 생기거나 바뀌거나 없어지면 WS로 `{"type":"inbox","items":[…],"afInboxVersion":{"serverId","revision"}}`를 보낸다. `items`는 스냅숏의 `inbox`와 같은 전체 목록이다. `serverId`는 서버 프로세스가 뜰 때 만든 값이고 `revision`은 계산 조각을 내보낼 때마다(스냅숏 응답 포함) 1씩 는다. 사건 로그에 적지 않는다.
 - **바꾸는 요청.** id가 `af:`로 시작하면 `POST /api/inbox/:id/resolve`와 `retry`는 409 `af_inbox_read_only`이고 문구에 쓸 조작을 적는다(붙이기 항목은 §7.3의 "다시 붙이기", `conflict` 항목은 겹치는 워킹트리·슬라이스 경로 해소 및 사람 조정 안내). `POST /api/inbox/dismiss`와 `restore`는 그 id를 건너뛰고 응답의 `skippedAfIds`에 적는다.
 - **작업 요청(`wreq-`, `#2631`, §54.5).** 계산 항목이 아니라 `inbox_items` 행이다. `POST /api/sessions/:id/respond`로만 닫는다. `POST /api/inbox/:id/resolve`, `retry`, `POST /api/inbox/dismiss`, `restore`는 `409 work_request_needs_answer`이고 쓰기 0이다.
+- **턴이 기다리는 질문 (`#3380`).** 턴이 도는 세션 질문은 `POST /api/sessions/:id/respond`로만 닫는다. `POST /api/inbox/dismiss`와 `POST /api/inbox/:id/resolve`는 `409 session_request_needs_response`이고 쓰기 0이다.
 - 이 계층을 지워도, 서버 DB를 지워도, 서버를 다시 띄워도 원장과 board는 같다. 서버를 다시 띄우면 계산 항목은 없어지고 루프가 다시 센다.
 
 ## 21. 등급 C·D의 계약 (M4)
@@ -4981,6 +4986,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
 `§30.5`에 **리뷰 대화와 옆 대화** 항목을 더했다. 두 대화는 읽기 전용으로만 실행되는데, 권한을 올리는 요청은 받아들여 저장했다. 그래서 화면에 보이는 권한과 실제 권한이 달랐다. 이제 읽기 전용보다 높은 권한을 적은 요청을 `409 session_read_only`로 거절한다. 예전에 높은 권한으로 저장된 대화도 같다. 읽기 전용으로 바꾸는 요청, 제목 같은 다른 값만 바꾸는 요청은 전과 같다. 오류 코드는 되돌리기 거절이 이미 쓰는 것을 그대로 쓴다. 두 대화에서 권한을 적지 않고 포크하면 새 대화가 읽기 전용으로 시작한다. 권한을 직접 적은 포크와 보통 대화의 포크는 전과 같다. 권한과 자동 동작은 늘지 않는다. 소유자가 2026-12-23에 세 문장을 승인했다. 닿는 패키지: `af-desk-db`(`models.rs`, `write_sessions.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch3/sessions_inbox_orch.rs`).
+
+### 2026-12-25 · #3380 숨기기, 보관된 대화의 줄 선 말, 공장, 조합 (`§7.1`, `§7.4`, `§7.7`, `§20.3`)
+
+소유자 승인(2026-12-25)에 따라 턴이 기다리는 질문은 응답으로만 닫고, 보관된 대화의 줄 선 말은 지우기만 되고, 보관한 프로젝트의 공장 쓰기를 거절하고, 조합을 지울 때 겹친 고침을 알 수 있게 했다. 숨긴 질문 때문에 턴이 멈춰 있었고 보관한 것에 쓰기가 남았기 때문이다. 일반 휴대폰이 보관된 대화의 줄 선 말을 지울 수 있게 됐다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #3380 워크플로의 동시 고치기 (`§26.11`)
 

@@ -157,6 +157,23 @@ impl DeskDb {
         DeliveryDb(&self.handle).insert_factory_item_from_issue(project_id, state, event, at)
     }
 
+    pub fn apply_item_event_for_active_project(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_rev: i64,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, crate::DbError> {
+        DeliveryDb(&self.handle).apply_item_event_for_active_project(
+            project_id,
+            item_id,
+            expected_rev,
+            event,
+            at,
+        )
+    }
+
     pub fn apply_item_event(
         &self,
         project_id: &str,
@@ -389,6 +406,18 @@ impl DeskDb {
             definite_failure,
             error_message,
         )
+    }
+
+    pub fn record_factory_follow_up_issue(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        index: usize,
+        issue_ref: &Value,
+        filed_at: &str,
+    ) -> Result<Value, crate::DbError> {
+        DeliveryDb(&self.handle)
+            .record_factory_follow_up_issue(project_id, item_id, index, issue_ref, filed_at)
     }
 
     pub fn update_factory_item_stage(

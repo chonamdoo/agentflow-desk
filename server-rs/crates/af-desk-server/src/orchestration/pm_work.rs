@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
@@ -18,6 +18,9 @@ use super::pm_runtime::{DeskPmBackend, read_run_facts};
 use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
 use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::features::af_cli::cli::{
+    AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options, resolve_af_project_cwd,
+};
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::session_state::{
@@ -80,6 +83,7 @@ pub struct WorkTasks {
     finished: Mutex<HashMap<String, RunFacts>>,
     published: Mutex<HashMap<String, String>>,
     running: Mutex<JoinSet<()>>,
+    pause_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 pub fn holds_work_tasks(session: &SessionRecord) -> bool {
@@ -89,6 +93,32 @@ pub fn holds_work_tasks(session: &SessionRecord) -> bool {
 impl WorkTasks {
     pub fn nudge(&self) {
         self.wake.notify_one();
+    }
+
+    pub fn pause_lock(&self, task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .pause_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(task_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(task_id.to_string(), Arc::downgrade(&created));
+        created
+    }
+
+    pub fn is_run_done(&self, task_id: &str) -> bool {
+        self.finished
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(task_id)
+            .is_some_and(|facts| facts.status == RunStatus::Done)
+    }
+
+    pub async fn invalidate_board(&self, project_id: &str) {
+        self.boards.lock().await.remove(project_id);
     }
 
     fn track(&self, job: impl Future<Output = ()> + Send + 'static) {
@@ -343,7 +373,7 @@ impl WorkSupervisor {
         )
     }
 
-    async fn advance(&self) -> bool {
+    pub async fn advance(&self) -> bool {
         if !self.enabled() {
             return false;
         }
@@ -373,12 +403,16 @@ impl WorkSupervisor {
             return false;
         };
         let mut moved = false;
-        if !host_hold && !snapshot.estop {
+        if !host_hold {
             for task in &snapshot.tasks {
                 if self.is_stopping() {
                     break;
                 }
-                moved |= self.advance_task(task, &snapshot).await;
+                if snapshot.estop {
+                    moved |= self.reconcile_paused_check_run(task, &snapshot).await;
+                } else {
+                    moved |= self.advance_task(task, &snapshot).await;
+                }
             }
         }
         let busy = snapshot
@@ -420,9 +454,55 @@ impl WorkSupervisor {
             .publish_frame(updated_frame(snapshot, revision, now));
     }
 
-    async fn advance_task(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
-        if !task.plan_approved || task.is_accepted() || task.pause().is_some() {
+    async fn reconcile_paused_check_run(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
+        if task.runs_in_session()
+            || task.slice.state != SliceState::Submitted
+            || task.slice.af_run_id.is_none()
+            || !task.is_paused_by_user()
+            || snapshot.is_done(task)
+            || snapshot.is_over(task)
+        {
             return false;
+        }
+        let board_live = snapshot
+            .runs
+            .get(&task.slice.slice_id)
+            .is_some_and(|run| run.board_paused == Some(false));
+        if !board_live {
+            return false;
+        }
+        let task_lock = self.work_tasks.pause_lock(&task.slice.slice_id);
+        let Ok(_guard) = task_lock.try_lock() else {
+            return false;
+        };
+        let task_id = task.slice.slice_id.clone();
+        let Ok(Some(current)) = run_db(&self.db, move |db| db.get_pm_work_task(&task_id)).await
+        else {
+            return false;
+        };
+        if current.runs_in_session()
+            || current.slice.state != SliceState::Submitted
+            || current.slice.af_run_id.is_none()
+            || !current.is_paused_by_user()
+            || self.work_tasks.is_run_done(&current.slice.slice_id)
+        {
+            return false;
+        }
+        let paused = change_run_pause(&self.db, &self.data_dir, &current, true, false)
+            .await
+            .is_ok();
+        self.work_tasks
+            .invalidate_board(&current.slice.project_id)
+            .await;
+        paused
+    }
+
+    async fn advance_task(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
+        if !task.plan_approved || task.is_accepted() {
+            return false;
+        }
+        if task.pause().is_some() {
+            return self.reconcile_paused_check_run(task, snapshot).await;
         }
         if task
             .request
@@ -670,6 +750,50 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
          - 도구를 부른 뒤에는 턴을 끝내고 기다려요. 답은 다음 메시지로 와요.",
         title = task.title.as_deref().unwrap_or(&task.slice_ref),
     )
+}
+
+pub async fn change_run_pause(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    task: &PmWorkTask,
+    pause: bool,
+    human: bool,
+) -> Result<(), DbError> {
+    let refused = |message: String| DbError::Conflict {
+        code: "run_pause_failed",
+        message,
+    };
+    let Some(run_id) = task.slice.af_run_id.as_deref() else {
+        return Err(refused("The run of this task is not known".to_string()));
+    };
+    let project_id = task.slice.project_id.clone();
+    let lookup = project_id.clone();
+    let root = run_db(db, move |db| {
+        Ok(PathBuf::from(db.get_project(&lookup)?.path))
+    })
+    .await?;
+    let cwd = resolve_af_project_cwd(data_dir, &project_id).unwrap_or(root);
+    let op = if pause { "pause" } else { "resume" };
+    let Ok(Some((argv, _))) = build_af_op_argv(op, &json!({ "run": run_id })) else {
+        return Err(refused(format!("af {op} is not supported")));
+    };
+    let out = invoke_af_with_options(AfInvokeOptions {
+        home_dir: data_dir,
+        cwd: &cwd,
+        argv: &argv,
+        kind: AfCallKind::Write,
+        human,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await
+    .map_err(|err| refused(err.message))?;
+    if out.timed_out || out.code != Some(0) {
+        return Err(refused(af_redact::redact_sensitive_text(out.stderr.trim())));
+    }
+    Ok(())
 }
 
 pub async fn work_digest(

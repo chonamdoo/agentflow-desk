@@ -426,12 +426,26 @@ pub struct FactoryPassOutcome {
     pub worker: Value,
 }
 
+fn ensure_active_project_on_conn(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<ProjectRecord, DbError> {
+    let project = get_project_on_conn(conn, project_id)?;
+    if project.archived_at.is_some() {
+        return Err(DbError::Conflict {
+            code: "project_archived",
+            message: "The project is archived".to_string(),
+        });
+    }
+    Ok(project)
+}
+
 fn validate_factory_control_on_conn(
     conn: &Connection,
     project_id: &str,
     action: &str,
 ) -> Result<ProjectRecord, DbError> {
-    let project = get_project_on_conn(conn, project_id)?;
+    let project = ensure_active_project_on_conn(conn, project_id)?;
     if project.kill_switch {
         return Err(DbError::Conflict {
             code: "project_kill_switch_active",
@@ -1075,7 +1089,7 @@ impl crate::DeliveryDb<'_> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let current_project = get_project_on_conn(tx, &pid)?;
+                let current_project = ensure_active_project_on_conn(tx, &pid)?;
                 let was_autonomous = matches!(
                     current_project.autonomy_mode.as_str(),
                     "software_factory" | "dark_factory"
@@ -1189,7 +1203,11 @@ impl crate::DeliveryDb<'_> {
         let loop_state = if active { "stopped" } else { "idle" };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = get_project_on_conn(tx, &pid)?;
+                if active {
+                    let _ = get_project_on_conn(tx, &pid)?;
+                } else {
+                    let _ = ensure_active_project_on_conn(tx, &pid)?;
+                }
                 tx.execute(
                     "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(active), now, pid],
@@ -1246,7 +1264,7 @@ impl crate::DeliveryDb<'_> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = get_project_on_conn(tx, &pid)?;
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 tx.execute(
                     "UPDATE projects SET kill_switch = 0, updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
@@ -1623,6 +1641,7 @@ impl crate::DeliveryDb<'_> {
         let encoded = serialize_factory_item_state(&item_state)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 if wk != "work" {
                     let existing_key: Option<String> = tx
                         .query_row(
@@ -1674,6 +1693,20 @@ impl crate::DeliveryDb<'_> {
         at: &str,
     ) -> Result<FactoryItemStateRow, DbError> {
         self.insert_factory_item_state(project_id, &state.work_key(), state, event, at)
+    }
+
+    pub fn apply_item_event_for_active_project(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_rev: i64,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, DbError> {
+        self.with_write_tx(|tx| {
+            let _ = ensure_active_project_on_conn(tx, project_id)?;
+            apply_item_event_on_conn(tx, project_id, item_id, expected_rev, event, at)
+        })
     }
 
     pub fn apply_item_event(
@@ -2191,6 +2224,7 @@ impl crate::DeliveryDb<'_> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 let changed = tx.execute(
                     "UPDATE factory_lessons SET removed_at = ?3 WHERE id = ?1 AND project_id = ?2",
                     params![lid, pid, now],
@@ -2287,6 +2321,7 @@ impl crate::DeliveryDb<'_> {
             })?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, project_id)?;
                 let (stage, mut item) =
                     load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
                 let now = now_iso();
@@ -2327,6 +2362,7 @@ impl crate::DeliveryDb<'_> {
             .to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, project_id)?;
                 let (stage, mut item) =
                     load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
                 let now = now_iso();
@@ -2415,6 +2451,7 @@ impl crate::DeliveryDb<'_> {
     ) -> Result<SpotCheckFilingStep, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, project_id)?;
                 let (_, mut item) = load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
                 let Some(spot) = item.get("spotCheck").filter(|v| v.is_object()) else {
                     return Err(DbError::Conflict {
@@ -2653,6 +2690,100 @@ impl crate::DeliveryDb<'_> {
         })
     }
 
+    pub fn record_factory_follow_up_issue(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        index: usize,
+        issue_ref: &Value,
+        filed_at: &str,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        let issue_val = issue_ref.clone();
+        let filed = filed_at.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing: Option<(String, String, String)> = tx
+                    .query_row(
+                        "SELECT stage, work_key, item FROM factory_items WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+                        params![iid, pid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((stage, work_key, raw_item)) = existing else {
+                    return Err(DbError::NotFound {
+                        code: "item_not_found",
+                        message: format!("Factory item {iid} not found"),
+                    });
+                };
+                let mut item_obj: Value =
+                    serde_json::from_str(&raw_item).unwrap_or_else(|_| json!({}));
+                let list = item_obj
+                    .get("followUps")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "follow_up_not_found",
+                        message: format!(
+                            "Follow-up index {index} not found on factory item {iid}"
+                        ),
+                    })?;
+                if index >= list.len() {
+                    return Err(DbError::NotFound {
+                        code: "follow_up_not_found",
+                        message: format!(
+                            "Follow-up index {index} not found on factory item {iid}"
+                        ),
+                    });
+                }
+                let mut cur_list = list;
+                if cur_list[index].get("issue").is_some_and(|v| !v.is_null()) {
+                    prepare_item_for_api(&mut item_obj);
+                    return Ok(json!({
+                        "id": iid,
+                        "projectId": pid,
+                        "stage": stage,
+                        "workKey": work_key,
+                        "item": item_obj,
+                        "updatedAt": now
+                    }));
+                }
+                if let Some(obj) = cur_list[index].as_object_mut() {
+                    obj.insert("issue".to_string(), issue_val);
+                    obj.insert("filedAt".to_string(), Value::String(filed));
+                    obj.remove("dropped");
+                }
+                if let Some(dst) = item_obj.as_object_mut() {
+                    dst.insert("followUps".to_string(), Value::Array(cur_list));
+                    dst.insert("stage".to_string(), Value::String(stage.clone()));
+                }
+                let encoded = serde_json::to_string(&item_obj)?;
+                tx.execute(
+                    "UPDATE factory_items SET stage = ?3, item = ?4, updated_at = ?5 \
+                     WHERE id = ?1 AND project_id = ?2",
+                    params![iid, pid, stage, encoded, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": pid, "itemId": iid, "stage": stage }),
+                )?;
+                prepare_item_for_api(&mut item_obj);
+                Ok(json!({
+                    "id": iid,
+                    "projectId": pid,
+                    "stage": stage,
+                    "workKey": work_key,
+                    "item": item_obj,
+                    "updatedAt": now
+                }))
+            })
+        })
+    }
+
     pub fn update_factory_item_stage(
         &self,
         project_id: &str,
@@ -2667,6 +2798,7 @@ impl crate::DeliveryDb<'_> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 let existing: Option<(String, String)> = tx
                     .query_row(
                         "SELECT work_key, item FROM factory_items WHERE id = ?1 AND project_id = ?2 LIMIT 1",
@@ -2733,6 +2865,7 @@ impl crate::DeliveryDb<'_> {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 let mut stmt = tx.prepare(
                     "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1 \
                      ORDER BY created_at, id",

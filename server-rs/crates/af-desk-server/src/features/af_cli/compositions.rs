@@ -17,6 +17,7 @@ use tokio::process::Command;
 
 use crate::features::af_cli::context::AfHttpContext;
 use crate::http_primitives::parse_json_body_opts;
+use crate::http_primitives::parse_json_body_or_empty_obj_opts;
 use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::resolve_workflow_models;
@@ -546,7 +547,8 @@ pub async fn handle(
             Method::DELETE => {
                 let q = parse_query_map(ctx.raw_query);
                 let project_id = q.get("project").map(String::as_str).unwrap_or("");
-                Some(handle_delete(project_id, id, ctx).await)
+                let query_expected_sha = q.get("expectedSha256").map(String::as_str);
+                Some(handle_delete(project_id, id, query_expected_sha, ctx).await)
             }
             _ => None,
         };
@@ -1649,6 +1651,197 @@ async fn handle_check(body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<By
     }
 }
 
+#[derive(Clone, Copy)]
+enum ExpectedSha256<'a> {
+    Any,
+    Absent,
+    Match(&'a str),
+}
+
+fn composition_lock_key(real_root: &Path, id: &str) -> String {
+    format!("{}\0{id}", real_root.display())
+}
+
+fn parse_put_expected_sha256<'a>(
+    body: &'a Value,
+    ctx: &AfHttpContext<'_>,
+) -> Result<ExpectedSha256<'a>, Box<Response<Full<Bytes>>>> {
+    match body.get("expectedSha256") {
+        None => Ok(ExpectedSha256::Any),
+        Some(Value::Null) => Ok(ExpectedSha256::Absent),
+        Some(Value::String(exp)) => Ok(ExpectedSha256::Match(exp.as_str())),
+        Some(_) => Err(Box::new(comp_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Field 'expectedSha256' must be a sha256 string or null",
+            ctx,
+        ))),
+    }
+}
+
+fn parse_delete_expected_sha256(
+    query_expected: Option<&str>,
+    ctx: &AfHttpContext<'_>,
+) -> Result<Option<String>, Box<Response<Full<Bytes>>>> {
+    let query_val = match query_expected {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(Box::new(comp_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Query parameter 'expectedSha256' must be a non-empty sha256 string",
+                ctx,
+            )));
+        }
+        Some(raw) => Some(raw.trim().to_string()),
+    };
+    let body_val = if ctx.body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        let body = parse_json_body_or_empty_obj_opts(ctx.body, ctx.csp_host, ctx.skip_csp)?;
+        if !body.is_object() {
+            return Err(Box::new(comp_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Request body must be a JSON object",
+                ctx,
+            )));
+        }
+        match body.get("expectedSha256") {
+            None => None,
+            Some(Value::String(exp)) if !exp.trim().is_empty() => Some(exp.trim().to_string()),
+            Some(_) => {
+                return Err(Box::new(comp_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Field 'expectedSha256' must be a non-empty sha256 string",
+                    ctx,
+                )));
+            }
+        }
+    };
+    match (query_val, body_val) {
+        (Some(q), Some(b)) if q != b => Err(Box::new(comp_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Conflicting 'expectedSha256' values in query and body",
+            ctx,
+        ))),
+        (Some(q), _) => Ok(Some(q)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+type TargetCompositionState = (PathBuf, PathBuf, Option<String>);
+
+fn read_target_sha256(
+    real_root: &Path,
+    id: &str,
+    ctx: &AfHttpContext<'_>,
+) -> Result<TargetCompositionState, Box<Response<Full<Bytes>>>> {
+    let af_dir = real_root.join(".agent-flow");
+    if let Err((code, msg)) = check_dir_not_symlink(&af_dir) {
+        return Err(Box::new(comp_error(
+            StatusCode::BAD_REQUEST,
+            code,
+            &msg,
+            ctx,
+        )));
+    }
+    let comp_dir = af_dir.join("compositions");
+    let comp_exists = match check_dir_not_symlink(&comp_dir) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            return Err(Box::new(comp_error(
+                StatusCode::BAD_REQUEST,
+                code,
+                &msg,
+                ctx,
+            )));
+        }
+    };
+    let target_path = comp_dir.join(format!("{id}.yaml"));
+    let mut current_sha256: Option<String> = None;
+    if comp_exists {
+        if let Err((code, msg)) = assert_contained_compositions_dir(real_root, &comp_dir) {
+            return Err(Box::new(comp_error(
+                StatusCode::BAD_REQUEST,
+                code,
+                &msg,
+                ctx,
+            )));
+        }
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(Box::new(comp_error(
+                        StatusCode::BAD_REQUEST,
+                        "symlink_rejected",
+                        "Target composition path is a symbolic link or non-regular file",
+                        ctx,
+                    )));
+                }
+                match fs::read(&target_path) {
+                    Ok(bytes) => current_sha256 = Some(sha256_lower_hex(&bytes)),
+                    Err(err) => {
+                        return Err(Box::new(comp_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "read_failed",
+                            &format!("Failed to read existing composition: {err}"),
+                            ctx,
+                        )));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(Box::new(comp_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "read_failed",
+                    &format!("Failed to stat target composition: {err}"),
+                    ctx,
+                )));
+            }
+        }
+    }
+    Ok((comp_dir, target_path, current_sha256))
+}
+
+fn check_expected_sha256(
+    id: &str,
+    expected: ExpectedSha256<'_>,
+    current_sha256: Option<&str>,
+    ctx: &AfHttpContext<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let conflict = match expected {
+        ExpectedSha256::Any => false,
+        ExpectedSha256::Absent => current_sha256.is_some(),
+        ExpectedSha256::Match(exp) => current_sha256 != Some(exp),
+    };
+    if !conflict {
+        return None;
+    }
+    let msg = match expected {
+        ExpectedSha256::Absent => format!("Composition \"{id}\" already exists on disk"),
+        ExpectedSha256::Match(_) | ExpectedSha256::Any => {
+            format!("Composition \"{id}\" was modified externally on disk")
+        }
+    };
+    Some(json_response_opts(
+        StatusCode::CONFLICT,
+        &json!({
+            "error": {
+                "code": "composition_conflict",
+                "message": msg,
+            },
+            "currentSha256": current_sha256,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
 async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     if is_builtin_id(id) {
         return comp_error(
@@ -1691,88 +1884,16 @@ async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response
         Err(resp) => return resp,
     };
 
-    let af_dir = real_root.join(".agent-flow");
-    if let Err((code, msg)) = check_dir_not_symlink(&af_dir) {
-        return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
-    }
-    let comp_dir = af_dir.join("compositions");
-    let comp_exists = match check_dir_not_symlink(&comp_dir) {
-        Ok(b) => b,
-        Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
+    let (_, _, initial_sha256) = match read_target_sha256(&real_root, id, ctx) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
-
-    let target_path = comp_dir.join(format!("{id}.yaml"));
-    let mut current_sha256: Option<String> = None;
-    if comp_exists {
-        if let Err((code, msg)) = assert_contained_compositions_dir(&real_root, &comp_dir) {
-            return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
-        }
-        match fs::symlink_metadata(&target_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return comp_error(
-                        StatusCode::BAD_REQUEST,
-                        "symlink_rejected",
-                        "Target composition path is a symbolic link or non-regular file",
-                        ctx,
-                    );
-                }
-                match fs::read(&target_path) {
-                    Ok(bytes) => current_sha256 = Some(sha256_lower_hex(&bytes)),
-                    Err(err) => {
-                        return comp_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "read_failed",
-                            &format!("Failed to read existing composition: {err}"),
-                            ctx,
-                        );
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return comp_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "read_failed",
-                    &format!("Failed to stat target composition: {err}"),
-                    ctx,
-                );
-            }
-        }
-    }
-
-    if let Some(expected_val) = body.get("expectedSha256") {
-        let conflict = match expected_val {
-            Value::Null => current_sha256.is_some(),
-            Value::String(exp) => current_sha256.as_deref() != Some(exp.as_str()),
-            _ => {
-                return comp_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Field 'expectedSha256' must be a sha256 string or null",
-                    ctx,
-                );
-            }
-        };
-        if conflict {
-            let msg = if expected_val.is_null() {
-                format!("Composition \"{id}\" already exists on disk")
-            } else {
-                format!("Composition \"{id}\" was modified externally on disk")
-            };
-            return json_response_opts(
-                StatusCode::CONFLICT,
-                &json!({
-                    "error": {
-                        "code": "composition_conflict",
-                        "message": msg,
-                    },
-                    "currentSha256": current_sha256,
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-        }
+    let expected = match parse_put_expected_sha256(body, ctx) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    if let Some(resp) = check_expected_sha256(id, expected, initial_sha256.as_deref(), ctx) {
+        return resp;
     }
 
     let check = match check_yaml_via_temp_file(ctx.data_dir, &real_root, yaml).await {
@@ -1800,6 +1921,17 @@ async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response
             ctx.csp_host,
             ctx.skip_csp,
         );
+    }
+
+    let comp_lock = ctx.composition_lock(&composition_lock_key(&real_root, id));
+    let comp_guard = comp_lock.lock().await;
+
+    let (comp_dir, target_path, current_sha256) = match read_target_sha256(&real_root, id, ctx) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    if let Some(resp) = check_expected_sha256(id, expected, current_sha256.as_deref(), ctx) {
+        return resp;
     }
 
     if let Err(err) = fs::create_dir_all(&comp_dir) {
@@ -1871,6 +2003,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response
             ctx,
         );
     }
+    drop(comp_guard);
 
     let new_sha256 = sha256_lower_hex(yaml.as_bytes());
     let rel_path = format!(".agent-flow/compositions/{id}.yaml");
@@ -1902,6 +2035,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response
 async fn handle_delete(
     project_id: &str,
     id: &str,
+    query_expected_sha: Option<&str>,
     ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     if is_builtin_id(id) {
@@ -1920,10 +2054,18 @@ async fn handle_delete(
             ctx,
         );
     }
+    let expected_sha = match parse_delete_expected_sha256(query_expected_sha, ctx) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+
+    let comp_lock = ctx.composition_lock(&composition_lock_key(&real_root, id));
+    let comp_guard = comp_lock.lock().await;
+
     let comp_dir = match custom_compositions_dir(&real_root) {
         Ok(Some(dir)) => dir,
         Ok(None) => {
@@ -1966,14 +2108,55 @@ async fn handle_delete(
             );
         }
     }
-    if let Err(err) = fs::remove_file(&target_path) {
-        return comp_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "delete_failed",
-            &format!("Failed to delete composition file: {err}"),
+    if let Some(expected) = expected_sha.as_deref() {
+        let current_sha256 = match fs::read(&target_path) {
+            Ok(bytes) => sha256_lower_hex(&bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return comp_error(
+                    StatusCode::NOT_FOUND,
+                    "composition_not_found",
+                    &format!("Composition not found: {id}"),
+                    ctx,
+                );
+            }
+            Err(err) => {
+                return comp_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "read_failed",
+                    &format!("Failed to read existing composition: {err}"),
+                    ctx,
+                );
+            }
+        };
+        if let Some(resp) = check_expected_sha256(
+            id,
+            ExpectedSha256::Match(expected),
+            Some(current_sha256.as_str()),
             ctx,
-        );
+        ) {
+            return resp;
+        }
     }
+    match fs::remove_file(&target_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return comp_error(
+                StatusCode::NOT_FOUND,
+                "composition_not_found",
+                &format!("Composition not found: {id}"),
+                ctx,
+            );
+        }
+        Err(err) => {
+            return comp_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "delete_failed",
+                &format!("Failed to delete composition file: {err}"),
+                ctx,
+            );
+        }
+    }
+    drop(comp_guard);
 
     let rel_path = format!(".agent-flow/compositions/{id}.yaml");
     emit_composition_updated_event(

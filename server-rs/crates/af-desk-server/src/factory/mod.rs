@@ -312,6 +312,30 @@ fn public_id(aliases: &Registry, value: &mut Value, pointer: &str) {
     }
 }
 
+fn ensure_project_not_archived(
+    project: &af_desk_db::models::ProjectRecord,
+    ctx: &FactoryRouteContext<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    project.archived_at.as_ref().map(|_| {
+        ctx.err(
+            StatusCode::CONFLICT,
+            "project_archived",
+            "The project is archived",
+        )
+    })
+}
+
+fn ensure_active_project_db(db: &af_desk_db::DeskDb, project_id: &str) -> Result<(), DbError> {
+    let project = db.get_project(project_id)?;
+    if project.archived_at.is_some() {
+        return Err(DbError::Conflict {
+            code: "project_archived",
+            message: "The project is archived".to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn project_response(
     aliases: &Registry,
     ctx: &FactoryRouteContext<'_>,
@@ -651,6 +675,9 @@ async fn handle_project_autonomy_put(
         Ok(proj) => proj,
         Err(err) => return ctx.db_error(err),
     };
+    if let Some(resp) = ensure_project_not_archived(&project, ctx) {
+        return resp;
+    }
 
     if let Some(watch) = extra_limits.and_then(|v| v.get("postMergeWatch"))
         && project
@@ -903,12 +930,13 @@ async fn handle_project_tick_or_scout(
         {
             Ok(report) => report,
             Err(err) => {
-                let (status, code) =
-                    if matches!(err.as_str(), "project_not_found" | "project_archived") {
-                        (StatusCode::NOT_FOUND, "project_not_found")
-                    } else {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "factory_pass_failed")
-                    };
+                let (status, code) = if err == "project_not_found" {
+                    (StatusCode::NOT_FOUND, "project_not_found")
+                } else if err == "project_archived" {
+                    (StatusCode::CONFLICT, "project_archived")
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "factory_pass_failed")
+                };
                 return ctx.err(status, code, &err);
             }
         };
@@ -1020,6 +1048,9 @@ async fn handle_project_admit(
         Ok(proj) => proj,
         Err(err) => return ctx.db_error(err),
     };
+    if let Some(resp) = ensure_project_not_archived(&project, ctx) {
+        return resp;
+    }
     if project.kill_switch {
         return ctx.err(
             StatusCode::CONFLICT,
@@ -1187,7 +1218,8 @@ async fn handle_project_admit(
         let pid_notify = project_id.clone();
         let at = now_iso();
         let res = run_db(ctx.db, move |db| {
-            let updated = db.apply_item_event(&pid_apply, &row.id, row.rev, &event, &at)?;
+            let updated =
+                db.apply_item_event_for_active_project(&pid_apply, &row.id, row.rev, &event, &at)?;
             updated.to_api_json()
         })
         .await;
@@ -1596,6 +1628,7 @@ async fn handle_factory_item_action(
             };
             let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
+                ensure_active_project_db(db, &project_id)?;
                 if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
                     let resolved_mode = requested_mode.unwrap_or_else(|| {
                         if row.state.attached_pr().is_some() {
@@ -1616,8 +1649,13 @@ async fn handle_factory_item_action(
                     if let Err(rejected) = next_factory_item_state(&row.state, event.clone()) {
                         return Err(map_retry_rejected_to_db_error(&item_id, rejected));
                     }
-                    let updated =
-                        db.apply_item_event(&project_id, &row.id, row.rev, &event, &now_iso())?;
+                    let updated = db.apply_item_event_for_active_project(
+                        &project_id,
+                        &row.id,
+                        row.rev,
+                        &event,
+                        &now_iso(),
+                    )?;
                     return updated.to_api_json();
                 }
                 let existing = db.get_factory_item(&project_id, &item_id)?;
@@ -1690,8 +1728,9 @@ async fn handle_factory_item_action(
                 .to_string();
             let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
+                ensure_active_project_db(db, &project_id)?;
                 if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
-                    let updated = db.apply_item_event(
+                    let updated = db.apply_item_event_for_active_project(
                         &project_id,
                         &row.id,
                         row.rev,
@@ -1750,6 +1789,7 @@ async fn handle_factory_item_action(
             };
             let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
+                ensure_active_project_db(db, &project_id)?;
                 if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
                     let decided_at = now_iso();
                     let event = ItemEvent::SpecDecided {
@@ -1772,8 +1812,13 @@ async fn handle_factory_item_action(
                             },
                         });
                     }
-                    let updated =
-                        db.apply_item_event(&project_id, &row.id, row.rev, &event, &decided_at)?;
+                    let updated = db.apply_item_event_for_active_project(
+                        &project_id,
+                        &row.id,
+                        row.rev,
+                        &event,
+                        &decided_at,
+                    )?;
                     return updated.to_api_json();
                 }
                 let existing = db.get_factory_item(&project_id, &item_id)?;
@@ -1869,6 +1914,12 @@ async fn handle_factory_item_action(
                 let iid_repo = item_id.clone();
                 let checked = run_db(ctx.db, move |db| {
                     let project = db.get_project(&pid_repo)?;
+                    if project.archived_at.is_some() {
+                        return Err(DbError::Conflict {
+                            code: "project_archived",
+                            message: "The project is archived".to_string(),
+                        });
+                    }
                     let repo = loop_task::resolve_project_repo(&project);
                     let pending = db.factory_spot_check_is_pending(&pid_repo, &iid_repo)?;
                     Ok(repo.filter(|_| pending))
@@ -1889,6 +1940,12 @@ async fn handle_factory_item_action(
             let res = run_db(ctx.db, move |db| {
                 if file_issue {
                     let project = db.get_project(&project_id)?;
+                    if project.archived_at.is_some() {
+                        return Err(DbError::Conflict {
+                            code: "project_archived",
+                            message: "The project is archived".to_string(),
+                        });
+                    }
                     if let Some(repo) = loop_task::resolve_project_repo(&project) {
                         let issue_error = match preflight {
                             Some((checked_repo, Ok(()))) if checked_repo == repo => None,

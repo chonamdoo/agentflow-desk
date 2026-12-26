@@ -5490,6 +5490,12 @@ async fn handle_queue(
         }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
+            let sid_arch = sid.clone();
+            if let Err(err) =
+                run_db(ctx.db, move |db| db.ensure_session_not_archived(&sid_arch)).await
+            {
+                return Some(db_error_response(err, &b1));
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
@@ -5501,7 +5507,7 @@ async fn handle_queue(
             let data_dir = ctx.data_dir.to_path_buf();
             let sid_att = sid.clone();
             let ingest_res = tokio::task::spawn_blocking(move || {
-                ingest_chat_attachments(&data_dir, "sessions", &sid_att, &raw_input)
+                stage_session_uploads(&data_dir, &sid_att, &raw_input)
             })
             .await;
             let (input, saved_attachments) = match ingest_res {
@@ -5518,9 +5524,16 @@ async fn handle_queue(
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
-                let new_ids: Vec<String> =
-                    saved_attachments.iter().map(|att| att.id.clone()).collect();
-                let result = db.update_queued_message(&sid, &mid_owned, &input, &new_ids)?;
+                let mut pending = saved_attachments;
+                let new_ids = pending.artifact_ids();
+                let result = db.update_queued_message_with_publish(
+                    &sid,
+                    &mid_owned,
+                    &input,
+                    &new_ids,
+                    Some(&mut || pending.publish()),
+                )?;
+                let saved_attachments = pending.finish();
                 if !saved_attachments.is_empty() {
                     let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                     register_saved_attachments_as_artifacts_on_db(
