@@ -54,26 +54,35 @@ pub async fn handle_with_headers(
             request: ctx.route_request(),
             state: ctx.state.as_ref(),
         };
-        let mut before_settings = None;
-        if !matches!(*method, Method::GET | Method::HEAD) {
-            let data_dir = ctx.data_dir.to_path_buf();
-            before_settings = run_db(ctx.db, move |db| {
-                Ok(crate::skill_evaluation::snapshot_tracked_settings(
-                    &data_dir, db,
-                ))
-            })
-            .await
-            .ok();
-        }
         let resp = crate::factory::handle_with_headers(method, path, headers, &factory).await;
-        if let Some(ref r) = resp
+        if !matches!(*method, Method::GET | Method::HEAD)
+            && let Some(ref r) = resp
             && r.status().is_success()
-            && let Some(before) = before_settings
-            && !before.is_empty()
         {
             let data_dir = ctx.data_dir.to_path_buf();
+            let raw_pid = path
+                .strip_prefix("/projects/")
+                .and_then(|rest| rest.split_once('/').map(|(id, _)| id))
+                .filter(|id| !id.is_empty())
+                .map(crate::auth::percent_decode);
             if let Err(err) = run_db(ctx.db, move |db| {
-                crate::skill_evaluation::notify_settings_changed(&data_dir, db, &before);
+                match raw_pid {
+                    Some(mut storage_id) => {
+                        if let Ok(aliases) =
+                            crate::features::read_api::registry::Registry::aliases(db)
+                        {
+                            aliases.storage_id(&mut storage_id);
+                        }
+                        crate::skill_evaluation::retire_cli_after_tracked_write(
+                            &data_dir,
+                            db,
+                            &storage_id,
+                        );
+                    }
+                    None => {
+                        crate::skill_evaluation::retire_all_cli_after_tracked_write(&data_dir, db);
+                    }
+                }
                 Ok(())
             })
             .await

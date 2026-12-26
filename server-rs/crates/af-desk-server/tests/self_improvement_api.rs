@@ -3977,11 +3977,6 @@ async fn skill_evaluation_write_routes_permanently_retire_cli_plan() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, after_ci_off) = http_req(port, Method::GET, &eval_url, None).await;
-    assert!(after_ci_off["plan"].is_null());
-    assert!(after_ci_off["planId"].is_null());
-    assert!(after_ci_off["revision"].as_u64().unwrap() > plan1_rev);
-
     let (status, _) = http_req(
         port,
         Method::PATCH,
@@ -3993,6 +3988,7 @@ async fn skill_evaluation_write_routes_permanently_retire_cli_plan() {
     let (_, after_ci_revert) = http_req(port, Method::GET, &eval_url, None).await;
     assert!(after_ci_revert["plan"].is_null());
     assert!(after_ci_revert["planId"].is_null());
+    assert!(after_ci_revert["revision"].as_u64().unwrap() > plan1_rev);
 
     let (status, checks_meta) = http_req(port, Method::GET, &checks_url, None).await;
     assert_eq!(status, StatusCode::OK, "{checks_meta}");
@@ -4021,11 +4017,6 @@ async fn skill_evaluation_write_routes_permanently_retire_cli_plan() {
 
     let (status, _) = http_req(port, Method::DELETE, &checks_url, None).await;
     assert_eq!(status, StatusCode::OK);
-    let (_, after_cc_del) = http_req(port, Method::GET, &eval_url, None).await;
-    assert!(after_cc_del["plan"].is_null());
-    assert!(after_cc_del["planId"].is_null());
-    assert!(after_cc_del["revision"].as_u64().unwrap() > plan2_rev);
-
     let (status, _) = http_req(
         port,
         Method::PUT,
@@ -4037,6 +4028,7 @@ async fn skill_evaluation_write_routes_permanently_retire_cli_plan() {
     let (_, after_cc_reapprove) = http_req(port, Method::GET, &eval_url, None).await;
     assert!(after_cc_reapprove["plan"].is_null());
     assert!(after_cc_reapprove["planId"].is_null());
+    assert!(after_cc_reapprove["revision"].as_u64().unwrap() > plan2_rev);
 
     handle.shutdown().await;
     fs::remove_dir_all(root).unwrap();

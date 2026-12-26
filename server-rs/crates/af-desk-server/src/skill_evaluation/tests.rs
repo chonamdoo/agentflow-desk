@@ -2374,3 +2374,110 @@ fn cli_qa_hash_mismatch_closes_older_same_binding_batches() {
     assert_eq!(closed_cli["decision"], "unmeasured");
     assert_eq!(closed_cli["pairs"], 0);
 }
+
+#[test]
+fn get_drift_preserves_failures_and_respects_read_only_mode() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    let pid = db
+        .create_project(&json!({"name":"GetGuard","path":dir}))
+        .unwrap()
+        .0
+        .id;
+    let (sess, _) = db
+        .create_session(
+            &json!({"projectId":pid,"title":"Fail","provider":"claude"}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .unwrap();
+    use af_desk_db::write_sessions::TurnOrigin;
+    for i in 0..2 {
+        let t = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({"text": format!("p-{i}")}),
+                TurnOrigin::Host,
+            )
+            .unwrap();
+        db.fail_session_turn(
+            &sess.id,
+            t["threadId"].as_str().unwrap(),
+            t["turnId"].as_str().unwrap(),
+            "turn_timeout",
+            "timeout",
+            None,
+        )
+        .unwrap();
+    }
+    let mut v1 = Signals::default();
+    v1.cli
+        .insert(Provider(ProviderId::Claude), digest(&"cli-v1"));
+    v1.models
+        .insert(Provider(ProviderId::Claude), vec!["test-1".into()]);
+    let mut v2 = v1.clone();
+    v2.models
+        .insert(Provider(ProviderId::Claude), vec!["test-2".into()]);
+
+    let saved = evaluation_store::access(
+        &dir,
+        &db,
+        &pid,
+        v1.clone(),
+        Some(Request {
+            revision: 0,
+            action: Action::Save {
+                config: fixture().config,
+            },
+        }),
+        false,
+    )
+    .unwrap();
+    let approved = evaluation_store::access(
+        &dir,
+        &db,
+        &pid,
+        v1.clone(),
+        Some(Request {
+            revision: saved["revision"].as_u64().unwrap(),
+            action: Action::ApproveProfile {},
+        }),
+        false,
+    )
+    .unwrap();
+    let rev = approved["revision"].as_u64().unwrap();
+    let plan_id = approved["planId"].as_str().unwrap().to_owned();
+
+    let masked =
+        evaluation_store::access_for_mode(&dir, &db, &pid, v2.clone(), None, false, false).unwrap();
+    assert_eq!(masked["revision"], rev);
+    assert!(masked["plan"].is_null());
+    let still_open =
+        evaluation_store::access_for_mode(&dir, &db, &pid, v1.clone(), None, false, false).unwrap();
+    assert_eq!(still_open["revision"], rev);
+    assert_eq!(still_open["planId"], plan_id);
+
+    let retired =
+        evaluation_store::access_for_mode(&dir, &db, &pid, v2, None, false, true).unwrap();
+    assert_eq!(retired["revision"], rev + 1);
+    assert!(retired["plan"].is_null());
+    let no_revival =
+        evaluation_store::access_for_mode(&dir, &db, &pid, v1, None, false, true).unwrap();
+    assert_eq!(no_revival["revision"], rev + 1);
+    assert!(no_revival["plan"].is_null());
+
+    let raw_files: Vec<_> = std::fs::read_dir(dir.join(evaluation_store::ROOT))
+        .unwrap()
+        .collect();
+    assert_eq!(raw_files.len(), 1);
+    let saved_json: Value =
+        serde_json::from_slice(&std::fs::read(raw_files[0].as_ref().unwrap().path()).unwrap())
+            .unwrap();
+    assert!(
+        saved_json["state"]["signals"]["failures"]
+            .get("claude")
+            .is_some()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

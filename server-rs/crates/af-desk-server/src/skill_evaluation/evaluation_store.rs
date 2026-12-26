@@ -348,12 +348,42 @@ pub(super) fn access(
     request: Option<Request>,
     automatic: bool,
 ) -> Outcome<Value> {
-    access_with(dir, db, pid, discovered, request, automatic, || Bundles {
-        skill: skill_hash(),
-        qa: qa_hash(),
-    })
+    access_for_mode(
+        dir,
+        db,
+        pid,
+        discovered,
+        request,
+        automatic,
+        !crate::mcp_schema_compat::is_class_b_disabled(),
+    )
 }
 
+pub(super) fn access_for_mode(
+    dir: &Path,
+    db: &DeskDb,
+    pid: &str,
+    discovered: Signals,
+    request: Option<Request>,
+    automatic: bool,
+    allow_get_write: bool,
+) -> Outcome<Value> {
+    access_with_mode(
+        dir,
+        db,
+        pid,
+        discovered,
+        request,
+        automatic,
+        allow_get_write,
+        || Bundles {
+            skill: skill_hash(),
+            qa: qa_hash(),
+        },
+    )
+}
+
+#[cfg(test)]
 pub(super) fn access_with(
     dir: &Path,
     db: &DeskDb,
@@ -361,6 +391,28 @@ pub(super) fn access_with(
     discovered: Signals,
     request: Option<Request>,
     automatic: bool,
+    bundles: impl FnOnce() -> Bundles,
+) -> Outcome<Value> {
+    access_with_mode(
+        dir,
+        db,
+        pid,
+        discovered,
+        request,
+        automatic,
+        !crate::mcp_schema_compat::is_class_b_disabled(),
+        bundles,
+    )
+}
+
+fn access_with_mode(
+    dir: &Path,
+    db: &DeskDb,
+    pid: &str,
+    discovered: Signals,
+    request: Option<Request>,
+    automatic: bool,
+    allow_get_write: bool,
     bundles: impl FnOnce() -> Bundles,
 ) -> Outcome<Value> {
     let root = dir.join(ROOT);
@@ -448,14 +500,16 @@ pub(super) fn access_with(
         }
     } else {
         let current = view_signals(&state, &discovered, settings, bundles());
-        if let Some(next) = current.as_ref()
+        if allow_get_write
+            && let Some(mut next) = current.clone()
             && state.signals.cli_context() != next.cli_context()
             && state.has_cli_state()
         {
+            next.failures = state.signals.failures.clone();
             if state.config.enabled {
-                state.observe(next.clone());
+                state.observe(next);
             } else {
-                state.sync_signals(next.clone());
+                state.sync_signals(next);
             }
             state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
             let response = state.response_for(Some(&state.signals), now);
@@ -501,6 +555,69 @@ pub fn snapshot_tracked_settings(dir: &Path, db: &DeskDb) -> Vec<(String, Option
         .collect()
 }
 
+fn persist_cli_retirement(
+    root: &Path,
+    pid: &str,
+    mut state: State,
+    after_digest: Option<String>,
+    mark_pending: bool,
+) {
+    let now = Utc::now();
+    state.refresh(now);
+    let had_cli_state = state.has_cli_state();
+    state.retire_cli();
+    if state.config.enabled && state.config.on_cli && mark_pending {
+        state.pending = Some(Reason::Cli);
+    }
+    state.signals.settings = after_digest;
+    if !had_cli_state && !state.config.enabled {
+        return;
+    }
+    if let Some(rev) = state.revision.checked_add(1) {
+        state.revision = rev;
+        if let Err(code) = save(root, pid, state) {
+            eprintln!("skill evaluation settings invalidation failed ({code})");
+        }
+    } else {
+        eprintln!("skill evaluation settings invalidation failed (storage_error)");
+    }
+}
+
+pub fn retire_cli_after_tracked_write(dir: &Path, db: &DeskDb, pid: &str) {
+    let root = dir.join(ROOT);
+    if root.is_symlink() || !location(&root, pid).is_file() {
+        return;
+    }
+    let Ok(project) = db.get_project(pid) else {
+        eprintln!("skill evaluation settings invalidation failed (project_missing)");
+        return;
+    };
+    let after_digest = project_settings_digest(dir, &project);
+    let Ok(_guard) = WRITE.lock() else {
+        eprintln!("skill evaluation settings invalidation failed (storage_error)");
+        return;
+    };
+    let Ok(state) = load(&root, pid) else {
+        eprintln!("skill evaluation settings invalidation failed (storage_error)");
+        return;
+    };
+    persist_cli_retirement(&root, pid, state, after_digest, true);
+}
+
+pub fn retire_all_cli_after_tracked_write(dir: &Path, db: &DeskDb) {
+    let root = dir.join(ROOT);
+    if root.is_symlink() || !root.is_dir() {
+        return;
+    }
+    let Ok(projects) = db.list_projects(false) else {
+        eprintln!("skill evaluation settings invalidation failed (storage_error)");
+        return;
+    };
+    for project in projects {
+        retire_cli_after_tracked_write(dir, db, &project.id);
+    }
+}
+
 pub fn notify_project_settings_changed(
     dir: &Path,
     db: &DeskDb,
@@ -522,7 +639,7 @@ pub fn notify_project_settings_changed(
         eprintln!("skill evaluation settings invalidation failed (storage_error)");
         return;
     };
-    let Ok(mut state) = load(&root, pid) else {
+    let Ok(state) = load(&root, pid) else {
         eprintln!("skill evaluation settings invalidation failed (storage_error)");
         return;
     };
@@ -531,26 +648,8 @@ pub fn notify_project_settings_changed(
     if !mutated && !drifted {
         return;
     }
-    let now = Utc::now();
-    state.refresh(now);
-    let had_cli_state = state.has_cli_state();
-    state.retire_cli();
-    if state.config.enabled && state.config.on_cli && (state.signals.settings.is_some() || mutated)
-    {
-        state.pending = Some(Reason::Cli);
-    }
-    state.signals.settings = after_digest;
-    if !had_cli_state && !state.config.enabled {
-        return;
-    }
-    if let Some(rev) = state.revision.checked_add(1) {
-        state.revision = rev;
-        if let Err(code) = save(&root, pid, state) {
-            eprintln!("skill evaluation settings invalidation failed ({code})");
-        }
-    } else {
-        eprintln!("skill evaluation settings invalidation failed (storage_error)");
-    }
+    let mark_pending = state.signals.settings.is_some() || mutated;
+    persist_cli_retirement(&root, pid, state, after_digest, mark_pending);
 }
 
 pub fn notify_settings_changed(dir: &Path, db: &DeskDb, before: &[(String, Option<String>)]) {

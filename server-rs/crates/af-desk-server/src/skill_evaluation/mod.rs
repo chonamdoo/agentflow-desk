@@ -659,8 +659,18 @@ pub(super) async fn handle(
     let dir = ctx.data_dir.to_owned();
     let pid = pid.to_owned();
     let observed = discovery(ctx.model_discovery);
+    let allow_get_write =
+        ctx.host_state.current_mode() == HostMode::Normal && !is_class_b_disabled();
     let result = tokio::task::spawn_blocking(move || {
-        evaluation_store::access(&dir, &db, &pid, observed, request, false)
+        evaluation_store::access_for_mode(
+            &dir,
+            &db,
+            &pid,
+            observed,
+            request,
+            false,
+            allow_get_write,
+        )
     })
     .await
     .unwrap_or(Err("storage_error"));
@@ -705,8 +715,8 @@ pub fn spawn(
 }
 
 pub use evaluation_store::{
-    notify_project_settings_changed, notify_settings_changed, snapshot_project_settings,
-    snapshot_tracked_settings,
+    notify_project_settings_changed, notify_settings_changed, retire_all_cli_after_tracked_write,
+    retire_cli_after_tracked_write, snapshot_project_settings, snapshot_tracked_settings,
 };
 
 #[cfg(test)]
