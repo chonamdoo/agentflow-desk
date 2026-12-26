@@ -14,8 +14,11 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
+import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useWriteBlockedReason } from "@/lib/view-only";
 
 type Answers = Record<string, string[]>;
 
@@ -33,13 +36,23 @@ export function QuestionCard({
   sessionId: string;
 }) {
   const client = useClient();
+  const { lang } = useI18n();
   const queryClient = useQueryClient();
   const errorId = useId();
+  const blockedReason = useWriteBlockedReason();
+  const inFlightRef = useRef(false);
   const [answers, setAnswers] = useState<Answers>({});
   const [freeText, setFreeText] = useState<Record<string, string>>({});
   const pending = item.status === "in_progress";
   const submit = useMutation({
-    mutationFn: (response: RuntimeResponse) => client.respond(sessionId, item.requestId, response),
+    networkMode: "always",
+    retry: false,
+    mutationFn: (response: RuntimeResponse) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.respond(sessionId, item.requestId, response);
+    },
     onSuccess: () => {
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
         s
@@ -58,7 +71,14 @@ export function QuestionCard({
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
     },
-    onError: (e) => toast.error("Couldn't send your answer", { description: e.message }),
+    onError: (e) => {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      toast.error("Couldn't send your answer", { description: e.message });
+    },
+    onSettled: () => {
+      inFlightRef.current = false;
+    },
   });
 
   if (!pending) {
@@ -120,6 +140,12 @@ export function QuestionCard({
     return `Enter ${answerFormatName(q.format)}, like ${q.format === "integer" ? "3 or 1,000" : "2.5 or 1,000"}`;
   };
   const invalid = item.questions.some((q) => problem(q) !== undefined);
+  const actionDisabled = submit.isPending || submit.isSuccess || Boolean(blockedReason);
+  const sendResponse = (response: RuntimeResponse) => {
+    if (inFlightRef.current || actionDisabled || isClientDisconnected()) return;
+    inFlightRef.current = true;
+    submit.mutate(response);
+  };
 
   return (
     <div
@@ -202,6 +228,14 @@ export function QuestionCard({
           </section>
         ))}
       </div>
+      {blockedReason ? (
+        <div
+          role="alert"
+          className="border-t border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
+        >
+          {blockedReason}
+        </div>
+      ) : null}
       <div className="flex items-center justify-end gap-2 border-t border-border bg-muted/30 px-3.5 py-2">
         <span className="mr-auto text-2xs text-muted-foreground">
           {item.mcpServer
@@ -212,18 +246,18 @@ export function QuestionCard({
           <Button
             size="sm"
             variant="ghost"
-            disabled={submit.isPending || submit.isSuccess}
+            disabled={actionDisabled}
             className="text-muted-foreground"
-            onClick={() => submit.mutate({ kind: "cancel" })}
+            onClick={() => sendResponse({ kind: "cancel" })}
           >
             Dismiss
           </Button>
         )}
         <Button
           size="sm"
-          disabled={!complete || invalid || submit.isPending || submit.isSuccess}
+          disabled={!complete || invalid || actionDisabled}
           className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-          onClick={() => submit.mutate({ kind: "answer", answers: final() })}
+          onClick={() => sendResponse({ kind: "answer", answers: final() })}
         >
           Send answer
         </Button>

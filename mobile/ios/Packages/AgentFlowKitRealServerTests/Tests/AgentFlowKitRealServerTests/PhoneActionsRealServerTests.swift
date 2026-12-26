@@ -747,11 +747,222 @@ final class PhoneActionsRealServerTests: XCTestCase {
                 return row != nil
             }
             let notice = try XCTUnwrap(row)
+            XCTAssertEqual(notice.rawKind, "approval")
+            XCTAssertTrue(notice.isProtectedForSift)
             let router = AppRouter()
             router.openNotification(notice, bots: [], projects: [])
             XCTAssertEqual(router.homePath, [.approval(approvalId: notice.id)])
             let approvals = try await phone.repository.fetchPendingApprovals()
             XCTAssertEqual(approvals.filter { $0.id == notice.id }.map(\.title), [notice.title])
+        }
+    }
+
+    func testQueuedMessagesDeleteSendNowAndMissingSessionReturnsStructuredUnavailable() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let stubCLI = """
+        #!/usr/bin/env python3
+        import json, sys
+        if "--version" in sys.argv[1:]:
+            print("2.1.353 (Claude Code)")
+            sys.exit(0)
+        if sys.argv[1:3] == ["auth", "status"]:
+            print(json.dumps({"loggedIn": True, "authMethod": "oauth"}))
+            sys.exit(0)
+        sys.stdin.readline()
+        sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": "claude-queue-stub"}) + "\\n")
+        sys.stdout.flush()
+        """
+        try await withServer(providerScript: stubCLI) { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", [
+                "name": "큐 테스트",
+                "path": folder.path
+            ])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let created = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId,
+                "cwd": folder.path,
+                "title": "대기열 대화",
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((created["session"] as? [String: Any])?["id"] as? String ?? created["id"] as? String)
+
+            let enqueued1 = try await owner(server, "POST", "/api/sessions/\(sessionId)/queue", [
+                "input": ["text": "첫 대기 말"]
+            ])
+            let msg1 = try XCTUnwrap((enqueued1["message"] as? [String: Any])?["id"] as? String)
+            let enqueued2 = try await owner(server, "POST", "/api/sessions/\(sessionId)/queue", [
+                "input": ["text": "둘째 대기 말"]
+            ])
+            let msg2 = try XCTUnwrap((enqueued2["message"] as? [String: Any])?["id"] as? String)
+
+            let phone = try await pair(server, scope: .standard)
+            let detail = try await phone.repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertEqual(detail.queuedMessages.map(\.id), [msg1, msg2])
+            XCTAssertEqual(detail.queuedMessages.map(\.text), ["첫 대기 말", "둘째 대기 말"])
+
+            let remainingAfterDelete = try await phone.repository.deleteQueuedMessage(sessionId: sessionId, messageId: msg1)
+            XCTAssertEqual(remainingAfterDelete?.map(\.id), [msg2])
+
+            let sendNowError = try await refusalCode {
+                let remaining = try await phone.repository.sendQueuedMessageNow(sessionId: sessionId, messageId: msg2)
+                XCTAssertEqual(remaining?.isEmpty ?? true, true)
+            }
+            XCTAssertNil(sendNowError)
+
+            let viewer = try await pair(server, scope: .readonly)
+            let readonlyCode = try await refusalCode {
+                _ = try await viewer.repository.deleteQueuedMessage(sessionId: sessionId, messageId: msg2)
+            }
+            XCTAssertEqual(readonlyCode, "mobile_readonly")
+
+            do {
+                _ = try await phone.repository.fetchSessionDetail(sessionId: "does-not-exist-\(UUID().uuidString)")
+                XCTFail("Expected SessionAccessDeniedError for 404 session")
+            } catch let denied as SessionAccessDeniedError {
+                XCTAssertEqual(denied.statusCode, 404)
+                XCTAssertEqual(denied.code, "session_not_found")
+                XCTAssertEqual(
+                    SessionAccessDeniedError.classify(statusCode: denied.statusCode, code: denied.code),
+                    .unavailable(statusCode: 404, code: "session_not_found")
+                )
+            }
+        }
+    }
+
+    func testInboxDismissRemovesStandardItemSkipsAfIdAndBlocksReadonly() async throws {
+        let serverHandle = try startServer()
+        let desk = Desk(serverHandle)
+        do {
+            _ = try await owner(desk, "POST", "/api/setup/complete", [:])
+            let ordinaryId = "inb-dismiss-ordinary-1"
+            let afId = "af:p1:card-1:attach_stalled"
+            let liveDesk = LiveDesk(baseURL: serverHandle.baseURL, token: serverHandle.token, homeDir: serverHandle.homeDir)
+            _ = try liveDesk.sql(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, attempts, created_at, updated_at) "
+                    + "VALUES ('\(ordinaryId)', 'info', 'open', 'normal', 'badge', '치울 안내', NULL, 0, '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')"
+            )
+
+            let phone = try await pair(desk, scope: .standard)
+            let viewer = try await pair(desk, scope: .readonly)
+            let surfaces = LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: phone.repository)
+            let viewerSurfaces = LiveSurfaceRepository(apiClient: viewer.api, profileStore: viewer.profiles, approvals: viewer.repository)
+
+            let before = try await surfaces.fetchNotifications()
+            XCTAssertTrue(before.contains { $0.id == ordinaryId })
+
+            let afResult = try await surfaces.dismissNotifications(ids: [afId])
+            XCTAssertEqual(afResult.updated, 0)
+            XCTAssertEqual(afResult.skippedAfIds, [afId])
+
+            let dismissed = try await surfaces.dismissNotifications(ids: [ordinaryId])
+            XCTAssertEqual(dismissed.updated, 1)
+            XCTAssertTrue(dismissed.skippedAfIds.isEmpty)
+
+            let after = try await surfaces.fetchNotifications()
+            XCTAssertFalse(after.contains { $0.id == ordinaryId })
+
+            let readonlyError = try await refusalCode {
+                _ = try await viewerSurfaces.dismissNotifications(ids: [ordinaryId])
+            }
+            XCTAssertEqual(readonlyError, "mobile_readonly")
+
+            let rawReadonlyStatus = try await status(
+                desk, "POST", "/api/inbox/dismiss", token: viewer.token, ["ids": [ordinaryId]]
+            )
+            XCTAssertEqual(rawReadonlyStatus, 403)
+        } catch {
+            await serverHandle.stop()
+            throw error
+        }
+        await serverHandle.stop()
+    }
+
+    func testSessionDetailIsolatesInitialTodoPlanAndWorkItemsTransitionUsesExpectedRevision() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", [
+                "name": "할일 실서버 시험",
+                "path": folder.path
+            ])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let createdSession = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId,
+                "cwd": folder.path,
+                "title": "할일 대화",
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((createdSession["session"] as? [String: Any])?["id"] as? String ?? createdSession["id"] as? String)
+
+            let phone = try await pair(server, scope: .standard)
+            let viewer = try await pair(server, scope: .readonly)
+
+            let initialDetail = try await phone.repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertNil(initialDetail.activeTodoPlan)
+
+            let workItemsRepo = LiveSessionWorkItemsRepository(api: phone.api, profileStore: phone.profiles)
+            let viewerWorkItemsRepo = LiveSessionWorkItemsRepository(api: viewer.api, profileStore: viewer.profiles)
+
+            let initialItems = try await workItemsRepo.fetchWorkItems(sessionId: sessionId)
+            XCTAssertTrue(initialItems.workItems.isEmpty)
+            XCTAssertFalse(initialItems.isRunDoneTruth)
+
+            let created = try await workItemsRepo.createWorkItem(
+                sessionId: sessionId,
+                input: SessionWorkItemCreateInput(
+                    title: "실서버 체크리스트",
+                    assignee: "ios",
+                    verbatimConstraint: "run.done 분리"
+                )
+            )
+            XCTAssertEqual(created.workItem.status, .open)
+            XCTAssertEqual(created.workItem.revision, 1)
+            XCTAssertFalse(created.isRunDoneTruth)
+
+            let transitioned = try await workItemsRepo.transitionWorkItem(
+                sessionId: sessionId,
+                workItemId: created.workItem.id,
+                input: SessionWorkItemTransitionInput(
+                    status: .inProgress,
+                    expectedRevision: created.workItem.revision
+                )
+            )
+            XCTAssertEqual(transitioned.workItem.status, .inProgress)
+            XCTAssertEqual(transitioned.workItem.revision, 2)
+            XCTAssertFalse(transitioned.isRunDoneTruth)
+
+            var caughtConflict = false
+            do {
+                _ = try await workItemsRepo.transitionWorkItem(
+                    sessionId: sessionId,
+                    workItemId: created.workItem.id,
+                    input: SessionWorkItemTransitionInput(
+                        status: .blocked,
+                        expectedRevision: 1
+                    )
+                )
+            } catch {
+                caughtConflict = SessionWorkItemsPolicy.isStaleRevisionConflict(error)
+            }
+            XCTAssertTrue(caughtConflict)
+
+            let viewerRefusal = try await refusalCode {
+                _ = try await viewerWorkItemsRepo.createWorkItem(
+                    sessionId: sessionId,
+                    input: SessionWorkItemCreateInput(title: "보기 전용 차단")
+                )
+            }
+            XCTAssertEqual(viewerRefusal, "mobile_readonly")
+
+            let afterDetail = try await phone.repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertNil(afterDetail.activeTodoPlan)
         }
     }
 }

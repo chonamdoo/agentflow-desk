@@ -1179,7 +1179,9 @@ final class SessionWorkItemsTests: XCTestCase {
             ("work-items-light-375.png", .light, 375, true),
             ("work-items-dark-375.png", .dark, 375, true),
             ("work-items-readonly-light-320.png", .light, 320, false),
-            ("work-items-readonly-dark-320.png", .dark, 320, false)
+            ("work-items-readonly-dark-320.png", .dark, 320, false),
+            ("work-items-readonly-light-375.png", .light, 375, false),
+            ("work-items-readonly-dark-375.png", .dark, 375, false)
         ]
 
         for (name, scheme, width, canMutate) in configs {

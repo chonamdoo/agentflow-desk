@@ -487,6 +487,7 @@ export function useStartDraft(
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
         replaced ? null : attempt.origin.headroomSelection,
+        queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
       );
       recallSent(submitted, request);
       const result = await client.startSession(
@@ -745,7 +746,14 @@ export function useStartDraft(
         toast.error("Couldn't start the session", { description: offlineActionErrorMessage() });
         return;
       }
-      if (visit.headroomSelection && isHeadroomSelectionExpired(visit.headroomSelection)) {
+      if (
+        visit.headroomSelection &&
+        isHeadroomSelectionExpired(
+          visit.headroomSelection,
+          undefined,
+          queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
+        )
+      ) {
         headroom.onInvalidated?.();
         setRawStartNotice({
           projectId,

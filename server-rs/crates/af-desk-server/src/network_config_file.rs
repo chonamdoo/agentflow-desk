@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 pub fn sanitize_network_response(mut net: Value) -> Value {
     if let Some(obj) = net.as_object_mut() {
         obj.remove("passwordHash");
+        obj.remove("password");
     }
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {

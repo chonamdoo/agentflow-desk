@@ -420,6 +420,7 @@ struct PreferenceControls: View {
 }
 
 struct ImagePreferences: View {
+    @Environment(\.providerDirectory) private var providers
     let settings: WorkspaceClient.ModelSettings?
     let failure: String?
     let retry: () -> Void
@@ -449,7 +450,7 @@ struct ImagePreferences: View {
                 ])
                 if utilityModelAvailable {
                     KeyValueCard(rows: [
-                        ("보조 모델 제공자", settings.utilityModel?.provider ?? "정보 없음"),
+                        ("보조 모델 제공자", settings.utilityModel?.provider.map { providers.name(for: $0) } ?? "정보 없음"),
                         ("보조 모델", settings.utilityModel?.model ?? "지정 안 됨")
                     ])
                 }

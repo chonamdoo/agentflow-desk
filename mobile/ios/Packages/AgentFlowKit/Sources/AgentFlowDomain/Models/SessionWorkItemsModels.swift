@@ -55,6 +55,9 @@ public struct SessionWorkItem: Identifiable, Sendable, Equatable, Hashable {
     public let status: SessionWorkItemStatus
     public let evidenceRef: String?
     public let revision: Int
+    public let pinned: Bool
+    public let humanProtected: Bool
+    public let lastEditor: WorkItemEditor?
     public let createdAt: String
     public let updatedAt: String
 
@@ -70,6 +73,9 @@ public struct SessionWorkItem: Identifiable, Sendable, Equatable, Hashable {
         status: SessionWorkItemStatus,
         evidenceRef: String?,
         revision: Int,
+        pinned: Bool = false,
+        humanProtected: Bool = false,
+        lastEditor: WorkItemEditor? = nil,
         createdAt: String,
         updatedAt: String
     ) {
@@ -84,6 +90,9 @@ public struct SessionWorkItem: Identifiable, Sendable, Equatable, Hashable {
         self.status = status
         self.evidenceRef = evidenceRef
         self.revision = revision
+        self.pinned = pinned
+        self.humanProtected = humanProtected
+        self.lastEditor = lastEditor
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -325,7 +334,21 @@ public enum SessionWorkItemsPolicy {
         return nil
     }
 
+    public static func conflictCode(from error: Error) -> WorkItemConflictCode? {
+        guard let domainError = error as? DomainError else { return nil }
+        switch domainError {
+        case .serverRefused(let code, _):
+            let lowered = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return WorkItemConflictCode(rawValue: lowered)
+        default:
+            return nil
+        }
+    }
+
     public static func isStaleRevisionConflict(_ error: Error) -> Bool {
+        if conflictCode(from: error) == .revisionConflict {
+            return true
+        }
         guard let domainError = error as? DomainError else { return false }
         switch domainError {
         case .serverRefused(let code, _):
@@ -355,8 +378,11 @@ public enum SessionWorkItemsPolicy {
     }
 
     public static func userFacingError(_ error: Error) -> String {
+        if let code = conflictCode(from: error) {
+            return code.messageKo
+        }
         if isStaleRevisionConflict(error) {
-            return "다른 기기나 대화에서 할 일이 먼저 바뀌었어요. 최신 목록을 다시 불러왔어요."
+            return WorkItemConflictCode.revisionConflict.messageKo
         }
         if let domainError = error as? DomainError {
             switch domainError {
