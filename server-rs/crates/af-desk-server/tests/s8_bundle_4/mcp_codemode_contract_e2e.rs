@@ -20,8 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-#[path = "common/codemode.rs"]
-mod codemode;
+use super::support as codemode;
 use codemode::*;
 
 #[test]

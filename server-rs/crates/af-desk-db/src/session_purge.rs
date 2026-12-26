@@ -46,12 +46,13 @@ const SESSION_FLAG_NAMES: [&str; 7] = [
     "work_items_compact_pending",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 5] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 6] = [
     "session_login",
     "bot_turn_login",
     "home_bound_turn",
     "queued_turn_prov",
     "turn_sender",
+    "recovery_source_turn",
 ];
 
 const PERMISSION_START_META_KEYS: [&str; 7] = [

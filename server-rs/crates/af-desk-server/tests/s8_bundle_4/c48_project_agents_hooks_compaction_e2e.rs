@@ -20,6 +20,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "../root_instruction_fallback/mod.rs"]
 mod root_instruction_fallback;
 
 const TEST_TOKEN: &str = "c48-project-hooks-compaction-token-0123456789";
@@ -1619,7 +1620,7 @@ async fn codex_session_not_found_reseed_preserves_project_and_global_instruction
         "codex reseed must preserve read-only permission scope: {reseed_call}"
     );
 
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -1756,7 +1757,7 @@ async fn readonly_permission_revoke_offline_and_symlink_hooks_count_zero_uninten
         "offline/missing binary must fail cleanly and never mark completed: {offline_snap}"
     );
 
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -1934,7 +1935,7 @@ async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_o
     );
 
     drop(restarted);
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -2108,7 +2109,7 @@ async fn agy_resume_fallback_starting_with_active_instructions_emits_single_user
     );
 
     drop(srv);
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 async fn wait_for_bot_chat_done(port: u16, bot_id: &str, expected_count: usize) {

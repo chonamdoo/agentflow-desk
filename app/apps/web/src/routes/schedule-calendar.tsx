@@ -167,7 +167,7 @@ export function ScheduleCalendar({
   function list(items: readonly CalendarEntry[], preview: boolean) {
     if (!items.length)
       return (
-        <p className="rounded-[var(--r-lg)] border bg-card p-[var(--s4u)] text-sm text-muted-foreground">
+        <p className="rounded-[var(--r-lg)] bg-[var(--card)] p-[var(--s4u)] text-[length:var(--t-body)] text-[var(--fg3)] shadow-[var(--lift-1)]">
           {preview
             ? ko
               ? "이후에 표시할 일정이 없습니다."
@@ -178,7 +178,7 @@ export function ScheduleCalendar({
         </p>
       );
     return (
-      <ul className="divide-y rounded-[var(--r-lg)] border bg-card">
+      <ul className="divide-y divide-[var(--line)] rounded-[var(--r-lg)] bg-[var(--card)] shadow-[var(--lift-1)]">
         {items.map((entry) => {
           if (entry.kind === "bot") {
             const { item } = entry;
@@ -191,7 +191,7 @@ export function ScheduleCalendar({
                 className="flex items-center gap-[var(--s3u)] p-[var(--s4u)] text-sm"
               >
                 {!preview && (
-                  <time className="text-xl font-bold tabular-nums text-primary" dateTime={iso}>
+                  <time className="text-xl font-bold text-[var(--fg)] tabular-nums" dateTime={iso}>
                     {time.format(at)}
                   </time>
                 )}
@@ -213,7 +213,7 @@ export function ScheduleCalendar({
                   params={{ botId: item.botId }}
                   title={t("schedules.botScheduleLink")}
                   aria-label={t("schedules.botScheduleLink")}
-                  className="grid size-11 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-accent"
+                  className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-pill)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
                 >
                   <ChevronRight className="size-4" />
                 </Link>
@@ -229,7 +229,7 @@ export function ScheduleCalendar({
               className="flex items-center gap-[var(--s3u)] p-[var(--s4u)] text-sm"
             >
               {!preview && (
-                <time className="text-xl font-bold tabular-nums text-primary" dateTime={run.at}>
+                <time className="text-xl font-bold text-[var(--fg)] tabular-nums" dateTime={run.at}>
                   {time.format(at)}
                 </time>
               )}
@@ -258,7 +258,7 @@ export function ScheduleCalendar({
                   params={{ projectId: project.id }}
                   title={ko ? "일정 관리" : "Manage"}
                   aria-label={ko ? "일정 관리" : "Manage"}
-                  className="grid size-11 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-accent"
+                  className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-pill)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
                 >
                   <ChevronRight className="size-4" />
                 </Link>
@@ -272,6 +272,7 @@ export function ScheduleCalendar({
   return (
     <div className="grid min-w-0 items-start gap-[var(--s5u)] lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <section
+        data-part="cal"
         data-testid="schedule-calendar"
         className="min-w-0 space-y-[var(--s3u)]"
         aria-label={ko ? "일정 달력" : "Schedule calendar"}
@@ -312,7 +313,7 @@ export function ScheduleCalendar({
         <div className="flex items-center gap-[var(--s1_5u)]">
           <fieldset
             aria-label={ko ? "일정 보기" : "View"}
-            className="grid min-w-0 flex-1 grid-cols-3 rounded-[var(--r-lg)] bg-muted p-[var(--s1u)] max-md:gap-[var(--s2u)] max-md:bg-transparent"
+            className="grid min-w-0 flex-1 grid-cols-3 rounded-[var(--r-lg)] bg-[var(--sunk)] p-[var(--s1u)] max-md:gap-[var(--s2u)] max-md:bg-transparent"
           >
             {(["day", "week", "month"] as const).map((value) => (
               <button
@@ -320,7 +321,7 @@ export function ScheduleCalendar({
                 type="button"
                 aria-pressed={mode === value}
                 onClick={() => setMode(value)}
-                className="min-h-11 rounded-[var(--r-md)] text-sm font-semibold text-muted-foreground aria-pressed:bg-card aria-pressed:text-primary max-md:border max-md:border-transparent max-md:bg-muted max-md:aria-pressed:border-primary max-md:aria-pressed:bg-accent"
+                className="nara-focus-inset min-h-11 rounded-[var(--r-md)] text-[length:var(--t-body)] font-semibold text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] aria-pressed:bg-[var(--sel)] aria-pressed:text-[var(--fg)] max-md:bg-[var(--sunk)] max-md:aria-pressed:bg-[var(--sel)]"
               >
                 {modes[value]}
               </button>
@@ -336,9 +337,9 @@ export function ScheduleCalendar({
           </InfoHint>
         </div>
         {mode !== "day" && (
-          <div className="grid grid-cols-7 items-center rounded-[var(--r-lg)] border bg-card py-[var(--s2u)] text-center text-sm">
+          <div className="grid grid-cols-7 items-center rounded-[var(--r-lg)] bg-[var(--card)] py-[var(--s2u)] text-center text-[length:var(--t-body)] shadow-[var(--lift-1)]">
             {days.slice(0, 7).map((d) => (
-              <span key={d.getUTCDay()} className="py-[var(--s1u)] text-xs text-muted-foreground">
+              <span key={d.getUTCDay()} className="py-[var(--s1u)] text-xs text-[var(--fg4)]">
                 {weekday.format(d)}
               </span>
             ))}
@@ -352,19 +353,19 @@ export function ScheduleCalendar({
                 <button
                   key={key}
                   type="button"
-                  className="group relative grid min-h-11 place-items-center rounded-[var(--r-md)] hover:bg-accent"
+                  className="nara-focus-inset group relative grid min-h-11 place-items-center rounded-[var(--r-md)] hover:bg-[var(--hov)]"
                   aria-label={busy ? full + (ko ? " 일정 있음" : " has runs") : full}
                   aria-current={key === today.getTime() ? "date" : undefined}
                   aria-pressed={key === anchor.getTime()}
                   onClick={() => setSelected(d)}
                 >
-                  <span className="grid size-8 place-items-center rounded-full group-aria-pressed:bg-primary group-aria-pressed:font-semibold group-aria-pressed:text-primary-foreground">
+                  <span className="grid size-8 place-items-center rounded-[var(--r-pill)] tabular-nums group-aria-pressed:bg-[var(--action)] group-aria-pressed:font-semibold group-aria-pressed:text-[var(--action-ink)]">
                     {d.getUTCDate()}
                   </span>
                   {busy && (
                     <span
                       aria-hidden
-                      className="absolute bottom-0 size-1 rounded-full bg-primary"
+                      className="absolute bottom-0 size-1.5 rounded-[var(--r-pill)] bg-[var(--needs)]"
                     />
                   )}
                 </button>
@@ -386,7 +387,7 @@ export function ScheduleCalendar({
                     ? `${date.format(anchor)} 일정`
                     : date.format(anchor)}
               </h3>
-              <span className="rounded-full bg-accent px-[var(--s2u)] py-[var(--s1u)] text-xs font-semibold text-primary">
+              <span className="rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-semibold text-[var(--fg2)] tabular-nums">
                 {ko ? `${entries.length}건` : entries.length}
               </span>
             </div>

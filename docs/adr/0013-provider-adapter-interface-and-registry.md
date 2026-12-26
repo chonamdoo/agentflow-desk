@@ -172,7 +172,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | 2 | `providers/foo.rs` 생성 및 `FooAdapter` + `ProviderAdapter::DESCRIPTOR` 정의 | 필수 필드 누락 시 `rustc` `E0063` (no `Default`), 상수 누락 시 `E0046` |
 | 3 | `PermissionMapping`, `TurnLauncher`, `SetupProbe`, `ModelDiscoverer`, `QuotaProbe` 구현 | trait 미구현(`rustc` `E0277`), `TurnPermissionPolicy`/`ToolProfile` 누락(`rustc` `E0004`), `_ =>` 사용(`clippy::wildcard_enum_match_arm`) |
 | 4 | 새 전송 방식이 필요하면 `TurnTransport` 변형 추가 및 `drivers::run_turn` 분기 연결 | `drivers::run_turn` 누락(`rustc` `E0004`) |
-| 5 | `server-rs/crates/af-desk-server/tests/provider_conformance.rs` 기대값 표 함수에 `SupportedProvider::Foo` 팔 추가 | 테스트 컴파일 실패(`rustc` `E0004`) |
+| 5 | `server-rs/crates/af-desk-server/tests/s8_bundle_4/provider_conformance.rs` 기대값 표 함수에 `SupportedProvider::Foo` 팔 추가 | 테스트 컴파일 실패(`rustc` `E0004`) |
 | 6 | DB 이름 목록은 손대지 않는다. 등록부의 `allowlist_enrollment`를 `FillOnce`로 두면 다음 기동 때 허용 목록에 한 번 들어간다 | `install_without_a_seed_record_keeps_removals_and_only_fills_later_providers`(`server-rs/crates/af-desk-db/tests/provider_allowlist_seed.rs`) |
 | 7 | `server-rs/crates/af-desk-server/tests/fixtures/snapshot_providers.golden.json` 갱신 | 적합성 테스트 ⑥ 및 `desk-protocol` 스냅샷 역직렬화 실패 |
 | 8 | GPUI 확인(`experiments/desk-gpui`: `setup_view.rs`, `add_bot_modal`, `agent_config_pane.rs`, `mcp_marketplace.rs`, `bots_pane.rs`) | 별도 프로바이더 하드코딩 추가 **0건 목표** — `/api/snapshot` `providers[]` 소비 확인(아이콘이 필요할 때만 `icons.rs` 보완, UI 실측 검증 수행) |

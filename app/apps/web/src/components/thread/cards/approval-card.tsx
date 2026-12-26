@@ -298,21 +298,23 @@ function ActionApprovalCard({
   return (
     <div
       data-testid={`approval-card-${item.requestId}`}
+      data-part="ask"
+      data-state="waiting"
       data-approval-id={approvalId}
-      className="ds-amber-rim ds-card-enter overflow-hidden rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))]"
+      className="ds-card-enter overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)]"
     >
-      <div className="flex flex-wrap items-center gap-[var(--s2u)] border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)]">
-        <ShieldAlert className="size-4 text-[var(--needs,var(--status-waiting))]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
+      <div className="flex flex-wrap items-center gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--s2)] px-[var(--s3_5u)] py-[var(--s2u)]">
+        <ShieldAlert className="size-4 text-[var(--needs)]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           {t("approval.needed")}
         </span>
         <span
           data-testid="approval-lifecycle-phase"
-          className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--accent))] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--fg2,var(--foreground))]"
+          className="rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--fg2)]"
         >
           {approvalPhaseLabel(lifecyclePhase)}
         </span>
-        <span className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]">
+        <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
       </div>
@@ -431,7 +433,7 @@ function ActionApprovalCard({
               size="sm"
               disabled={approveDisabled}
               data-testid="approval-allow-once-btn"
-              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              className="nara-focus-inset bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               onClick={() => {
                 if (needsConfirmDialog) {
                   setConfirmOpen(true);

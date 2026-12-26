@@ -6,7 +6,7 @@ use crate::Violation;
 use crate::diff::{FileDiff, FileStatus};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::repo_guards::{RepoGuardRule, walk_dir_skipping};
-use crate::rules::is_test_path;
+use crate::rules::{is_gpui_ui_crate_src_path, is_test_path};
 use crate::text::{is_word_end, is_word_start};
 
 pub const NOT_BUILT_ZERO_RULE: &str = "ADR-0027-NOT-BUILT-ZERO";
@@ -388,9 +388,7 @@ fn first_user_facing_ui_or_route_line(
             && !path.starts_with("app/apps/web/src/components/ui/")
             && path.ends_with(".tsx"));
 
-    let is_gpui_ui = path.starts_with("experiments/desk-gpui/crates/desk-gpui/src/")
-        && path.ends_with(".rs")
-        && !is_gpui_exempt_file(path);
+    let is_gpui_ui = is_gpui_ui_crate_src_path(path) && !is_gpui_exempt_file(path);
 
     let is_mobile_ui = (path.starts_with("mobile/android/app/src/main/") && path.ends_with(".kt"))
         || (path.starts_with("mobile/ios/AgentFlowApp/") && path.ends_with(".swift"));
@@ -452,25 +450,27 @@ fn is_gpui_exempt_file(path: &str) -> bool {
     {
         return true;
     }
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
     matches!(
-        name,
-        "theme.rs"
-            | "generated_spacing.rs"
-            | "generated_tokens.rs"
-            | "design_tokens.rs"
-            | "ui_components.rs"
-            | "icons.rs"
-            | "bot_avatars.rs"
-            | "cli.rs"
-            | "backend.rs"
-            | "bench.rs"
-            | "server_host.rs"
-            | "remote_attach.rs"
-            | "chat_transport.rs"
+        path,
+        "experiments/desk-gpui/crates/desk-gpui/src/theme.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/generated_spacing.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/generated_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/generated_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/design_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/design_tokens.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/icons.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/bot_avatars.rs"
+            | "experiments/desk-gpui/crates/desk-ui-kit/src/bot_avatars.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/cli.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/backend.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/bench.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/server_host.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/remote_attach.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/chat_transport.rs"
     )
 }
 

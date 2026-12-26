@@ -2481,3 +2481,61 @@ fn web_client_rejects_outer_alias_after_callback_shadowing() {
         "const notes = client.notes; const labels = items.map((item) => { const notes = item.title; return notes; }); export function Other() { notes.add(); }",
     );
 }
+
+#[test]
+fn gpui_multicrate_wiring_scan_includes_sibling_pane_crates() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-wiring-multicrate-{}-{nanos}",
+        std::process::id()
+    ));
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, body).expect("write");
+    };
+    write(
+        "experiments/desk-gpui/crates/desk-protocol/src/lib.rs",
+        "pub fn proto() {}\n",
+    );
+    write(
+        "experiments/desk-gpui/crates/desk-gpui/src/lib.rs",
+        "pub fn app() {}\n",
+    );
+    write(
+        "experiments/desk-gpui/crates/desk-pane-chat/src/client.rs",
+        r#"
+impl DeskClient {
+    async fn fetch_chat(&self) {
+        let url = self.config.http_url("api/chat/ping")?;
+        self.authorized_request(Method::GET, url)?;
+    }
+}
+"#,
+    );
+    write("app/apps/web/src/empty.ts", "export {};\n");
+
+    let calls = collect_rust_repo_calls(&root);
+    let inv = super::collect_repo_guard_inventory(&root);
+    let _ = std::fs::remove_dir_all(&root);
+
+    let calls = calls.expect("rust calls");
+    assert!(
+        calls.iter().any(|c| {
+            c.path == "/api/chat/ping"
+                && c.source_file == "experiments/desk-gpui/crates/desk-pane-chat/src/client.rs"
+        }),
+        "expected sibling pane call in {calls:?}"
+    );
+    let inv = inv.expect("guard inventory");
+    assert!(
+        inv.audit_endpoint("gpui", "GET", "/api/chat/ping", "chat.ping")
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.source_file
+                == "experiments/desk-gpui/crates/desk-pane-chat/src/client.rs")
+    );
+}

@@ -31,10 +31,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-#[path = "support/archived_turns.rs"]
+#[path = "../support/archived_turns.rs"]
 mod archived_turns;
-#[path = "common/fake_provider.rs"]
-mod fake_provider;
+use super::fake_provider;
 
 use fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli};
 
@@ -1612,7 +1611,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         assert!(all_ids.contains(&rid), "runner provider {rid} not in ALL");
     }
 
-    let golden_raw = include_str!("fixtures/snapshot_providers.golden.json");
+    let golden_raw = include_str!("../fixtures/snapshot_providers.golden.json");
     let golden: Value = serde_json::from_str(golden_raw).expect("parse golden fixture");
     let fresh_root = unique_temp_dir("snapshot-golden");
     let fresh_srv = spawn_test_server(&fresh_root, None).await;
@@ -2876,8 +2875,9 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
 
 #[test]
 fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
-    let synthetic_enabled = cfg!(feature = "synthetic-provider");
-    assert!(!synthetic_enabled);
+    const {
+        assert!(!cfg!(feature = "synthetic-provider"));
+    }
     assert!(SupportedProvider::from_id("synthetic").is_err());
     assert!(SupportedProvider::from_id("synthetic-cli").is_err());
     assert!(
@@ -2920,8 +2920,8 @@ fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
     );
 }
 
-#[path = "property/routes.rs"]
+#[path = "../property/routes.rs"]
 mod property_routes;
 
-#[path = "support/limit_resume.rs"]
+#[path = "../support/limit_resume.rs"]
 mod limit_resume;

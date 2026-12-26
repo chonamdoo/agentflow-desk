@@ -69,15 +69,16 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   return (
     <div
       data-testid="subagent-card"
+      data-part="run"
       data-subagent-item-id={item.id}
       data-child-thread-id={item.childThreadId}
       data-status={item.status}
-      className="group flex w-full items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-3 transition-colors hover:border-primary/30 hover:bg-card/80"
+      className="group flex w-full items-center gap-2 rounded-[var(--r-lg)] bg-[var(--card)] px-3.5 py-3 shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)]"
     >
       <button
         type="button"
         onClick={() => openChild(sessionId, item.childThreadId)}
-        className="flex min-w-0 flex-1 items-start gap-3 text-left"
+        className="nara-focus-inset flex min-w-0 flex-1 items-start gap-3 rounded-[var(--r-md)] text-left"
       >
         <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-chart-4/12 text-chart-4">
           <Bot className="size-4" />
@@ -141,7 +142,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
           data-testid="subagent-stop-button"
           aria-label={`${stopTargetLabel} 멈추기`}
           onClick={() => void requestStop()}
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1 text-2xs font-medium text-destructive transition-colors hover:bg-destructive/15"
+          className="nara-focus-inset inline-flex shrink-0 items-center gap-1 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 py-1 text-2xs font-medium text-[var(--failed)] transition-colors hover:bg-[var(--s3)]"
         >
           <Square className="size-2.5 fill-current" />
           <span>멈추기</span>

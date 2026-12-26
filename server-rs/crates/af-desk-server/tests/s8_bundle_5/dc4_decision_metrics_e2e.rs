@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "fixtures/room_proposal_provider.rs"]
+#[path = "../fixtures/room_proposal_provider.rs"]
 mod room_proposal_provider;
 
 use std::fs;

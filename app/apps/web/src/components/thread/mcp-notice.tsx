@@ -46,7 +46,9 @@ export function McpNotice({ session }: { session: Session }) {
   return (
     <div
       role="status"
-      className="flex items-start gap-2 border-b border-status-waiting/30 bg-status-waiting/[0.06] px-4 py-2 text-2xs text-status-waiting"
+      data-part="note"
+      data-tone="info"
+      className="flex items-start gap-2 border-b border-[var(--line)] bg-[var(--card)] px-4 py-2 text-2xs text-[var(--fg2)] shadow-[var(--lift-1)]"
       data-testid="mcp-notice"
     >
       <PlugZap className="mt-px size-3.5 shrink-0" />
@@ -89,7 +91,7 @@ export function McpNotice({ session }: { session: Session }) {
       <button
         type="button"
         onClick={() => dismissMcpProblems(session, problems)}
-        className="-m-1 rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+        className="nara-focus-inset -m-1 rounded-[var(--r-sm)] p-1 text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
         aria-label="Dismiss"
         title={
           ownTools && count === 1
