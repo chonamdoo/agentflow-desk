@@ -375,13 +375,7 @@ fun BriefingScreen(
 
         val showStarters = !hasConversation && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (home.authExpired) {
-            NaraReconnectionNote(
-                draftCleared = true,
-                onReconnect = onOpenPairing,
-                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-            )
-        } else if (showConnectionGuide) {
+            if (showConnectionGuide) {
                 HomeConnectionGuide(onOpenPairing, onOpenBots)
             } else if (hasConversation) {
                 HomeConversationStream(

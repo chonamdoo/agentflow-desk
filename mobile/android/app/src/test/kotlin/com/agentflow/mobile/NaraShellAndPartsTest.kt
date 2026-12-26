@@ -53,9 +53,13 @@ import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraInputAc
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.SavedConversationRef
 import com.agentflow.mobile.navigation.StartupRestoreDecision
@@ -63,6 +67,8 @@ import com.agentflow.mobile.navigation.decideStartupRestore
 import com.agentflow.mobile.navigation.isWithinPhoneDepthLimit
 import com.agentflow.mobile.navigation.resolveStartupDestination
 import com.agentflow.mobile.ui.buildTopLevelTabSpecs
+import com.agentflow.mobile.ui.components.ActivityDrawerHost
+import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import kotlinx.collections.immutable.persistentListOf
@@ -380,6 +386,53 @@ class NaraShellAndPartsTest {
             assertEquals(1, it.size)
         }
         compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).fetchSemanticsNodes().let {
+            assertEquals(1, it.size)
+        }
+        compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
+        assertEquals(1, reconnected)
+    }
+
+    @Test
+    fun expiredBriefingScreenShowsExactlyOneReconnectNoteButton() {
+        var reconnected = 0
+        val expiredHome = HomeUiState(
+            activeHost = HostProfile(
+                id = "host-expired",
+                displayName = "Desk",
+                baseUrl = "https://desk.example",
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                isActive = true,
+                pairedAtEpochMs = 1L,
+            ),
+            authExpired = true,
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ActivityDrawerHost(blocked = false) {
+                    BriefingScreen(
+                        home = expiredHome,
+                        state = BriefingUiState(),
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_734_000_000_000L,
+                        onEdit = {},
+                        onSend = {},
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = { reconnected++ },
+                        onOpenApprovals = {},
+                    )
+                }
+            }
+        }
+        compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).fetchSemanticsNodes().let {
+            assertEquals(1, it.size)
+        }
+        compose.onAllNodesWithText(NaraReconnectionCopy.ACTION_RECONNECT).fetchSemanticsNodes().let {
             assertEquals(1, it.size)
         }
         compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()

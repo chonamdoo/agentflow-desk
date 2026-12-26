@@ -33,6 +33,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -299,12 +300,13 @@ fun NaraOverlay(
 ) {
     val tokens = AgentFlowTokens.colors
     val controller = LocalNaraSheetController.current
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     DisposableEffect(controller, overlayId) {
-        controller?.openOverlay(overlayId, onDismiss)
+        controller?.openOverlay(overlayId) { currentOnDismiss() }
         onDispose { controller?.clearOverlaySlot(overlayId) }
     }
     LocalNaraBackHandler.current?.invoke(true) {
-        if (controller != null) controller.closeOverlay(overlayId) else onDismiss()
+        if (controller != null) controller.closeOverlay(overlayId) else currentOnDismiss()
     }
     Column(
         modifier = modifier
@@ -353,10 +355,11 @@ fun NaraSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val controller = LocalNaraSheetController.current
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     var admitted by remember(controller, sheetId) { mutableStateOf(controller == null) }
     DisposableEffect(controller, sheetId) {
         if (controller != null) {
-            admitted = controller.openSheet(sheetId, onDismiss)
+            admitted = controller.openSheet(sheetId) { currentOnDismiss() }
         }
         onDispose {
             if (controller != null && admitted) {
@@ -367,7 +370,7 @@ fun NaraSheet(
     if (!admitted) return
 
     val dismissAction: () -> Unit = {
-        if (controller != null) controller.closeSheet(sheetId) else onDismiss()
+        if (controller != null) controller.closeSheet(sheetId) else currentOnDismiss()
     }
     LocalNaraBackHandler.current?.invoke(true, dismissAction)
 
