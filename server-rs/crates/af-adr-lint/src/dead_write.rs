@@ -551,7 +551,7 @@ pub fn scan_dead_writes(repo_root: &Path) -> Result<Vec<DeadWriteFinding>, Strin
         }
     }
 
-    let mut parsed_files = Vec::new();
+    let mut rust_entries = Vec::new();
     for root_rel in [
         "server-rs/crates",
         "experiments/desk-gpui/crates",
@@ -563,32 +563,130 @@ pub fn scan_dead_writes(repo_root: &Path) -> Result<Vec<DeadWriteFinding>, Strin
         }
         for path in walk_files(&root_dir, &["rs"]) {
             let rel = to_rel_posix(&path, repo_root);
-            let src =
-                fs::read_to_string(&path).map_err(|err| format!("failed to read {rel}: {err}"))?;
-            let ast = syn::parse_file(&src)
-                .map_err(|err| format!("failed to parse Rust file {rel}: {err}"))?;
-            parsed_files.push(ParsedRustFile {
-                rel,
-                is_test_file: is_rust_test_path(&to_rel_posix(&path, repo_root)),
-                ast,
-            });
+            rust_entries.push((rel, path));
         }
     }
 
+    let summaries =
+        crate::wiring_inventory::map_parallel_bounded(&rust_entries, &|(rel, path)| {
+            summarize_rust_file(rel, path)
+        })?;
+
     let mut findings = Vec::new();
-    collect_test_only_pub_fns(&parsed_files, &mut findings);
-    collect_dead_db_columns(repo_root, &parsed_files, &mut findings)?;
-    collect_dead_setting_keys(repo_root, &parsed_files, &mut findings)?;
+    collect_test_only_pub_fns(&summaries, &mut findings);
+    collect_dead_db_columns(repo_root, &summaries, &mut findings)?;
+    collect_dead_setting_keys(repo_root, &summaries, &mut findings)?;
 
     findings.sort();
     findings.dedup_by(|a, b| a.key == b.key);
     Ok(findings)
 }
 
-struct ParsedRustFile {
+struct SettingsRsSummary {
+    candidates: BTreeMap<String, WrittenSettingCandidate>,
+    mapped_struct_fields: BTreeMap<String, String>,
+    settings_reader_literals: BTreeMap<String, BTreeSet<String>>,
+    settings_fn_edges: BTreeMap<String, BTreeSet<String>>,
+}
+
+struct RustFileSummary {
     rel: String,
-    is_test_file: bool,
-    ast: syn::File,
+    decls: Vec<PubFnDecl>,
+    prod_refs: BTreeSet<String>,
+    test_refs: BTreeSet<String>,
+    prod_sql_literals: Vec<(usize, String)>,
+    settings_rs: Option<SettingsRsSummary>,
+    gpui_settings_writes: BTreeMap<String, WrittenSettingCandidate>,
+    external_strings: Option<BTreeSet<String>>,
+    external_field_accesses: BTreeSet<String>,
+    external_fn_refs: BTreeSet<String>,
+}
+
+fn summarize_rust_file(rel: &str, path: &Path) -> Result<RustFileSummary, String> {
+    let src = fs::read_to_string(path).map_err(|err| format!("failed to read {rel}: {err}"))?;
+    let ast =
+        syn::parse_file(&src).map_err(|err| format!("failed to parse Rust file {rel}: {err}"))?;
+    let is_test_file = is_rust_test_path(rel);
+    let is_adr_lint = rel.starts_with("server-rs/crates/af-adr-lint/");
+    let is_desk_db = is_desk_db_src_path(rel);
+    let is_server_src = rel.starts_with("server-rs/crates/af-desk-server/src/");
+    let is_target_crate = (is_server_src || is_desk_db) && !is_test_file;
+
+    let mut part = AstPartitioner::new(rel, is_target_crate);
+    part.visit_items(&ast.items, is_test_file);
+
+    let needs_sql = !is_test_file && rel.starts_with("server-rs/crates/") && !is_adr_lint;
+    let prod_sql_literals = if needs_sql {
+        let local_consts = collect_local_str_consts(&ast.items);
+        part.prod
+            .string_literals
+            .iter()
+            .map(|(line, lit)| (*line, expand_local_str_consts(lit, &local_consts)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut settings_rs = None;
+    let mut gpui_settings_writes = BTreeMap::new();
+    let mut external_strings = None;
+    let mut external_field_accesses = BTreeSet::new();
+    let mut external_fn_refs = BTreeSet::new();
+
+    if !is_test_file {
+        if matches!(
+            rel,
+            "server-rs/crates/af-desk-db/src/settings.rs"
+                | "server-rs/crates/af-desk-db-base/src/settings.rs"
+        ) {
+            let mut summary = SettingsRsSummary {
+                candidates: BTreeMap::new(),
+                mapped_struct_fields: BTreeMap::new(),
+                settings_reader_literals: BTreeMap::new(),
+                settings_fn_edges: BTreeMap::new(),
+            };
+            analyze_settings_rs(
+                rel,
+                &ast.items,
+                &mut summary.candidates,
+                &mut summary.mapped_struct_fields,
+                &mut summary.settings_reader_literals,
+                &mut summary.settings_fn_edges,
+            );
+            settings_rs = Some(summary);
+        } else if rel == "experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs" {
+            extract_gpui_settings_writes(rel, &ast.items, &mut gpui_settings_writes);
+        } else if is_server_src || is_desk_db {
+            external_strings = Some(
+                part.prod
+                    .string_literals
+                    .into_iter()
+                    .map(|(_, s)| s)
+                    .collect(),
+            );
+            external_field_accesses = part.prod.field_accesses;
+            external_fn_refs = part.prod.refs.clone();
+        }
+    }
+
+    let (prod_refs, test_refs) = if is_adr_lint {
+        (BTreeSet::new(), BTreeSet::new())
+    } else {
+        (part.prod.refs, part.test.refs)
+    };
+
+    Ok(RustFileSummary {
+        rel: rel.to_string(),
+        decls: part.decls,
+        prod_refs,
+        test_refs,
+        prod_sql_literals,
+        settings_rs,
+        gpui_settings_writes,
+        external_strings,
+        external_field_accesses,
+        external_fn_refs,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -904,22 +1002,15 @@ fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
     }
 }
 
-fn collect_test_only_pub_fns(files: &[ParsedRustFile], findings: &mut Vec<DeadWriteFinding>) {
+fn collect_test_only_pub_fns(files: &[RustFileSummary], findings: &mut Vec<DeadWriteFinding>) {
     let mut all_decls = Vec::new();
     let mut prod_refs = BTreeSet::new();
     let mut test_refs = BTreeSet::new();
 
     for file in files {
-        let is_target_crate = (file.rel.starts_with("server-rs/crates/af-desk-server/src/")
-            || is_desk_db_src_path(&file.rel))
-            && !file.is_test_file;
-        let mut part = AstPartitioner::new(&file.rel, is_target_crate);
-        part.visit_items(&file.ast.items, file.is_test_file);
-        all_decls.extend(part.decls);
-        if !file.rel.starts_with("server-rs/crates/af-adr-lint/") {
-            prod_refs.extend(part.prod.refs);
-            test_refs.extend(part.test.refs);
-        }
+        all_decls.extend(file.decls.iter().cloned());
+        prod_refs.extend(file.prod_refs.iter().cloned());
+        test_refs.extend(file.test_refs.iter().cloned());
     }
 
     for decl in all_decls {
@@ -942,7 +1033,7 @@ fn collect_test_only_pub_fns(files: &[ParsedRustFile], findings: &mut Vec<DeadWr
 
 fn collect_dead_db_columns(
     repo_root: &Path,
-    files: &[ParsedRustFile],
+    files: &[RustFileSummary],
     findings: &mut Vec<DeadWriteFinding>,
 ) -> Result<(), String> {
     let mut tables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -955,67 +1046,66 @@ fn collect_dead_db_columns(
         parse_sql_schema(&raw, &mut tables);
     }
 
-    let mut prod_sql_literals: Vec<(String, usize, String)> = Vec::new();
+    let mut prod_sql_literals: Vec<(&str, usize, &str)> = Vec::new();
     for file in files {
-        if file.is_test_file || !file.rel.starts_with("server-rs/crates/") {
+        if file.prod_sql_literals.is_empty() {
             continue;
         }
-        if file.rel.starts_with("server-rs/crates/af-adr-lint/") {
-            continue;
-        }
-        let local_consts = collect_local_str_consts(&file.ast.items);
-        let mut part = AstPartitioner::new(&file.rel, false);
-        part.visit_items(&file.ast.items, false);
-        for (line, lit) in part.prod.string_literals {
-            let expanded = expand_local_str_consts(&lit, &local_consts);
-            if is_desk_db_src_path(&file.rel) {
-                parse_sql_schema(&expanded, &mut tables);
+        let is_db_src = is_desk_db_src_path(&file.rel);
+        for (line, expanded) in &file.prod_sql_literals {
+            if is_db_src {
+                parse_sql_schema(expanded, &mut tables);
             }
-            prod_sql_literals.push((file.rel.clone(), line, expanded));
+            prod_sql_literals.push((&file.rel, *line, expanded));
         }
     }
 
     tables.retain(|tbl, _| !tbl.starts_with("sqlite_") && tbl != "__drizzle_migrations");
 
-    let mut writes: BTreeMap<(String, String), (String, usize)> = BTreeMap::new();
-    let mut reads: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut select_star_tables: BTreeSet<String> = BTreeSet::new();
+    let mut scan = SqlColumnScan {
+        tables: &tables,
+        writes: BTreeMap::new(),
+        reads: BTreeSet::new(),
+        select_star_tables: BTreeSet::new(),
+    };
 
-    for (rel, line, raw_sql) in &prod_sql_literals {
+    for (rel, line, raw_sql) in prod_sql_literals {
         let clean = strip_sql_comments(raw_sql);
         let upper = clean.to_ascii_uppercase();
-        if !(upper.contains("INSERT")
-            || upper.contains("UPDATE")
-            || upper.contains("SELECT")
-            || upper.contains("DELETE"))
-        {
+        let has_insert = upper.contains("INSERT");
+        let has_update = upper.contains("UPDATE");
+        let has_select = upper.contains("SELECT");
+        let has_delete = upper.contains("DELETE");
+        if !(has_insert || has_update || has_select || has_delete) {
             continue;
         }
 
-        extract_insert_writes(
-            &clean,
-            &tables,
-            rel,
-            *line,
-            &mut writes,
-            &mut reads,
-            &mut select_star_tables,
-        );
-        extract_update_writes_and_reads(
-            &clean,
-            &tables,
-            rel,
-            *line,
-            &mut writes,
-            &mut reads,
-            &mut select_star_tables,
-        );
-        extract_delete_reads(&clean, &tables, &mut reads, &mut select_star_tables);
-        extract_select_reads(&clean, &tables, &mut reads, &mut select_star_tables);
+        if has_insert || has_update || has_delete {
+            let words = tokenize_sql_words(&clean);
+            if has_insert {
+                extract_insert_writes(&clean, &words, rel, line, &mut scan);
+            }
+            if has_update {
+                extract_update_writes_and_reads(&clean, &words, rel, line, &mut scan);
+            }
+            if has_delete {
+                extract_delete_reads(&clean, &words, &mut scan);
+            }
+        }
+        if has_select {
+            extract_select_reads(
+                &clean,
+                scan.tables,
+                &mut scan.reads,
+                &mut scan.select_star_tables,
+            );
+        }
     }
 
-    for ((table, col), (rel, line)) in writes {
-        if select_star_tables.contains(&table) || reads.contains(&(table.clone(), col.clone())) {
+    for ((table, col), (rel, line)) in scan.writes {
+        if scan.select_star_tables.contains(&table)
+            || scan.reads.contains(&(table.clone(), col.clone()))
+        {
             continue;
         }
         findings.push(DeadWriteFinding {
@@ -1027,6 +1117,13 @@ fn collect_dead_db_columns(
         });
     }
     Ok(())
+}
+
+struct SqlColumnScan<'a> {
+    tables: &'a BTreeMap<String, BTreeSet<String>>,
+    writes: BTreeMap<(String, String), (String, usize)>,
+    reads: BTreeSet<(String, String)>,
+    select_star_tables: BTreeSet<String>,
 }
 
 fn collect_local_str_consts(items: &[Item]) -> BTreeMap<String, String> {
@@ -1303,14 +1400,11 @@ fn mark_returning_reads(
 
 fn extract_insert_writes(
     sql: &str,
-    tables: &BTreeMap<String, BTreeSet<String>>,
+    words: &[(usize, usize, String)],
     rel: &str,
     line: usize,
-    writes: &mut BTreeMap<(String, String), (String, usize)>,
-    reads: &mut BTreeSet<(String, String)>,
-    select_star_tables: &mut BTreeSet<String>,
+    scan: &mut SqlColumnScan<'_>,
 ) {
-    let words = tokenize_sql_words(sql);
     let mut i = 0usize;
     while i < words.len() {
         if words[i].2.eq_ignore_ascii_case("INSERT") {
@@ -1322,7 +1416,7 @@ fn extract_insert_writes(
                 .get(j)
                 .is_some_and(|w| w.2.eq_ignore_ascii_case("INTO"))
                 && let Some((_, tbl_end, tbl)) = words.get(j + 1)
-                && let Some(cols) = tables.get(tbl)
+                && let Some(cols) = scan.tables.get(tbl)
             {
                 let rest = &sql[*tbl_end..];
                 let trimmed_rest = rest.trim_start();
@@ -1335,7 +1429,7 @@ fn extract_insert_writes(
                         for raw_col in col_list.split(',') {
                             let c = strip_sql_ident_quotes(raw_col);
                             if cols.contains(c) {
-                                writes
+                                scan.writes
                                     .entry((tbl.clone(), c.to_string()))
                                     .or_insert_with(|| (rel.to_string(), line));
                             }
@@ -1344,8 +1438,8 @@ fn extract_insert_writes(
                             &sql[abs_close..],
                             tbl,
                             cols,
-                            reads,
-                            select_star_tables,
+                            &mut scan.reads,
+                            &mut scan.select_star_tables,
                         );
                     }
                 }
@@ -1357,14 +1451,11 @@ fn extract_insert_writes(
 
 fn extract_update_writes_and_reads(
     sql: &str,
-    tables: &BTreeMap<String, BTreeSet<String>>,
+    words: &[(usize, usize, String)],
     rel: &str,
     line: usize,
-    writes: &mut BTreeMap<(String, String), (String, usize)>,
-    reads: &mut BTreeSet<(String, String)>,
-    select_star_tables: &mut BTreeSet<String>,
+    scan: &mut SqlColumnScan<'_>,
 ) {
-    let words = tokenize_sql_words(sql);
     let mut i = 0usize;
     while i < words.len() {
         if words[i].2.eq_ignore_ascii_case("UPDATE") {
@@ -1376,7 +1467,7 @@ fn extract_update_writes_and_reads(
                 && words
                     .get(j + 1)
                     .is_some_and(|w| w.2.eq_ignore_ascii_case("SET"))
-                && let Some(cols) = tables.get(tbl)
+                && let Some(cols) = scan.tables.get(tbl)
             {
                 let set_start = words[j + 1].1;
                 let mut clause_end = sql.len();
@@ -1397,13 +1488,13 @@ fn extract_update_writes_and_reads(
                     if let Some((lhs, rhs)) = assign.split_once('=') {
                         let col = strip_sql_ident_quotes(lhs);
                         if cols.contains(col) {
-                            writes
+                            scan.writes
                                 .entry((tbl.clone(), col.to_string()))
                                 .or_insert_with(|| (rel.to_string(), line));
                         }
                         for (_, _, tok) in tokenize_sql_words(rhs) {
                             if cols.contains(&tok) {
-                                reads.insert((tbl.clone(), tok));
+                                scan.reads.insert((tbl.clone(), tok));
                             }
                         }
                     }
@@ -1411,24 +1502,24 @@ fn extract_update_writes_and_reads(
                 if let Some(ws) = where_start {
                     for (_, _, tok) in tokenize_sql_words(&sql[ws..]) {
                         if cols.contains(&tok) {
-                            reads.insert((tbl.clone(), tok));
+                            scan.reads.insert((tbl.clone(), tok));
                         }
                     }
                 }
-                mark_returning_reads(&sql[set_start..], tbl, cols, reads, select_star_tables);
+                mark_returning_reads(
+                    &sql[set_start..],
+                    tbl,
+                    cols,
+                    &mut scan.reads,
+                    &mut scan.select_star_tables,
+                );
             }
         }
         i += 1;
     }
 }
 
-fn extract_delete_reads(
-    sql: &str,
-    tables: &BTreeMap<String, BTreeSet<String>>,
-    reads: &mut BTreeSet<(String, String)>,
-    select_star_tables: &mut BTreeSet<String>,
-) {
-    let words = tokenize_sql_words(sql);
+fn extract_delete_reads(sql: &str, words: &[(usize, usize, String)], scan: &mut SqlColumnScan<'_>) {
     let mut i = 0usize;
     while i < words.len() {
         if words[i].2.eq_ignore_ascii_case("DELETE")
@@ -1436,15 +1527,21 @@ fn extract_delete_reads(
                 .get(i + 1)
                 .is_some_and(|w| w.2.eq_ignore_ascii_case("FROM"))
             && let Some((_, tbl_end, tbl)) = words.get(i + 2)
-            && let Some(cols) = tables.get(tbl)
+            && let Some(cols) = scan.tables.get(tbl)
         {
             let tail = &sql[*tbl_end..];
             for (_, _, tok) in tokenize_sql_words(tail) {
                 if cols.contains(&tok) {
-                    reads.insert((tbl.clone(), tok));
+                    scan.reads.insert((tbl.clone(), tok));
                 }
             }
-            mark_returning_reads(tail, tbl, cols, reads, select_star_tables);
+            mark_returning_reads(
+                tail,
+                tbl,
+                cols,
+                &mut scan.reads,
+                &mut scan.select_star_tables,
+            );
         }
         i += 1;
     }
@@ -1630,7 +1727,7 @@ struct WrittenSettingCandidate {
 
 fn collect_dead_setting_keys(
     repo_root: &Path,
-    files: &[ParsedRustFile],
+    files: &[RustFileSummary],
     findings: &mut Vec<DeadWriteFinding>,
 ) -> Result<(), String> {
     let mut candidates: BTreeMap<String, WrittenSettingCandidate> = BTreeMap::new();
@@ -1638,43 +1735,52 @@ fn collect_dead_setting_keys(
     let mut settings_reader_literals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut settings_fn_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    let mut external_strings_by_file: Vec<BTreeSet<String>> = Vec::new();
+    let mut external_strings_by_file: Vec<&BTreeSet<String>> = Vec::new();
     let mut external_field_accesses: BTreeSet<String> = BTreeSet::new();
     let mut external_fn_refs: BTreeSet<String> = BTreeSet::new();
 
     for file in files {
-        if file.is_test_file {
-            continue;
-        }
-        if file.rel == "server-rs/crates/af-desk-db/src/settings.rs" {
-            analyze_settings_rs(
-                &file.rel,
-                &file.ast.items,
-                &mut candidates,
-                &mut mapped_struct_fields,
-                &mut settings_reader_literals,
-                &mut settings_fn_edges,
+        if let Some(summary) = &file.settings_rs {
+            for (k, v) in &summary.candidates {
+                candidates
+                    .entry(k.clone())
+                    .and_modify(|c| {
+                        if v.mapped_field.is_some() {
+                            c.mapped_field = v.mapped_field.clone();
+                        }
+                    })
+                    .or_insert_with(|| v.clone());
+            }
+            mapped_struct_fields.extend(
+                summary
+                    .mapped_struct_fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            settings_reader_literals.extend(
+                summary
+                    .settings_reader_literals
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            settings_fn_edges.extend(
+                summary
+                    .settings_fn_edges
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
             );
             continue;
         }
-        if file.rel == "experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs" {
-            extract_gpui_settings_writes(&file.rel, &file.ast.items, &mut candidates);
+        if !file.gpui_settings_writes.is_empty() {
+            for (k, v) in &file.gpui_settings_writes {
+                candidates.entry(k.clone()).or_insert_with(|| v.clone());
+            }
             continue;
         }
-        if file.rel.starts_with("server-rs/crates/af-desk-server/src/")
-            || is_desk_db_src_path(&file.rel)
-        {
-            let mut part = AstPartitioner::new(&file.rel, false);
-            part.visit_items(&file.ast.items, false);
-            let file_strings: BTreeSet<String> = part
-                .prod
-                .string_literals
-                .into_iter()
-                .map(|(_, s)| s)
-                .collect();
+        if let Some(file_strings) = &file.external_strings {
             external_strings_by_file.push(file_strings);
-            external_field_accesses.extend(part.prod.field_accesses);
-            external_fn_refs.extend(part.prod.refs);
+            external_field_accesses.extend(file.external_field_accesses.iter().cloned());
+            external_fn_refs.extend(file.external_fn_refs.iter().cloned());
         }
     }
 
@@ -1749,7 +1855,7 @@ fn collect_dead_setting_keys(
     Ok(())
 }
 
-fn is_key_directly_read_externally(key: &str, files: &[BTreeSet<String>]) -> bool {
+fn is_key_directly_read_externally(key: &str, files: &[&BTreeSet<String>]) -> bool {
     files.iter().any(|lits| literals_read_key(key, lits))
 }
 
@@ -2397,29 +2503,38 @@ mod tests {
                 BTreeSet::from(["item_id".to_owned()]),
             ),
         ]);
-        let mut reads = BTreeSet::new();
-        let mut stars = BTreeSet::new();
-        let mut writes = BTreeMap::new();
+        let mut scan = SqlColumnScan {
+            tables: &tables,
+            writes: BTreeMap::new(),
+            reads: BTreeSet::new(),
+            select_star_tables: BTreeSet::new(),
+        };
         let sql = "INSERT INTO sample_items (id, dead_notes) SELECT ?1, ?2";
-        extract_insert_writes(
+        let words = tokenize_sql_words(sql);
+        extract_insert_writes(sql, &words, "items.rs", 1, &mut scan);
+        extract_select_reads(
             sql,
-            &tables,
-            "items.rs",
-            1,
-            &mut writes,
-            &mut reads,
-            &mut stars,
+            scan.tables,
+            &mut scan.reads,
+            &mut scan.select_star_tables,
         );
-        extract_select_reads(sql, &tables, &mut reads, &mut stars);
-        assert!(writes.contains_key(&("sample_items".to_owned(), "dead_notes".to_owned())));
-        assert!(reads.is_empty());
+        assert!(
+            scan.writes
+                .contains_key(&("sample_items".to_owned(), "dead_notes".to_owned()))
+        );
+        assert!(scan.reads.is_empty());
         let sql = "INSERT INTO sample_items (id, dead_notes)
                    SELECT src.id, src.dead_notes FROM incoming AS src
                    JOIN approved ON approved.item_id = src.id
                    JOIN sample_items AS dest ON dest.id = src.id WHERE ready";
-        extract_select_reads(sql, &tables, &mut reads, &mut stars);
+        extract_select_reads(
+            sql,
+            scan.tables,
+            &mut scan.reads,
+            &mut scan.select_star_tables,
+        );
         assert_eq!(
-            reads,
+            scan.reads,
             BTreeSet::from([
                 ("incoming".to_owned(), "id".to_owned()),
                 ("incoming".to_owned(), "dead_notes".to_owned()),
@@ -2428,7 +2543,7 @@ mod tests {
                 ("approved".to_owned(), "item_id".to_owned()),
             ])
         );
-        assert!(stars.is_empty());
+        assert!(scan.select_star_tables.is_empty());
     }
 
     fn select_reads(sql: &str) -> BTreeSet<(String, String)> {

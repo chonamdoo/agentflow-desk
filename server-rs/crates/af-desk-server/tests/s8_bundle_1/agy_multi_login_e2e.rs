@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as StdCommand, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -113,6 +113,7 @@ fn minimal_acp_plan(
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: Vec::new(),
@@ -120,35 +121,11 @@ fn minimal_acp_plan(
     }
 }
 
+#[path = "../support/server_bin.rs"]
+mod server_bin;
+
 fn resolve_server_binary() -> PathBuf {
-    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
-        return PathBuf::from(bin);
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(target_dir).join("debug/af-desk-server");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    let fallback = manifest_dir.join("../../target/debug/af-desk-server");
-    if fallback.is_file() {
-        return fallback;
-    }
-    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("../../target"));
-    let status = StdCommand::new(cargo_bin)
-        .args(["build", "--locked", "--manifest-path"])
-        .arg(manifest_dir.join("../../Cargo.toml"))
-        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .status()
-        .expect("build af-desk-server");
-    assert!(status.success(), "cargo build af-desk-server failed");
-    target_dir.join("debug/af-desk-server")
+    server_bin::resolve_server_binary()
 }
 
 fn spawn_isolated_server(

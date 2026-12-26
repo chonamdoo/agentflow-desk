@@ -1158,6 +1158,7 @@ impl ProviderAdapter for ClaudeAdapter {
             project_dir: Some(".claude/skills"),
             override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
+        unrecorded_worker: true,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
@@ -1703,6 +1704,19 @@ impl ClaudeAdapter {
                         config_path,
                         &lsp.server_name,
                         &lsp.allowed_tool_names,
+                    );
+                }
+                if request
+                    .permission
+                    .allows_inline_report_mcp(IsolationScope::Session)
+                    && let Some(ir) = &request.inline_report_mcp
+                    && let Some(config_path) = &ir.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &ir.server_name,
+                        &ir.allowed_tool_names,
                     );
                 }
                 if let Some(ro) = &request.readonly_mcp
@@ -3207,6 +3221,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3247,6 +3262,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3338,6 +3354,7 @@ mod tests {
                     readonly_mcp: None,
                     session_work_items_mcp: None,
                     lsp_bridge_mcp: None,
+                    inline_report_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -3421,6 +3438,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -3612,6 +3630,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3697,6 +3716,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3750,6 +3770,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

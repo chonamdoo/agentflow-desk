@@ -20,11 +20,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { factoryKeys, modeErrorText, useFactoryStatus, useVision } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { hasBudget, LimitsEditor, type TuningDraft, tuningDraft } from "./limits-editor";
 import { MODES } from "./meta";
+import { postMergeWatchEqual } from "./post-merge-watch";
 
 export function ExperimentalBadge({ className }: { className?: string }) {
   const { t } = useI18n();
@@ -89,18 +91,26 @@ export function AutonomyDialog({
   const budgetOk = hasBudget(limits);
   const ready = !factory || (github && visionOk && budgetOk);
   const same = mode === project.autonomyMode;
+  const watchAvailable = isCapabilityAvailable(useCapabilities(), "factory.regression_watch");
 
   const save = useMutation({
-    mutationFn: () =>
-      client.factory.setMode(project.id, {
+    mutationFn: () => {
+      const baseLimits = mode === "dark_factory" ? { ...limits, specApproval: false } : limits;
+      const includeWatch =
+        watchAvailable &&
+        !postMergeWatchEqual(limits.postMergeWatch, project.factoryLimits.postMergeWatch);
+      const { postMergeWatch: _ignoredWatch, ...limitsWithoutWatch } = baseLimits;
+      const outgoingLimits = includeWatch ? baseLimits : limitsWithoutWatch;
+      return client.factory.setMode(project.id, {
         mode,
         ...(factory
           ? {
-              limits: mode === "dark_factory" ? { ...limits, specApproval: false } : limits,
+              limits: outgoingLimits,
               ...(tuning ? { tuning } : {}),
             }
           : {}),
-      }),
+      });
+    },
     onMutate: () => project.autonomyMode,
     onSuccess: (res, _, previousMode) => {
       toast.success(

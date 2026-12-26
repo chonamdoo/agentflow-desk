@@ -106,9 +106,21 @@ struct Signals {
     cli: BTreeMap<Provider, String>,
     models: BTreeMap<Provider, Vec<String>>,
     failures: BTreeMap<Provider, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    confirmed_failures: BTreeMap<Provider, BTreeMap<String, i64>>,
 }
 
 impl Signals {
+    fn has_new_confirmed_failure(&self, previous: &Self) -> bool {
+        self.confirmed_failures.iter().any(|(provider, items)| {
+            let prev_items = previous.confirmed_failures.get(provider);
+            items.iter().any(|(id, &count)| {
+                prev_items
+                    .and_then(|map| map.get(id))
+                    .is_none_or(|&prev_count| count > prev_count)
+            })
+        })
+    }
     fn binding(&self) -> String {
         digest(&(&self.skill, &self.cli))
     }
@@ -148,10 +160,11 @@ impl Signals {
         } else if config.on_model && self.models != previous.models {
             Some(Reason::Model)
         } else if config.on_failure
-            && self
+            && (self
                 .failures
                 .iter()
                 .any(|(key, value)| previous.failures.get(key) != Some(value))
+                || self.has_new_confirmed_failure(previous))
         {
             Some(Reason::Failure)
         } else {

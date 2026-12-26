@@ -49,6 +49,7 @@ server=server-rs/Cargo.toml
 client=experiments/desk-gpui/Cargo.toml
 protocol=server-rs/crates/af-protocol/src
 db=server-rs/crates/af-desk-db/src
+db_base=server-rs/crates/af-desk-db-base/src
 host=server-rs/crates/af-desk-server/src
 desk=experiments/desk-gpui/crates/desk-protocol/src
 gallery=experiments/desk-gpui/crates/desk-gpui/src/gallery
@@ -128,7 +129,7 @@ mutation M03 "$host/providers/claude.rs" \
     '        if qualified.len() > 64' \
     '        if qualified.len() > 128' \
     "$server" af-desk-server property_suite policy::property_p03_allowed_tools
-mutation M03 "$db/write.rs" \
+mutation M03 "$db_base/write.rs" \
     '        .is_none_or(|classes| {' \
     '        .is_some_and(|classes| {' \
     "$server" af-desk-db all property_storage::p03_action_class_evidence "missing declaration"
@@ -144,7 +145,7 @@ mutation M05 "$db/room_summary.rs" \
     '                    record_room_queue_flag_tx(tx, flags, &pair.0, now)?;' \
     '                    let _ = record_room_queue_flag_tx(tx, flags, &pair.0, now);' \
     "$server" af-desk-db all property_storage::p05_room_queue_rollback
-mutation M06 "$db/projection_writer.rs" \
+mutation M06 "$db_base/projection_writer.rs" \
     '            && !is_existing_projection_db_intact(&self.db_path)' \
     '            && !has_valid_sqlite_header(&self.db_path)' \
     "$server" af-desk-db all property_storage::p06_projection_recovery

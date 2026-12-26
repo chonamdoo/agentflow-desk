@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,7 +100,7 @@ internal fun SessionTodoSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "작업",
+                    text = "할 일",
                     style = MaterialTheme.typography.titleMedium,
                     color = tokens.fg,
                     modifier = Modifier.weight(1f).semantics { heading() },
@@ -109,7 +110,7 @@ internal fun SessionTodoSheet(
                         .size(AgentFlowSpacing.s8u)
                         .clip(RoundedCornerShape(AgentFlowRadius.md))
                         .clickable(role = Role.Button, onClick = dismissAction)
-                        .semantics { contentDescription = "작업 창 닫기" }
+                        .semantics { contentDescription = "할 일 창 닫기" }
                         .testTag("session_todo_close"),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -147,6 +148,7 @@ private fun SessionTodoContent(
 ) {
     val tokens = AgentFlowTokens.colors
     var adding by rememberSaveable(sessionId) { mutableStateOf(false) }
+    val addFormState = rememberSaveableStateHolder()
     var expandedId by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
     val evidenceDrafts = remember(sessionId) { mutableStateMapOf<String, String>() }
     var handledCreateSeq by remember(sessionId) { mutableLongStateOf(state.createSuccessSeq) }
@@ -155,7 +157,10 @@ private fun SessionTodoContent(
     LaunchedEffect(sessionId, state.createSuccessSeq) {
         if (state.createSuccessSeq > handledCreateSeq) {
             handledCreateSeq = state.createSuccessSeq
-            adding = false
+            if (state.createSuccessFromTodoSheet) {
+                adding = false
+                addFormState.removeState(sessionId)
+            }
         }
     }
     LaunchedEffect(sessionId, state.transitionSuccessSeq) {
@@ -170,7 +175,7 @@ private fun SessionTodoContent(
     val liveCount = state.items.count { it.status != SessionWorkItemStatus.DROPPED_BY_USER }
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            text = "할 일 $doneCount/$liveCount",
+            text = "$doneCount/$liveCount",
             style = MaterialTheme.typography.titleSmall,
             color = tokens.fg,
             modifier = Modifier.weight(1f).semantics { heading() },
@@ -178,7 +183,10 @@ private fun SessionTodoContent(
         if (canEdit) {
             TodoLinkButton(
                 label = if (adding) "닫기" else "추가",
-                onClick = { adding = !adding },
+                onClick = {
+                    adding = !adding
+                    if (!adding) addFormState.removeState(sessionId)
+                },
                 leadingIcon = if (adding) DsIcons.Close else DsIcons.Plus,
                 modifier = Modifier.testTag("session_todo_add_btn"),
             )
@@ -209,7 +217,9 @@ private fun SessionTodoContent(
     }
 
     if (canEdit && adding) {
-        SessionTodoAddForm(sessionId, state.isMutating, actions.onCreateItem)
+        addFormState.SaveableStateProvider(sessionId) {
+            SessionTodoAddForm(sessionId, state.isMutating, actions.onCreateTodoSheetItem)
+        }
     }
 
     if (state.items.isEmpty()) {
@@ -442,6 +452,13 @@ private fun SessionTodoDetail(
                     modifier = Modifier.weight(1f).testTag("session_todo_drop_${item.id}"),
                 )
             }
+        } else if (canEdit) {
+            SecondaryActionButton(
+                label = "다시 열기",
+                onClick = { onTransition(SessionWorkItemStatus.OPEN, null) },
+                enabled = !isMutating,
+                modifier = Modifier.fillMaxWidth().testTag("session_todo_reopen_${item.id}"),
+            )
         }
         TodoLinkButton(
             label = "이 항목 기록",

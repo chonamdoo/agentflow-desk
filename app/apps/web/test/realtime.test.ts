@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
 import { usageKeys } from "@/components/usage/api";
 import { archivedSessionsKey } from "@/lib/archived-sessions";
+import { automationKeys } from "@/lib/automations";
 import { setupKey, snapshotKey } from "@/lib/queries";
 import {
   onChannelEvent,
@@ -12,6 +13,7 @@ import {
   onWorkflowLifecycleEvent,
   startRealtime,
 } from "@/lib/realtime";
+import { scheduleCalendarKey } from "@/lib/schedule-calendar";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
@@ -1096,6 +1098,78 @@ describe("realtime runner status", () => {
     }
   });
 
+  it("invalidates schedule calendar on schedule.updated and bot.routine.updated without over-invalidating on automation.deleted", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    try {
+      stop = startRealtime(client, queryClient);
+      await expect
+        .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+        .toBe(snapshot.seq);
+      const calendarKeyStr = JSON.stringify(scheduleCalendarKey());
+      const automationKeyStr = JSON.stringify(automationKeys.all);
+      const countKey = (keyStr: string) =>
+        invalidateSpy.mock.calls.filter(
+          (args) =>
+            JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey) === keyStr,
+        ).length;
+
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "schedule.updated",
+            payload: { action: "routine_updated", botId: "bot-1", routineId: "rt-1" },
+          },
+        ],
+      });
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(snapshot.seq + 1);
+      expect(countKey(calendarKeyStr)).toBe(1);
+
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 2,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "bot.routine.updated",
+            payload: { botId: "bot-1", routineId: "rt-1", paused: true },
+          },
+        ],
+      });
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(snapshot.seq + 2);
+      expect(countKey(calendarKeyStr)).toBe(1);
+      expect(countKey(automationKeyStr)).toBe(0);
+
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 3,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "automation.deleted",
+            payload: { automationId: "auto-1" },
+          },
+        ],
+      });
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(snapshot.seq + 3);
+      expect(countKey(automationKeyStr)).toBe(1);
+      expect(countKey(calendarKeyStr)).toBe(0);
+    } finally {
+      stop?.();
+      stop = undefined;
+    }
+  });
+
   it("rejects legacy nested factory event payloads and invalidates factory queries on flat server payloads", async () => {
     const { snapshot, client, push } = await liveClient();
     const queryClient = new QueryClient();
@@ -1195,5 +1269,45 @@ describe("realtime runner status", () => {
         expect(keys).toContain(JSON.stringify(["factory", "scorecard"]));
       }
     }
+  });
+
+  it("drops stale nested budget usd when project.updated arrives without canonical scalar fields", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const firstProject = snapshot.projects[0];
+    if (!firstProject) throw new Error("expected a seeded project");
+    const queryClient = new QueryClient();
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: null,
+          ts: snapshot.generatedAt,
+          type: "project.updated",
+          payload: {
+            project: {
+              ...firstProject,
+              factoryLimits: {
+                dailyBudget: { usd: 15, tokens: 50 },
+                itemBudget: { usd: 4 },
+              },
+            },
+          },
+        },
+      ],
+    });
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq + 1);
+    const updated = queryClient
+      .getQueryData<Snapshot>(snapshotKey)
+      ?.projects.find((p) => p.id === firstProject.id);
+    expect(updated?.factoryLimits.dailyBudget).toEqual({ tokens: 50 });
+    expect(updated?.factoryLimits.itemBudget).toEqual({});
   });
 });

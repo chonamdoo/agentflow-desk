@@ -105,6 +105,9 @@ data class PersonalAssistantUiState(
             connected = connected,
         )
 
+    val showWebHandoffCard: Boolean
+        get() = capabilities.verified && capabilities.webHandoff
+
     fun canDecideAction(action: PersonalActionSummaryModel): Boolean =
         PersonalAccessPolicy.canDecidePersonalAction(
             scope = activeScope,
@@ -326,6 +329,9 @@ class PersonalAssistantViewModel @Inject constructor(
                 busyQueryRequestIds = emptySet(),
                 calendarPermissionStatus = DevicePermissionStatus.OFFLINE,
                 contactPermissionStatus = DevicePermissionStatus.OFFLINE,
+                webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(
+                    PersonalAssistCapabilities.UNVERIFIED,
+                ),
                 notice = if (it.connected) "기기 연결이 해제되어 대기 중이던 응답을 폐기했습니다." else it.notice,
             )
         }
@@ -438,6 +444,11 @@ class PersonalAssistantViewModel @Inject constructor(
                         calendarPreviouslyGranted -> DevicePermissionStatus.GRANTED_THEN_REVOKED
                         else -> DevicePermissionStatus.DENIED
                     }
+                    val webHandoffAvailable =
+                        overview.capabilities.verified && overview.capabilities.webHandoff
+                    if (!webHandoffAvailable) {
+                        activeHandoffJob?.cancel()
+                    }
                     _state.update { current ->
                         val allIds = calendars.map { it.calendarId }.toSet()
                         val nextSelection = if (!calendarSelectionExplicitlyModified && current.selectedCalendarIds.isEmpty()) {
@@ -459,10 +470,13 @@ class PersonalAssistantViewModel @Inject constructor(
                             contactPermissionStatus = current.contactPermissionStatus
                                 .takeUnless { it == DevicePermissionStatus.OFFLINE }
                                 ?: DevicePermissionStatus.EMPTY_NO_TARGET,
-                            webHandoffStatus = if (current.webHandoffSessionInput.isBlank()) {
+                            webHandoffStatus = if (!webHandoffAvailable || !current.connected || !current.showWebHandoffCard || current.webHandoffSessionInput.isBlank()) {
                                 overview.webHandoffStatus
                             } else {
                                 current.webHandoffStatus
+                            },
+                            notice = current.notice.takeUnless {
+                                !webHandoffAvailable && it == PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE
                             },
                         )
                     }
@@ -924,6 +938,15 @@ class PersonalAssistantViewModel @Inject constructor(
     }
 
     fun refreshWebHandoffStatus(sessionId: String = _state.value.webHandoffSessionInput) {
+        if (!_state.value.showWebHandoffCard) {
+            activeHandoffJob?.cancel()
+            _state.update {
+                it.copy(
+                    webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(it.capabilities),
+                )
+            }
+            return
+        }
         val gen = generation.get()
         activeHandoffJob?.cancel()
         activeHandoffJob = viewModelScope.launch {

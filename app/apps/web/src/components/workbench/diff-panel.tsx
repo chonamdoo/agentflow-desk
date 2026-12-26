@@ -167,13 +167,18 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   // Its git status and its diff both answer `not_a_repo`, whichever comes first.
   const notGitRepo = isNotGitRepo(useGitStatus(sessionId).error) || isNotGitRepo(error);
   const restore = useMutation({
-    mutationFn: (paths?: string[]) => {
+    mutationFn: async (paths?: string[]) => {
       const target = restoreTarget(scope);
       if (!target) throw new Error(t("diff.restorePickTarget"));
-      return client.restoreFiles(sessionId, { ...target, ...(paths ? { paths } : {}) });
+      const restored = await client.restoreFiles(sessionId, {
+        ...target,
+        ...(paths ? { paths } : {}),
+      });
+      return { ...restored, restoredId: sessionId };
     },
     onSuccess: (r) => {
       const n = r.restored.length + r.deleted.length;
+      if (n > 0 && r.restoredId === sessionId) setScope({ kind: "uncommitted" });
       toast.success(
         n === 0
           ? t("diff.nothingToRestore")
@@ -181,9 +186,9 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             ? t("diff.restoredOne")
             : t("diff.restoredMany", { count: n }),
       );
-      void queryClient.invalidateQueries({ queryKey: decisionKeys.sessionDiffs(sessionId) });
+      void queryClient.invalidateQueries({ queryKey: decisionKeys.sessionDiffs(r.restoredId) });
       for (const key of ["files", "file", "git-status"]) {
-        void queryClient.invalidateQueries({ queryKey: [key, sessionId] });
+        void queryClient.invalidateQueries({ queryKey: [key, r.restoredId] });
       }
     },
     onError: (e) => toast.error(t("diff.restoreFailed"), { description: e.message }),

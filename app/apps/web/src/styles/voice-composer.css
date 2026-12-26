@@ -264,7 +264,7 @@
 .voice-composer
   :is(.composer-file button, .composer-file summary, .voice-toolbar button):focus-visible {
   outline: var(--border-thick) solid var(--ring);
-  outline-offset: var(--s0_5u);
+  outline-offset: calc(-1 * var(--border-thick));
 }
 @container writing (width <= 556px) {
   .voice-composer .message-responsive button[data-composer-picker="model"] {

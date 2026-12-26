@@ -10,6 +10,7 @@ data class ProviderEntry(
     val displayName: String,
     val aliases: ImmutableList<String> = persistentListOf(),
     val usesLogin: Boolean = true,
+    val accountCapabilities: ProviderAccountCapabilities = ProviderAccountCapabilities.DEFAULT_DISABLED,
 )
 
 @Immutable

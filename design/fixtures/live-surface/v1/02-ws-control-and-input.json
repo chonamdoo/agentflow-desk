@@ -1,0 +1,369 @@
+{
+  "schema": 1,
+  "maxTextBytes": 4096,
+  "clientMessagesValid": [
+    {
+      "name": "hello",
+      "message": {
+        "type": "hello",
+        "surfaceId": "surf-and-001",
+        "viewerMode": "mobile_single",
+        "maxFps": 15
+      }
+    },
+    {
+      "name": "watch",
+      "message": {
+        "type": "watch",
+        "surfaceId": "surf-and-001"
+      }
+    },
+    {
+      "name": "configure",
+      "message": {
+        "type": "configure",
+        "maxFps": 12,
+        "quality": 80,
+        "scale": 0.75
+      }
+    },
+    {
+      "name": "pause_backgrounded",
+      "message": {
+        "type": "pause",
+        "reason": "backgrounded"
+      }
+    },
+    {
+      "name": "resume",
+      "message": {
+        "type": "resume"
+      }
+    },
+    {
+      "name": "frame_ack",
+      "message": {
+        "type": "frame.ack",
+        "generation": 1,
+        "frameSeq": 42,
+        "droppedSinceLast": 3
+      }
+    },
+    {
+      "name": "control_claim",
+      "message": {
+        "type": "control.claim",
+        "requestId": "req-ctrl-001",
+        "expectedEpoch": 2
+      }
+    },
+    {
+      "name": "control_release",
+      "message": {
+        "type": "control.release",
+        "controlEpoch": 3
+      }
+    },
+    {
+      "name": "input_tap",
+      "message": {
+        "type": "input",
+        "inputId": "inp-tap-001",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "tap",
+          "point": {
+            "x": 0.5,
+            "y": 0.85
+          }
+        }
+      }
+    },
+    {
+      "name": "input_swipe",
+      "message": {
+        "type": "input",
+        "inputId": "inp-swp-001",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "swipe",
+          "start": {
+            "x": 0.5,
+            "y": 0.8
+          },
+          "end": {
+            "x": 0.5,
+            "y": 0.2
+          },
+          "durationMs": 300
+        }
+      }
+    },
+    {
+      "name": "input_text_utf8",
+      "message": {
+        "type": "input",
+        "inputId": "inp-txt-001",
+        "controlEpoch": 3,
+        "isComposing": false,
+        "action": {
+          "kind": "text",
+          "text": "오늘의 운동",
+          "composing": false
+        }
+      }
+    },
+    {
+      "name": "input_key_home",
+      "message": {
+        "type": "input",
+        "inputId": "inp-key-001",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "key",
+          "key": "home"
+        }
+      }
+    },
+    {
+      "name": "input_scroll",
+      "message": {
+        "type": "input",
+        "inputId": "inp-scr-001",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "scroll",
+          "point": {
+            "x": 0.5,
+            "y": 0.5
+          },
+          "deltaX": 0.0,
+          "deltaY": -120.0
+        }
+      }
+    },
+    {
+      "name": "close",
+      "message": {
+        "type": "close",
+        "reason": "user_closed"
+      }
+    }
+  ],
+  "clientMessagesInvalidSyntax": [
+    {
+      "name": "unknown_message_type",
+      "message": {
+        "type": "exec_shell",
+        "command": "whoami"
+      }
+    },
+    {
+      "name": "unknown_field_on_frame_ack",
+      "message": {
+        "type": "frame.ack",
+        "generation": 1,
+        "frameSeq": 10,
+        "extra": true
+      }
+    },
+    {
+      "name": "unknown_key_name",
+      "message": {
+        "type": "input",
+        "inputId": "inp-bad-key",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "key",
+          "key": "power"
+        }
+      }
+    }
+  ],
+  "clientInputsInvalidValidation": [
+    {
+      "name": "tap_x_above_one",
+      "message": {
+        "type": "input",
+        "inputId": "inp-oob-x",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "tap",
+          "point": {
+            "x": 1.2,
+            "y": 0.5
+          }
+        }
+      }
+    },
+    {
+      "name": "tap_y_negative",
+      "message": {
+        "type": "input",
+        "inputId": "inp-oob-y",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "tap",
+          "point": {
+            "x": 0.5,
+            "y": -0.05
+          }
+        }
+      }
+    },
+    {
+      "name": "swipe_end_out_of_bounds",
+      "message": {
+        "type": "input",
+        "inputId": "inp-swp-oob",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "swipe",
+          "start": {
+            "x": 0.2,
+            "y": 0.2
+          },
+          "end": {
+            "x": 0.2,
+            "y": 1.01
+          },
+          "durationMs": 200
+        }
+      }
+    },
+    {
+      "name": "missing_control_epoch",
+      "message": {
+        "type": "input",
+        "inputId": "inp-no-epoch",
+        "action": {
+          "kind": "key",
+          "key": "enter"
+        }
+      }
+    },
+    {
+      "name": "outer_composing_rejected",
+      "message": {
+        "type": "input",
+        "inputId": "inp-comp-outer",
+        "controlEpoch": 3,
+        "isComposing": true,
+        "action": {
+          "kind": "text",
+          "text": "한"
+        }
+      }
+    },
+    {
+      "name": "action_composing_rejected",
+      "message": {
+        "type": "input",
+        "inputId": "inp-comp-inner",
+        "controlEpoch": 3,
+        "action": {
+          "kind": "text",
+          "text": "한",
+          "composing": true
+        }
+      }
+    }
+  ],
+  "serverEvents": [
+    {
+      "name": "ready",
+      "event": {
+        "type": "ready",
+        "surfaceId": "surf-and-001",
+        "kind": "android",
+        "state": "live",
+        "generation": 1,
+        "controlEpoch": 2,
+        "controlOwner": "agent",
+        "canControl": true,
+        "actions": {
+          "tap": true,
+          "swipe": true,
+          "unicodeText": false,
+          "home": true,
+          "back": true,
+          "enter": true
+        },
+        "maxInFlightFrames": 1,
+        "geometry": {
+          "width": 1080,
+          "height": 2400,
+          "rotationDeg": 0
+        }
+      }
+    },
+    {
+      "name": "state_paused_sensitive",
+      "event": {
+        "type": "state",
+        "surfaceId": "surf-and-001",
+        "state": "paused",
+        "generation": 1,
+        "lastFrameAt": "2026-12-26T14:52:00Z",
+        "pauseReason": "sensitive_screen",
+        "reasonCode": "sensitive_screen_redacted",
+        "message": "Screen paused while authentication content is visible."
+      }
+    },
+    {
+      "name": "control_changed",
+      "event": {
+        "type": "control.changed",
+        "surfaceId": "surf-and-001",
+        "controlEpoch": 3,
+        "controlOwner": "user",
+        "controlOwnerLabel": "You",
+        "canControl": true,
+        "previousEpoch": 2
+      }
+    },
+    {
+      "name": "geometry",
+      "event": {
+        "type": "geometry",
+        "surfaceId": "surf-and-001",
+        "generation": 1,
+        "geometry": {
+          "width": 2400,
+          "height": 1080,
+          "rotationDeg": 90
+        }
+      }
+    },
+    {
+      "name": "input_ack",
+      "event": {
+        "type": "input.ack",
+        "inputId": "inp-tap-001",
+        "controlEpoch": 3,
+        "accepted": true
+      }
+    },
+    {
+      "name": "error_stale_epoch",
+      "event": {
+        "type": "error",
+        "code": "stale_control_epoch",
+        "message": "Control epoch does not match active lease.",
+        "retryable": false,
+        "controlEpoch": 3,
+        "inputId": "inp-stale-001"
+      }
+    },
+    {
+      "name": "ended",
+      "event": {
+        "type": "ended",
+        "surfaceId": "surf-and-001",
+        "generation": 1,
+        "reasonCode": "idle_timeout",
+        "message": "Live surface closed after zero active viewers."
+      }
+    }
+  ]
+}

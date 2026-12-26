@@ -33,6 +33,7 @@ const live = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api", () => ({
+  serverOrigin: "",
   useClient: () => ({
     setSessionAccount: live.switchAccount,
     getSessions: live.getSessions,

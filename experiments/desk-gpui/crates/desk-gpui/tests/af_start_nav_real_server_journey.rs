@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     AfStartRefusalDiagnostic, AfStartRunOutcome, AfStartRunRequest, DeskClient, DeskConfig,
-    HostMode, StartSessionOutcome, StartSessionRequest,
+    HostMode, ProjectSettingsPatch, StartSessionOutcome, StartSessionRequest,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Keystroke, WindowBounds, WindowOptions,
@@ -61,6 +61,8 @@ impl Drop for ChildGuard {
         self.shutdown();
     }
 }
+
+const UNSEEN_PROVIDER: &str = "provider-from-the-future";
 
 fn write_synthetic_af_cli(
     bin_dir: &Path,
@@ -451,11 +453,50 @@ async fn prepare_factory_throttle(client: &DeskClient, data_dir: &Path) {
         "{state:?}"
     );
     assert!(state.start_throttle.is_none());
+    assert!(state.worker_refusal.is_none());
+    queue_factory_item(data_dir, pid);
+    client
+        .patch_project_settings(
+            pid,
+            &ProjectSettingsPatch {
+                default_provider: Some(Some(UNSEEN_PROVIDER.into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("choose a provider the server does not know");
     write_cost(None, 1);
     client
         .trigger_factory_control(pid, "factory/tick", None)
         .await
         .expect("unknown cost pass");
+}
+
+fn queue_factory_item(data_dir: &Path, project_id: &str) {
+    let item = json!({
+        "id": "item-refused",
+        "issue": {
+            "repo": "acme/demo", "number": 7, "title": "Waiting work",
+            "author": "owner", "labels": [], "created_at": 1_764_892_800
+        },
+        "work_type": "bug",
+        "trust": "trusted",
+        "last_request_id": "req-refused",
+        "data": { "stage": "queued", "request_id": "req-refused" }
+    });
+    let sql = format!(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at) \
+         VALUES ('item-refused', '{project_id}', 'queued', 'issue:acme/demo#7', '{item}', \
+         '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z');"
+    );
+    let status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(sql)
+        .status()
+        .expect("run sqlite3");
+    assert!(status.success(), "seed queued factory item: {status}");
 }
 
 async fn create_project_chat(client: &DeskClient, title: String) -> String {
@@ -1147,6 +1188,9 @@ async fn verify_factory_readouts(
                 Some(12.5)
             );
             assert_eq!(pane.spend_today_usd(), None);
+            let refusal = state.worker_refusal.as_ref().expect("worker refused");
+            assert_eq!(refusal.code, "unknown_provider");
+            assert_eq!(refusal.provider.as_deref(), Some(UNSEEN_PROVIDER));
         })
         .expect("check decoded throttle and stale spend");
     labels.borrow_mut().clear();
@@ -1157,6 +1201,7 @@ async fn verify_factory_readouts(
     for expected in [
         "fi-start-throttle:비용을 확인하지 못해 새 실행 시작을 멈춤 (cost_unknown) usd_missing",
         "fi-spend-today-readout:오늘 사용 · 비용 미확인",
+        "fi-worker-refusal:새 작업을 시작하지 않아요. 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요.",
     ] {
         assert!(
             labels.borrow().iter().any(|(text, bounds)| text == expected

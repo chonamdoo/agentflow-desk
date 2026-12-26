@@ -8,6 +8,9 @@ import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
+import com.agentflow.mobile.core.network.dto.HostResourcesRealtimeParser
+import com.agentflow.mobile.core.network.dto.TaggedHostReconnectEvent
+import com.agentflow.mobile.core.network.dto.TaggedHostResourcesEvent
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
@@ -20,6 +23,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
@@ -257,6 +263,12 @@ object DeskRealtimeEventParser {
                 (payload.optionalString("sessionId") ?: envelopeSessionId)?.let {
                     DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
                 }
+
+            "bot.approval.created",
+            "bot.approval.approved",
+            "bot.approval.denied",
+            "bot.approval.consumed",
+            -> DeskRealtimeEvent.BotApprovalsChanged(timestampMs)
 
             "bot.page_updated" -> {
                 val botId = payload.optionalString("botId") ?: return null
@@ -516,6 +528,17 @@ class DeskRealtimeClient(
     private val initialReconnectDelayMs: Long = 1_000L,
     private val maxReconnectDelayMs: Long = 15_000L,
 ) {
+    private val hostResourcesBus = MutableSharedFlow<TaggedHostResourcesEvent>(
+        extraBufferCapacity = 32,
+    )
+    private val hostReconnectedBus = MutableSharedFlow<TaggedHostReconnectEvent>(
+        extraBufferCapacity = 16,
+    )
+
+    fun hostResourcesEvents(): SharedFlow<TaggedHostResourcesEvent> = hostResourcesBus.asSharedFlow()
+
+    fun hostReconnectedEvents(): SharedFlow<TaggedHostReconnectEvent> = hostReconnectedBus.asSharedFlow()
+
     fun clearConnectionId() {
         connectionIdStore?.clearAll()
     }
@@ -646,6 +669,14 @@ class DeskRealtimeClient(
                             }
                             webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
                             val hadHandshake = hasCompletedHandshake.getAndSet(true)
+                            if (hadHandshake) {
+                                hostReconnectedBus.tryEmit(
+                                    TaggedHostReconnectEvent(
+                                        baseUrl = baseUrl.trim().trimEnd('/'),
+                                        binding = binding,
+                                    ),
+                                )
+                            }
                             if (hadHandshake || includeConnectionLifecycle) {
                                 trySend(
                                     DeskRealtimeEvent.Reconnected(
@@ -666,6 +697,12 @@ class DeskRealtimeClient(
                                     lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
                                 }
                             }
+                            hostReconnectedBus.tryEmit(
+                                TaggedHostReconnectEvent(
+                                    baseUrl = baseUrl.trim().trimEnd('/'),
+                                    binding = binding,
+                                ),
+                            )
                             trySend(
                                 DeskRealtimeEvent.Reconnected(
                                     reason = resync.reason,
@@ -680,6 +717,17 @@ class DeskRealtimeClient(
                         }
                         val events = DeskRealtimeEventParser.parseFrame(text)
                         events.forEach { event -> trySend(event) }
+                        val normalizedBase = baseUrl.trim().trimEnd('/')
+                        val resourceEvents = HostResourcesRealtimeParser.parseFrames(text)
+                        resourceEvents.forEach { resourceEvent ->
+                            hostResourcesBus.tryEmit(
+                                TaggedHostResourcesEvent(
+                                    baseUrl = normalizedBase,
+                                    binding = binding,
+                                    event = resourceEvent,
+                                ),
+                            )
+                        }
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

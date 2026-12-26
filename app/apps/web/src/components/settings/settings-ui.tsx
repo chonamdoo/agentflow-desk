@@ -5,8 +5,8 @@ import {
   type SettingsPatch,
   type Snapshot,
 } from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useRef } from "react";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { usageKeys } from "@/components/usage/api";
@@ -21,6 +21,17 @@ import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 const fallback = defaultSettings();
 
 const featureStatusKey = ["settings", "feature-status"] as const;
+const settingsMutationSeqByClient = new WeakMap<QueryClient, number>();
+
+function nextSettingsMutationSeq(queryClient: QueryClient): number {
+  const next = (settingsMutationSeqByClient.get(queryClient) ?? 0) + 1;
+  settingsMutationSeqByClient.set(queryClient, next);
+  return next;
+}
+
+function isLatestSettingsMutationSeq(queryClient: QueryClient, seq: number): boolean {
+  return settingsMutationSeqByClient.get(queryClient) === seq;
+}
 
 export function useFeatureStatus(opts: { enabled?: boolean } = {}) {
   const client = useClient();
@@ -57,7 +68,6 @@ export function useSettings(): {
   const client = useClient();
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
-  const mutationSeqRef = useRef(0);
   const m = useMutation({
     mutationFn: async ({
       patch,
@@ -73,7 +83,7 @@ export function useSettings(): {
       return { next, hasThemePatch, themeGeneration, seq };
     },
     onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }) => {
-      if (seq !== mutationSeqRef.current) return;
+      if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
       if (hasThemePatch && !staleTheme) {
         hydrateThemeFromServer(next.appearance.theme, themeGeneration);
@@ -82,7 +92,7 @@ export function useSettings(): {
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
       ]);
-      if (seq !== mutationSeqRef.current) return;
+      if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
         if (!s) return s;
         if (staleTheme) {
@@ -121,20 +131,18 @@ export function useSettings(): {
   return {
     settings,
     update: (patch) => {
-      mutationSeqRef.current += 1;
       m.mutate({
         patch,
         themeGeneration: getThemeRuntimeMeta().choiceGeneration,
-        seq: mutationSeqRef.current,
+        seq: nextSettingsMutationSeq(queryClient),
       });
     },
     updateAsync: async (patch) => {
-      mutationSeqRef.current += 1;
       return (
         await m.mutateAsync({
           patch,
           themeGeneration: getThemeRuntimeMeta().choiceGeneration,
-          seq: mutationSeqRef.current,
+          seq: nextSettingsMutationSeq(queryClient),
         })
       ).next;
     },

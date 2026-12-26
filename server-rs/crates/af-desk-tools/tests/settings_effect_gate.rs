@@ -170,7 +170,7 @@ fn toggling_nested_enabled_changes_behavior() {
         &registry_file,
         format!(
             r#"{{
-  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
+  "schemaSource": "server-rs/crates/af-desk-db-base/src/settings.rs",
   "schemaFunction": "default_settings_json",
   "entries": [
     {{
@@ -545,7 +545,7 @@ pub fn default_settings_json() -> &'static str {
     fs::write(
         &registry_file,
         r#"{
-  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
+  "schemaSource": "server-rs/crates/af-desk-db-base/src/settings.rs",
   "schemaFunction": "default_settings_json",
   "entries": [
     {

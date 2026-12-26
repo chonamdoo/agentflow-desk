@@ -579,6 +579,20 @@ class DeskMappersTest {
     }
 
     @Test
+    fun factoryWorkerRefusalTitleIsShownForAProviderTheAppHasNeverSeen() {
+        val title = "데모: 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요."
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            InboxItemDto.serializer(),
+            """{"id":"factory:p1:worker:provider-from-the-future:unknown_provider","kind":"message","status":"open","title":"$title","body":"공장이 새 작업을 시작하지 않아요.","projectId":"p1","createdAt":"2026-12-22T00:00:00Z"}""",
+        )
+        val entry = DeskMappers.mapNotification(dto)
+        assertEquals(title, entry.title)
+        assertTrue(entry.isOpen)
+        assertFalse(entry.isError)
+        assertTrue(entry.kindTag.isNotBlank())
+    }
+
+    @Test
     fun attachStalledInboxItemDecodesToNeedsYouToneAndUnknownKindFallsBackSafely() {
         val json = Json { ignoreUnknownKeys = true }
         val stalledDto = json.decodeFromString(
@@ -602,5 +616,75 @@ class DeskMappersTest {
         assertEquals("알림", unknown.kindTag)
         assertEquals("알림", unknown.title)
         assertFalse(unknown.isError)
+    }
+
+    @Test
+    fun skillScriptApprovalDecodesServerPayloadAndKeepsPlainApprovalUnchanged() {
+        val json = Json { ignoreUnknownKeys = true }
+        val payloadSha = "d".repeat(64)
+        val treeSha = "e".repeat(64)
+        val fileSha = "f".repeat(64)
+        val scriptDto = json.decodeFromString(
+            com.agentflow.mobile.core.network.dto.BotApprovalDto.serializer(),
+            """
+            {
+              "approvalId": "apr-script-1",
+              "cardId": "apr:apr-script-1",
+              "kind": "approval",
+              "botId": "bot-a",
+              "botName": "Script Bot",
+              "runId": "run-1",
+              "actionId": "skill_script:sk-script",
+              "actionClass": "write_scoped",
+              "descriptor": {
+                "tool": "skill_script",
+                "actionClass": "write_scoped",
+                "target": "Script Skill"
+              },
+              "reversible": false,
+              "tainted": true,
+              "payloadSha256": "$payloadSha",
+              "policyEpoch": 3,
+              "status": "pending",
+              "createdAt": 1797077379232,
+              "expiresAt": "2026-12-12T12:24:39.232Z",
+              "approvedAt": null,
+              "consumedAt": null,
+              "approvedBy": null,
+              "channel": null,
+              "source": "bot_approval",
+              "isAfItem": false,
+              "questionOptions": [],
+              "skillScript": {
+                "skillId": "sk-script",
+                "skillName": "Script Skill",
+                "treeSha256": "$treeSha",
+                "files": [
+                  { "relPath": "scripts/run.sh", "sha256": "$fileSha", "bytes": 7 }
+                ],
+                "keptUntil": "content_or_policy_change"
+              }
+            }
+            """.trimIndent(),
+        )
+        val mapped = DeskMappers.mapApproval(scriptDto, null)
+        val script = mapped.skillScript!!
+        assertEquals("sk-script", script.skillId)
+        assertEquals("Script Skill", script.skillName)
+        assertEquals(treeSha, script.treeSha256)
+        assertEquals("content_or_policy_change", script.keptUntil)
+        assertEquals(1, script.files.size)
+        assertEquals("scripts/run.sh", script.files[0].relPath)
+        assertEquals(fileSha, script.files[0].sha256)
+        assertEquals(7L, script.files[0].bytes)
+        assertEquals(ActionClass.WRITE_LOCAL, mapped.descriptor.actionClass)
+
+        val card = DeskMappers.mapBoard(null, listOf(mapped), now).single()
+        assertEquals("Script Skill", card.title)
+        assertEquals("스크립트 스킬", card.kindTag)
+        assertFalse(card.title.contains("skill_script"))
+
+        val plain = DeskMappers.mapApproval(scriptDto.copy(skillScript = null), null)
+        assertNull(plain.skillScript)
     }
 }

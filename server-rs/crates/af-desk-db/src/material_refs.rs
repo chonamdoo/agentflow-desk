@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
 
 use crate::room_summary::load_queue_launch_record;
@@ -10,32 +11,7 @@ use crate::rooms::{load_room_meta, set_room_meta_tx};
 use crate::write::{set_policy_flag_on_tx, with_write_tx};
 use crate::{DbError, DeskDb};
 
-pub const MATERIAL_REF_KEY: &str = "materialRef";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MaterialRef {
-    pub id: String,
-    pub project_id: String,
-    pub sha256: String,
-    pub kind: String,
-}
-
-impl MaterialRef {
-    pub fn from_payload(payload: &Value) -> Result<Option<Self>, DbError> {
-        match payload.get(MATERIAL_REF_KEY) {
-            None | Some(Value::Null) => Ok(None),
-            Some(raw) => {
-                serde_json::from_value(raw.clone())
-                    .map(Some)
-                    .map_err(|_| DbError::InvalidInput {
-                        code: "invalid_material_ref",
-                        message: "materialRef requires id, projectId, sha256 and kind.".to_string(),
-                    })
-            }
-        }
-    }
-}
+pub use af_desk_db_core::{MATERIAL_REF_KEY, MaterialRef};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MaterialOwner {

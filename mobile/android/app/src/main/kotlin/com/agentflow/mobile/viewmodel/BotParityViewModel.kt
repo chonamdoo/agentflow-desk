@@ -490,6 +490,7 @@ class BotParityViewModel private constructor(
                     _state.update { it.copy(dashboardError = whyDecisionCannotBeConfirmed(shown, items)) }
                     return@launch
                 }
+                val expectedVersion = (latest as? BotDashboardSnapshot.Active)?.decisionsVersion
                 val updated = repository.updateDecisions(
                     host,
                     botId,
@@ -502,14 +503,24 @@ class BotParityViewModel private constructor(
                             evidenceLinks = item.evidenceLinks,
                         )
                     },
+                    expectedDecisionsVersion = expectedVersion,
                 ).getOrElse { err ->
-                    showDashboardFailure(expectedBinding, host, botId, err)
+                    if (isDecisionsConflict(err)) {
+                        showDecisionsAgain(expectedBinding, host, botId)
+                    } else {
+                        showDashboardFailure(expectedBinding, host, botId, err)
+                    }
                     return@launch
                 }
                 if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { current ->
                         val active = current.dashboard as? BotDashboardSnapshot.Active
-                        current.copy(dashboard = active?.copy(decisionItems = updated) ?: current.dashboard)
+                        current.copy(
+                            dashboard = active?.copy(
+                                decisionItems = updated,
+                                decisionsVersion = null,
+                            ) ?: current.dashboard,
+                        )
                     }
                 }
             } finally {
@@ -540,6 +551,48 @@ class BotParityViewModel private constructor(
                 "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
             else -> "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
         }
+    }
+
+    private suspend fun showDecisionsAgain(expectedBinding: Long, host: HostProfile, botId: String) {
+        if (!isCurrentBinding(expectedBinding, host, botId)) return
+        val latest = repository.loadDashboard(host, botId).getOrElse { err ->
+            if (!isCurrentBinding(expectedBinding, host, botId)) return
+            val gone = (err as? ParityFailureException)?.isGone == true
+            _state.update {
+                it.copy(
+                    dashboard = if (gone) null else it.dashboard,
+                    dashboardRevoked = gone,
+                    dashboardError = when {
+                        gone -> err.message
+                        isLostOnTheWay(err) -> DECISION_CONFLICT_NOT_READ_AGAIN
+                        else -> err.message
+                    },
+                )
+            }
+            return
+        }
+        if (!isCurrentBinding(expectedBinding, host, botId)) return
+        _state.update {
+            it.copy(
+                dashboard = latest,
+                dashboardRevoked = false,
+                dashboardError = DECISION_CONFLICT_SHOWN_AGAIN,
+            )
+        }
+    }
+
+    private fun isDecisionsConflict(err: Throwable): Boolean {
+        val failure = err as? ParityFailureException ?: return false
+        return (failure.httpStatus == 409 || failure.isConflict) &&
+            failure.code.trim().lowercase() == "dashboard_decisions_conflict"
+    }
+
+    private fun isLostOnTheWay(err: Throwable): Boolean {
+        val failure = err as? ParityFailureException ?: return false
+        val status = failure.httpStatus
+        return failure.code == "network_error" ||
+            (status != null && status in 500..599) ||
+            failure.code.lowercase() in DECISION_SERVER_FAILURE_CODES
     }
 
     private fun showDashboardFailure(expectedBinding: Long, host: HostProfile, botId: String, err: Throwable) {
@@ -823,3 +876,16 @@ class BotParityViewModel private constructor(
         }
     }
 }
+
+private const val DECISION_CONFLICT_SHOWN_AGAIN =
+    "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요."
+private const val DECISION_CONFLICT_NOT_READ_AGAIN =
+    "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요."
+private val DECISION_SERVER_FAILURE_CODES = setOf(
+    "database_error",
+    "internal_error",
+    "http_500",
+    "http_502",
+    "http_503",
+    "http_504",
+)

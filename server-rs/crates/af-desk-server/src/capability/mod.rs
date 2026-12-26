@@ -10,7 +10,7 @@ mod studio;
 
 pub use sessions::{
     APPROVED_RECALL_PREREQUISITES_VERIFIED, approved_recall_state_for_data_dir,
-    conversation_quote_state, conversation_quote_state_for_data_dir,
+    conversation_quote_state, conversation_quote_state_for_data_dir, inline_reports_state,
     pm_work_tasks_enabled_for_data_dir,
 };
 
@@ -159,6 +159,7 @@ pub struct ProbeCtx<'a> {
     cli_auto_update: Option<State>,
     af_cli_capabilities: Option<AfCliCapabilitySummary>,
     completion_checks_override: Option<State>,
+    inline_reports_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
 }
 
@@ -178,6 +179,7 @@ impl<'a> ProbeCtx<'a> {
             cli_auto_update: None,
             af_cli_capabilities: None,
             completion_checks_override: None,
+            inline_reports_override: None,
             direct_api: None,
         }
     }
@@ -293,6 +295,17 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn completion_checks_override(&self) -> Option<State> {
         self.completion_checks_override
+    }
+
+    pub fn with_inline_reports_state(self, state: State) -> Self {
+        Self {
+            inline_reports_override: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn inline_reports_override(&self) -> Option<State> {
+        self.inline_reports_override
     }
 
     pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {

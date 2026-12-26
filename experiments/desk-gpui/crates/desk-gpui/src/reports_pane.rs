@@ -43,6 +43,7 @@ const REPORTS_MAX_WIDTH_PX: f32 = dim::legacy::D1040;
 const DAILY_BAR_MAX_WIDTH_PX: f32 = space::S8U;
 const MS_PER_SECOND: i64 = 1_000;
 const TZ_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
+const REPORTS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 fn compute_local_tz_offset_minutes() -> i32 {
     std::process::Command::new("date")
@@ -175,11 +176,11 @@ pub struct ReportsPaneCallbacks {
     pub on_load_report: Arc<dyn Fn(u64, UsageReportQuery) + Send + Sync>,
     pub on_load_breakdown: Arc<dyn Fn(u64, UsageBreakdownRequest) + Send + Sync>,
     pub on_load_limits: Arc<dyn Fn() + Send + Sync>,
-    pub on_load_budgets: Arc<dyn Fn(i32) + Send + Sync>,
-    pub on_load_settings: Arc<dyn Fn() + Send + Sync>,
-    pub on_save_settings: Arc<dyn Fn(UsageSettings) + Send + Sync>,
+    pub on_load_budgets: Arc<dyn Fn(u64, i32) + Send + Sync>,
+    pub on_load_settings: Arc<dyn Fn(u64) + Send + Sync>,
+    pub on_save_settings: Arc<dyn Fn(u64, UsageSettings) + Send + Sync>,
     pub on_load_session: Arc<dyn Fn(u64, String, UsageReportQuery) + Send + Sync>,
-    pub on_load_project: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_load_project: Arc<dyn Fn(u64, String) + Send + Sync>,
     pub on_export_csv: Arc<dyn Fn(UsageReportQuery) + Send + Sync>,
     pub on_open_session: Arc<dyn Fn(String) + Send + Sync>,
     pub on_back_to_settings: Arc<dyn Fn() + Send + Sync>,
@@ -495,13 +496,18 @@ pub struct ReportsPane {
     quota_accounts: Vec<ReportQuotaAccount>,
     budgets: Option<UsageBudgetsResponse>,
     budgets_error: Option<String>,
+    budgets_gen: u64,
     settings_resp: Option<UsageSettingsResponse>,
+    settings_gen: u64,
     selected_session_id: Option<String>,
     session_gen: u64,
     session_usage: Option<UsageSessionSummary>,
     session_loading: bool,
     session_error: Option<String>,
     project_usage: Option<UsageProjectSummary>,
+    project_gen: u64,
+    loaded_scope: Option<(String, String, Option<String>, UsageBreakdownDimension, i32)>,
+    last_loaded_at: Option<Instant>,
     adding_budget: bool,
     draft_budget_project_id: Option<String>,
     draft_budget_period: String,
@@ -558,13 +564,18 @@ impl ReportsPane {
             quota_accounts: Vec::new(),
             budgets: None,
             budgets_error: None,
+            budgets_gen: 0,
             settings_resp: None,
+            settings_gen: 0,
             selected_session_id: None,
             session_gen: 0,
             session_usage: None,
             session_loading: false,
             session_error: None,
             project_usage: None,
+            project_gen: 0,
+            loaded_scope: None,
+            last_loaded_at: None,
             adding_budget: false,
             draft_budget_project_id: None,
             draft_budget_period: "daily".to_string(),
@@ -648,17 +659,108 @@ impl ReportsPane {
         cx.notify();
     }
 
+    fn current_scope_key(&self) -> (String, String, Option<String>, UsageBreakdownDimension, i32) {
+        (
+            self.from_date.clone(),
+            self.to_date.clone(),
+            self.selected_project_id.clone(),
+            self.dimension,
+            self.tz_offset_minutes,
+        )
+    }
+
+    fn request_budgets(&mut self) {
+        self.budgets_gen = self.budgets_gen.wrapping_add(1).max(1);
+        (self.callbacks.on_load_budgets)(self.budgets_gen, self.tz_offset_minutes);
+    }
+
+    fn request_settings(&mut self) {
+        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
+        (self.callbacks.on_load_settings)(self.settings_gen);
+    }
+
+    fn save_settings(&mut self, next: UsageSettings) {
+        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
+        self.saving_settings = true;
+        (self.callbacks.on_save_settings)(self.settings_gen, next);
+    }
+
+    fn request_project(&mut self, pid: String) {
+        self.project_gen = self.project_gen.wrapping_add(1).max(1);
+        (self.callbacks.on_load_project)(self.project_gen, pid);
+    }
+
+    fn has_complete_scope_data(&self) -> bool {
+        !self.report_loading
+            && self.report.is_some()
+            && self.report_error.is_none()
+            && self.breakdown.is_some()
+            && self.limits.is_some()
+            && self.limits_error.is_none()
+            && self.budgets.is_some()
+            && self.budgets_error.is_none()
+            && self.settings_resp.is_some()
+            && (self.selected_project_id.is_none() || self.project_usage.is_some())
+    }
+
+    fn mark_loaded_if_ready(&mut self) {
+        if self.has_complete_scope_data() {
+            self.last_loaded_at = Some(Instant::now());
+        }
+    }
+
+    fn select_project_filter(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        reset_for_project_change(
+            &mut self.selected_project_id,
+            &mut self.project_usage,
+            &mut self.project_gen,
+            &mut self.last_loaded_at,
+            project_id.clone(),
+        );
+        self.tz_offset_minutes = local_tz_offset_minutes();
+        self.loaded_scope = Some(self.current_scope_key());
+        if let Some(pid) = project_id {
+            self.request_project(pid);
+        }
+        self.reload_report_and_breakdown(cx);
+    }
+
+    pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        let tz = local_tz_offset_minutes();
+        let key = (
+            self.from_date.clone(),
+            self.to_date.clone(),
+            self.selected_project_id.clone(),
+            self.dimension,
+            tz,
+        );
+        let skip = should_skip_reports_ensure_loaded(
+            self.loaded_scope.as_ref() == Some(&key),
+            self.report_loading,
+            self.last_loaded_at,
+            REPORTS_CACHE_TTL,
+            Instant::now(),
+            self.has_complete_scope_data(),
+        );
+        if skip {
+            return;
+        }
+        self.reload_all(cx);
+    }
+
     /// Loads report, breakdown, rate limits, budgets, and usage settings from `server-rs`.
     pub fn reload_all(&mut self, cx: &mut Context<Self>) {
         self.tz_offset_minutes = local_tz_offset_minutes();
+        self.loaded_scope = Some(self.current_scope_key());
+        self.last_loaded_at = None;
         self.limits_error = None;
         self.budgets_error = None;
         self.reload_report_and_breakdown(cx);
         (self.callbacks.on_load_limits)();
-        (self.callbacks.on_load_budgets)(self.tz_offset_minutes);
-        (self.callbacks.on_load_settings)();
+        self.request_budgets();
+        self.request_settings();
         if let Some(pid) = self.selected_project_id.clone() {
-            (self.callbacks.on_load_project)(pid);
+            self.request_project(pid);
         }
         cx.notify();
     }
@@ -766,8 +868,10 @@ impl ReportsPane {
             Ok(report) => {
                 self.report_error = None;
                 self.report = Some(report);
+                self.mark_loaded_if_ready();
             }
             Err(err) => {
+                self.last_loaded_at = None;
                 self.report_error = Some(err);
             }
         }
@@ -787,8 +891,10 @@ impl ReportsPane {
         match result {
             Ok(resp) => {
                 self.breakdown = Some(resp);
+                self.mark_loaded_if_ready();
             }
             Err(_) => {
+                self.last_loaded_at = None;
                 self.breakdown = None;
             }
         }
@@ -796,9 +902,30 @@ impl ReportsPane {
     }
 
     pub(crate) fn clear_connection_quota(&mut self, cx: &mut Context<Self>) {
+        self.report_gen = self.report_gen.wrapping_add(1);
+        self.breakdown_gen = self.breakdown_gen.wrapping_add(1);
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.budgets_gen = self.budgets_gen.wrapping_add(1);
+        self.settings_gen = self.settings_gen.wrapping_add(1);
+        self.project_gen = self.project_gen.wrapping_add(1);
+        self.loaded_scope = None;
+        self.last_loaded_at = None;
         self.quota_accounts.clear();
         self.limits = None;
         self.limits_error = None;
+        self.report = None;
+        self.report_loading = false;
+        self.report_error = None;
+        self.breakdown = None;
+        self.budgets = None;
+        self.budgets_error = None;
+        self.settings_resp = None;
+        self.saving_settings = false;
+        self.selected_session_id = None;
+        self.session_usage = None;
+        self.session_loading = false;
+        self.session_error = None;
+        self.project_usage = None;
         cx.notify();
     }
 
@@ -832,8 +959,10 @@ impl ReportsPane {
             Ok(limits) => {
                 self.limits_error = None;
                 self.limits = Some(limits);
+                self.mark_loaded_if_ready();
             }
             Err(err) => {
+                self.last_loaded_at = None;
                 self.limits = None;
                 self.limits_error = Some(err);
             }
@@ -844,15 +973,21 @@ impl ReportsPane {
     /// Applies a completed `GET /api/usage/budgets` response.
     pub fn apply_budgets_result(
         &mut self,
+        request_gen: u64,
         result: Result<UsageBudgetsResponse, String>,
         cx: &mut Context<Self>,
     ) {
+        if !should_apply_report_response(self.budgets_gen, request_gen) {
+            return;
+        }
         match result {
             Ok(budgets) => {
                 self.budgets_error = None;
                 self.budgets = Some(budgets);
+                self.mark_loaded_if_ready();
             }
             Err(err) => {
+                self.last_loaded_at = None;
                 self.budgets = None;
                 self.budgets_error = Some(err);
             }
@@ -863,10 +998,14 @@ impl ReportsPane {
     /// Applies a completed `GET /api/usage/settings` or `PUT /api/usage/settings` response.
     pub fn apply_settings_result(
         &mut self,
+        request_gen: u64,
         result: Result<UsageSettingsResponse, String>,
         saved: bool,
         cx: &mut Context<Self>,
     ) {
+        if !should_apply_report_response(self.settings_gen, request_gen) {
+            return;
+        }
         self.saving_settings = false;
         match result {
             Ok(mut resp) => {
@@ -882,14 +1021,19 @@ impl ReportsPane {
                 );
                 self.settings_resp = Some(resp);
                 if saved {
+                    self.last_loaded_at = None;
                     self.notice =
                         Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
-                    (self.callbacks.on_load_budgets)(self.tz_offset_minutes);
+                    self.request_budgets();
+                } else {
+                    self.mark_loaded_if_ready();
                 }
             }
             Err(err) => {
                 if saved {
                     self.notice = Some((format!("설정 저장 실패: {err}"), true));
+                } else if self.settings_resp.is_none() {
+                    self.last_loaded_at = None;
                 }
             }
         }
@@ -949,12 +1093,22 @@ impl ReportsPane {
     /// Applies a completed `GET /api/usage/projects/{id}` response.
     pub fn apply_project_usage_result(
         &mut self,
+        request_gen: u64,
+        project_id: &str,
         result: Result<UsageProjectSummary, String>,
         cx: &mut Context<Self>,
     ) {
+        if !should_apply_report_response(self.project_gen, request_gen)
+            || self.selected_project_id.as_deref() != Some(project_id)
+        {
+            return;
+        }
         if let Ok(summary) = result {
             self.project_usage = Some(summary);
+            self.mark_loaded_if_ready();
             cx.notify();
+        } else {
+            self.last_loaded_at = None;
         }
     }
 
@@ -1028,9 +1182,8 @@ impl ReportsPane {
         });
         next.rate_limit_warn_percent = rate_warn;
         self.adding_budget = false;
-        self.saving_settings = true;
         self.notice = None;
-        (self.callbacks.on_save_settings)(next);
+        self.save_settings(next);
         cx.notify();
     }
 
@@ -1041,8 +1194,7 @@ impl ReportsPane {
             .map(|r| r.settings.clone())
             .unwrap_or_default();
         next.budgets.retain(|b| b.id != budget_id);
-        self.saving_settings = true;
-        (self.callbacks.on_save_settings)(next);
+        self.save_settings(next);
         cx.notify();
     }
 
@@ -1065,9 +1217,8 @@ impl ReportsPane {
         } else {
             return;
         }
-        self.saving_settings = true;
         self.notice = None;
-        (self.callbacks.on_save_settings)(next);
+        self.save_settings(next);
         cx.notify();
     }
 
@@ -1085,8 +1236,7 @@ impl ReportsPane {
             .map(|r| r.settings.clone())
             .unwrap_or_default();
         next.rate_limit_warn_percent = rate_warn;
-        self.saving_settings = true;
-        (self.callbacks.on_save_settings)(next);
+        self.save_settings(next);
         cx.notify();
     }
 
@@ -2350,6 +2500,9 @@ pub fn render_reports_inner(
                     let (from, to) = preset_date_range(preset_val, today);
                     this.from_date = from;
                     this.to_date = to;
+                    this.tz_offset_minutes = local_tz_offset_minutes();
+                    this.last_loaded_at = None;
+                    this.loaded_scope = Some(this.current_scope_key());
                     this.reload_report_and_breakdown(cx);
                 });
             });
@@ -2479,9 +2632,7 @@ pub fn render_reports_inner(
     if let Some(pane) = pane_entity.clone() {
         proj_all_chip = proj_all_chip.on_click(move |_, _, app| {
             pane.update(app, |this, cx| {
-                this.selected_project_id = None;
-                this.project_usage = None;
-                this.reload_report_and_breakdown(cx);
+                this.select_project_filter(None, cx);
             });
         });
     }
@@ -2507,9 +2658,7 @@ pub fn render_reports_inner(
             chip = chip.on_click(move |_, _, app| {
                 let pid = pid.clone();
                 pane.update(app, |this, cx| {
-                    this.selected_project_id = Some(pid.clone());
-                    (this.callbacks.on_load_project)(pid);
-                    this.reload_report_and_breakdown(cx);
+                    this.select_project_filter(Some(pid), cx);
                 });
             });
         }
@@ -2533,6 +2682,9 @@ pub fn render_reports_inner(
             chip = chip.on_click(move |_, _, app| {
                 pane.update(app, |this, cx| {
                     this.dimension = dim;
+                    this.tz_offset_minutes = local_tz_offset_minutes();
+                    this.last_loaded_at = None;
+                    this.loaded_scope = Some(this.current_scope_key());
                     this.reload_breakdown_for_current_scope(cx);
                 });
             });
@@ -3752,6 +3904,36 @@ impl Render for ReportsPane {
     }
 }
 
+fn should_skip_reports_ensure_loaded(
+    same_scope: bool,
+    report_loading: bool,
+    last_loaded_at: Option<Instant>,
+    ttl: Duration,
+    now: Instant,
+    has_complete_data: bool,
+) -> bool {
+    if !same_scope {
+        return false;
+    }
+    if report_loading {
+        return true;
+    }
+    has_complete_data && last_loaded_at.is_some_and(|at| now.saturating_duration_since(at) < ttl)
+}
+
+fn reset_for_project_change(
+    selected_project_id: &mut Option<String>,
+    project_usage: &mut Option<UsageProjectSummary>,
+    project_gen: &mut u64,
+    last_loaded_at: &mut Option<Instant>,
+    next: Option<String>,
+) {
+    *selected_project_id = next;
+    *project_usage = None;
+    *project_gen = project_gen.wrapping_add(1);
+    *last_loaded_at = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4260,5 +4442,74 @@ mod tests {
         assert_eq!(UsageBreakdownDimension::AfTask.as_str(), "af_task");
         assert_eq!(UsageBreakdownDimension::AfRun.label_ko(), "실행");
         assert_eq!(UsageBreakdownDimension::AfTask.label_ko(), "작업");
+    }
+
+    #[test]
+    fn reports_ensure_loaded_respects_ttl_and_same_scope_inflight() {
+        let base = Instant::now();
+        assert!(should_skip_reports_ensure_loaded(
+            true,
+            true,
+            None,
+            REPORTS_CACHE_TTL,
+            base,
+            false
+        ));
+        assert!(!should_skip_reports_ensure_loaded(
+            false,
+            true,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base,
+            true
+        ));
+        assert!(should_skip_reports_ensure_loaded(
+            true,
+            false,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base + Duration::from_secs(29),
+            true
+        ));
+        assert!(!should_skip_reports_ensure_loaded(
+            true,
+            false,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base + REPORTS_CACHE_TTL,
+            true
+        ));
+        assert!(!should_skip_reports_ensure_loaded(
+            true,
+            false,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base,
+            false
+        ));
+    }
+
+    #[test]
+    fn switching_project_filter_clears_previous_project_usage_and_cache_timestamp() {
+        let mut selected = Some("proj-a".to_string());
+        let mut usage = Some(UsageProjectSummary {
+            project_id: "proj-a".to_string(),
+            ..Default::default()
+        });
+        let mut project_gen = 4u64;
+        let mut last_loaded_at = Some(Instant::now());
+
+        reset_for_project_change(
+            &mut selected,
+            &mut usage,
+            &mut project_gen,
+            &mut last_loaded_at,
+            Some("proj-b".to_string()),
+        );
+
+        assert_eq!(selected.as_deref(), Some("proj-b"));
+        assert!(usage.is_none());
+        assert_eq!(project_gen, 5);
+        assert!(last_loaded_at.is_none());
     }
 }
