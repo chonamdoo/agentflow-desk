@@ -896,30 +896,32 @@ fn workflow_defaults_provider_and_steps_follow_provider_registry() {
             ),
             "{invalid}: {err:?}"
         );
-        let step_err = db
-            .patch_settings_json(
-                &dir,
-                &json!({
-                    "af": {
-                        "workflowDefaults": {
-                            "wf-reg": {
-                                "steps": { "plan": { "provider": invalid } }
+        if invalid != "gemini" {
+            let step_err = db
+                .patch_settings_json(
+                    &dir,
+                    &json!({
+                        "af": {
+                            "workflowDefaults": {
+                                "wf-reg": {
+                                    "steps": { "plan": { "provider": invalid } }
+                                }
                             }
                         }
+                    }),
+                )
+                .expect_err("unregistered step provider must fail");
+            assert!(
+                matches!(
+                    step_err,
+                    DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        ..
                     }
-                }),
-            )
-            .expect_err("unregistered step provider must fail");
-        assert!(
-            matches!(
-                step_err,
-                DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    ..
-                }
-            ),
-            "step {invalid}: {step_err:?}"
-        );
+                ),
+                "step {invalid}: {step_err:?}"
+            );
+        }
     }
 
     let cleared = db

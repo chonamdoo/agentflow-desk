@@ -188,6 +188,10 @@ fn is_valid_workflow_provider(raw: &str) -> bool {
     ProviderId::resolve(raw).is_some()
 }
 
+fn is_valid_workflow_step_provider(raw: &str) -> bool {
+    is_disable_target(crate::settings::normalize_provider_id(raw))
+}
+
 pub(crate) fn validate_settings_versions(settings: &Value) -> Result<(), DbError> {
     read_settings_schema_version(settings)?;
     if let Some(version) = settings.get("schemaVersion")
@@ -860,7 +864,9 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
                     let step = require_object(step_val, &step_path)?;
                     if let Some(provider) = step.get("provider")
                         && !provider.is_null()
-                        && !provider.as_str().is_some_and(is_valid_workflow_provider)
+                        && !provider
+                            .as_str()
+                            .is_some_and(is_valid_workflow_step_provider)
                     {
                         return Err(invalid_patch(format!(
                             "{step_path}.provider has unknown provider {provider}"
@@ -1713,13 +1719,20 @@ fn sanitize_token_saver(root: &mut Map<String, Value>) {
     }
 }
 
-fn sanitize_workflow_default_entry(w_obj: &mut Map<String, Value>) {
+fn sanitize_workflow_fields(w_obj: &mut Map<String, Value>, allow_retired: bool) {
     if let Some(provider) = w_obj.get("provider")
         && !provider.is_null()
     {
-        match provider.as_str().and_then(ProviderId::resolve) {
-            Some(resolved) => {
-                let canonical = resolved.id();
+        let resolved = provider.as_str().and_then(|raw| {
+            if allow_retired {
+                is_valid_workflow_step_provider(raw)
+                    .then(|| crate::settings::normalize_provider_id(raw))
+            } else {
+                ProviderId::resolve(raw).map(ProviderId::id)
+            }
+        });
+        match resolved {
+            Some(canonical) => {
                 if provider.as_str() != Some(canonical) {
                     w_obj.insert("provider".to_string(), Value::String(canonical.into()));
                 }
@@ -1769,14 +1782,14 @@ fn sanitize_af_sections(root: &mut Map<String, Value>) {
                 let Some(w_obj) = entry.as_object_mut() else {
                     return false;
                 };
-                sanitize_workflow_default_entry(w_obj);
+                sanitize_workflow_fields(w_obj, false);
                 if let Some(steps) = w_obj.get_mut("steps") {
                     if let Some(steps_map) = steps.as_object_mut() {
                         steps_map.retain(|_, step_val| {
                             let Some(step_obj) = step_val.as_object_mut() else {
                                 return false;
                             };
-                            sanitize_workflow_default_entry(step_obj);
+                            sanitize_workflow_fields(step_obj, true);
                             true
                         });
                     } else {
