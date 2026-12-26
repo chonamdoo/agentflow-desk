@@ -58,6 +58,8 @@ import com.agentflow.mobile.core.model.SkillScriptApproval
 import com.agentflow.mobile.core.model.SkillScriptFile
 import com.agentflow.mobile.core.model.SubagentControlPolicy
 import com.agentflow.mobile.core.model.SubagentItem
+import com.agentflow.mobile.core.model.FollowupList
+import com.agentflow.mobile.core.model.FollowupsJsonParser
 import com.agentflow.mobile.core.model.ReportedTodoJsonParser
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -145,6 +147,7 @@ import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.core.network.dto.SessionThreadDto
 import com.agentflow.mobile.core.network.dto.SkillScriptApprovalDto
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.core.network.dto.UsageReportDto
@@ -1195,13 +1198,53 @@ object DeskMappers {
                 ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
                 ?.let(ReportedTodoJsonParser::parse)
         }
+        val activeTodoPlan = com.agentflow.mobile.core.model.ActiveTodoPlanParser.parse(dto.activeTodoPlan)
+        val activeTodoPlanOuterTurnState = activeTodoPlan?.turnId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { turnId -> dto.turns.firstOrNull { it.id == turnId }?.status }
+            ?.let { status -> com.agentflow.mobile.core.model.resolveOuterTurnState(status) }
+        val followups = extractActiveFollowups(sortedItems, threadsById, session.sessionId)
         return ProjectSessionDetail(
             session = session,
             messages = messages,
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
+            activeTodoPlan = activeTodoPlan,
+            activeTodoPlanOuterTurnState = activeTodoPlanOuterTurnState,
             queuedMessages = queuedMessages,
+            followups = followups,
         )
+    }
+
+    private fun extractActiveFollowups(
+        sortedItems: List<SessionItemDto>,
+        threadsById: Map<String, SessionThreadDto>,
+        sessionId: String,
+    ): FollowupList? {
+        val childThreadIds = threadsById.values
+            .filter { !it.parentThreadId.isNullOrBlank() }
+            .map { it.id }
+            .toSet()
+        var targetTurnId: String? = null
+        for (entry in sortedItems.asReversed()) {
+            if (entry.sessionId.isNotBlank() && entry.sessionId != sessionId) continue
+            if (entry.threadId.isNotBlank() && entry.threadId in childThreadIds) continue
+            val entryTurnId = entry.turnId.takeIf { it.isNotBlank() }
+            if (targetTurnId == null && entryTurnId != null) {
+                targetTurnId = entryTurnId
+            } else if (targetTurnId != null && entryTurnId != targetTurnId) {
+                return null
+            }
+            val obj = entry.item as? JsonObject ?: continue
+            val kind = obj["kind"].primitiveContentOrNull()?.trim().orEmpty()
+            if (kind == "followups") {
+                return FollowupsJsonParser.parse(obj, fallbackItemId = "${entry.turnId}:${entry.position}")
+            }
+            if (kind == "user_message") {
+                return null
+            }
+        }
+        return null
     }
 
     private fun JsonElement?.primitiveContentOrNull(): String? =

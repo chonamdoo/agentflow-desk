@@ -12,6 +12,8 @@ import com.agentflow.mobile.core.model.SessionWorkItemStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.model.WorkItemActor
+import com.agentflow.mobile.core.model.WorkItemConflictCode
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -302,6 +304,61 @@ class SessionWorkItemsRepositoryImplTest {
             assertTrue(roCreateErr is SessionWorkItemForbiddenException)
             assertTrue(roPatchErr is SessionWorkItemForbiddenException)
             assertEquals(beforeCount, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun mapsProtectionMetadataDropsUnknownEditorAndHandles400TooManyAndSix409Codes() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val repo = SessionWorkItemsRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{
+                        "sessionId":"sess-1",
+                        "workItems":[
+                            {"id":"w1","sessionId":"sess-1","title":"보호 항목","status":"open","revision":2,"pinned":true,"humanProtected":true,"lastEditor":"human"},
+                            {"id":"w2","sessionId":"sess-1","title":"미지 편집자","status":"open","revision":1,"lastEditor":"future_actor_v9"}
+                        ],
+                        "isRunDoneTruth":false
+                    }""",
+                ),
+            )
+            val snapshot = repo.listWorkItems("sess-1").getOrThrow()
+            assertEquals(true, snapshot.workItems[0].pinned)
+            assertEquals(true, snapshot.workItems[0].humanProtected)
+            assertEquals(WorkItemActor.HUMAN, snapshot.workItems[0].lastEditor)
+            assertEquals(null, snapshot.workItems[1].lastEditor)
+
+            server.enqueue(
+                MockResponse().setResponseCode(400).setBody(
+                    """{"error":{"code":"work_item_limit_exceeded","message":"limit reached"}}""",
+                ),
+            )
+            val limitErr = repo.createWorkItem("sess-1", CreateSessionWorkItemRequest(title = "초과")).exceptionOrNull()
+            assertTrue(limitErr?.message?.contains("200건") == true)
+            assertTrue(limitErr?.message?.contains("HTTP 400") == true)
+
+            WorkItemConflictCode.entries
+                .filter { it != WorkItemConflictCode.LIMIT_EXCEEDED }
+                .forEach { code ->
+                    server.enqueue(
+                        MockResponse().setResponseCode(409).setBody(
+                            """{"error":{"code":"${code.wire}","message":"server detail"}}""",
+                        ),
+                    )
+                    val err = repo.transitionWorkItem(
+                        "sess-1",
+                        "w1",
+                        TransitionSessionWorkItemRequest(SessionWorkItemStatus.IN_PROGRESS, expectedRevision = 2L),
+                    ).exceptionOrNull() as SessionWorkItemConflictException
+                    assertEquals(code.wire, err.errorCode)
+                    assertEquals(code.messageKo, err.message)
+                }
+            assertEquals("세션 작업 항목 최대 개수(200건)를 초과했습니다 (HTTP 400)", WorkItemConflictCode.LIMIT_EXCEEDED.messageKo)
         } finally {
             server.shutdown()
         }

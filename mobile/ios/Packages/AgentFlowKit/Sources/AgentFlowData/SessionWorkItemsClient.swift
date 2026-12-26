@@ -13,6 +13,9 @@ struct SessionWorkItemDTO: Decodable, Sendable {
     let status: String
     let evidenceRef: String?
     let revision: Int
+    let pinned: Bool?
+    let humanProtected: Bool?
+    let lastEditor: String?
     let createdAt: String
     let updatedAt: String
 
@@ -29,6 +32,9 @@ struct SessionWorkItemDTO: Decodable, Sendable {
             status: SessionWorkItemStatus(rawValue: status) ?? .open,
             evidenceRef: evidenceRef,
             revision: revision,
+            pinned: pinned ?? false,
+            humanProtected: humanProtected ?? false,
+            lastEditor: lastEditor.map { WorkItemEditor(rawOptional: $0) },
             createdAt: createdAt,
             updatedAt: updatedAt
         )

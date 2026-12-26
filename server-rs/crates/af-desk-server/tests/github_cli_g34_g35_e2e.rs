@@ -1860,7 +1860,11 @@ echo "$@" >> "{dir}/gh.log"
 mkdir "{dir}/gh.busy" 2>/dev/null || echo overlap >> "{dir}/overlap.log"
 trap 'rmdir "{dir}/gh.busy" 2>/dev/null' EXIT
 if [ -f "{dir}/limited" ]; then
-  echo "API rate limit exceeded for user" >&2
+  if [ -s "{dir}/limited" ]; then
+    cat "{dir}/limited" >&2
+  else
+    echo "API rate limit exceeded for user" >&2
+  fi
   exit 1
 fi
 case "$1 $2" in
@@ -1891,6 +1895,7 @@ case "$1" in
   state-root) echo '{{"resolved":"{dir}/state"}}' ;;
   status)
     case "$*" in *--watch*) sleep 5; exit 0 ;; esac
+    echo "$*" >> "{dir}/af-status.log"
     marks=""
     for done in "{dir}"/recorded/*; do
       run=$(basename "$done")
@@ -2227,10 +2232,9 @@ async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
         limited.held
     );
     let restarted = fx.observer().run_round(60_000, &stop).await;
-    assert_eq!(
-        restarted.read.len(),
-        1,
-        "a restart asks once and waits again"
+    assert!(
+        restarted.read.is_empty(),
+        "a restart keeps waiting without calling GitHub"
     );
 
     fs::remove_file(fx.root.join("limited")).expect("limit off");
@@ -2238,6 +2242,181 @@ async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
     let resumed = observer.run_round(610_000, &stop).await;
     assert_eq!(resumed.recorded.len(), 2, "{resumed:?}");
     assert!(observer.run_round(660_000, &stop).await.read.is_empty());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn github_limit_wait_survives_restart_grows_to_cap_and_resets_on_success() {
+    let fx = ObservedPrs::new("observed-limit-backoff");
+    fx.board(&[(1, "claude"), (2, "never-seen-provider")]);
+    fx.github(1, "OPEN", DONE_SHA);
+    fx.github(2, "OPEN", DONE_SHA);
+    let state_file = fx.data_dir.join("github-rate-limit.json");
+    let (_stop_tx, stop) = watch::channel(false);
+
+    fs::write(
+        fx.root.join("limited"),
+        "HTTP 429: API rate limit exceeded; Retry-After: 900\n",
+    )
+    .expect("limit 900s");
+    let hit1 = fx.observer().run_round(0, &stop).await;
+    assert_eq!(hit1.read.len(), 1, "{hit1:?}");
+    assert!(state_file.is_file(), "rate limit state must be persisted");
+
+    let mut after_restart1 = fx.observer();
+    assert!(
+        after_restart1
+            .run_round(890_000, &stop)
+            .await
+            .read
+            .is_empty(),
+        "restarted observer must wait at least GitHub Retry-After (900s)"
+    );
+
+    fs::write(fx.root.join("limited"), "").expect("default limit");
+    let hit2 = after_restart1.run_round(910_000, &stop).await;
+    assert_eq!(hit2.read.len(), 1, "{hit2:?}");
+
+    let mut after_restart2 = fx.observer();
+    assert!(
+        after_restart2
+            .run_round(2_700_000, &stop)
+            .await
+            .read
+            .is_empty(),
+        "repeated rate limit must double wait to 1800s across restart"
+    );
+
+    let hit3 = after_restart2.run_round(2_720_000, &stop).await;
+    assert_eq!(hit3.read.len(), 1, "{hit3:?}");
+    assert!(
+        after_restart2
+            .run_round(6_310_000, &stop)
+            .await
+            .read
+            .is_empty(),
+        "third hit must grow wait to 3600s cap"
+    );
+
+    let hit4 = after_restart2.run_round(6_330_000, &stop).await;
+    assert_eq!(hit4.read.len(), 1, "{hit4:?}");
+    assert!(
+        after_restart2
+            .run_round(9_920_000, &stop)
+            .await
+            .read
+            .is_empty(),
+        "fourth hit must stay capped at 3600s"
+    );
+
+    fs::remove_file(fx.root.join("limited")).expect("limit off");
+    fx.github(1, "MERGED", DONE_SHA);
+    let recovered = after_restart2.run_round(9_940_000, &stop).await;
+    assert_eq!(
+        recovered.recorded,
+        [ObservedPrs::run_id(1)],
+        "wait must cap at 3600s and recover"
+    );
+    assert!(!state_file.exists(), "success must clear persisted state");
+
+    fs::write(fx.root.join("limited"), "").expect("limit again");
+    let mut after_reset = fx.observer();
+    let fresh_hit = after_reset.run_round(10_000_000, &stop).await;
+    assert_eq!(fresh_hit.read.len(), 1, "{fresh_hit:?}");
+    assert!(
+        after_reset
+            .run_round(10_590_000, &stop)
+            .await
+            .read
+            .is_empty(),
+        "fresh hit must wait initial 600s"
+    );
+
+    fs::remove_file(fx.root.join("limited")).expect("limit off again");
+    fx.github(2, "MERGED", DONE_SHA);
+    let reset_resumed = after_reset.run_round(10_610_000, &stop).await;
+    assert_eq!(
+        reset_resumed.recorded,
+        [ObservedPrs::run_id(2)],
+        "success must reset backoff to initial 600s"
+    );
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn corrupt_github_rate_limit_state_is_ignored_and_observer_continues() {
+    let fx = ObservedPrs::new("observed-limit-corrupt");
+    fx.board(&[(1, "never-seen-provider")]);
+    fx.github(1, "OPEN", DONE_SHA);
+    let state_file = fx.data_dir.join("github-rate-limit.json");
+    let (_stop_tx, stop) = watch::channel(false);
+
+    for raw in [
+        "{not json",
+        r#"{"version":99,"recordedAtMs":0,"untilMs":600000,"backoffMs":600000}"#,
+        r#"{"version":1,"recordedAtMs":0,"untilMs":999999999999,"backoffMs":600000}"#,
+        r#"{"version":1,"recordedAtMs":9000000000000,"untilMs":9000000600000,"backoffMs":600000}"#,
+    ] {
+        fs::write(&state_file, raw).expect("write corrupt state");
+        let report = fx.observer().run_round(10_000, &stop).await;
+        assert_eq!(report.read, [ObservedPrs::run_id(1)], "raw={raw}");
+        assert!(report.held.is_empty(), "raw={raw} report={report:?}");
+    }
+
+    fs::write(fx.root.join("limited"), "").expect("limit on");
+    let limited = fx.observer().run_round(20_000, &stop).await;
+    assert_eq!(limited.read, [ObservedPrs::run_id(1)]);
+    assert!(
+        fx.observer()
+            .run_round(100_000, &stop)
+            .await
+            .read
+            .is_empty(),
+        "valid rate limit overwrites corrupt state and persists"
+    );
+    fs::remove_file(fx.root.join("limited")).expect("limit off");
+    fx.github(1, "MERGED", DONE_SHA);
+    let resumed = fx.observer().run_round(630_000, &stop).await;
+    assert_eq!(resumed.recorded, [ObservedPrs::run_id(1)]);
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn real_server_restart_keeps_github_rate_limit_wait() {
+    let fx = ObservedPrs::new("observed-limit-server-restart");
+    fx.board(&[(107, "never-seen-provider")]);
+    fx.github(107, "MERGED", DONE_SHA);
+    fs::write(fx.root.join("limited"), "").expect("limit on");
+    let token = "test-gh-token-0123456789abcdef0123456789";
+    let env = [("AFDESK_TEST_PR_OBSERVER_SECS", "1")];
+    let state_file = fx.data_dir.join("github-rate-limit.json");
+
+    let (port, _, server) = spawn_test_server_with_env(&fx.root, &fx.gh, token, &env);
+    wait_for_board_state(port, token, 107, "PR_OPEN").await;
+    wait_until("first rate limit to be persisted", || {
+        fx.reads() >= 1 && state_file.is_file()
+    })
+    .await;
+    assert_eq!(fx.reads(), 1);
+    assert_eq!(board_run_state(port, token, 107).await, "PR_OPEN");
+    drop(server);
+
+    fs::remove_file(fx.root.join("limited")).expect("limit off");
+    let status_before = count_lines_with(&fx.root.join("af-status.log"), "--board");
+    let reads_before = fx.reads();
+
+    let (port, _, server) = spawn_test_server_with_env(&fx.root, &fx.gh, token, &env);
+    wait_until("restarted observer to run rounds while waiting", || {
+        count_lines_with(&fx.root.join("af-status.log"), "--board") >= status_before + 3
+    })
+    .await;
+    assert_eq!(
+        fx.reads(),
+        reads_before,
+        "restarted server must not call GitHub while persisted wait is active"
+    );
+    assert_eq!(board_run_state(port, token, 107).await, "PR_OPEN");
+    drop(server);
     let _ = fs::remove_dir_all(&fx.root);
 }
 
