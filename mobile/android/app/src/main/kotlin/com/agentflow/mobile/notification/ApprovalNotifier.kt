@@ -107,9 +107,9 @@ class ApprovalNotifier @Inject constructor(
         deferredApprovalIds.clear()
     }
 
-    fun refreshChannelWording() {
-        val manager = context.getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) ensureChannel()
+    fun ensureChannels() {
+        ensureChannel()
+        ensureSilentChannel()
     }
 
     private fun ensureChannel() {
@@ -124,8 +124,27 @@ class ApprovalNotifier @Inject constructor(
         }
     }
 
+    private fun ensureSilentChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    SILENT_CHANNEL_ID,
+                    "승인 알림 (무음)",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "조용한 시간에 소리나 진동 없이 승인 알림을 보여 줘요."
+                    setSound(null, null)
+                    enableVibration(false)
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                },
+            )
+        }
+    }
+
     companion object {
         const val CHANNEL_ID = "agentflow_approvals"
+        const val SILENT_CHANNEL_ID = "agentflow_approvals_silent"
 
         fun buildApprovalIntent(
             context: Context,
