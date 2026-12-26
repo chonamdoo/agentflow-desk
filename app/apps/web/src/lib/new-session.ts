@@ -164,17 +164,41 @@ export interface StartRecall {
   verify?: () => Promise<RecallBlockReason | null>;
 }
 
-export function normalizeHeadroomProvider(provider: string): string {
-  const normalized = provider.trim().toLowerCase();
-  return normalized === "antigravity" ? "agy" : normalized;
+export interface HeadroomProviderDescriptor {
+  readonly id: string;
+  readonly aliases?: readonly string[];
+  readonly minUsageIntervalSecs?: number;
 }
 
-export function buildHeadroomSelection(headroom: NewTaskHeadroom): NewTaskHeadroomSelection | null {
+const DEFAULT_HEADROOM_FRESHNESS_MS = 60_000;
+
+export function normalizeHeadroomProvider(
+  provider: string,
+  providers?: readonly HeadroomProviderDescriptor[],
+): string {
+  const normalized = provider.trim().toLowerCase();
+  if (!providers || providers.length === 0) return normalized;
+  for (const descriptor of providers) {
+    if (descriptor.id.trim().toLowerCase() === normalized) {
+      return descriptor.id;
+    }
+    if (descriptor.aliases?.some((alias) => alias.trim().toLowerCase() === normalized)) {
+      return descriptor.id;
+    }
+  }
+  return normalized;
+}
+
+export function buildHeadroomSelection(
+  headroom: NewTaskHeadroom,
+  providers?: readonly HeadroomProviderDescriptor[],
+): NewTaskHeadroomSelection | null {
   if (headroom.state !== "recommended" || !headroom.recommendedProvider) return null;
-  const target = normalizeHeadroomProvider(headroom.recommendedProvider);
+  const target = normalizeHeadroomProvider(headroom.recommendedProvider, providers);
   const candidate = headroom.candidates.find(
     (entry) =>
-      entry.eligibility === "eligible" && normalizeHeadroomProvider(entry.provider) === target,
+      entry.eligibility === "eligible" &&
+      normalizeHeadroomProvider(entry.provider, providers) === target,
   );
   if (
     !candidate?.limitingWindowId ||
@@ -196,11 +220,16 @@ export function buildHeadroomSelection(headroom: NewTaskHeadroom): NewTaskHeadro
 export function isHeadroomSelectionExpired(
   selection: NewTaskHeadroomSelection,
   nowMs = Date.now(),
+  providers?: readonly HeadroomProviderDescriptor[],
 ): boolean {
   const evaluatedMs = Date.parse(selection.evaluatedAt);
   if (!Number.isFinite(evaluatedMs)) return true;
+  const target = normalizeHeadroomProvider(selection.provider, providers);
+  const descriptor = providers?.find((entry) => entry.id === target);
   const freshnessWindowMs =
-    normalizeHeadroomProvider(selection.provider) === "agy" ? 300_000 : 60_000;
+    descriptor?.minUsageIntervalSecs !== undefined && descriptor.minUsageIntervalSecs > 0
+      ? descriptor.minUsageIntervalSecs * 1000
+      : DEFAULT_HEADROOM_FRESHNESS_MS;
   return nowMs - evaluatedMs > freshnessWindowMs;
 }
 
@@ -208,11 +237,13 @@ export function applyHeadroomProvider(
   choice: DraftChoice,
   provider: string,
   currentProviderId?: string | null,
+  providers?: readonly HeadroomProviderDescriptor[],
 ): DraftChoice {
   const sameProvider =
     currentProviderId !== undefined &&
     currentProviderId !== null &&
-    normalizeHeadroomProvider(currentProviderId) === normalizeHeadroomProvider(provider);
+    normalizeHeadroomProvider(currentProviderId, providers) ===
+      normalizeHeadroomProvider(provider, providers);
   if (sameProvider) {
     return {
       ...choice,

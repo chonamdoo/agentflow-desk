@@ -80,6 +80,7 @@ function CodeReviewSettingsContent() {
   const queryClient = useQueryClient();
 
   const projects = useSnapshotData((s) => s.projects, []);
+  const providerDescriptors = useOptionalSnapshotData((s) => s.providers, undefined);
   const afProjects = useSnapshotData((s) => s.af?.projects, []);
   const afRuns = useSnapshotData((s) => s.af?.runs, []);
   const afGlobalHold = useSnapshotData((s) => s.af?.hold, null);
@@ -563,7 +564,7 @@ function CodeReviewSettingsContent() {
                   projectHeld,
                   activeRunReviews,
                 });
-                const accountOpts = getUnitAccountOptions(unit, dbAccounts);
+                const accountOpts = getUnitAccountOptions(unit, dbAccounts, providerDescriptors);
                 return (
                   <div
                     key={unit.provider}
@@ -630,9 +631,14 @@ function CodeReviewSettingsContent() {
                 {draft.slots.map((slot, slotIdx) => {
                   const primaryUnit = allUnits.find(
                     (u) =>
-                      normalizeProvider(u.provider) === normalizeProvider(slot.primary.provider),
+                      normalizeProvider(u.provider, providerDescriptors) ===
+                      normalizeProvider(slot.primary.provider, providerDescriptors),
                   );
-                  const primaryAccounts = getUnitAccountOptions(primaryUnit, dbAccounts);
+                  const primaryAccounts = getUnitAccountOptions(
+                    primaryUnit,
+                    dbAccounts,
+                    providerDescriptors,
+                  );
                   const primaryModels = getModelsForProvider(status, slot.primary.provider);
                   const primaryEfforts = getEffortsForModel(
                     status,
@@ -817,9 +823,14 @@ function CodeReviewSettingsContent() {
                         {slot.backups.map((backup, backupIdx) => {
                           const bUnit = allUnits.find(
                             (u) =>
-                              normalizeProvider(u.provider) === normalizeProvider(backup.provider),
+                              normalizeProvider(u.provider, providerDescriptors) ===
+                              normalizeProvider(backup.provider, providerDescriptors),
                           );
-                          const bAccounts = getUnitAccountOptions(bUnit, dbAccounts);
+                          const bAccounts = getUnitAccountOptions(
+                            bUnit,
+                            dbAccounts,
+                            providerDescriptors,
+                          );
                           const bModels = getModelsForProvider(status, backup.provider);
                           const bEfforts = getEffortsForModel(
                             status,

@@ -157,6 +157,20 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/new`);
+    const snapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+    expect(snapshotRes.status()).toBe(200);
+    const snapshotBody = (await snapshotRes.json()) as {
+      providers?: Array<{ id: string; aliases?: string[]; minUsageIntervalSecs?: number }>;
+    };
+    const descriptors = snapshotBody.providers ?? [];
+    expect(descriptors.length).toBeGreaterThan(0);
+    for (const descriptor of descriptors) {
+      expect(typeof descriptor.id).toBe("string");
+      expect(Array.isArray(descriptor.aliases)).toBe(true);
+      expect(typeof descriptor.minUsageIntervalSecs).toBe("number");
+      expect(descriptor.minUsageIntervalSecs).toBeGreaterThan(0);
+    }
+
     await expect(page.getByTestId("new-session")).toBeVisible();
     await expect(page.getByTestId("compare-headroom-btn")).toBeVisible();
     await expect(page.getByTestId("account-failover-section")).toHaveCount(0);
@@ -381,6 +395,20 @@ test("PR 10 real-server recommended headroom Apply, live 409 headroom_changed, r
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/new`);
+    const snapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+    expect(snapshotRes.status()).toBe(200);
+    const snapshotBody = (await snapshotRes.json()) as {
+      providers?: Array<{ id: string; aliases?: string[]; minUsageIntervalSecs?: number }>;
+    };
+    const descriptors = snapshotBody.providers ?? [];
+    expect(descriptors.length).toBeGreaterThan(0);
+    for (const descriptor of descriptors) {
+      expect(typeof descriptor.id).toBe("string");
+      expect(Array.isArray(descriptor.aliases)).toBe(true);
+      expect(typeof descriptor.minUsageIntervalSecs).toBe("number");
+      expect(descriptor.minUsageIntervalSecs).toBeGreaterThan(0);
+    }
+
     await expect(page.getByTestId("new-session")).toBeVisible();
 
     await page.getByTestId("compare-headroom-btn").click();

@@ -9,6 +9,7 @@ import {
   emptyChoice,
   isHeadroomSelectionExpired,
   localConflict,
+  normalizeHeadroomProvider,
   pickModel,
   resolveDraftChoice,
 } from "@/lib/new-session";
@@ -252,13 +253,45 @@ describe("buildStartRequest", () => {
     if (!headroomSelection) {
       throw new Error("expected headroomSelection");
     }
-    expect(isHeadroomSelectionExpired(headroomSelection, evaluatedMs + 59_000)).toBe(false);
-    expect(isHeadroomSelectionExpired(headroomSelection, evaluatedMs + 61_000)).toBe(true);
+    const descriptors = [
+      { id: "agy", aliases: ["antigravity"], minUsageIntervalSecs: 300 },
+      { id: "future-provider-x", aliases: ["future-alias"], minUsageIntervalSecs: 180 },
+    ];
+    expect(normalizeHeadroomProvider("antigravity", descriptors)).toBe("agy");
+    expect(normalizeHeadroomProvider("future-alias", descriptors)).toBe("future-provider-x");
+    expect(isHeadroomSelectionExpired(headroomSelection, evaluatedMs + 59_000, descriptors)).toBe(
+      false,
+    );
+    expect(isHeadroomSelectionExpired(headroomSelection, evaluatedMs + 61_000, descriptors)).toBe(
+      true,
+    );
     expect(
-      isHeadroomSelectionExpired({ ...headroomSelection, provider: "agy" }, evaluatedMs + 299_000),
+      isHeadroomSelectionExpired(
+        { ...headroomSelection, provider: "antigravity" },
+        evaluatedMs + 299_000,
+        descriptors,
+      ),
     ).toBe(false);
     expect(
-      isHeadroomSelectionExpired({ ...headroomSelection, provider: "agy" }, evaluatedMs + 301_000),
+      isHeadroomSelectionExpired(
+        { ...headroomSelection, provider: "antigravity" },
+        evaluatedMs + 301_000,
+        descriptors,
+      ),
+    ).toBe(true);
+    expect(
+      isHeadroomSelectionExpired(
+        { ...headroomSelection, provider: "future-alias" },
+        evaluatedMs + 179_000,
+        descriptors,
+      ),
+    ).toBe(false);
+    expect(
+      isHeadroomSelectionExpired(
+        { ...headroomSelection, provider: "future-alias" },
+        evaluatedMs + 181_000,
+        descriptors,
+      ),
     ).toBe(true);
 
     const store = useNewSessionStore.getState();

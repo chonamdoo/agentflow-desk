@@ -50,22 +50,38 @@ export interface FormattedReviewPolicyError {
   readonly isKitTooOld: boolean;
 }
 
-export function normalizeProvider(raw: string): string {
+export interface ProviderAliasDescriptor {
+  readonly id: string;
+  readonly aliases?: readonly string[];
+}
+
+export function normalizeProvider(
+  raw: string,
+  descriptors?: readonly ProviderAliasDescriptor[],
+): string {
   const lower = raw.trim().toLowerCase();
-  if (lower === "claude-code") return "claude";
-  if (lower === "antigravity") return "agy";
+  if (!descriptors || descriptors.length === 0) return lower;
+  for (const descriptor of descriptors) {
+    if (descriptor.id.trim().toLowerCase() === lower) {
+      return descriptor.id.trim().toLowerCase();
+    }
+    if (descriptor.aliases?.some((alias) => alias.trim().toLowerCase() === lower)) {
+      return descriptor.id.trim().toLowerCase();
+    }
+  }
   return lower;
 }
 
 export function getUnitAccountOptions(
   unit: AfReviewUnit | undefined,
   dbAccounts: readonly ProviderAccountWithStatus[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): ReviewAccountOption[] {
   if (!unit) return [{ id: "default", label: "default" }];
-  const provider = normalizeProvider(unit.provider);
+  const provider = normalizeProvider(unit.provider, descriptors);
   const labelById = new Map<string, string>();
   for (const item of dbAccounts) {
-    if (normalizeProvider(item.account.providerKind) !== provider) continue;
+    if (normalizeProvider(item.account.providerKind, descriptors) !== provider) continue;
     if (!item.account.enabled || item.account.archivedAt !== null) continue;
     labelById.set(item.account.id, item.account.label);
   }
@@ -136,12 +152,15 @@ function defaultCandidateForProvider(
 function defaultProviderForNewSlot(
   status: AfReviewStatusResponse,
   existingSlots: readonly AfReviewPolicySlot[],
+  descriptors?: readonly ProviderAliasDescriptor[],
 ): string {
   const usable = status.units.filter((u) => u.usable);
   const pool = usable.length > 0 ? usable : status.units;
-  const usedProviders = new Set(existingSlots.map((s) => normalizeProvider(s.primary.provider)));
-  const unused = pool.find((u) => !usedProviders.has(normalizeProvider(u.provider)));
-  return unused?.provider ?? pool[0]?.provider ?? "claude";
+  const usedProviders = new Set(
+    existingSlots.map((s) => normalizeProvider(s.primary.provider, descriptors)),
+  );
+  const unused = pool.find((u) => !usedProviders.has(normalizeProvider(u.provider, descriptors)));
+  return unused?.provider ?? pool[0]?.provider ?? "";
 }
 
 function nextSlotId(existingSlots: readonly AfReviewPolicySlot[]): string {

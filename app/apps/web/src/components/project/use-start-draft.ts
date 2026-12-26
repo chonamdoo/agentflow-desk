@@ -745,7 +745,14 @@ export function useStartDraft(
         toast.error("Couldn't start the session", { description: offlineActionErrorMessage() });
         return;
       }
-      if (visit.headroomSelection && isHeadroomSelectionExpired(visit.headroomSelection)) {
+      if (
+        visit.headroomSelection &&
+        isHeadroomSelectionExpired(
+          visit.headroomSelection,
+          undefined,
+          queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
+        )
+      ) {
         headroom.onInvalidated?.();
         setRawStartNotice({
           projectId,
