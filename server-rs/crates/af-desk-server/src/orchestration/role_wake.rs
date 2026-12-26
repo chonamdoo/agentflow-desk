@@ -206,6 +206,7 @@ pub struct WakeOutcome {
 
 pub struct WakeRequest {
     pub target: RoleTarget,
+    pub session_id: Option<String>,
     pub provenance: WakeProvenance,
     pub binding_id: Option<String>,
     pub raw_sha256: Option<String>,
@@ -220,6 +221,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
 ) -> Result<WakeOutcome, P::Error> {
     let WakeRequest {
         target,
+        session_id,
         provenance,
         binding_id,
         raw_sha256,
@@ -227,7 +229,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
         body,
     } = request;
     let wake_host_mode = port.host_mode();
-    let grant = run_db(db, move |db| {
+    let (grant, resolved_session_id) = run_db(db, move |db| {
         if let Err(reason) =
             crate::policy_shadow::enforce_stop_policy(db, wake_host_mode, false, false)
         {
@@ -241,10 +243,32 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
             },
             _ => WakeOrigin::Direct,
         };
-        authorize_role_wake_with_host_mode(db, wake_host_mode, target, provenance, origin)
+        let grant =
+            authorize_role_wake_with_host_mode(db, wake_host_mode, target, provenance, origin)?;
+        let resolved_session_id = match session_id {
+            Some(sid) => {
+                let session = db.get_session(&sid)?;
+                if session.archived_at.is_some()
+                    || RoleTarget::from_session(&session.role, session.project_id.as_deref())
+                        .as_ref()
+                        != Some(grant.target())
+                {
+                    return Err(DbError::Conflict {
+                        code: "role_session_mismatch",
+                        message: "Target session is not an open session for this role".to_string(),
+                    });
+                }
+                Some(sid)
+            }
+            None => None,
+        };
+        Ok((grant, resolved_session_id))
     })
     .await?;
-    let session_id = port.ensure_role_session(grant.target()).await?;
+    let session_id = match resolved_session_id {
+        Some(session_id) => session_id,
+        None => port.ensure_role_session(grant.target()).await?,
+    };
     deliver_granted_role(port, db, session_id, grant, body).await
 }
 
