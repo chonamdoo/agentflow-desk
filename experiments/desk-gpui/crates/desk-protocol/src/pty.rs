@@ -356,35 +356,44 @@ impl PtyClient {
             OpenMode::AttachExisting(pty_id) => (Some(pty_id), None),
             OpenMode::OpenNew { session_id } => (None, session_id),
         };
-        let path = build_pty_ws_path(expected_pty_id, session_id, cols, rows, provider, account_id)?;
+        let path = build_pty_ws_path(
+            expected_pty_id,
+            session_id,
+            cols,
+            rows,
+            provider,
+            account_id,
+        )?;
 
         let err_id = expected_pty_id.unwrap_or("new");
-        let request = client.build_ws_request(&path).map_err(|err| {
-            DeskError::PtyAttachFailed {
+        let request = client
+            .build_ws_request(&path)
+            .map_err(|err| DeskError::PtyAttachFailed {
                 pty_id: err_id.to_string(),
                 message: err.to_string(),
-            }
-        })?;
-
-        let (mut write, mut read, info, early_ready) = tokio::time::timeout(connect_timeout, async {
-            let (ws_stream, _) = connect_async(request).await.map_err(|err| {
-                DeskError::PtyAttachFailed {
-                    pty_id: err_id.to_string(),
-                    message: err.to_string(),
-                }
             })?;
-            let (write, mut read) = ws_stream.split();
-            let (info, early_ready) = read_opened(expected_pty_id, &mut read).await?;
-            Ok::<_, DeskError>((write, read, info, early_ready))
-        })
-        .await
-        .map_err(|_| DeskError::PtyAttachFailed {
-            pty_id: err_id.to_string(),
-            message: format!(
-                "timed out after {}ms waiting for PTY attach",
-                connect_timeout.as_millis()
-            ),
-        })??;
+
+        let (mut write, mut read, info, early_ready) =
+            tokio::time::timeout(connect_timeout, async {
+                let (ws_stream, _) =
+                    connect_async(request)
+                        .await
+                        .map_err(|err| DeskError::PtyAttachFailed {
+                            pty_id: err_id.to_string(),
+                            message: err.to_string(),
+                        })?;
+                let (write, mut read) = ws_stream.split();
+                let (info, early_ready) = read_opened(expected_pty_id, &mut read).await?;
+                Ok::<_, DeskError>((write, read, info, early_ready))
+            })
+            .await
+            .map_err(|_| DeskError::PtyAttachFailed {
+                pty_id: err_id.to_string(),
+                message: format!(
+                    "timed out after {}ms waiting for PTY attach",
+                    connect_timeout.as_millis()
+                ),
+            })??;
 
         let (event_tx, event_rx) = mpsc::channel(PTY_EVENT_CHANNEL_CAPACITY);
         let _ = event_tx
@@ -739,7 +748,9 @@ async fn handle_control_frame(
                 .await
                 .is_ok()
         }
-        PtyControlFrame::Error { message } => event_tx.send(PtyEvent::Error { message }).await.is_ok(),
+        PtyControlFrame::Error { message } => {
+            event_tx.send(PtyEvent::Error { message }).await.is_ok()
+        }
         PtyControlFrame::Ready {
             cols,
             rows,
@@ -820,8 +831,8 @@ fn decode_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
             Err(err) => {
                 let valid_up_to = err.valid_up_to();
                 if valid_up_to > 0 {
-                    let valid = std::str::from_utf8(&slice[pos..pos + valid_up_to])
-                        .unwrap_or_default();
+                    let valid =
+                        std::str::from_utf8(&slice[pos..pos + valid_up_to]).unwrap_or_default();
                     out.push_str(valid);
                     pos += valid_up_to;
                 }
@@ -892,7 +903,10 @@ mod tests {
         let mut reconstructed = String::new();
 
         for byte in sample {
-            reconstructed.push_str(&decode_utf8_streaming(&mut pending, std::slice::from_ref(byte)));
+            reconstructed.push_str(&decode_utf8_streaming(
+                &mut pending,
+                std::slice::from_ref(byte),
+            ));
         }
 
         assert!(pending.is_empty());
@@ -928,7 +942,8 @@ mod tests {
         assert!(path.contains("provider=agy"));
         assert!(path.contains("accountId=acct-agy-work"));
 
-        let legacy_ready = super::parse_pty_text_frame(r#"{"type":"pty.ready","cols":80,"rows":24}"#).unwrap();
+        let legacy_ready =
+            super::parse_pty_text_frame(r#"{"type":"pty.ready","cols":80,"rows":24}"#).unwrap();
         assert_eq!(
             legacy_ready,
             super::ParsedPtyFrame::Control(super::PtyControlFrame::Ready {
@@ -953,7 +968,10 @@ mod tests {
                 assert_eq!(cols, Some(120));
                 assert_eq!(rows, Some(40));
                 assert_eq!(account_id.as_deref(), Some("acct-agy-work"));
-                assert_eq!(env.get("AGY_HOME").map(String::as_str), Some("/tmp/agy-work"));
+                assert_eq!(
+                    env.get("AGY_HOME").map(String::as_str),
+                    Some("/tmp/agy-work")
+                );
             }
             other => panic!("expected Ready control frame, got {other:?}"),
         }

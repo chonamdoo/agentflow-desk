@@ -438,58 +438,7 @@ pub(crate) fn validate_bot_exec_host_assignment_on_conn(
     }
 }
 
-pub(crate) fn ensure_bot_exec_host_local_ready_on_conn(
-    conn: &Connection,
-    bot_id: &str,
-) -> Result<String, DbError> {
-    let exec_host_id: Option<String> = conn
-        .query_row(
-            "SELECT exec_host_id FROM bots WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1",
-            [bot_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound {
-            code: "bot_not_found",
-            message: format!("Bot {bot_id} not found"),
-        })?;
-    let host_id = exec_host_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local");
-    let row: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT kind, label, state FROM bot_exec_hosts WHERE host_id = ?1 LIMIT 1",
-            [host_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    match row {
-        Some((kind, label, state)) => {
-            if state != "ready" {
-                return Err(DbError::InvalidInput {
-                    code: "host_unavailable",
-                    message: format!("Execution host {label} ({host_id}) is {state}"),
-                });
-            }
-            if kind != "local" {
-                return Err(DbError::InvalidInput {
-                    code: "host_unavailable",
-                    message: format!(
-                        "Execution host {label} ({kind}) requires a remote Nara runner and cannot execute locally"
-                    ),
-                });
-            }
-            Ok(host_id.to_string())
-        }
-        None if host_id == "local" => Ok("local".to_string()),
-        None => Err(DbError::InvalidInput {
-            code: "host_unavailable",
-            message: format!("Execution host {host_id} is not registered or unavailable"),
-        }),
-    }
-}
+pub(crate) use af_desk_db_core::ensure_bot_exec_host_local_ready_on_conn;
 
 pub(crate) fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, DbError> {
     conn.query_row(

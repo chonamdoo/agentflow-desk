@@ -165,7 +165,7 @@ fn legacy_signals_never_gain_a_receipt_and_only_open_exposures_are_invalidated()
         assert!(db.personal_assist_reply_style_prefs("closed")?.opted_out);
         for before in &cards {
             let card = db
-                .with_conn(|conn| suggestion_by_id_on_conn(conn, &before.suggestion_id))?
+                .with_conn(|conn| suggestion_by_id_for_test(conn, &before.suggestion_id))?
                 .unwrap();
             assert_eq!(card.completed_count, before.completed_count);
             assert_eq!(card.shown_at_ms, before.shown_at_ms);
@@ -320,7 +320,7 @@ fn third_success_after_reopen_excludes_replay_and_other_accounts() -> Result<(),
         quiet(db.evaluate_and_claim_reply_style("a", "web", &second, T0 + 5)?),
         NONE_INSUFFICIENT_SIGNALS
     );
-    let before = db.with_conn(|conn| recent_successes_on_conn(conn, "a", &second, T0 + 1))?;
+    let before = db.with_conn(|conn| recent_successes_for_test(conn, "a", &second, T0 + 1))?;
     assert_eq!(before, (2, Some(T0 + 1)));
     let third = create(&db, &a, "third", T0 + 6)?;
     let decision = db.evaluate_and_claim_reply_style("a", "web", &third, T0 + 7)?;

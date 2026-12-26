@@ -7,11 +7,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{chat, denied, missing, owner_binding};
-use crate::bot_workflows::personal::{WorkflowServer, current};
 use crate::channel_pairings::ct_eq_hex_64;
-use crate::write::{append_event_on_conn, new_uuid, now_millis};
-use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
-use crate::{DbError, DeskDb};
+use crate::personal_workflow::current;
+use af_desk_db_core::DbError;
+use af_desk_db_core::{append_event_on_conn, new_uuid, now_millis};
+use af_desk_db_core::{estop_epoch_on_conn, is_estop_on_conn};
 
 const DEFAULT_ACTION_TTL_MS: i64 = 5 * 60_000;
 const MIN_ACTION_TTL_MS: i64 = 5_000;
@@ -1491,7 +1491,7 @@ fn load_action_row(
     })
 }
 
-pub(crate) fn recover_personal_actions_on_boot_on_tx(
+pub fn recover_personal_actions_on_boot_on_tx(
     tx: &Connection,
     boot: &str,
 ) -> Result<usize, DbError> {
@@ -1613,11 +1613,11 @@ pub(crate) fn recover_stale_claimed_actions_on_tx(
     Ok(recovered)
 }
 
-pub(crate) fn revoke_pending_personal_actions_on_estop_on_tx(
+pub fn revoke_pending_personal_actions_on_estop_on_tx(
     tx: &Connection,
     now: i64,
 ) -> Result<(), DbError> {
-    if !crate::write_sessions::table_exists_on_conn(tx, "personal_action_approvals")? {
+    if !af_desk_db_core::table_exists_on_conn(tx, "personal_action_approvals")? {
         return Ok(());
     }
     struct RevokeRow {
@@ -1745,13 +1745,13 @@ pub(crate) fn revoke_pending_personal_actions_for_connection_on_tx(
     Ok(())
 }
 
-pub(crate) fn reject_personal_action_for_approval_on_tx(
+pub fn reject_personal_action_for_approval_on_tx(
     tx: &Connection,
     approval_id: &str,
     actor: &str,
     now: i64,
 ) -> Result<(), DbError> {
-    if !crate::write_sessions::table_exists_on_conn(tx, "personal_action_approvals")? {
+    if !af_desk_db_core::table_exists_on_conn(tx, "personal_action_approvals")? {
         return Ok(());
     }
     let row: Option<(String, String, String, String, String, i64)> = tx
@@ -1849,7 +1849,7 @@ fn consume_single_use_approval_on_tx(
     Ok(())
 }
 
-impl DeskDb {
+impl crate::AccessDb<'_> {
     pub fn set_personal_action_permission(
         &self,
         connection_id: &str,
@@ -1967,9 +1967,9 @@ impl DeskDb {
         })
     }
 
-    pub fn personal_action_available(&self, server: &WorkflowServer) -> Result<bool, DbError> {
+    pub fn personal_action_available(&self, boot: &str) -> Result<bool, DbError> {
         self.with_conn(|tx| {
-            current(tx, &server.0)?;
+            current(tx, boot)?;
             let unresolved: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM personal_action_approvals a \
                  JOIN personal_assist_install_owner o \
@@ -3643,61 +3643,4 @@ pub(super) fn propose_and_request_approval_on_tx(
     )?;
     let row = load_action_row(tx, &input.owner, &action_id)?;
     Ok(row.to_summary(true))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::ensure_schema;
-    use crate::DeskDb;
-
-    #[test]
-    fn ensure_schema_omits_redundant_approval_id_index() {
-        let db =
-            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
-        db.with_conn(|conn| {
-            ensure_schema(conn)?;
-            let redundant_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'personal_action_approval_idx'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(redundant_count, 0);
-
-            let mut stmt = conn.prepare("PRAGMA index_list('personal_action_approvals')")?;
-            let indexes: Vec<(String, i64)> = stmt
-                .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            assert!(indexes.iter().any(|(name, unique)| {
-                name == "personal_action_dedup_idx" && *unique == 0
-            }));
-            assert!(indexes.iter().any(|(name, unique)| {
-                name == "personal_action_conn_state_idx" && *unique == 0
-            }));
-            assert!(indexes.iter().any(|(name, unique)| {
-                if *unique != 1 {
-                    return false;
-                }
-                let Ok(mut info) = conn.prepare(&format!("PRAGMA index_info('{name}')")) else {
-                    return false;
-                };
-                let cols: Vec<String> = info
-                    .query_map([], |r| r.get(2))
-                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-                    .unwrap_or_default();
-                cols == ["approval_id"]
-            }));
-
-            let detail: String = conn.query_row(
-                "EXPLAIN QUERY PLAN SELECT device_scope FROM personal_action_approvals WHERE approval_id = ?1",
-                ["ap-1"],
-                |r| r.get(3),
-            )?;
-            assert!(
-                detail.contains("USING INDEX sqlite_autoindex_personal_action_approvals_"),
-                "unexpected query plan: {detail}"
-            );
-            Ok(())
-        })
-        .expect("verify personal_action_approvals indexes");
-    }
 }

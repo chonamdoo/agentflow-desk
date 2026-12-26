@@ -1,5 +1,6 @@
-use super::*;
 use crate::personal_drafts::{DraftCompletion, DraftJob, DraftResult, DraftScope};
+use crate::personal_safety::*;
+use crate::{DbError, DeskDb};
 
 const ALL: [PersonalViolation; 6] = [
     PersonalViolation::UnapprovedAccess,
@@ -489,14 +490,15 @@ fn example_watch_ignores_other_connections_and_ends_after_errors_and_panics() {
     let moved = other.list_personal_style_examples("other").unwrap();
     assert_eq!(moved.len(), 1);
 
-    let mut conn = db.recovery_conn().unwrap();
-    let failed = without_new_examples::<()>(&mut conn, |_| Err(duplicate_execution()));
+    let mut conn = db.handle().recovery_conn().unwrap();
+    let failed =
+        without_new_examples_for_test::<()>(&mut conn, |_| Err(duplicate_execution_for_test()));
     assert_eq!(
         observed_violation(&failed.unwrap_err()),
         Some(PersonalViolation::DuplicateExecution)
     );
     let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        without_new_examples::<()>(&mut conn, |tx| {
+        without_new_examples_for_test::<()>(&mut conn, |tx| {
             tx.execute_batch("DELETE FROM personal_assist_style_examples;")?;
             panic!("interrupted")
         })
@@ -1089,7 +1091,7 @@ fn poisoned_connection_still_records_the_stop_and_cleans_up() {
     db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
         .unwrap();
     db.disable_personal_assist_work().unwrap();
-    let conn = db.recovery_conn().unwrap();
+    let conn = db.handle().recovery_conn().unwrap();
     let state: (i64, i64) = conn
         .query_row(
             "SELECT (SELECT count(*) FROM personal_assist_safety_stops),

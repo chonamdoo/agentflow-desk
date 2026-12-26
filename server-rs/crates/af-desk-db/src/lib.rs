@@ -91,6 +91,20 @@ pub use af_desk_db_core::types;
 pub use af_desk_db_core::validation;
 #[cfg(test)]
 mod budget_alerts_tests;
+#[cfg(test)]
+mod factory_tests;
+#[cfg(test)]
+mod personal_assist_tests;
+#[cfg(test)]
+mod personal_connections_actions_tests;
+#[cfg(test)]
+mod personal_drafts_tests;
+#[cfg(test)]
+mod personal_safety_tests;
+#[cfg(test)]
+mod self_improvement_tests;
+#[cfg(test)]
+mod starter_issues_tests;
 pub mod work_items;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;

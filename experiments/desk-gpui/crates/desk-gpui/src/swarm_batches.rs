@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use desk_protocol::orchestration::swarm_batches::{SwarmDecision, validate_swarm_action_key};
 use desk_protocol::orchestration::{
-    SwarmBatchDecisionAction, SwarmBatchDecisionResponse, SwarmBatchDetail,
-    SwarmBatchListResponse, SwarmBatchRealtimeEvent, SwarmBatchRetryResponse,
-    SwarmBatchSliceDetail, SwarmBatchSliceStatus, SwarmBatchState,
+    SwarmBatchDecisionAction, SwarmBatchDecisionResponse, SwarmBatchDetail, SwarmBatchListResponse,
+    SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchSliceDetail, SwarmBatchSliceStatus,
+    SwarmBatchState,
 };
 use desk_protocol::{
     DeskError, HostMode, InboxItem, InboxItemKind, InboxItemStatus, validate_question_schema,
@@ -316,7 +316,9 @@ pub fn format_swarm_error_ko(err: &DeskError) -> String {
             }
         }
         DeskError::InvalidConfig(msg) => format!("잘못된 요청이에요: {msg}"),
-        DeskError::Transport(_) => "서버와 연결할 수 없어요. 연결 상태를 확인해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 연결할 수 없어요. 연결 상태를 확인해 주세요.".to_string()
+        }
         DeskError::Protocol(_) | DeskError::Decode(_) => {
             "서버 응답 형식을 확인할 수 없어요.".to_string()
         }
@@ -536,10 +538,7 @@ impl SwarmBatchesState {
         Some((pid, self.project_generation, epoch))
     }
 
-    pub fn take_pending_question_refresh(
-        &mut self,
-        connected: bool,
-    ) -> Option<(String, u64, u64)> {
+    pub fn take_pending_question_refresh(&mut self, connected: bool) -> Option<(String, u64, u64)> {
         if !self.pending_question_refresh {
             return None;
         }
@@ -663,7 +662,9 @@ impl SwarmBatchesState {
                     .or_default();
                 let mut reconciled = Vec::with_capacity(response.batches.len());
                 for batch in response.batches {
-                    let existing = observed.iter().find(|entry| entry.batch_id == batch.batch_id);
+                    let existing = observed
+                        .iter()
+                        .find(|entry| entry.batch_id == batch.batch_id);
                     let next_batch =
                         reconcile_batch_with_observation(batch, existing, Some(read_epoch));
                     if next_batch.state != SwarmBatchState::Proposed {
@@ -725,7 +726,9 @@ impl SwarmBatchesState {
                     .observed_by_project
                     .entry(project_id.to_string())
                     .or_default();
-                let existing = observed.iter().find(|entry| entry.batch_id == detail.batch_id);
+                let existing = observed
+                    .iter()
+                    .find(|entry| entry.batch_id == detail.batch_id);
                 let next_detail =
                     reconcile_batch_with_observation(detail, existing, Some(read_epoch));
                 if let Some(slot) = self
@@ -742,7 +745,8 @@ impl SwarmBatchesState {
             }
             Err(err) => {
                 if is_detail_not_found_error(&err) {
-                    self.batches.retain(|existing| existing.batch_id != batch_id);
+                    self.batches
+                        .retain(|existing| existing.batch_id != batch_id);
                     let key = batch_selection_key(project_id, batch_id);
                     self.selected_retry_refs_by_key.remove(&key);
                     self.ensure_valid_selected_batch();
@@ -901,7 +905,11 @@ impl SwarmBatchesState {
                 let started_count = resp
                     .slices
                     .iter()
-                    .filter(|s| s.af_run_id.as_deref().is_some_and(|id| !id.trim().is_empty()))
+                    .filter(|s| {
+                        s.af_run_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                    })
                     .count();
                 if let Some(dispatch_err) = resp.dispatch_error {
                     self.action_notice = Some(SwarmActionNotice {
@@ -1521,10 +1529,7 @@ fn resolve_visible_batches_decisions(
                     .get(entry.decision.run_id.as_str())
                     .copied()
                     == Some(1)
-                    && claim_counts_inbox
-                        .get(&entry.decision.inbox_id)
-                        .copied()
-                        == Some(1)
+                    && claim_counts_inbox.get(&entry.decision.inbox_id).copied() == Some(1)
                     && claim_counts_action_key
                         .get(&entry.decision.action_key)
                         .copied()
@@ -1540,7 +1545,8 @@ fn resolve_visible_batches_decisions(
                 .values()
                 .flat_map(|entries| entries.iter().map(|entry| entry.decision.inbox_id.clone()))
                 .collect();
-            *unlinked = count_unlinked_open_project_questions(validated_project_id, inbox, &matched);
+            *unlinked =
+                count_unlinked_open_project_questions(validated_project_id, inbox, &matched);
         }
     }
 
@@ -1871,8 +1877,11 @@ fn build_batch_presentation_with_resolved(
         ("개별 작업 진행 중 · 통합 대기", StatusTone::Running)
     };
 
-    let all_tasks_present =
-        !batch.slices.is_empty() && batch.slices.iter().all(SwarmBatchSliceDetail::has_non_empty_task);
+    let all_tasks_present = !batch.slices.is_empty()
+        && batch
+            .slices
+            .iter()
+            .all(SwarmBatchSliceDetail::has_non_empty_task);
     let bulk_retry_refs = if allows_retry {
         batch.known_failed_retry_refs()
     } else {
@@ -1909,9 +1918,7 @@ fn build_batch_presentation_with_resolved(
 mod tests {
     use super::*;
     use desk_protocol::orchestration::{SwarmBatchIntegration, SwarmBatchScope};
-    use desk_protocol::{
-        InboxNotify, InboxPriority, UserQuestionOption, UserQuestionPrompt,
-    };
+    use desk_protocol::{InboxNotify, InboxPriority, UserQuestionOption, UserQuestionPrompt};
     use serde_json::json;
 
     fn normal_guard() -> SwarmActionGuardInput {
@@ -2274,8 +2281,12 @@ mod tests {
     #[test]
     fn discards_stale_project_response_and_prevents_cross_project_leak() {
         let mut state = SwarmBatchesState::default();
-        let (p1, g1, e1) = state.select_project(Some("proj-a".into())).expect("select a");
-        let (p2, g2, e2) = state.select_project(Some("proj-b".into())).expect("select b");
+        let (p1, g1, e1) = state
+            .select_project(Some("proj-a".into()))
+            .expect("select a");
+        let (p2, g2, e2) = state
+            .select_project(Some("proj-b".into()))
+            .expect("select b");
         assert_ne!(g1, g2);
 
         let stale_batch = SwarmBatchDetail {
@@ -2341,8 +2352,13 @@ mod tests {
             "직접 답변",
             "기존 설정을 유지할까요?",
         );
-        let ordinary_unlinked =
-            make_ordinary_question("inb-unlinked", "proj-1", Some("sess-cfg"), Some("req-1"), "일반 질문");
+        let ordinary_unlinked = make_ordinary_question(
+            "inb-unlinked",
+            "proj-1",
+            Some("sess-cfg"),
+            Some("req-1"),
+            "일반 질문",
+        );
         let choice_decision = SwarmDecision::from_inbox(&af_choice).expect("valid choice decision");
         let text_decision = SwarmDecision::from_inbox(&af_text).expect("valid text decision");
         assert_ne!(choice_decision.action_key, text_decision.action_key);
@@ -2643,8 +2659,11 @@ mod tests {
 
         let mut dup_slice_run_batch = sample_three_slice_active_batch();
         dup_slice_run_batch.slices[1].af_run_id = Some("run-cfg".to_string());
-        let dup_slice_pres =
-            present_single_batch("proj-1", dup_slice_run_batch, std::slice::from_ref(&valid_af));
+        let dup_slice_pres = present_single_batch(
+            "proj-1",
+            dup_slice_run_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(
             dup_slice_pres
                 .slices
@@ -2665,15 +2684,21 @@ mod tests {
 
         let mut dup_slice_id_batch = sample_three_slice_active_batch();
         dup_slice_id_batch.slices[1].slice_id = dup_slice_id_batch.slices[2].slice_id.clone();
-        let pres =
-            present_single_batch("proj-1", dup_slice_id_batch, std::slice::from_ref(&valid_af));
+        let pres = present_single_batch(
+            "proj-1",
+            dup_slice_id_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
         assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut completed_at_batch = sample_three_slice_active_batch();
         completed_at_batch.slices[2].completed_at = Some("2026-12-21T01:00:00Z".to_string());
-        let pres =
-            present_single_batch("proj-1", completed_at_batch, std::slice::from_ref(&valid_af));
+        let pres = present_single_batch(
+            "proj-1",
+            completed_at_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
         assert_eq!(pres.unlinked_open_project_questions, 1);
 
@@ -3206,10 +3231,17 @@ mod tests {
         assert!(!done_pres.can_reject);
         assert!(done_pres.bulk_retry_refs.is_empty());
         assert!(done_pres.selected_retry_refs.is_empty());
-        assert!(done_pres.slices.iter().all(|s| !s.retryable && !s.selected_for_retry));
+        assert!(
+            done_pres
+                .slices
+                .iter()
+                .all(|s| !s.retryable && !s.selected_for_retry)
+        );
 
         let mut completed_only = SwarmBatchesState::default();
-        let (pid2, gen2, ep2) = completed_only.select_project(Some("proj-1".into())).unwrap();
+        let (pid2, gen2, ep2) = completed_only
+            .select_project(Some("proj-1".into()))
+            .unwrap();
         assert!(completed_only.apply_list_result(
             &pid2,
             gen2,
@@ -3516,7 +3548,9 @@ mod tests {
         assert!(state.can_mutate(normal_guard()).is_err());
 
         let mut list_404_state = SwarmBatchesState::default();
-        let (pid2, gen2, ep2) = list_404_state.select_project(Some("proj-1".into())).unwrap();
+        let (pid2, gen2, ep2) = list_404_state
+            .select_project(Some("proj-1".into()))
+            .unwrap();
         assert!(list_404_state.apply_list_result(
             &pid2,
             gen2,

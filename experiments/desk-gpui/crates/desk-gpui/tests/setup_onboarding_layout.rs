@@ -993,7 +993,10 @@ fn unauthenticated_version_only_state() -> SetupViewState {
     }
 }
 
-fn measure_unauthenticated_version_only(window: &mut Window, cx: &mut App) -> Result<usize, String> {
+fn measure_unauthenticated_version_only(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<usize, String> {
     let state = unauthenticated_version_only_state();
     let mut checked = 0usize;
     for mode in [ThemeMode::Dark, ThemeMode::Light] {

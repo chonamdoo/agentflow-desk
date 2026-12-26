@@ -1,20 +1,33 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use af_protocol::providers::{KNOWN_PROVIDER_IDS, canonical_provider_id};
 use af_redact::{SecretVerdict, inspect_text_for_persistence};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::DbError;
+use crate::models::{ProjectExecution, ProjectRecord};
 
 pub const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
+pub const SKILL_SCRIPT_ACTION_PREFIX: &str = "skill_script:";
+pub const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
+
+pub struct QaArtifactInput<'a> {
+    pub request_id: &'a str,
+    pub platform: &'a str,
+    pub attempt: i64,
+    pub artifact_id: &'a str,
+    pub rel_path: &'a str,
+    pub sha256: &'a str,
+    pub bytes: i64,
+}
 
 #[derive(Clone)]
 pub struct DbHandle {
@@ -79,6 +92,15 @@ impl DbHandle {
 
     pub fn lock_raw(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
         self.conn.lock().map_err(|_| DbError::Poisoned)
+    }
+
+    pub fn recovery_conn(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.touch_access_time();
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK;")?;
+        }
+        Ok(conn)
     }
 
     pub fn conn_arc(&self) -> &Arc<Mutex<Connection>> {
@@ -342,6 +364,234 @@ pub fn stored_provider_preference_on_conn(
         Ok(pref) => StoredProviderPreference::Valid(pref),
         Err(_) => StoredProviderPreference::Corrupt,
     })
+}
+
+pub fn is_skill_script_action(action_id: &str) -> bool {
+    action_id.starts_with(SKILL_SCRIPT_ACTION_PREFIX)
+}
+
+pub fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(matches!(
+        val.as_deref(),
+        Some("1") | Some("true") | Some("on")
+    ))
+}
+
+pub fn ensure_bot_exec_host_local_ready_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<String, DbError> {
+    let exec_host_id: Option<String> = conn
+        .query_row(
+            "SELECT exec_host_id FROM bots WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1",
+            [bot_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "bot_not_found",
+            message: format!("Bot {bot_id} not found"),
+        })?;
+    let host_id = exec_host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT kind, label, state FROM bot_exec_hosts WHERE host_id = ?1 LIMIT 1",
+            [host_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((kind, label, state)) => {
+            if state != "ready" {
+                return Err(DbError::InvalidInput {
+                    code: "host_unavailable",
+                    message: format!("Execution host {label} ({host_id}) is {state}"),
+                });
+            }
+            if kind != "local" {
+                return Err(DbError::InvalidInput {
+                    code: "host_unavailable",
+                    message: format!(
+                        "Execution host {label} ({kind}) requires a remote Nara runner and cannot execute locally"
+                    ),
+                });
+            }
+            Ok(host_id.to_string())
+        }
+        None if host_id == "local" => Ok("local".to_string()),
+        None => Err(DbError::InvalidInput {
+            code: "host_unavailable",
+            message: format!("Execution host {host_id} is not registered or unavailable"),
+        }),
+    }
+}
+
+fn parse_json_opt(raw: Option<String>) -> Option<Value> {
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
+    let kind: String = row.get(1)?;
+    let github = parse_json_opt(row.get(20)?);
+    let remote_warning = parse_json_opt(row.get(21)?);
+    let default_accounts: std::collections::BTreeMap<String, String> = row
+        .get::<_, Option<String>>(26)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    Ok(ProjectRecord {
+        id: row.get(0)?,
+        kind,
+        name: row.get(2)?,
+        slug: row.get(3)?,
+        path: row.get(4)?,
+        is_git_repo: row.get::<_, i64>(5)? != 0,
+        default_branch: row.get(6)?,
+        default_provider: row.get(7)?,
+        default_model: row.get(8)?,
+        default_effort: row.get(9)?,
+        default_accounts,
+        autonomy: row.get(10)?,
+        autonomy_mode: row.get(11)?,
+        vision_path: row.get(12)?,
+        factory_limits: parse_json_opt(row.get(13)?),
+        kill_switch: row.get::<_, i64>(14)? != 0,
+        timezone: row.get(15)?,
+        agent_ci_env: row.get::<_, i64>(16)? != 0,
+        no_comment_policy: row.get::<_, i64>(25)? != 0,
+        execution: ProjectExecution {
+            backend: row.get(17)?,
+        },
+        pinned: row.get::<_, i64>(18)? != 0,
+        sort_order: row.get(19)?,
+        github,
+        remote_warning,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
+        archived_at: row.get(24)?,
+    })
+}
+
+pub fn get_project_on_conn(conn: &Connection, id: &str) -> Result<ProjectRecord, DbError> {
+    let sql = format!("{PROJECT_SELECT} WHERE id = ?1 LIMIT 1");
+    conn.query_row(&sql, [id], row_to_project)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "project_not_found",
+            message: format!("No project {id}"),
+        })
+}
+
+pub fn is_bot_conversation_unavailable_on_conn(
+    conn: &Connection,
+    canonical_bot_id: &str,
+    conversation_id: &str,
+    has_history_purge: bool,
+    has_bot_conversations: bool,
+) -> Result<bool, DbError> {
+    if has_history_purge {
+        let purged: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM history_purge
+                 WHERE kind = 'bot_conversation' AND owner_id = ?1
+             )",
+            [conversation_id],
+            |r| r.get(0),
+        )?;
+        if purged {
+            return Ok(true);
+        }
+    }
+    if has_bot_conversations {
+        let sql = if has_history_purge {
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_conversations
+                 WHERE conversation_id = ?1
+                   AND (archived_at IS NOT NULL OR bot_id != ?2)
+             )"
+        } else {
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_conversations
+                 WHERE conversation_id = ?1 AND bot_id != ?2
+             )"
+        };
+        let blocked: bool =
+            conn.query_row(sql, params![conversation_id, canonical_bot_id], |r| {
+                r.get(0)
+            })?;
+        if blocked {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn resolve_default_bot_conversation_id_on_conn(
+    conn: &Connection,
+    canonical_bot_id: &str,
+) -> Result<String, DbError> {
+    let base = format!("conv-{canonical_bot_id}");
+    let has_history_purge = table_exists_on_conn(conn, "history_purge")?;
+    let has_bot_conversations = table_exists_on_conn(conn, "bot_conversations")?;
+    if !is_bot_conversation_unavailable_on_conn(
+        conn,
+        canonical_bot_id,
+        &base,
+        has_history_purge,
+        has_bot_conversations,
+    )? {
+        return Ok(base);
+    }
+
+    let prefix = format!("{base}-");
+    let prefix_hi = format!("{base}.");
+    let mut unavailable = HashSet::<String>::new();
+    if has_history_purge {
+        let mut stmt = conn.prepare(
+            "SELECT owner_id FROM history_purge
+             WHERE kind = 'bot_conversation' AND owner_id >= ?1 AND owner_id < ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![&prefix, &prefix_hi], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        unavailable.extend(rows);
+    }
+    if has_bot_conversations {
+        let sql = if has_history_purge {
+            "SELECT conversation_id FROM bot_conversations
+             WHERE conversation_id >= ?1 AND conversation_id < ?2
+               AND (archived_at IS NOT NULL OR bot_id != ?3)"
+        } else {
+            "SELECT conversation_id FROM bot_conversations
+             WHERE conversation_id >= ?1 AND conversation_id < ?2 AND bot_id != ?3"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![&prefix, &prefix_hi, canonical_bot_id], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        unavailable.extend(rows);
+    }
+
+    let mut generation: u64 = 2;
+    loop {
+        let candidate = format!("{prefix}{generation}");
+        if !unavailable.contains(&candidate) {
+            return Ok(candidate);
+        }
+        generation = generation.saturating_add(1);
+    }
 }
 
 #[cfg(test)]

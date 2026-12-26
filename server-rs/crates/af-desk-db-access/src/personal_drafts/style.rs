@@ -275,31 +275,36 @@ fn verified(original: &str, candidate: &str) -> bool {
             == format!("{prefix}시에 뵐게요!")
 }
 
-impl DeskDb {
+impl crate::AccessDb<'_> {
     pub fn reserve_personal_style(
         &self,
+        ready: bool,
         scope: &DraftScope,
         id: &str,
         at: i64,
         running: Option<&str>,
     ) -> Result<StyleResult, DbError> {
-        self.released_transaction(|tx| apply(tx, scope, id, at, Action::Reserve(running)))
+        self.released_transaction(ready, |tx| {
+            apply(tx, scope, id, at, Action::Reserve(running))
+        })
     }
     pub fn read_personal_style(
         &self,
+        ready: bool,
         scope: &DraftScope,
         id: &str,
         at: i64,
     ) -> Result<StyleResult, DbError> {
-        self.released_transaction(|tx| apply(tx, scope, id, at, Action::Read))
+        self.released_transaction(ready, |tx| apply(tx, scope, id, at, Action::Read))
     }
     pub fn personal_style_pending(
         &self,
+        ready: bool,
         job: &DraftJob,
         generation: &str,
         at: i64,
     ) -> Result<bool, DbError> {
-        self.released_transaction(|tx| {
+        self.released_transaction(ready, |tx| {
             Ok(matches!(
                 apply(
                     tx,
@@ -314,13 +319,14 @@ impl DeskDb {
     }
     pub fn finish_personal_style(
         &self,
+        ready: bool,
         job: &DraftJob,
         generation: &str,
         completion: DraftCompletion,
         at: i64,
         mut valid: impl FnMut() -> bool,
     ) -> Result<StyleResult, DbError> {
-        let result = self.released_transaction(|tx| {
+        let result = self.released_transaction(ready, |tx| {
             if !valid() {
                 return Err(store_error());
             }
@@ -351,7 +357,7 @@ impl DeskDb {
             .as_ref()
             .is_err_and(|error| !crate::personal_safety::is_safety_error(error))
         {
-            self.draft_transaction(|tx| {
+            self.draft_transaction(ready, |tx| {
                 tx.execute(
                     "UPDATE personal_styled_drafts SET status='store_failed',generation=NULL
                     WHERE account_id=?1 AND request_id=?2 AND status='pending' AND generation=?3",

@@ -59,11 +59,7 @@ impl SwarmBatchState {
     pub fn is_visible_in_review(self) -> bool {
         matches!(
             self,
-            Self::Proposed
-                | Self::Active
-                | Self::PartialFailure
-                | Self::Conflict
-                | Self::Completed
+            Self::Proposed | Self::Active | Self::PartialFailure | Self::Conflict | Self::Completed
         )
     }
 }
@@ -312,7 +308,12 @@ impl SwarmDecision {
             return None;
         }
 
-        let af = item.resolution.as_ref()?.as_object()?.get("af")?.as_object()?;
+        let af = item
+            .resolution
+            .as_ref()?
+            .as_object()?
+            .get("af")?
+            .as_object()?;
         if af.get("op").and_then(Value::as_str) != Some("act")
             || af.get("endpoint").and_then(Value::as_str) != Some("/api/af/act")
         {
@@ -457,7 +458,12 @@ impl SwarmDecision {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| action_delta.map(str::trim).filter(|s| !s.is_empty()))
-            .or_else(|| item.body.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                item.body
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| action_label.map(str::trim).filter(|s| !s.is_empty()))
             .or_else(|| {
                 let title = item.title.trim();
@@ -637,15 +643,15 @@ impl SwarmBatchDetail {
 
     pub fn has_completion_withheld(&self) -> bool {
         self.state == SwarmBatchState::Conflict
-            || self
-                .scope
-                .as_ref()
-                .is_some_and(|scope| {
-                    scope.completion_withheld
-                        || scope.degraded.as_deref().is_some_and(|d| !d.trim().is_empty())
-                        || !scope.conflicts.is_empty()
-                        || !scope.scope_drift.is_empty()
-                })
+            || self.scope.as_ref().is_some_and(|scope| {
+                scope.completion_withheld
+                    || scope
+                        .degraded
+                        .as_deref()
+                        .is_some_and(|d| !d.trim().is_empty())
+                    || !scope.conflicts.is_empty()
+                    || !scope.scope_drift.is_empty()
+            })
             || self
                 .integration
                 .as_ref()
@@ -745,9 +751,8 @@ impl SwarmBatchRealtimeEvent {
         if clean_action.is_empty() || clean_sha.is_empty() {
             return None;
         }
-        let parsed_state = SwarmBatchState::parse_known(state).or_else(|| {
-            (clean_action == "rejected").then_some(SwarmBatchState::Rejected)
-        })?;
+        let parsed_state = SwarmBatchState::parse_known(state)
+            .or_else(|| (clean_action == "rejected").then_some(SwarmBatchState::Rejected))?;
         Some(Self {
             action: clean_action.to_string(),
             project_id: clean_project.to_string(),
@@ -888,11 +893,9 @@ fn build_swarm_decision_act_body(
             "swarm decision requires an Answer runtime response".to_string(),
         ));
     };
-    let validated = validate_session_question_answers(
-        std::slice::from_ref(&decision.prompt),
-        answers,
-    )
-    .map_err(|err| DeskError::InvalidConfig(err.to_string()))?;
+    let validated =
+        validate_session_question_answers(std::slice::from_ref(&decision.prompt), answers)
+            .map_err(|err| DeskError::InvalidConfig(err.to_string()))?;
     let values = validated
         .get(SWARM_DECISION_PROMPT_ID)
         .ok_or_else(|| DeskError::InvalidConfig("missing decision answer".to_string()))?;
@@ -1012,10 +1015,7 @@ pub fn normalize_retry_slice_refs(slice_refs: &[String]) -> Result<Vec<String>, 
     let mut out = Vec::with_capacity(slice_refs.len());
     for raw in slice_refs {
         let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_SWARM_SLICE_REF_LEN
-            || trimmed.contains('\0')
-        {
+        if trimmed.is_empty() || trimmed.len() > MAX_SWARM_SLICE_REF_LEN || trimmed.contains('\0') {
             return Err(DeskError::InvalidConfig(
                 "each slice ref must be 1..=64 non-empty characters".to_string(),
             ));
@@ -1291,12 +1291,7 @@ mod tests {
         );
         assert!(
             SwarmBatchRealtimeEvent::parse_trusted(
-                "approved",
-                "proj-1",
-                "plan-1",
-                "",
-                "active",
-                ""
+                "approved", "proj-1", "plan-1", "", "active", ""
             )
             .is_none()
         );
@@ -1333,12 +1328,9 @@ mod tests {
     fn retry_slice_refs_validation_deduplicates_and_rejects_empty() {
         assert!(normalize_retry_slice_refs(&[]).is_err());
         assert!(normalize_retry_slice_refs(&["   ".to_string()]).is_err());
-        let refs = normalize_retry_slice_refs(&[
-            " s2 ".to_string(),
-            "s2".to_string(),
-            "s3".to_string(),
-        ])
-        .expect("valid refs");
+        let refs =
+            normalize_retry_slice_refs(&[" s2 ".to_string(), "s2".to_string(), "s3".to_string()])
+                .expect("valid refs");
         assert_eq!(refs, vec!["s2".to_string(), "s3".to_string()]);
     }
 
@@ -1376,8 +1368,14 @@ mod tests {
         let parsed: SwarmBatchListResponse = serde_json::from_value(raw).expect("parse list");
         assert_eq!(parsed.batches.len(), 1);
         assert_eq!(parsed.batches[0].slices.len(), 2);
-        assert_eq!(parsed.batches[0].slices[0].trimmed_af_run_id(), Some("run-1"));
-        assert_eq!(parsed.batches[0].slices[1].trimmed_af_run_id(), Some("run-2"));
+        assert_eq!(
+            parsed.batches[0].slices[0].trimmed_af_run_id(),
+            Some("run-1")
+        );
+        assert_eq!(
+            parsed.batches[0].slices[1].trimmed_af_run_id(),
+            Some("run-2")
+        );
     }
 
     #[test]
@@ -1716,8 +1714,7 @@ mod tests {
         cases.push(("duplicate_choice_labels", dup_choice_labels));
 
         let mut blank_choice_label = sample_choice_af_inbox_json();
-        blank_choice_label["resolution"]["af"]["action"]["choices"] =
-            json!([{ "label": "   " }]);
+        blank_choice_label["resolution"]["af"]["action"]["choices"] = json!([{ "label": "   " }]);
         cases.push(("blank_choice_label", blank_choice_label));
 
         let mut text_key_on_choice = sample_choice_af_inbox_json();
@@ -1797,8 +1794,8 @@ mod tests {
         let choice_resp = RuntimeResponse::Answer {
             answers: BTreeMap::from([("decision".to_string(), vec!["choice-0".to_string()])]),
         };
-        let body = build_swarm_decision_act_body(&choice_decision, &choice_resp)
-            .expect("choice act body");
+        let body =
+            build_swarm_decision_act_body(&choice_decision, &choice_resp).expect("choice act body");
         let wire = serde_json::to_value(&body).expect("serialize choice body");
         assert_eq!(
             wire,

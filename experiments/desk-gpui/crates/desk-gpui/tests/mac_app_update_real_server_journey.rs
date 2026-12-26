@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use desk_protocol::{DeskClient, DeskConfig, UpdateMode, UpdateStatusResponse};
 use gpui::{
-    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window, WindowBounds,
-    WindowOptions, canvas, point, px, size,
+    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window,
+    WindowBounds, WindowOptions, canvas, point, px, size,
 };
 use serde_json::Value;
 
@@ -452,7 +452,9 @@ impl Render for JourneyRoot {
                         std::process::exit(1);
                     }
                     Err(_) => {
-                        eprintln!("FAIL: unexpected panic during mac_app_update_real_server_journey");
+                        eprintln!(
+                            "FAIL: unexpected panic during mac_app_update_real_server_journey"
+                        );
                         std::process::exit(1);
                     }
                 }

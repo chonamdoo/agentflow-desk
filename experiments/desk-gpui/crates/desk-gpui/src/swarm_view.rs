@@ -147,9 +147,8 @@ fn compact_batch_id(batch_id: &str, narrow: bool) -> String {
         .rev()
         .nth(suffix_len - 1)
         .map_or(0, |(idx, _)| idx);
-    let mut out = String::with_capacity(
-        prefix_end + '…'.len_utf8() + (batch_id.len() - suffix_start),
-    );
+    let mut out =
+        String::with_capacity(prefix_end + '…'.len_utf8() + (batch_id.len() - suffix_start));
     out.push_str(&batch_id[..prefix_end]);
     out.push('…');
     out.push_str(&batch_id[suffix_start..]);
@@ -235,11 +234,7 @@ fn render_tone_pill(
         .child(label)
 }
 
-fn render_notice_well(
-    text: String,
-    tone: StatusTone,
-    palette: &'static ThemePalette,
-) -> Div {
+fn render_notice_well(text: String, tone: StatusTone, palette: &'static ThemePalette) -> Div {
     let (fg, bg, border) = palette.badge_colors(tone);
     div()
         .w_full()
@@ -903,11 +898,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
             );
         }
 
-        let mut list = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U));
+        let mut list = div().w_full().flex().flex_col().gap(px(space::S1_5U));
 
         let row_ctx = SliceRowContext {
             batch: selected_batch,
@@ -1106,7 +1097,12 @@ mod tests {
         session_question_submit_id,
     };
 
-    fn sample_meta(inbox_id: &str, session_id: &str, request_id: &str, item_id: &str) -> SessionQuestionMeta {
+    fn sample_meta(
+        inbox_id: &str,
+        session_id: &str,
+        request_id: &str,
+        item_id: &str,
+    ) -> SessionQuestionMeta {
         SessionQuestionMeta {
             inbox_id: inbox_id.to_string(),
             session_id: session_id.to_string(),
@@ -1352,7 +1348,10 @@ mod tests {
         let mut swarm_store = SessionQuestionDraftStore::with_shared_in_flight(shared.clone());
         let inbox_store = SessionQuestionDraftStore::with_shared_in_flight(shared);
         let on_respond: SessionQuestionRespondHandler = Arc::new(|_, _, _, _| {
-            Err("서버 연결 근거가 사라졌거나 질문이 이미 종료되어 응답을 보낼 수 없습니다.".to_string())
+            Err(
+                "서버 연결 근거가 사라졌거나 질문이 이미 종료되어 응답을 보낼 수 없습니다."
+                    .to_string(),
+            )
         });
 
         let key = q.draft_key();

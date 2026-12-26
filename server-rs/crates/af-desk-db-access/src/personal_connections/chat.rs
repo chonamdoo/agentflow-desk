@@ -1,7 +1,7 @@
 use super::*;
-use crate::bot_workflows::personal::{WorkflowServer, current};
-use crate::read_bots::ensure_bot_exec_host_local_ready_on_conn;
-use crate::write_bots::{
+use crate::personal_workflow::current;
+use af_desk_db_core::ensure_bot_exec_host_local_ready_on_conn;
+use af_desk_db_core::{
     is_bot_conversation_unavailable_on_conn, resolve_default_bot_conversation_id_on_conn,
 };
 
@@ -86,13 +86,13 @@ pub(super) fn check_turn(
     Ok(())
 }
 
-impl DeskDb {
-    pub fn personal_connector_available(&self, server: &WorkflowServer) -> Result<bool, DbError> {
-        if self.personal_workflow_available(server)? {
+impl crate::AccessDb<'_> {
+    pub fn personal_connector_available(&self, boot: &str) -> Result<bool, DbError> {
+        if crate::personal_workflow::personal_workflow_available_on_handle(self, boot)? {
             return Ok(true);
         }
         self.with_conn(|tx|{
-            current(tx,&server.0)?;
+            current(tx,boot)?;
             if is_estop_on_conn(tx)? {return Ok(false);}
             let mut query=tx.prepare("SELECT p.bot,p.context_id FROM personal_read_permissions p
                 JOIN bots b ON b.bot_id=p.bot AND b.state='active' AND b.policy_epoch=p.policy_epoch AND b.binding_generation=p.binding_generation
@@ -113,9 +113,9 @@ impl DeskDb {
         })
     }
 
-    pub fn reserve_personal_chat(&self, server: &WorkflowServer) -> Result<Slot, DbError> {
+    pub fn reserve_personal_chat(&self, boot: &str) -> Result<Slot, DbError> {
         self.with_write_tx(|tx| {
-            current(tx, &server.0)?;
+            current(tx, boot)?;
             let generation = new_uuid();
             tx.execute(
                 "INSERT INTO personal_chat_active(singleton,generation) VALUES(1,?1)
@@ -123,7 +123,7 @@ impl DeskDb {
                 [&generation],
             )?;
             Ok(Slot {
-                boot: server.0.clone(),
+                boot: boot.to_string(),
                 generation,
             })
         })
@@ -137,7 +137,8 @@ impl DeskDb {
         conversation: &str,
         operation: Operation,
     ) -> Result<ReadPrincipal, DbError> {
-        let (owner, _) = self.personal_install_owner(false)?.ok_or_else(denied)?;
+        let (owner, _) = crate::personal_access::personal_install_owner_on_handle(self, false)?
+            .ok_or_else(denied)?;
         self.with_write_tx(|tx| {
             current(tx, &slot.boot)?;
             if !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_chat_active WHERE singleton=1 AND generation=?1)",[&slot.generation],|row|row.get::<_,bool>(0))?{return Err(DbError::Conflict{code:"permission_changed",message:"A new request started.".into()});}
@@ -164,7 +165,7 @@ impl DeskDb {
         })
     }
 
-    pub fn interrupt_personal_chat(&self, server: &WorkflowServer) -> Result<(), DbError> {
+    pub fn interrupt_personal_chat(&self, boot: &str) -> Result<(), DbError> {
         let active = self.with_conn(|tx| {
             Ok(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM personal_chat_active WHERE singleton=1)",
@@ -176,7 +177,7 @@ impl DeskDb {
             return Ok(());
         }
         self.with_write_tx(|tx| {
-            current(tx, &server.0)?;
+            current(tx, boot)?;
             tx.execute("DELETE FROM personal_chat_active WHERE singleton=1", [])?;
             Ok(())
         })

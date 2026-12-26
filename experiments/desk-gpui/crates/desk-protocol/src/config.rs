@@ -154,10 +154,7 @@ impl DeskConfig {
     }
 
     /// Configures an optional client-side slot-to-`ptyId` binding file outside any `af` ledger.
-    pub fn with_pty_bindings_path(
-        mut self,
-        path: impl Into<PathBuf>,
-    ) -> Result<Self, DeskError> {
+    pub fn with_pty_bindings_path(mut self, path: impl Into<PathBuf>) -> Result<Self, DeskError> {
         if self.is_remote_attach() {
             return Err(DeskError::InvalidConfig(
                 "remote attach mode must not configure a local pty bindings file".to_string(),
@@ -249,7 +246,12 @@ impl DeskConfig {
 pub(crate) fn validate_binding_path(path: &Path) -> Result<(), DeskError> {
     let text = path.to_string_lossy();
     let lower = text.to_ascii_lowercase();
-    for forbidden in ["ledger.jsonl", "control.jsonl", "abort.intent", "aborted.json"] {
+    for forbidden in [
+        "ledger.jsonl",
+        "control.jsonl",
+        "abort.intent",
+        "aborted.json",
+    ] {
         if path
             .file_name()
             .and_then(|n| n.to_str())

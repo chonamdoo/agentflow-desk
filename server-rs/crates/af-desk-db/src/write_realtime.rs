@@ -95,18 +95,7 @@ fn ensure_runner_checkpoint_schema(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-pub(crate) fn read_estop_flag_on_conn(conn: &Connection) -> Result<bool, DbError> {
-    let val: Option<String> = conn
-        .query_row(
-            "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(val
-        .as_deref()
-        .is_some_and(|v| matches!(v, "1" | "true" | "on")))
-}
+pub(crate) use af_desk_db_core::is_estop_on_conn as read_estop_flag_on_conn;
 
 impl DeskDb {
     pub fn upsert_runner(

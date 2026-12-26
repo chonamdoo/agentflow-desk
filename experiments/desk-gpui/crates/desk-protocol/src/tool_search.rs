@@ -315,7 +315,14 @@ fn score_entry(
     let mut score: u32 = 0;
 
     for req in required_tokens {
-        score = score.saturating_add(score_token(&name_lower, &name_parts, &server_lower, &desc_lower, entry, req));
+        score = score.saturating_add(score_token(
+            &name_lower,
+            &name_parts,
+            &server_lower,
+            &desc_lower,
+            entry,
+            req,
+        ));
     }
 
     if keyword_tokens.is_empty() {
@@ -455,7 +462,10 @@ mod tests {
             ),
         ]);
 
-        let selected = index.search("select:mcp__slack__post_message,mcp__github__create_issue", 5);
+        let selected = index.search(
+            "select:mcp__slack__post_message,mcp__github__create_issue",
+            5,
+        );
         assert_eq!(selected.matches.len(), 2);
         assert_eq!(selected.matches[0].name, "mcp__slack__post_message");
         assert!(selected.matches[0].selected);

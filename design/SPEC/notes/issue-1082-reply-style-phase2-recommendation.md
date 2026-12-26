@@ -16,8 +16,8 @@
 |---|---|---|
 | F1 | 표지 `personal_assist.reply_style`은 기본 `disabled`다. 켜는 설정 경로가 없다. | `server-rs/crates/af-desk-server/src/capability/misc.rs:313-317`, `design/SPEC/CONTRACTS.md:1686` |
 | F2 | 2단계로 미룬 항목은 메일 보낸편지함 범위, AI A/B 실험, 4플랫폼 UI다. | `design/SPEC/CONTRACTS.md:2435` |
-| F3 | 저장 예문을 말투 주입용으로 꺼내는 함수가 있다. 호출처는 시험뿐이다. 초안 생성 경로에 연결되지 않았다. | 정의 `server-rs/crates/af-desk-db/src/personal_assist.rs:758`, 호출 `server-rs/crates/af-desk-db/src/personal_assist.rs:1205`, `server-rs/crates/af-desk-db/src/personal_assist.rs:1228`, `server-rs/crates/af-desk-server/src/routes_personal_assist.rs:999` (`git grep personal_style_prompt_examples` 결과 전부) |
-| F4 | 완성 신호는 클라이언트가 `POST /api/personal-assist/signals`로 보낸 값이다. 서버가 직접 관찰해 기록하는 호출처가 없다. | `server-rs/crates/af-desk-server/src/routes_personal_assist.rs:228`, `server-rs/crates/af-desk-db/src/personal_assist.rs:403` |
+| F3 | 저장 예문을 말투 주입용으로 꺼내는 함수가 있다. 호출처는 시험뿐이다. 초안 생성 경로에 연결되지 않았다. | 정의 `server-rs/crates/af-desk-db-access/src/personal_assist.rs:947`, 호출 `server-rs/crates/af-desk-db/src/personal_assist_tests.rs:260`, `server-rs/crates/af-desk-db/src/personal_assist_tests.rs:283`, `server-rs/crates/af-desk-server/src/routes_personal_assist.rs:999` (`git grep personal_style_prompt_examples` 결과 전부) |
+| F4 | 완성 신호는 클라이언트가 `POST /api/personal-assist/signals`로 보낸 값이다. 서버가 직접 관찰해 기록하는 호출처가 없다. | `server-rs/crates/af-desk-server/src/routes_personal_assist.rs:228`, `server-rs/crates/af-desk-db-access/src/personal_assist.rs:553` |
 | F5 | 소유자 행위자(`desktop_owner:*`, `ssh_attach:*`)만 쓸 수 있다. `mobile:*`은 `403 owner_required`다. | `design/SPEC/CONTRACTS.md:2441`, `server-rs/crates/af-desk-server/src/routes_personal_assist.rs:216-220` |
 | F6 | 메일 커넥터의 읽기 범위는 메일함 전체 읽기(`gmail.readonly`) 하나다. | `server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs:1195` |
 | F7 | 메일 목록 요청에 보낸편지함 제한(라벨·검색어)이 없다. | `server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs:1797` |

@@ -50,7 +50,7 @@ method: git 이력 재생(SZZ-lite), 로컬 DB 읽기 전용 조회, gh API로 �
 | # | 사실 | 수치 | 출처 |
 |---|---|---|---|
 | E1 | 공장이 이 환경에서 돈 적이 없다 | `factory_items` 0, `factory_lessons` 0, `factory_digests` 0, `self_improvement_proposals` 0, `factory_loops` 1행(`{"mode":"assisted"}`) | `~/.agentflow-desk/agentflow.db` 읽기 전용 조회. `codeden.db`, `~/.codeden/codeden.db`도 `factory_items` 0 |
-| E2 | Rust 공장 tick은 빈 probe다 | `"executed": false`, `"reason": "no_autonomous_worker_attached"` | `server-rs/crates/af-desk-server/src/factory/mod.rs:393`, `server-rs/crates/af-desk-db/src/factory.rs:273,337,360` |
+| E2 | Rust 공장 tick은 빈 probe다 | `"executed": false`, `"reason": "no_autonomous_worker_attached"` | `server-rs/crates/af-desk-server/src/factory/mod.rs:393`, `server-rs/crates/af-desk-db-delivery/src/factory.rs:273,337,360` |
 | E3 | af 실행 원장에 리뷰 증거가 없다 | 실행 1건, 레코드 14개, `evidence.review` 0개, `run.blocked`로 끝남. 제어 원장 `start.requested` 7, `start.cancelled` 6. 코어 저장소 실행 0건 | `.git/agent-flow/runs/01a22e8c-…/ledger.jsonl`, `control.jsonl` |
 | E4 | 이력 규모 | 커밋 1,750개(2026-11-19~12-04). first-parent 반영 단위 571개: GitHub PR 92, 로컬 병합 179, 직접 커밋 300 | `git log --first-parent` |
 | E5 | revert로는 이탈을 셀 수 없다 | revert 커밋 1건(`213941171`, 레거시 TS 삭제 #167). "This reverts commit" 0건 | `git log --grep` |
@@ -99,8 +99,8 @@ method: git 이력 재생(SZZ-lite), 로컬 DB 읽기 전용 조회, gh API로 �
 | E41 | 위험 단계 시험 계산 | §4.5의 규칙을 571 단위에 적용: 사람 필수 90(15.8%), 표준 438(76.7%), 낮음 43(7.5%). 상한 뒤 354개: 54(15.3%), 271, 29. 사람 필수 목록의 구성별 단위 수(겹침 있음): v1 정책 경로 27, CI 8, 마이그레이션 32, 계약과 모델 23, 배포·서명·라이선스 16. 파일 수 중앙값은 낮음 1, 표준 8, 사람 필수 18 | `git diff --name-only`. 정책 경로 27은 v1의 26(E28, #68 제외)과 분모가 다르다 |
 | E42 | 코어 리뷰는 승인 수를 요구하고 지적 단위 투표는 없다 | 리뷰 노드의 `min_approvals`는 2 이상(검증 V10). 리뷰어 풀은 설치가 고정한 프로바이더 CLI 중 실행기가 있는 것(`claude`, `codex`)이다. `quorum`, `unanimous`, `panel`은 검색 0건 | `af:crates/af-cli/src/review.rs:7-15,756`, `af:crates/af-core/src/graph.rs:1918` |
 | E43 | 코어의 사람 승인 레코드는 주체와 대상의 다이제스트를 담는다 | `authorized_by`, `recorded_by`, `display_sha256`, `item_digest`, `delta_digest`. 승인은 사람 주체를 요구한다 | `af:crates/af-core/src/record.rs:1478-1487,2345-2386`, `CONTRACTS.md:438` |
-| E44 | 기준 글의 장치 여럿이 TS 공장에 있다(동결된 코드이고 이 환경에서 0행, E1) | 신뢰 작성자만 자동 병합(`trust.ts:46-51`). 보호 영역은 사람에게(`policy.ts:204-230`, `outcomes.ts:72-118`). 승인은 head 하나에 묶임(`approval.ts:138-141`, `queue.ts:183`). 연속 실패 3회면 루프 정지(`factory.ts:100`, `policy.ts:88-90`, `outcomes.ts:49-63`). revert 뒤에도 main이 red면 정지(`revert-watch.ts:75-99`). 병합 대기열의 재시험(`factory.ts:56-63`). 보안 검사(`checks.ts:283-291`). 표본 확인(`factory-api.ts:447`). 하루 병합 상한(`factory.ts:73`). Rust 쪽에는 kill switch와 빈 tick만 있다(`af-desk-db/src/factory.rs:213,273`) | 코드 읽기 |
-| E45 | 점수판에 사람 시간이 없다 | Rust `factory_scorecard`는 `firstPass`, `reviseRounds`(합계), `reverted`, `spotChecked`, `spotProblems`를 낸다. 사람 승인 수, 사람 결정 수, 사람 대기 시간, 라운드 분포, 지적 처리 분류는 없다. `inbox_items`에 `kind`, `created_at`, `resolved_at`이 있지만 로컬 DB는 0행 | `af-desk-db/src/factory.rs:810,873,879,889,932-936`, `scorecard.ts:63-79`, `app/apps/server/drizzle/20261107084614_init/migration.sql:87-106` |
+| E44 | 기준 글의 장치 여럿이 TS 공장에 있다(동결된 코드이고 이 환경에서 0행, E1) | 신뢰 작성자만 자동 병합(`trust.ts:46-51`). 보호 영역은 사람에게(`policy.ts:204-230`, `outcomes.ts:72-118`). 승인은 head 하나에 묶임(`approval.ts:138-141`, `queue.ts:183`). 연속 실패 3회면 루프 정지(`factory.ts:100`, `policy.ts:88-90`, `outcomes.ts:49-63`). revert 뒤에도 main이 red면 정지(`revert-watch.ts:75-99`). 병합 대기열의 재시험(`factory.ts:56-63`). 보안 검사(`checks.ts:283-291`). 표본 확인(`factory-api.ts:447`). 하루 병합 상한(`factory.ts:73`). Rust 쪽에는 kill switch와 빈 tick만 있다(`af-desk-db-delivery/src/factory.rs:213,273`) | 코드 읽기 |
+| E45 | 점수판에 사람 시간이 없다 | Rust `factory_scorecard`는 `firstPass`, `reviseRounds`(합계), `reverted`, `spotChecked`, `spotProblems`를 낸다. 사람 승인 수, 사람 결정 수, 사람 대기 시간, 라운드 분포, 지적 처리 분류는 없다. `inbox_items`에 `kind`, `created_at`, `resolved_at`이 있지만 로컬 DB는 0행 | `af-desk-db-delivery/src/factory.rs:810,873,879,889,932-936`, `scorecard.ts:63-79`, `app/apps/server/drizzle/20261107084614_init/migration.sql:87-106` |
 | E46 | 유료 평가의 선례가 있다 | `tools/skill-eval-loop`: 기본은 유료 호출 0건, `CI=true`에서 라이브 옵션은 거부, 수동 라이브는 예산 상한(`budget_exceeded`, 종료 코드 6), 봉인한 벤치마크의 sha256 검증, 심사 모델과 실행 모델 분리, `MAX_HILL_ROUNDS = 3` | `docs/adr/0017-ops-hardening-cache-hygiene-and-eval-boundaries.md:150-166` |
 
 ### 1.3 이탈 유형별 집계
@@ -247,7 +247,7 @@ method: git 이력 재생(SZZ-lite), 로컬 DB 읽기 전용 조회, gh API로 �
 | 4. 보안 리뷰 | 따로 돌고 병합을 막음 | TS `security` 검사(`checks.ts:283-291`: 감사 명령과 리뷰어의 `security.concerns`). 봇 X 보안 리뷰 0/99(E33). 비밀 접두사 규칙(`.agent-flow/arch-rules.toml`의 `secret-prefix-ssot`) | 리뷰어는 밖. `lens: Security` 지적을 받아 R9, R15로 닫힘을 강제하는 것까지 |
 | 5. 위험 단계별 사람 승인 | 변경이 단계를 정함, 신뢰 작성자, 사람 자리, 커밋 하나 | `af merge --expect`는 사람만(`CONTRACTS.md:944`). 승인 레코드의 주체(E43). TS 보호 영역과 신뢰 작성자(E44). GitHub 쪽 장치 없음(E37) | 안. 단계와 자격의 계산(§4.5). 자격을 병합에 쓰는 것은 계약 개정이다(Q8) |
 | 6. 병합 대기열, 플래그, 단계 출시 | main에 얹어 다시 검사, 내부 먼저 | TS 병합 대기열과 clash group(`queue.ts`, `fast-merge.ts`). 플래그(`app/apps/server/src/afdesk-flags.ts`, `AFDESK_B_OFF`). GitHub merge queue 없음 | 밖. 번호 충돌 검사만 3단계 후보(K8) |
-| 7. 빠른 감지와 되돌리기 | 플래그로 끔, 온콜, 사고 리뷰, (원하는) 차단기 | TS 자동 revert(`revert.ts`, `revert-watch.ts`), 연속 실패 정지, kill switch(`af-desk-db/src/factory.rs:213`), `af hold`(`CONTRACTS.md` §16.2), 표본 확인. 온콜과 사고 기록은 없다 | 차단기의 입력과 조임만 안(§4.6). revert의 실행은 밖 |
+| 7. 빠른 감지와 되돌리기 | 플래그로 끔, 온콜, 사고 리뷰, (원하는) 차단기 | TS 자동 revert(`revert.ts`, `revert-watch.ts`), 연속 실패 정지, kill switch(`af-desk-db-delivery/src/factory.rs:213`), `af hold`(`CONTRACTS.md` §16.2), 표본 확인. 온콜과 사고 기록은 없다 | 차단기의 입력과 조임만 안(§4.6). revert의 실행은 밖 |
 
 ### 3.6 남긴 것
 
@@ -512,7 +512,7 @@ R12는 v1의 번호를 지키려고 그대로 뒀다. 적용 순서는 표의 �
 | 자동 자격으로 병합된 변경의 revert | git 이력의 revert 커밋, 제어 원장의 `pr.merged`(`CONTRACTS.md:847`) | git은 있다(E5: 1건). `pr.merged`는 0건(E3) |
 | 그 변경의 병합 커밋에서 main CI가 green에서 red로 바뀜 | GitHub check-runs | 있다(E36). 지금은 평소에 red라서 전이를 볼 수 없다 |
 | 자동 병합 변경의 14일 안 수정 비율 | `attribute` 모듈 | 0단계 산출물 |
-| 표본 확인의 문제 판정 | `spotProblems`(`scorecard.ts:78`, `af-desk-db/src/factory.rs:870`) | 0행(E1) |
+| 표본 확인의 문제 판정 | `spotProblems`(`scorecard.ts:78`, `af-desk-db-delivery/src/factory.rs:870`) | 0행(E1) |
 | 판정이 계산되지 않은 채 병합된 변경 | 게이트 사건 | 0단계 산출물 |
 
 **임계값** `[제안]`. 전부 `GatePolicy.breaker`의 값이고 base의 정책에서 읽는다.
@@ -680,7 +680,7 @@ A1을 고르되 A2의 설정은 A1의 1단계에서 같이 켠다. 둘은 충돌
 
 | 지표 | 자료 | 지금 값 | 허용 범위 |
 |---|---|---|---|
-| GR1. revert 비율 | git 이력, `reverted`(`scorecard.ts:119`, `af-desk-db/src/factory.rs:873`) | 1/571(E5), 공장 0행 | 늘지 않는다 |
+| GR1. revert 비율 | git 이력, `reverted`(`scorecard.ts:119`, `af-desk-db-delivery/src/factory.rs:873`) | 1/571(E5), 공장 0행 | 늘지 않는다 |
 | GR2. 병합 커밋의 main CI red 비율 | GitHub check-runs | 36/49(E36). 게이트 도입 전의 값이고 실패 stage는 `[미확인]` | 2단계 전에 10% 이하. 그 뒤 늘지 않는다 |
 | GR3. 14일 안에 수정 커밋이 들어온 단위 비율 | `attribute`(SZZ-lite) | 이력 0.60, GitHub PR 0.54(E6) | 관찰값이다. (e) 유형은 빼고 센다. 자동 병합 변경은 기준값 +10%p 이내(B-3) |
 | GR4. 표본 확인의 문제 비율 | `spotProblems / spotChecked` | 0행 | 0.2 미만(B-4) |

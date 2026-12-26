@@ -8,10 +8,10 @@ use super::actions::{
     validate_device_scope, validate_slack_target_binding, void_personal_action_on_tx,
 };
 use super::{chat, denied, missing, owner_binding};
-use crate::bot_workflows::personal::WorkflowServer;
-use crate::write::{new_uuid, now_millis};
-use crate::write_bots::is_estop_on_conn;
-use crate::{DbError, DeskDb};
+
+use af_desk_db_core::DbError;
+use af_desk_db_core::is_estop_on_conn;
+use af_desk_db_core::{new_uuid, now_millis};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -331,7 +331,7 @@ pub(super) fn sync_draft_with_action_on_tx(
     action_state: &str,
     now: i64,
 ) -> Result<(), DbError> {
-    if !crate::write_sessions::table_exists_on_conn(tx, "personal_connector_reply_drafts")? {
+    if !af_desk_db_core::table_exists_on_conn(tx, "personal_connector_reply_drafts")? {
         return Ok(());
     }
     if action_state == "succeeded" {
@@ -388,9 +388,9 @@ fn guard_active_action_before_draft_mutation(
     }
 }
 
-impl DeskDb {
-    pub fn personal_reply_draft_available(&self, server: &WorkflowServer) -> Result<bool, DbError> {
-        Ok(self.personal_connector_available(server)? || self.personal_action_available(server)?)
+impl crate::AccessDb<'_> {
+    pub fn personal_reply_draft_available(&self, boot: &str) -> Result<bool, DbError> {
+        Ok(self.personal_connector_available(boot)? || self.personal_action_available(boot)?)
     }
 
     pub fn create_personal_reply_draft(
