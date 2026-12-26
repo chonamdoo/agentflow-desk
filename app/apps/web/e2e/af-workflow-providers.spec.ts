@@ -46,31 +46,11 @@ test("workflowDefaults saves and reads back agy through the real server and AfWo
     const registeredIds = (initialSnapshot.providers as Array<{ id: string }>).map((p) => p.id);
     expect(registeredIds).toContain("agy");
 
-    const patchRes = await page.request.patch(`${server.url}/api/settings`, {
+    const localeRes = await page.request.patch(`${server.url}/api/settings`, {
       headers,
-      data: {
-        appearance: { language: "ko" },
-        af: {
-          workflowDefaults: {
-            "core-stage1": {
-              provider: "agy",
-              model: "gemini-2.5-pro",
-              effort: "high",
-            },
-          },
-        },
-      },
+      data: { appearance: { language: "ko" } },
     });
-    expect(patchRes.ok(), await patchRes.text()).toBe(true);
-
-    const roundtripSnapshot = await (
-      await page.request.get(`${server.url}/api/snapshot`, { headers })
-    ).json();
-    expect(roundtripSnapshot.settings.af.workflowDefaults["core-stage1"]).toEqual({
-      provider: "agy",
-      model: "gemini-2.5-pro",
-      effort: "high",
-    });
+    expect(localeRes.ok(), await localeRes.text()).toBe(true);
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${project.id}?tab=work`);
@@ -79,8 +59,31 @@ test("workflowDefaults saves and reads back agy through the real server and AfWo
     for (const id of registeredIds) {
       await expect(page.getByTestId(`af-wf-default-provider-${id}`)).toBeVisible();
     }
+
+    const agyButton = page.getByTestId("af-wf-default-provider-agy");
+    await agyButton.scrollIntoViewIfNeeded();
+    await agyButton.click();
+
+    const savePromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
+    );
+    await page.getByTestId("af-wf-default-save").click();
+    const saveRes = await savePromise;
+    expect(saveRes.ok(), await saveRes.text()).toBe(true);
+
     await expect(page.getByTestId("af-workflow-item-model-core-stage1")).toContainText(
-      "gemini-2.5-pro",
+      "Antigravity",
+    );
+    const savedSnapshot = await (
+      await page.request.get(`${server.url}/api/snapshot`, { headers })
+    ).json();
+    expect(savedSnapshot.settings.af.workflowDefaults["core-stage1"]?.provider).toBe("agy");
+
+    await page.reload();
+    await page.getByTestId("af-action-edit-workflows").click();
+    await expect(page.getByTestId("af-workflow-dialog")).toBeVisible();
+    await expect(page.getByTestId("af-workflow-item-model-core-stage1")).toContainText(
+      "Antigravity",
     );
 
     const evidDir = process.env.AF_EVIDENCE_DIR ?? "";
@@ -93,6 +96,7 @@ test("workflowDefaults saves and reads back agy through the real server and AfWo
           document.documentElement.classList.toggle("dark", mode === "dark");
           document.documentElement.style.colorScheme = mode;
         }, theme);
+        await page.getByTestId("af-wf-default-provider-agy").scrollIntoViewIfNeeded();
         await page.waitForTimeout(150);
         const overflowX = await page.evaluate(() =>
           Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
@@ -114,17 +118,12 @@ test("workflowDefaults saves and reads back agy through the real server and AfWo
       );
     }
 
-    const clearRes = await page.request.patch(`${server.url}/api/settings`, {
-      headers,
-      data: {
-        af: {
-          workflowDefaults: {
-            "core-stage1": null,
-          },
-        },
-      },
-    });
-    expect(clearRes.ok(), await clearRes.text()).toBe(true);
+    const resetPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
+    );
+    await page.getByTestId("af-wf-default-reset").click();
+    const resetRes = await resetPromise;
+    expect(resetRes.ok(), await resetRes.text()).toBe(true);
 
     const clearedSnapshot = await (
       await page.request.get(`${server.url}/api/snapshot`, { headers })
