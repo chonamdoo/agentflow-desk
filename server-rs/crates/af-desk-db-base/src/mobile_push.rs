@@ -117,15 +117,22 @@ impl BaseDb<'_> {
         })
     }
 
-    pub fn delete_mobile_push_token_by_value(&self, token: &str) -> Result<bool, DbError> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
+    pub fn delete_mobile_push_token_entry(
+        &self,
+        device_id: &str,
+        platform: &str,
+        token: &str,
+    ) -> Result<bool, DbError> {
+        let device_id = device_id.trim();
+        let platform = platform.trim();
+        let token = token.trim();
+        if device_id.is_empty() || platform.is_empty() || token.is_empty() {
             return Ok(false);
         }
         self.with_conn(|conn| {
             let deleted = conn.execute(
-                "DELETE FROM mobile_push_tokens WHERE token = ?1",
-                params![trimmed],
+                "DELETE FROM mobile_push_tokens WHERE device_id = ?1 AND platform = ?2 AND token = ?3",
+                params![device_id, platform, token],
             )?;
             Ok(deleted > 0)
         })

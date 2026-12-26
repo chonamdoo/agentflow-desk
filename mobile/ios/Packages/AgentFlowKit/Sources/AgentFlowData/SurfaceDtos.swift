@@ -1075,11 +1075,11 @@ enum SurfaceMapper {
                     title: approval.skillScript != nil || approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
                     cardState: .needsYou,
                     waitingKind: .human,
-                    kindTag: "approval",
+                    kindTag: approval.source == .stoppedRun ? nil : "approval",
                     origin: .approval(approvalId: approval.id),
                     characterSeed: approval.botId,
                     waitingSince: approval.createdAt,
-                    expiresAt: approval.source != .decisionInbox ? approval.expiresAt : nil,
+                    expiresAt: approval.source != .decisionInbox && approval.source != .stoppedRun ? approval.expiresAt : nil,
                     requiresBiometric: approval.requiresBiometric,
                     summary: approval.summary
                 )

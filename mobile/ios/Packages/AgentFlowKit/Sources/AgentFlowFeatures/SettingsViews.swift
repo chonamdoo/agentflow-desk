@@ -544,6 +544,7 @@ private struct SettingsThisDeviceSectionContent: View {
                 .frame(minHeight: AgentFlowComponentSize.controlLg)
                 .accessibilityIdentifier("read-aloud-toggle")
                 .padding(.horizontal, AgentFlowSpace.u3)
+                if readAloud { ReadAloudScopeSetting() }
                 Rectangle().fill(palette.line).frame(height: 1)
                 HStack {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {

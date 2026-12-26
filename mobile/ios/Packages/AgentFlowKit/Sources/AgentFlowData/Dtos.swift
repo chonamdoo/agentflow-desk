@@ -233,6 +233,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let descriptor: DescriptorDTO?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let source: String?
         public let skillScript: SkillScriptApprovalDTO?
         public let status: String?
         public let botId: String?
@@ -241,6 +242,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let actionId: String?
         public let actionClass: String?
         public let payloadSha256: String?
+        public let botExplanation: String?
         public let reversible: Bool?
         public let tainted: Bool?
         public let policyEpoch: Int?

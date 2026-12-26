@@ -98,7 +98,7 @@ data class BotParityUiState(
 @HiltViewModel
 class BotParityViewModel private constructor(
     private val repository: BotParityRepository,
-    pageEvents: () -> Flow<DeskRealtimeEvent>,
+    private val pageEvents: () -> Flow<DeskRealtimeEvent>,
 ) : ViewModel() {
     @Inject
     constructor(
@@ -117,7 +117,10 @@ class BotParityViewModel private constructor(
     private var bindingGeneration: Long = 0L
     private var loadGeneration: Long = 0L
     private var dashboardEdits: Long = 0L
+    private var memoryEdits: Long = 0L
     private var loadJob: Job? = null
+    private var memoryReloadJob: Job? = null
+    private var dashboardReloadJob: Job? = null
     private var checklistLoadGeneration: Long = 0L
     private var checklistLoadJob: Job? = null
     private var pendingConfirmPreviewSha: String? = null
@@ -137,6 +140,8 @@ class BotParityViewModel private constructor(
         loadGeneration++
         checklistLoadGeneration++
         loadJob?.cancel()
+        memoryReloadJob?.cancel()
+        dashboardReloadJob?.cancel()
         checklistLoadJob?.cancel()
         pageWatch.stop()
         pendingConfirmPreviewSha = null
@@ -185,6 +190,8 @@ class BotParityViewModel private constructor(
         loadGeneration++
         checklistLoadGeneration++
         loadJob?.cancel()
+        memoryReloadJob?.cancel()
+        dashboardReloadJob?.cancel()
         checklistLoadJob?.cancel()
         pageWatch.stop()
         pendingConfirmPreviewSha = null
@@ -192,6 +199,99 @@ class BotParityViewModel private constructor(
         boundHost = null
         boundBotId = null
         _state.value = BotParityUiState()
+    }
+
+    fun onRealtimeEvent(event: DeskRealtimeEvent) {
+        val botId = boundBotId ?: return
+        when (event) {
+            is DeskRealtimeEvent.BotMemoryChanged -> {
+                if (event.botId == botId) reloadMemory()
+            }
+            is DeskRealtimeEvent.BotDashboardChanged -> {
+                if (event.botId == botId) reloadDashboardSilently()
+            }
+            is DeskRealtimeEvent.Reconnected -> {
+                if (event.reason != "ws_connected") {
+                    reloadMemory()
+                    reloadDashboardSilently()
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun reloadDashboardSilently() {
+        val host = boundHost ?: return
+        val botId = boundBotId ?: return
+        val expectedBinding = bindingGeneration
+        val editsBefore = dashboardEdits
+        dashboardReloadJob?.cancel()
+        dashboardReloadJob = viewModelScope.launch {
+            val dashRes = repository.loadDashboard(host, botId)
+            if (!isCurrentBinding(expectedBinding, host, botId) || dashboardEdits != editsBefore) return@launch
+            dashRes.onSuccess { dash ->
+                _state.update {
+                    it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
+                }
+            }.onFailure { err ->
+                if ((err as? ParityFailureException)?.isGone == true) {
+                    _state.update {
+                        it.copy(dashboard = null, dashboardRevoked = true, dashboardError = err.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun reloadMemory() {
+        val host = boundHost ?: return
+        val botId = boundBotId ?: return
+        val expectedBinding = bindingGeneration
+        val editsBefore = memoryEdits
+        memoryReloadJob?.cancel()
+        memoryReloadJob = viewModelScope.launch {
+            val memRes = repository.loadMemory(host, botId, includeInactive = true)
+            if (!isCurrentBinding(expectedBinding, host, botId) || memoryEdits != editsBefore) return@launch
+            memRes.onSuccess { notes ->
+                _state.update { it.copy(memoryNotes = notes.toImmutableList()) }
+            }.onFailure { err ->
+                _state.update { it.copy(memoryError = err.message) }
+            }
+        }
+    }
+
+    fun adoptLatestMemoryRev(noteId: String) {
+        val draft = _state.value.memoryDraft ?: return
+        val targetId = draft.noteId ?: noteId
+        val latest = _state.value.memoryNotes.firstOrNull { it.noteId == targetId }
+        if (latest == null) {
+            _state.update {
+                it.copy(
+                    memoryError = "최신 목록에 이 기억이 없어요. 새 기억으로 저장하거나 닫아 주세요.",
+                    memoryConflict = true,
+                )
+            }
+            return
+        }
+        if (latest.status != "active") {
+            _state.update {
+                it.copy(
+                    memoryError = "이 기억의 최신 상태가 '${latest.status}'라서 덮어쓸 수 없어요.",
+                    memoryConflict = true,
+                )
+            }
+            return
+        }
+        _state.update {
+            it.copy(
+                memoryDraft = draft.copy(
+                    expectedRev = latest.rev,
+                    expectedBodySha256 = latest.bodySha256,
+                ),
+                memoryConflict = false,
+                memoryError = null,
+            )
+        }
     }
 
     private fun isCurrentBinding(expectedBinding: Long, host: HostProfile, botId: String): Boolean =
@@ -216,6 +316,7 @@ class BotParityViewModel private constructor(
         val expectedBinding = bindingGeneration
         val expectedLoad = ++loadGeneration
         val editsBefore = dashboardEdits
+        val memoryEditsBefore = memoryEdits
         loadJob?.cancel()
         val checklistBlockId = _state.value.checklistBlockId
         _state.update {
@@ -274,7 +375,7 @@ class BotParityViewModel private constructor(
                     launch {
                         val memRes = repository.loadMemory(host, botId, includeInactive = true)
                         if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                        memRes.onSuccess { notes ->
+                        if (memoryEdits == memoryEditsBefore) memRes.onSuccess { notes ->
                             _state.update { it.copy(memoryNotes = notes.toImmutableList(), memoryError = null) }
                         }.onFailure { err ->
                             _state.update { it.copy(memoryError = err.message) }
@@ -834,6 +935,7 @@ class BotParityViewModel private constructor(
         val draft = _state.value.memoryDraft ?: return
         if (!_state.value.writable || _state.value.mutatingMemory) return
         val expectedBinding = bindingGeneration
+        memoryEdits++
         _state.update { it.copy(mutatingMemory = true, memoryError = null, memoryConflict = false) }
         viewModelScope.launch {
             try {
@@ -880,6 +982,7 @@ class BotParityViewModel private constructor(
                 }
             } finally {
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    memoryEdits++
                     _state.update { it.copy(mutatingMemory = false) }
                 }
             }
@@ -909,6 +1012,7 @@ class BotParityViewModel private constructor(
             editedTitle = changedTitle,
             editedBody = changedBody,
         )
+        memoryEdits++
         _state.update { it.copy(mutatingMemory = true, memoryError = null, memoryConflict = false) }
         viewModelScope.launch {
             try {
@@ -928,11 +1032,25 @@ class BotParityViewModel private constructor(
                 }.onFailure { err ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
                         val conflict = isMemoryVersionConflict(err)
-                        _state.update { it.copy(memoryConflict = conflict, memoryError = err.message) }
+                        val refreshed = if (conflict) {
+                            repository.loadMemory(host, botId, includeInactive = true).getOrNull()
+                        } else {
+                            null
+                        }
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
+                            _state.update { current ->
+                                current.copy(
+                                    memoryNotes = refreshed?.toImmutableList() ?: current.memoryNotes,
+                                    memoryConflict = conflict,
+                                    memoryError = err.message,
+                                )
+                            }
+                        }
                     }
                 }
             } finally {
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    memoryEdits++
                     _state.update { it.copy(mutatingMemory = false) }
                 }
             }
@@ -944,6 +1062,7 @@ class BotParityViewModel private constructor(
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingMemory) return
         val expectedBinding = bindingGeneration
+        memoryEdits++
         _state.update { it.copy(mutatingMemory = true, memoryError = null, memoryConflict = false) }
         viewModelScope.launch {
             try {
@@ -963,11 +1082,25 @@ class BotParityViewModel private constructor(
                 }.onFailure { err ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
                         val conflict = isMemoryVersionConflict(err)
-                        _state.update { it.copy(memoryConflict = conflict, memoryError = err.message) }
+                        val refreshed = if (conflict) {
+                            repository.loadMemory(host, botId, includeInactive = true).getOrNull()
+                        } else {
+                            null
+                        }
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
+                            _state.update { current ->
+                                current.copy(
+                                    memoryNotes = refreshed?.toImmutableList() ?: current.memoryNotes,
+                                    memoryConflict = conflict,
+                                    memoryError = err.message,
+                                )
+                            }
+                        }
                     }
                 }
             } finally {
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    memoryEdits++
                     _state.update { it.copy(mutatingMemory = false) }
                 }
             }

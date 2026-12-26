@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -70,6 +71,8 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
+    authExpired: Boolean = false,
+    onReconnect: (() -> Unit)? = null,
     onLoadStarterIssues: (suspend (String) -> StarterIssuesListResult)? = null,
     onRevalidateStarterIssue: (suspend (String, Long, String) -> StarterIssueRevalidationResult)? = null,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
@@ -259,6 +262,12 @@ internal fun ProjectEditor(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
+            if (authExpired) {
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onReconnect ?: onClose,
+                )
+            }
             if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
             when (form) {
                 ProjectForm.VISION -> when {
