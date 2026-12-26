@@ -110,7 +110,12 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
   }
 
   return (
-    <div className="flex h-full flex-col" data-testid="browser-panel">
+    <div
+      className="flex h-full flex-col"
+      data-part="view"
+      data-view-kind="live"
+      data-testid="browser-panel"
+    >
       <BrowserToolbar
         sessionId={sessionId}
         browser={browser}
@@ -173,10 +178,10 @@ function BrowserTabs({ sessionId, browser }: { sessionId: string; browser: Sessi
         <div
           key={tab.tabId}
           className={cn(
-            "group flex h-7 max-w-44 min-w-0 items-center gap-1 rounded-t-md border border-b-0 px-2 text-2xs",
+            "group flex h-7 max-w-44 min-w-0 items-center gap-1 rounded-t-[var(--r-md)] border border-b-0 px-2 text-[length:var(--t-2xs)]",
             tab.active
-              ? "border-border bg-background text-foreground"
-              : "border-transparent text-muted-foreground hover:bg-accent/50",
+              ? "border-[var(--line)] bg-[var(--card)] text-[var(--fg)]"
+              : "border-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
           )}
         >
           <button
@@ -188,7 +193,7 @@ function BrowserTabs({ sessionId, browser }: { sessionId: string; browser: Sessi
                 client.browser.activateTab(sessionId, tab.tabId),
               )
             }
-            className="min-w-0 flex-1 truncate text-left"
+            className="nara-focus-inset min-w-0 flex-1 truncate rounded-[var(--r-sm)] text-left"
             title={tab.url}
           >
             {tab.title || tab.url}
@@ -201,7 +206,7 @@ function BrowserTabs({ sessionId, browser }: { sessionId: string; browser: Sessi
                 client.browser.closeTab(sessionId, tab.tabId),
               )
             }
-            className="rounded p-0.5 opacity-0 group-hover:opacity-100 hover:bg-accent touch:opacity-100"
+            className="nara-focus-inset rounded-[var(--r-sm)] p-0.5 opacity-0 group-hover:opacity-100 hover:bg-[var(--sel)] touch:opacity-100"
           >
             <X className="size-3" />
           </button>

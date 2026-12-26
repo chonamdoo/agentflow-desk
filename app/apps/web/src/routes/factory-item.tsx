@@ -36,6 +36,7 @@ import {
 import { SpecApprovalCard } from "@/components/factory/spec-approval";
 import { SpotCheckSection } from "@/components/factory/spot-check-section";
 import { ItemStageDurationsSection } from "@/components/factory/stage-durations";
+import { NaraFlow, type NaraFlowStep, type NaraFlowStepState } from "@/components/nara";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
@@ -125,6 +126,41 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
   );
 }
 
+function buildItemFlowSteps(
+  item: FactoryItem,
+  step: ReturnType<typeof pipelineStep>,
+): NaraFlowStep[] {
+  const ordered: readonly ReturnType<typeof pipelineStep>[] =
+    item.type === "bug"
+      ? ["intake", "reproduce", "implement", "review", "merge"]
+      : item.type === "docs"
+        ? ["intake", "implement", "review", "merge"]
+        : ["intake", "analyze", "implement", "review", "merge"];
+  const currentIndex = ordered.indexOf(step);
+  const failed = item.stage === "failed" || item.stage === "reverted" || item.stage === "rejected";
+  const waitingHuman = item.stage === "escalated" || step === "merge";
+  const done = item.stage === "merged";
+  return ordered.map((node, index) => {
+    let state: NaraFlowStepState = "pending";
+    if (done || (currentIndex >= 0 && index < currentIndex)) state = "ok";
+    else if (node === step) state = failed ? "bad" : waitingHuman ? "mine" : "now";
+    const owner =
+      node === "merge"
+        ? "Human / Auto"
+        : node === "review"
+          ? (item.reviewerProvider ?? "Reviewer")
+          : node === "intake"
+            ? "Factory"
+            : (item.builderProvider ?? "Builder");
+    return {
+      id: node,
+      label: stepLabel(node, item.type),
+      owner,
+      state,
+    };
+  });
+}
+
 export function FactoryItemPage({ projectId, itemId }: { projectId: string; itemId: string }) {
   useI18n();
   const project = useProject(projectId);
@@ -194,6 +230,9 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                 </span>
               </div>
             )}
+            <section className="rounded-[var(--r-lg)] bg-[var(--card)] p-3 shadow-[var(--lift-1)]">
+              <NaraFlow steps={buildItemFlowSteps(item, step)} />
+            </section>
             <section>
               <SectionLabel className="mb-2">The issue</SectionLabel>
               <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-fg2">

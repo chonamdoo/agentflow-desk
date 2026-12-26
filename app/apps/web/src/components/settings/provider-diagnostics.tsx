@@ -237,7 +237,7 @@ export function ProviderDiagnosticsSection({
               data-testid="diagnostics-active-env-provider"
               value={provider}
               onChange={(event) => setProvider(event.target.value)}
-              className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              className="in nara-focus-inset h-8 px-2.5 text-xs outline-none"
             >
               {knownProviders.map((id) => (
                 <option key={id} value={id}>

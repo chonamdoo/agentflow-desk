@@ -89,7 +89,11 @@ export function TerminalView({
   }, [client, sessionId, command, slot, ephemeral]);
 
   return (
-    <div className={cn("h-full bg-s1 p-2", className)}>
+    <div
+      data-part="view"
+      data-view-kind="live"
+      className={cn("h-full bg-[var(--s1)] p-2", className)}
+    >
       <div ref={host} className="h-full w-full" data-testid="terminal" />
     </div>
   );

@@ -224,7 +224,7 @@ export function LimitsEditor({
         <Field
           label="Pause after failures"
           htmlFor={`${id}-fails`}
-          hint="The factory pauses after this many failed merge checks or reverts in a row, so a broken setup doesn't keep spending. Resume it from the factory panel."
+          hint="The factory pauses after this many failed items or red-CI holds in a row, so a broken setup doesn't keep spending. Other holds do not count toward this streak. Resume it from the factory panel."
         >
           <NumberField
             id={`${id}-fails`}

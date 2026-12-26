@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { ContextWindow } from "@/components/composer/context-window";
+import { NaraRow } from "@/components/nara";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
@@ -155,6 +156,8 @@ export function DetailsPanel({ session }: { session: Session }) {
 
   return (
     <div
+      data-part="view"
+      data-view-kind="text"
       data-testid="details-panel"
       className="h-full min-h-0 space-y-4 overflow-y-auto p-4 pb-12 scroll-pb-12 scroll-thin"
     >
@@ -279,22 +282,15 @@ export function DetailsPanel({ session }: { session: Session }) {
               {sideChats.length}
             </span>
           </div>
-          <ul className="space-y-1">
+          <ul className="space-y-0.5">
             {sideChats.map((sc) => (
               <li key={sc.id}>
-                <button
-                  type="button"
-                  onClick={() => openSideChat(session.id, sc.id)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--s2,var(--accent))]"
-                >
-                  <StatusDot status={sc.status} />
-                  <span className="min-w-0 flex-1 truncate">
-                    {sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
-                  </span>
-                  <span className="shrink-0 text-3xs text-muted-foreground">
-                    {ago(sc.updatedAt, lang)}
-                  </span>
-                </button>
+                <NaraRow
+                  leading={<StatusDot status={sc.status} />}
+                  title={sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
+                  trailing={ago(sc.updatedAt, lang)}
+                  onSelect={() => openSideChat(session.id, sc.id)}
+                />
               </li>
             ))}
           </ul>

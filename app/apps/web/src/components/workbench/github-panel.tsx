@@ -6,6 +6,7 @@ import { EmptyState } from "@/components/common/bits";
 import { GithubUnavailable, LabelChip } from "@/components/github/github-bits";
 import { PrDetailsView } from "@/components/github/pr-details";
 import { CheckRemoteButton } from "@/components/github/remote-check";
+import { NaraNote } from "@/components/nara";
 import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -119,7 +120,12 @@ export function GitHubPanel({ sessionId }: { sessionId: string }) {
         <Skeleton className="h-20" />
       </div>
     );
-  if (error) return <p className="p-4 text-xs text-status-failed">{error.message}</p>;
+  if (error)
+    return (
+      <div className="p-4">
+        <NaraNote tone="failed" title={error.message} />
+      </div>
+    );
   if (data && !data.connection.connected)
     return <GithubUnavailable connection={data.connection} className="m-4" />;
   if (!data?.issue && !data?.pr) {
@@ -149,7 +155,11 @@ export function GitHubPanel({ sessionId }: { sessionId: string }) {
     );
   }
   return (
-    <div className="h-full space-y-6 overflow-y-auto p-4 scroll-thin">
+    <div
+      data-part="view"
+      data-view-kind="text"
+      className="h-full space-y-6 overflow-y-auto p-4 scroll-thin"
+    >
       {data.pr && (
         <Section title="Pull request">
           <PrDetailsView prId={githubPrId(data.pr.projectId, data.pr.number)} showSession={false} />

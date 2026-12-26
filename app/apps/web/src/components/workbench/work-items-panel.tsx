@@ -353,6 +353,8 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
 
   return (
     <div
+      data-part="view"
+      data-view-kind="table"
       data-testid="session-work-items-panel"
       className="flex h-full min-h-0 flex-col bg-[var(--s1,var(--panel))] text-[var(--fg,var(--foreground))]"
     >

@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
+import { NaraNum } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Meter } from "@/components/ui/card";
 import { useRateLimits, useRefreshHostRateLimits } from "@/components/usage/api";
@@ -42,7 +43,7 @@ function Disclosure({
     <div>
       <button
         type="button"
-        className="group flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] text-left text-ui font-semibold text-fg2 hover:bg-s1 focus-visible:outline-ring [overflow-wrap:anywhere]"
+        className="nara-row nara-focus-inset group min-h-[var(--sz-control-lg)] font-semibold text-[var(--fg2)] [overflow-wrap:anywhere]"
         aria-expanded={open}
         aria-controls={id}
         onClick={() => setOpen((v) => !v)}
@@ -80,12 +81,25 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
     const pct = remainingLimit(w);
     return (
       <div key={w.windowId} className="space-y-[var(--s1u)]">
-        <div className="flex flex-wrap gap-x-[var(--s2u)] text-fg">
-          <span>{period}</span>
-          <strong>
-            {pct === null ? t("settings.usage.unavailable") : t("subscriptions.remaining", { pct })}
-          </strong>
-        </div>
+        <NaraNum
+          label={period}
+          value={
+            pct === null ? t("settings.usage.unavailable") : t("subscriptions.remaining", { pct })
+          }
+          measuredAt={
+            w.resetsAt
+              ? t("subscriptions.reset", {
+                  time: new Date(w.resetsAt).toLocaleString(lang, {
+                    month: "numeric",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  }),
+                })
+              : t("settings.usage.noReset")
+          }
+          state={pct === null ? "empty" : "ready"}
+        />
         {pct !== null && (
           <Meter
             value={pct}
@@ -100,18 +114,6 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
             aria-valuetext={t("subscriptions.remaining", { pct })}
           />
         )}
-        <p className="text-xs">
-          {w.resetsAt
-            ? t("subscriptions.reset", {
-                time: new Date(w.resetsAt).toLocaleString(lang, {
-                  month: "numeric",
-                  day: "numeric",
-                  hour: "2-digit",
-                  minute: "2-digit",
-                }),
-              })
-            : t("settings.usage.noReset")}
-        </p>
       </div>
     );
   });
@@ -214,7 +216,7 @@ function SubscriptionUsage() {
 export function UsageSettings() {
   const { t } = useI18n();
   const linkClass =
-    "inline-flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s1u)] rounded-[var(--r-md)] px-[var(--s2u)] text-ui font-semibold text-fg2 hover:bg-s1";
+    "nara-row nara-focus-inset inline-flex min-h-[var(--sz-control-lg)] w-auto gap-[var(--s1u)] font-semibold text-[var(--fg2)]";
   return (
     <section className="min-w-0" data-testid="settings-usage">
       <h2 className="text-ui font-semibold text-[var(--tile-fg)]">
