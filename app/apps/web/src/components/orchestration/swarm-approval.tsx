@@ -205,7 +205,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         const started = t("role.swarmStarted", {
           count: result.slices.filter((s) => s.afRunId).length,
         });
-        toast.error(...planRefusalToast(result.dispatchError, t, started));
+        toast.error(...planRefusalToast(result.dispatchError, t, started, true));
         return;
       }
       if (action === "reject") toast.success(t("role.swarmRejected"));
@@ -243,12 +243,12 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         unknown: result.unknown.length,
       });
       if (result.dispatchError) {
-        toast.error(...planRefusalToast(result.dispatchError, t, summary));
+        toast.error(...planRefusalToast(result.dispatchError, t, summary, true));
         return;
       }
       toast.success(summary);
     },
-    onError: (error) => toast.error(...planRefusalToast(error, t)),
+    onError: (error) => toast.error(...planRefusalToast(error, t, undefined, true)),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 

@@ -1227,7 +1227,7 @@ impl ProviderAdapter for ClaudeAdapter {
             login_command: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_COMMAND,
             login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
             login_verification: LoginVerification::CliStatusCommand,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
             sdk_required: true,
         },
         instructions: InstructionPolicy {

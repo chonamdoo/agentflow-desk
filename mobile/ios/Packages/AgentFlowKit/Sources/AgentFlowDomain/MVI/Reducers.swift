@@ -179,6 +179,16 @@ public enum InboxEffect: Sendable, Equatable {
 }
 
 public struct InboxReducer: MviReducer {
+    private static let settledElsewhereCodes: Set<String> = [
+        "approval_already_consumed",
+        "approval_already_consumed_or_mismatched",
+        "approval_not_found",
+        "approval_not_pending",
+        "ticket_already_consumed",
+        "approval_expired",
+        "policy_epoch_mismatch"
+    ]
+
     public init() {}
 
     public func reduce(state: InboxState, intent: InboxIntent) -> ReduceResult<InboxState, InboxEffect> {
@@ -208,7 +218,9 @@ public struct InboxReducer: MviReducer {
             next.settleResolved(liveIds: liveIds)
             let confirmed = OutboundSendReducer.loaded(&next)
             next.retainDenialDrafts(liveKeys: liveDraftKeys, liveIds: liveIds)
-            next.refusals = next.refusals.filter { liveIds.contains($0.key) }
+            next.refusals = next.refusals.filter {
+                liveIds.contains($0.key) || Self.settledElsewhereCodes.contains($0.value.code)
+            }
             next.pruneOutcomeKeys()
             if let selected = next.selectedApprovalId,
                !next.approvals.contains(where: { $0.id == selected }) {
@@ -274,6 +286,10 @@ public struct InboxReducer: MviReducer {
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
                 next.refusals[key.requestId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
+                if Self.settledElsewhereCodes.contains(refusalCode) {
+                    let fetch = next.fetchApprovals()
+                    return ReduceResult(state: next, effects: [fetch])
+                }
                 return ReduceResult(state: next)
             }
             next.refusals[key.requestId] = nil
