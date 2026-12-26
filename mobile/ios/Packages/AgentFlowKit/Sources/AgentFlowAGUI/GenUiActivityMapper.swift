@@ -143,6 +143,13 @@ public enum GenUiActivityMapper {
             }
             let presentation = string(entry.presentation)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if NaraInlineReportContract.isReportPresentation(presentation) {
+                if NaraInlineReportParser.hasForbiddenReportContent(
+                    topLevelKeys: entry.topLevelKeys,
+                    block: content,
+                    a2ui: entry.a2ui?.objectValue
+                ) {
+                    return nil
+                }
                 let fallback = NaraInlineReportParser.parseFallbackTable(block: content)
                 let parsedReport = NaraInlineReportParser.parseReport(
                     presentation: presentation,

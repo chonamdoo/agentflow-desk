@@ -28,7 +28,48 @@ public enum NaraInlineReportParser {
                 others.append(core)
             }
         }
+        if !others.isEmpty {
+            return ([], others)
+        }
         return (reports, others)
+    }
+
+    public static func hasForbiddenReportContent(
+        topLevelKeys: Set<String>,
+        block: [String: JsonValue],
+        a2ui: [String: JsonValue]?
+    ) -> Bool {
+        guard topLevelKeys.isDisjoint(with: forgedKeys),
+              Set(block.keys).isDisjoint(with: forgedKeys) else {
+            return true
+        }
+        let title = nonNullString(block["title"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isAuthorityTitle(title) || hasHostileOrSecret(title) {
+            return true
+        }
+        if containsForbiddenValue(.object(block)) {
+            return true
+        }
+        if let a2ui, containsForbiddenValue(.object(a2ui)) {
+            return true
+        }
+        return false
+    }
+
+    private static func containsForbiddenValue(_ value: JsonValue) -> Bool {
+        switch value {
+        case .string(let text):
+            return hasHostileOrSecret(text)
+        case .array(let elements):
+            return elements.contains(where: containsForbiddenValue)
+        case .object(let dict):
+            if !Set(dict.keys).isDisjoint(with: forgedKeys) {
+                return true
+            }
+            return dict.values.contains(where: containsForbiddenValue)
+        case .int, .double, .bool, .null:
+            return false
+        }
     }
 
     public static func parseFallbackTable(block: [String: JsonValue]) -> NaraInlineReportTableFallback {
@@ -83,7 +124,7 @@ public enum NaraInlineReportParser {
         guard Set(block.keys).isDisjoint(with: forgedKeys) else { return nil }
 
         let title = nonNullString(block["title"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard scalarCount(title) <= NaraInlineReportContract.maxTitleChars,
+        guard scalarCount(title) <= NaraInlineReportContract.maxWireTitleChars,
               !isAuthorityTitle(title),
               !hasHostileOrSecret(title) else { return nil }
 
@@ -138,7 +179,7 @@ public enum NaraInlineReportParser {
         }
         guard let title = nonNullString(obj["title"])?.trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty,
-              scalarCount(title) <= NaraInlineReportContract.maxTitleChars else {
+              scalarCount(title) <= NaraInlineReportContract.maxInputTitleChars else {
             return (false, "invalid_report")
         }
         guard let source = nonNullString(obj["source"])?.trimmingCharacters(in: .whitespacesAndNewlines),
