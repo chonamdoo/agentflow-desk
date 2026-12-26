@@ -41,6 +41,7 @@ pub(crate) mod icons;
 #[allow(dead_code)]
 pub(crate) mod ime;
 pub(crate) mod inbox_pane;
+pub(crate) mod inline_report_view;
 pub(crate) mod limit_switch_modal;
 pub(crate) mod mcp_install_modal;
 pub(crate) mod mcp_marketplace_pane;

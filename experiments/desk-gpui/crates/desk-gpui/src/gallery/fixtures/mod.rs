@@ -23,6 +23,7 @@ pub mod health_studio;
 pub mod home_project_request;
 pub mod icons;
 pub mod inbox_pane;
+pub mod inline_report;
 pub mod limit_switch_modal;
 pub mod main_workspace;
 pub mod mcp_install_modal;
