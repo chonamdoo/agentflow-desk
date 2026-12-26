@@ -1390,9 +1390,9 @@ fn session_snapshot_projects_active_todo_plan_and_hides_blocked_reads() {
     seed_session(&db, sid);
     seed_root_transcript_with_todo_list(&db, sid);
     let todo_item_id = format!("item-todo-{sid}");
-    fn paged_query(item: Option<&str>) -> af_desk_db::read::SnapshotQuery<'_> {
+    fn paged_query(turns: usize, item: Option<&str>) -> af_desk_db::read::SnapshotQuery<'_> {
         af_desk_db::read::SnapshotQuery {
-            turns: 1,
+            turns,
             before: None,
             item,
             count_earlier: true,
@@ -1406,7 +1406,7 @@ fn session_snapshot_projects_active_todo_plan_and_hides_blocked_reads() {
     assert!(has_todo_list_item(&initial.items));
 
     let initial_focused = db
-        .session_snapshot(sid, Some(paged_query(Some(&todo_item_id))))
+        .session_snapshot(sid, Some(paged_query(1, Some(&todo_item_id))))
         .expect("initial focused snapshot before plan");
     assert!(initial_focused.active_todo_plan.is_none());
     assert!(has_todo_list_item(
@@ -1445,7 +1445,7 @@ fn session_snapshot_projects_active_todo_plan_and_hides_blocked_reads() {
     assert!(has_todo_list_item(&active_full.items));
 
     let active_paged = db
-        .session_snapshot(sid, Some(paged_query(Some(&todo_item_id))))
+        .session_snapshot(sid, Some(paged_query(1, Some(&todo_item_id))))
         .expect("active paged snapshot");
     assert_eq!(
         active_paged
@@ -1459,6 +1459,10 @@ fn session_snapshot_projects_active_todo_plan_and_hides_blocked_reads() {
     assert!(has_todo_list_item(
         &active_paged.focused.as_ref().expect("focused").items
     ));
+    let active_paged_both = db
+        .session_snapshot(sid, Some(paged_query(2, None)))
+        .expect("active paged two-turn snapshot");
+    assert!(has_todo_list_item(&active_paged_both.items));
 
     db.apply_session_todo_change(
         &make_env(
@@ -1505,13 +1509,18 @@ fn session_snapshot_projects_active_todo_plan_and_hides_blocked_reads() {
     assert_eq!(auto_full.items.len(), 2);
 
     let auto_paged = db
-        .session_snapshot(sid, Some(paged_query(Some(&todo_item_id))))
+        .session_snapshot(sid, Some(paged_query(1, Some(&todo_item_id))))
         .expect("automation linked paged snapshot");
     assert!(auto_paged.active_todo_plan.is_none());
     assert!(!has_todo_list_item(&auto_paged.items));
     assert!(!has_todo_list_item(
         &auto_paged.focused.as_ref().expect("focused").items
     ));
+    let auto_paged_both = db
+        .session_snapshot(sid, Some(paged_query(2, None)))
+        .expect("automation linked paged two-turn snapshot");
+    assert!(!has_todo_list_item(&auto_paged_both.items));
+    assert_eq!(auto_paged_both.items.len(), 2);
 
     db.with_conn(|conn| {
         conn.execute("DELETE FROM automation_runs WHERE id = 'ar-snap-1'", [])?;
@@ -1531,13 +1540,40 @@ fn session_snapshot_projects_active_todo_plan_and_hides_blocked_reads() {
     assert_eq!(arch_full.items.len(), 2);
 
     let arch_paged = db
-        .session_snapshot(sid, Some(paged_query(Some(&todo_item_id))))
+        .session_snapshot(sid, Some(paged_query(1, Some(&todo_item_id))))
         .expect("archived paged snapshot");
     assert!(arch_paged.active_todo_plan.is_none());
     assert!(!has_todo_list_item(&arch_paged.items));
     assert!(!has_todo_list_item(
         &arch_paged.focused.as_ref().expect("focused").items
     ));
+    let arch_paged_both = db
+        .session_snapshot(sid, Some(paged_query(2, None)))
+        .expect("archived paged two-turn snapshot");
+    assert!(!has_todo_list_item(&arch_paged_both.items));
+    assert_eq!(arch_paged_both.items.len(), 2);
+
+    let bsid = "s-snap-bot-plan";
+    seed_session(&db, bsid);
+    seed_root_transcript_with_todo_list(&db, bsid);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET started_by = ?2, autonomy = 'full', plan_mode = 1 WHERE id = ?1",
+            rusqlite::params![bsid, r#"{"kind":"user","botId":"b1"}"#],
+        )?;
+        Ok(())
+    })
+    .expect("set botId + full + plan_mode");
+    let bot_plan_full = db
+        .session_snapshot(bsid, None)
+        .expect("bot plan_mode full snapshot");
+    assert!(bot_plan_full.active_todo_plan.is_none());
+    assert!(!has_todo_list_item(&bot_plan_full.items));
+    let bot_plan_paged = db
+        .session_snapshot(bsid, Some(paged_query(2, None)))
+        .expect("bot plan_mode paged snapshot");
+    assert!(bot_plan_paged.active_todo_plan.is_none());
+    assert!(!has_todo_list_item(&bot_plan_paged.items));
 
     let psid = "s-snap-proj-arch";
     seed_session_with_project(&db, psid, "p-snap-arch", Some("2026-12-26T02:00:00Z"));
@@ -1547,6 +1583,16 @@ fn session_snapshot_projects_active_todo_plan_and_hides_blocked_reads() {
         .expect("project archived snapshot");
     assert!(proj_arch_full.active_todo_plan.is_none());
     assert!(!has_todo_list_item(&proj_arch_full.items));
+
+    let pesid = "s-snap-proj-empty-arch";
+    seed_session_with_project(&db, pesid, "p-snap-empty-arch", Some(""));
+    seed_root_transcript_with_todo_list(&db, pesid);
+    let proj_empty_arch = db
+        .session_snapshot(pesid, None)
+        .expect("project empty-string archived snapshot");
+    assert!(proj_empty_arch.project_archived);
+    assert!(proj_empty_arch.active_todo_plan.is_none());
+    assert!(!has_todo_list_item(&proj_empty_arch.items));
 }
 
 #[test]
@@ -1556,6 +1602,8 @@ fn create_session_rejects_malformed_started_by_and_is_non_user_fails_closed() {
         serde_json::json!({ "kind": 123 }),
         serde_json::json!({ "kind": true }),
         serde_json::json!({ "type": 456 }),
+        serde_json::json!({ "kind": null, "type": 123 }),
+        serde_json::json!({ "kind": "user", "type": 123 }),
         serde_json::json!([1, 2]),
         serde_json::json!(42),
         serde_json::json!(true),
@@ -1587,11 +1635,23 @@ fn create_session_rejects_malformed_started_by_and_is_non_user_fails_closed() {
         "kind": "user",
         "botId": "b1"
     })));
+    assert!(af_desk_db::is_non_user_started_by(&serde_json::json!({
+        "kind": null,
+        "type": "automation"
+    })));
+    assert!(af_desk_db::is_non_user_started_by(&serde_json::json!({
+        "kind": "user",
+        "type": "automation"
+    })));
     assert!(!af_desk_db::is_non_user_started_by(&serde_json::json!({
         "kind": "user"
     })));
     assert!(!af_desk_db::is_non_user_started_by(&serde_json::json!({
         "kind": null
+    })));
+    assert!(!af_desk_db::is_non_user_started_by(&serde_json::json!({
+        "kind": null,
+        "type": null
     })));
     assert!(!af_desk_db::is_non_user_started_by(&Value::Null));
 }

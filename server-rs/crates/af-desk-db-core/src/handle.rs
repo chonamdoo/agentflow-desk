@@ -266,17 +266,28 @@ fn canonical_started_by_kind(raw: &str) -> &'static str {
     }
 }
 
+fn normalize_started_by_kind_entry(val: Option<&Value>) -> Option<&'static str> {
+    match val {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(canonical_started_by_kind(s)),
+        Some(_) => Some("automation"),
+    }
+}
+
 pub fn normalize_started_by_value(raw: &Value) -> Value {
     match raw {
         Value::Null => json!({ "kind": "user" }),
         Value::Object(obj) => {
             let mut normalized = obj.clone();
-            let kind = match obj.get("kind").or_else(|| obj.get("type")) {
-                None | Some(Value::Null) => "user",
-                Some(Value::String(s)) => canonical_started_by_kind(s),
-                Some(_) => "automation",
+            let kind_entry = normalize_started_by_kind_entry(obj.get("kind"));
+            let type_entry = normalize_started_by_kind_entry(obj.get("type"));
+            let kind = match (kind_entry, type_entry) {
+                (Some("user"), Some(other)) => other,
+                (Some(k), _) => k,
+                (None, Some(t)) => t,
+                (None, None) => "user",
             };
-            if !obj.contains_key("kind") {
+            if kind_entry.is_none() {
                 normalized.remove("type");
             }
             normalized.insert("kind".to_string(), Value::String(kind.to_string()));
@@ -787,6 +798,22 @@ mod tests {
         assert_eq!(
             normalize_started_by_value(&json!(true)),
             json!({ "kind": "automation" })
+        );
+        assert_eq!(
+            normalize_started_by_value(&json!({ "kind": null, "type": "automation" })),
+            json!({ "kind": "automation" })
+        );
+        assert_eq!(
+            normalize_started_by_value(&json!({ "kind": null, "type": 123 })),
+            json!({ "kind": "automation" })
+        );
+        assert_eq!(
+            normalize_started_by_value(&json!({ "kind": "user", "type": 123 })),
+            json!({ "kind": "automation", "type": 123 })
+        );
+        assert_eq!(
+            normalize_started_by_value(&json!({ "kind": "user", "type": "automation" })),
+            json!({ "kind": "automation", "type": "automation" })
         );
     }
 }

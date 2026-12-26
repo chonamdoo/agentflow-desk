@@ -87,7 +87,7 @@ pub fn is_non_user_started_by(started_by: &serde_json::Value) -> bool {
                 && !trimmed.eq_ignore_ascii_case("user")
         }
         serde_json::Value::Object(obj) => {
-            let non_user_kind = match obj.get("kind").or_else(|| obj.get("type")) {
+            let is_non_user_field = |key: &str| match obj.get(key) {
                 None | Some(serde_json::Value::Null) => false,
                 Some(serde_json::Value::String(s)) => {
                     let trimmed = s.trim();
@@ -97,6 +97,7 @@ pub fn is_non_user_started_by(started_by: &serde_json::Value) -> bool {
                 }
                 Some(_) => true,
             };
+            let non_user_kind = is_non_user_field("kind") || is_non_user_field("type");
             let has_non_user_id = [
                 "botId",
                 "bot_id",
@@ -776,7 +777,7 @@ pub fn is_session_or_project_archived_on_conn(
             )
             .optional()?
             .flatten()
-            .is_some_and(|v| !v.trim().is_empty());
+            .is_some();
         return Ok(project_archived);
     }
     Ok(false)

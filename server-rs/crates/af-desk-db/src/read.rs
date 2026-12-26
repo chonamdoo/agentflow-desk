@@ -823,7 +823,7 @@ impl DeskDb {
                     )
                     .optional()?
                     .flatten()
-                    .is_some_and(|v| !v.trim().is_empty()),
+                    .is_some(),
                 None => false,
             };
             let session_archived =
@@ -836,7 +836,7 @@ impl DeskDb {
             let unattended_non_full = (session.automation_run_id.is_some()
                 || has_automation_run
                 || crate::session_todos::is_non_user_started_by(&session.started_by))
-                && !session.autonomy.eq_ignore_ascii_case("full");
+                && (session.plan_mode || !session.autonomy.eq_ignore_ascii_case("full"));
             let todo_read_blocked = session_archived || project_archived || unattended_non_full;
             let threads = list_threads_on_conn(&read, session_id)?;
             let work_items = crate::work_items::list_session_work_items_on_conn(&read, session_id)?;

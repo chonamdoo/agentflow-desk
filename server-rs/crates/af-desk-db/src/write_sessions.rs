@@ -192,13 +192,20 @@ fn raw_session_mode_value<'a>(
 fn validate_started_by_input(raw: &Value) -> Result<(), DbError> {
     match raw {
         Value::Null | Value::String(_) => Ok(()),
-        Value::Object(obj) => match obj.get("kind").or_else(|| obj.get("type")) {
-            None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
-            Some(_) => Err(DbError::InvalidInput {
-                code: "invalid_started_by",
-                message: "startedBy kind must be a string or null".to_string(),
-            }),
-        },
+        Value::Object(obj) => {
+            for key in ["kind", "type"] {
+                if let Some(val) = obj.get(key)
+                    && !val.is_null()
+                    && !val.is_string()
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_started_by",
+                        message: format!("startedBy.{key} must be a string or null"),
+                    });
+                }
+            }
+            Ok(())
+        }
         _ => Err(DbError::InvalidInput {
             code: "invalid_started_by",
             message: "startedBy must be an object, string, or null".to_string(),

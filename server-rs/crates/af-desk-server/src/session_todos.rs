@@ -99,8 +99,10 @@ fn resolve_session_todo_decision(
         base_profile,
         &effective_autonomy,
     );
-    let unattended = crate::policy_shadow::is_unattended_session_on_db(db, session);
-    let unattended_non_full = unattended && !effective_autonomy.eq_ignore_ascii_case("full");
+    let unattended = crate::policy_shadow::is_unattended_session_on_db(db, session)
+        || is_non_user_started_by(&session.started_by);
+    let unattended_non_full =
+        unattended && (session.plan_mode || !effective_autonomy.eq_ignore_ascii_case("full"));
     let is_work_task = !matches!(db.pm_work_task_for_session(&session.id), Ok(None));
     let is_read_only_chat = af_desk_db::models::is_read_only_chat(session.forked_from.as_ref());
     let is_role_or_bot = is_non_user_started_by(&session.started_by)
@@ -343,11 +345,80 @@ mod tests {
         assert!(is_non_user_started_by(&json!({ "kind": 123 })));
         assert!(is_non_user_started_by(&json!({ "kind": true })));
         assert!(is_non_user_started_by(&json!({ "type": 456 })));
+        assert!(is_non_user_started_by(&json!({
+            "kind": null,
+            "type": "automation"
+        })));
+        assert!(is_non_user_started_by(&json!({
+            "kind": null,
+            "type": 123
+        })));
+        assert!(is_non_user_started_by(&json!({
+            "kind": "user",
+            "type": 123
+        })));
+        assert!(is_non_user_started_by(&json!({
+            "kind": "user",
+            "type": "automation"
+        })));
         assert!(is_non_user_started_by(&json!([1, 2])));
         assert!(is_non_user_started_by(&json!(true)));
         assert!(is_non_user_started_by(&json!(42)));
         assert!(!is_non_user_started_by(&json!({ "kind": "user" })));
         assert!(!is_non_user_started_by(&json!({ "kind": null })));
+        assert!(!is_non_user_started_by(&json!({
+            "kind": null,
+            "type": null
+        })));
         assert!(!is_non_user_started_by(&json!(null)));
+    }
+
+    #[test]
+    fn session_allows_todo_reads_blocks_bot_id_started_by_on_non_full_and_plan_mode() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let data_dir =
+            std::env::temp_dir().join(format!("af-session-todos-unit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+
+        let seed = |sid: &str, autonomy: &str, plan_mode: bool| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO sessions
+                         (id, role, started_by, purpose, work_key, scope, provider, autonomy,
+                          plan_mode, status, cwd, created_at, updated_at)
+                     VALUES (?1, 'worker', ?2, 'todo policy test', ?3, 'write',
+                             'claude', ?4, ?5, 'idle', '/tmp/todo-test',
+                             '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+                    af_desk_db::rusqlite::params![
+                        sid,
+                        r#"{"kind":"user","botId":"b1"}"#,
+                        format!("wk-{sid}"),
+                        autonomy,
+                        i64::from(plan_mode),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("seed session");
+        };
+
+        seed("s-bot-std", "standard", false);
+        seed("s-bot-full-plan", "full", true);
+        let s_std = db.get_session("s-bot-std").expect("std session");
+        let s_plan = db.get_session("s-bot-full-plan").expect("plan session");
+
+        for actor in ["desktop_owner:local-human", "mobile:readonly:dev-1"] {
+            assert!(
+                !session_allows_todo_reads(&db, &data_dir, actor, &s_std),
+                "expected deny for {actor} on non-full botId session"
+            );
+            assert!(
+                !session_allows_todo_reads(&db, &data_dir, actor, &s_plan),
+                "expected deny for {actor} on full+plan_mode botId session"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
