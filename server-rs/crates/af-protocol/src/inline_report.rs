@@ -1097,17 +1097,6 @@ fn slice_has_html_attr_assignment(slice: &[u8]) -> bool {
         if cur >= len {
             break;
         }
-        if matches!(slice[cur], b'"' | b'\'') {
-            let quote = slice[cur];
-            cur += 1;
-            while cur < len && slice[cur] != quote {
-                cur += 1;
-            }
-            if cur < len {
-                cur += 1;
-            }
-            continue;
-        }
         let attr_start = cur;
         while cur < len
             && (slice[cur].is_ascii_alphanumeric() || matches!(slice[cur], b'-' | b'_' | b':'))
@@ -1199,18 +1188,10 @@ fn has_html_tag_like(text: &str) -> bool {
             if matches!(bytes.get(cur), Some(b'>' | b'/')) {
                 return true;
             }
-            let mut close_idx = None;
-            let mut scan = cur;
-            while scan < len {
-                if bytes[scan] == b'<' {
-                    break;
-                }
-                if bytes[scan] == b'>' {
-                    close_idx = Some(scan);
-                    break;
-                }
-                scan += 1;
-            }
+            let close_idx = bytes[cur..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|off| cur + off);
             if let Some(end_gt) = close_idx {
                 let tag_lower = tag_name.to_ascii_lowercase();
                 if KNOWN_HTML_TAGS.contains(&tag_lower.as_str()) {
@@ -1227,15 +1208,19 @@ fn has_html_tag_like(text: &str) -> bool {
 }
 
 fn has_forbidden_data_uri(lowered: &str) -> bool {
-    let bytes = lowered.as_bytes();
+    let normalized: String = lowered
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let bytes = normalized.as_bytes();
     let needle = b"data";
     let mut start = 0usize;
-    while let Some(rel) = lowered[start..].find("data") {
+    while let Some(rel) = normalized[start..].find("data") {
         let pos = start + rel;
         let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
         let after = pos + needle.len();
         if before_ok && after < bytes.len() {
-            let tail = lowered[after..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let tail = normalized[after..].trim_start_matches(|c: char| c.is_ascii_whitespace());
             if let Some(after_colon) = tail.strip_prefix(':') {
                 let mime = after_colon.trim_start_matches(|c: char| c.is_ascii_whitespace());
                 if FORBIDDEN_DATA_URI_TYPES
@@ -1378,12 +1363,39 @@ fn has_bearer_secret(lowered: &str) -> bool {
     false
 }
 
-fn is_benign_metric_value(val: &str, require_unit: bool) -> bool {
-    let rest = val.strip_prefix('-').unwrap_or(val);
+fn parse_metric_number_len(rest: &str, allow_thousands: bool) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if allow_thousands {
+        let lead_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=3).contains(&lead_digits) && bytes.get(lead_digits) == Some(&b',') {
+            let mut cur = lead_digits;
+            while bytes.get(cur) == Some(&b',') {
+                let group = bytes
+                    .get(cur + 1..cur + 4)
+                    .is_some_and(|g| g.iter().all(u8::is_ascii_digit));
+                if !group {
+                    return None;
+                }
+                cur += 4;
+            }
+            if bytes.get(cur).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            if bytes.get(cur) == Some(&b'.') {
+                cur += 1;
+                let frac = bytes[cur..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                cur += frac;
+            }
+            return Some(cur);
+        }
+    }
     let mut num_len = 0usize;
     let mut digit_count = 0usize;
     let mut dot_count = 0usize;
-    for &b in rest.as_bytes() {
+    for &b in bytes {
         if b.is_ascii_digit() {
             digit_count += 1;
             num_len += 1;
@@ -1394,9 +1406,14 @@ fn is_benign_metric_value(val: &str, require_unit: bool) -> bool {
             break;
         }
     }
-    if digit_count == 0 {
+    (digit_count > 0).then_some(num_len)
+}
+
+fn is_benign_metric_value(val: &str, require_unit: bool) -> bool {
+    let rest = val.strip_prefix('-').unwrap_or(val);
+    let Some(num_len) = parse_metric_number_len(rest, !require_unit) else {
         return false;
-    }
+    };
     let suffix = &rest[num_len..];
     if require_unit {
         matches!(
@@ -1447,14 +1464,16 @@ fn has_credential_assignment(lowered: &str) -> bool {
                         .collect();
                     let val_unquoted = val_prefix.trim_matches(['"', '\'']);
                     let val_clean = val_unquoted.trim_end_matches([',', ';']);
-                    let has_internal_sep = val_clean.contains([',', ';']);
                     if !val_clean.is_empty() {
                         let exempt_metric = sep == ':'
                             && standalone_key
-                            && !has_internal_sep
+                            && !val_clean.contains(';')
                             && match key {
                                 "token" => is_benign_metric_value(val_clean, false),
-                                "secret" => is_benign_metric_value(val_clean, true),
+                                "secret" => {
+                                    !val_clean.contains(',')
+                                        && is_benign_metric_value(val_clean, true)
+                                }
                                 _ => false,
                             };
                         if !exempt_metric {
@@ -3162,6 +3181,17 @@ mod tests {
             "<![CDATA[x]]>",
             "<input disabled value=x>",
             "data : image/svg+xml,abc",
+            "<img alt=\"<\" src=//evil.example/x.png>",
+            "<iframe title=\"<\" src=//evil.example/x>",
+            "<img src=//evil.example/x.png alt=<>",
+            "<a href=//evil.example title=\"a<b\">x",
+            "<details open ontoggle=alert(1) title=\"1<2\">",
+            "<source \" src=//evil.example/x>",
+            "<animate \" onbegin=alert(1)>",
+            "da\tta:image/svg+xml;base64,AAAA",
+            "data:ima\nge/svg+xml,abc",
+            "data:image\t/svg+xml;base64,AAAA",
+            "da\tta:text/html;base64,AAAA",
         ];
         for payload in html_bypasses {
             let raw = serde_json::json!({
@@ -3187,6 +3217,7 @@ mod tests {
             ("Bearer token-based 인증", "s"),
             ("metadata: image/png 지원", "s"),
             ("Token: 3.5k", "Secret: 0건"),
+            ("Token: 12,345", "Token: 3,500건"),
         ];
         for (title, source) in allowed_prose {
             let raw = serde_json::json!({
