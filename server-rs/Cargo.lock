@@ -72,7 +72,6 @@ dependencies = [
  "af-desk-factory",
  "af-protocol",
  "af-redact",
- "af-skill-bundle",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -82,7 +81,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "url",
  "uuid",
@@ -271,7 +269,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "icu_properties",
- "idna",
  "libc",
  "mime_guess",
  "pty-process",
@@ -413,7 +410,6 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "url",
@@ -424,7 +420,6 @@ dependencies = [
 name = "af-redact"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "http",
  "serde_json",
  "sha2",
