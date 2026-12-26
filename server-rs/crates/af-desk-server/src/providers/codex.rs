@@ -91,6 +91,68 @@ pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "--",
 ];
 
+fn read_codex_flag_value<'a>(
+    args: &'a [String],
+    index: usize,
+    names: &[&str],
+) -> Option<(&'a str, usize)> {
+    let token = args.get(index)?;
+    for name in names {
+        if token == name {
+            let value = args.get(index + 1)?;
+            return Some((value.as_str(), index + 1));
+        }
+        if let Some(rest) = token.strip_prefix(name)
+            && let Some(value) = rest.strip_prefix('=')
+        {
+            return Some((value, index));
+        }
+    }
+    None
+}
+
+fn unquote_codex_toml_string(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return &trimmed[1..trimmed.len() - 1];
+    }
+    trimmed
+}
+
+pub fn codex_exec_args_non_interactive(exec_args: &[String]) -> bool {
+    let mut non_interactive = false;
+    let mut i = 0usize;
+    while i < exec_args.len() {
+        let tok = exec_args[i].as_str();
+        if tok == "--dangerously-bypass-approvals-and-sandbox" {
+            non_interactive = true;
+            i += 1;
+            continue;
+        }
+        if let Some((val, next)) =
+            read_codex_flag_value(exec_args, i, &["--ask-for-approval", "-a"])
+        {
+            non_interactive = val.trim() == "never";
+            i = next + 1;
+            continue;
+        }
+        if let Some((kv, next)) = read_codex_flag_value(exec_args, i, &["--config", "-c"]) {
+            if let Some((key, val)) = kv.split_once('=')
+                && key.trim() == "approval_policy"
+            {
+                non_interactive = unquote_codex_toml_string(val) == "never";
+            }
+            i = next + 1;
+            continue;
+        }
+        i += 1;
+    }
+    non_interactive
+}
+
 /// Class B deletable string-matching fallback for Codex missing-session detection.
 ///
 /// Unship Trigger: remove when Codex CLI emits structured machine-readable `session_not_found` error codes.
@@ -219,6 +281,7 @@ impl ProviderAdapter for CodexAdapter {
             login_args: &["login"],
             login_verification: LoginVerification::CliStatusCommand,
             legacy_account_aliases: &[],
+            sdk_required: false,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPrompt,
@@ -288,10 +351,35 @@ impl ProviderAdapter for CodexAdapter {
             history_hide: true,
             hooks: false,
             skill_switches: true,
+            mcp_sse: false,
+            forbids_supervised_mutating_mcp: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
+        af_worker: super::AfWorkerSpec {
+            exec_args: super::WorkerExecArgs {
+                workspace_auto: &[
+                    "-c",
+                    "sandbox_mode=\"workspace-write\"",
+                    "-c",
+                    "approval_policy=\"never\"",
+                ],
+                full_bypass: &["--dangerously-bypass-approvals-and-sandbox"],
+            },
+            managed_cost_unobserved: true,
+            model_flag: Some("-m"),
+            effort_arg: super::EffortArgFormat::TomlConfig("model_reasoning_effort"),
+            non_interactive_exec_args: codex_exec_args_non_interactive,
+        },
+        isolation_args: super::IsolationArgs {
+            session: CODEX_SESSION_ISOLATION_ARGS,
+            bot_extra: CODEX_BOT_ISOLATION_ARGS,
+            af_worker: CODEX_AF_WORKER_ISOLATION_ARGS,
+        },
         skills: super::SkillSpec {
+            user_dir: Some(".codex/skills"),
             project_dir: Some(".agents/skills"),
+            subagent_dir: Some(".codex/agents"),
+            subagent_format: super::SubagentFormat::Toml,
             override_store: Some(super::SkillOverrideStore::ConfigToml),
         },
         unrecorded_worker: false,

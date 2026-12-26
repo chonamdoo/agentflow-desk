@@ -1770,8 +1770,25 @@ pub async fn handle(
                     crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
                     crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
                 });
+                let supported = SupportedProvider::from_id(id).ok();
+                let bot_binding_harness = supported
+                    .map(|p| p.provider_id().registration().bot_binding_harness)
+                    .unwrap_or(id);
+                let skills_dir = supported.and_then(|p| p.descriptor().skills.user_dir);
+                let project_skills_dir = supported.and_then(|p| p.descriptor().skills.project_dir);
+                let subagent_dir = supported.and_then(|p| p.descriptor().skills.subagent_dir);
+                let subagent_format = supported
+                    .map(|p| p.descriptor().skills.subagent_format)
+                    .unwrap_or(crate::providers::SubagentFormat::None);
+                let mcp_sse = supported.is_some_and(|p| p.descriptor().capabilities.mcp_sse);
                 json!({
                     "id": id,
+                    "botBindingHarness": bot_binding_harness,
+                    "skillsDir": skills_dir,
+                    "projectSkillsDir": project_skills_dir,
+                    "subagentDir": subagent_dir,
+                    "subagentFormat": subagent_format,
+                    "mcpSse": mcp_sse,
                     "enabled": !is_disabled,
                     "disabled": is_disabled,
                     "contractRegistered": contract.is_some(),

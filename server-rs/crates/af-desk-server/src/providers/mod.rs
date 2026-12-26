@@ -22,7 +22,7 @@ mod stream_tool_calls;
 pub mod synthetic;
 pub mod tool_calls;
 
-pub use feature_flags::{SkillOverrideStore, SkillSpec};
+pub use feature_flags::{SkillOverrideStore, SkillSpec, SubagentFormat};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent_instructions::RepoInstructionFiles;
-use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
+use crate::agy_acp::AcpTurnPlan;
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
 use crate::cli_output::{effective_permission_policy, effective_tool_profile_for_policy};
@@ -814,6 +814,8 @@ pub struct ProviderDescriptor {
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
+    pub af_worker: AfWorkerSpec,
+    pub isolation_args: IsolationArgs,
     pub unrecorded_worker: bool,
     pub cli_update: CliUpdateSpec,
     pub skills: SkillSpec,
@@ -905,6 +907,10 @@ impl ProviderDescriptor {
         let multi = account_capabilities_for_provider_id(self.id);
         ProviderDescriptorDto {
             id: self.id.to_string(),
+            bot_binding_harness: ProviderId::resolve(self.id)
+                .map(|provider| provider.registration().bot_binding_harness)
+                .unwrap_or(self.id)
+                .to_string(),
             display_name: self.display_name.to_string(),
             aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
             enabled,
@@ -947,8 +953,13 @@ impl ProviderDescriptor {
                 history_hide: self.capabilities.history_hide,
                 hooks: self.capabilities.hooks,
                 skill_switches: self.capabilities.skill_switches,
+                mcp_sse: self.capabilities.mcp_sse,
                 visual_decision: self.models.visual_decision,
             },
+            skills_dir: self.skills.user_dir.map(ToString::to_string),
+            project_skills_dir: self.skills.project_dir.map(ToString::to_string),
+            subagent_dir: self.skills.subagent_dir.map(ToString::to_string),
+            subagent_format: self.skills.subagent_format,
             limit_scope: self.limit_scope.as_str().to_string(),
             usage_mode: self.capabilities.usage_mode.as_str().to_string(),
             usage_tokens: UsageTokensDto {
@@ -978,6 +989,7 @@ pub struct SetupSpec {
     pub login_args: &'static [&'static str],
     pub login_verification: LoginVerification,
     pub legacy_account_aliases: &'static [&'static str],
+    pub sdk_required: bool,
 }
 
 impl SetupSpec {
@@ -1323,7 +1335,49 @@ pub struct Capabilities {
     pub history_hide: bool,
     pub hooks: bool,
     pub skill_switches: bool,
+    pub mcp_sse: bool,
+    pub forbids_supervised_mutating_mcp: bool,
     pub cli_memory: CliMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExecArgs {
+    pub workspace_auto: &'static [&'static str],
+    pub full_bypass: &'static [&'static str],
+}
+
+impl WorkerExecArgs {
+    pub const NONE: Self = Self {
+        workspace_auto: &[],
+        full_bypass: &[],
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortArgFormat {
+    None,
+    Flag(&'static str),
+    TomlConfig(&'static str),
+}
+
+pub fn never_non_interactive_exec_args(_exec_args: &[String]) -> bool {
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AfWorkerSpec {
+    pub exec_args: WorkerExecArgs,
+    pub managed_cost_unobserved: bool,
+    pub model_flag: Option<&'static str>,
+    pub effort_arg: EffortArgFormat,
+    pub non_interactive_exec_args: fn(&[String]) -> bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolationArgs {
+    pub session: &'static [&'static str],
+    pub bot_extra: &'static [&'static str],
+    pub af_worker: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1365,6 +1419,7 @@ pub enum BotRouting {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderDescriptorDto {
     pub id: String,
+    pub bot_binding_harness: String,
     pub display_name: String,
     pub aliases: Vec<String>,
     pub enabled: bool,
@@ -1375,6 +1430,10 @@ pub struct ProviderDescriptorDto {
     pub manual_refresh_only: bool,
     pub model_refresh: ModelRefreshDto,
     pub capabilities: ProviderCapabilitiesDto,
+    pub skills_dir: Option<String>,
+    pub project_skills_dir: Option<String>,
+    pub subagent_dir: Option<String>,
+    pub subagent_format: SubagentFormat,
     pub cli_sync_supported: bool,
     pub cli_sync_path: Option<String>,
     pub config_root: Option<String>,
@@ -1513,6 +1572,8 @@ pub struct ProviderCapabilitiesDto {
     pub history_hide: bool,
     pub hooks: bool,
     pub skill_switches: bool,
+    #[serde(default)]
+    pub mcp_sse: bool,
     pub visual_decision: VisualDecisionSupport,
 }
 
@@ -2143,7 +2204,10 @@ impl ResolvedPermission {
         if !self.allows_mutating_external_mcp {
             return false;
         }
-        !(matches!(provider, SupportedProvider::Codex)
+        !(provider
+            .descriptor()
+            .capabilities
+            .forbids_supervised_mutating_mcp
             && matches!(self.policy, TurnPermissionPolicy::Supervised))
     }
 
@@ -2896,28 +2960,15 @@ impl SupportedProvider {
     }
 
     pub fn isolation_binding_args(self, isolation: IsolationScope) -> Vec<&'static str> {
-        match self {
-            Self::Claude => match isolation {
-                IsolationScope::Session => claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec(),
-                IsolationScope::Bot => {
-                    let mut args = claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec();
-                    args.extend_from_slice(claude::CLAUDE_BOT_ISOLATION_ARGS);
-                    args
-                }
-                IsolationScope::AfWorker => claude::CLAUDE_AF_WORKER_ISOLATION_ARGS.to_vec(),
-            },
-            Self::Codex => match isolation {
-                IsolationScope::Session => codex::CODEX_SESSION_ISOLATION_ARGS.to_vec(),
-                IsolationScope::Bot => {
-                    let mut args = codex::CODEX_SESSION_ISOLATION_ARGS.to_vec();
-                    args.extend_from_slice(codex::CODEX_BOT_ISOLATION_ARGS);
-                    args
-                }
-                IsolationScope::AfWorker => codex::CODEX_AF_WORKER_ISOLATION_ARGS.to_vec(),
-            },
-            Self::Agy => AGY_ACP_ARGS.to_vec(),
-            #[cfg(feature = "synthetic-provider")]
-            _ => synthetic::SYNTHETIC_ISOLATION_ARGS.to_vec(),
+        let spec = self.descriptor().isolation_args;
+        match isolation {
+            IsolationScope::Session => spec.session.to_vec(),
+            IsolationScope::Bot => {
+                let mut args = spec.session.to_vec();
+                args.extend_from_slice(spec.bot_extra);
+                args
+            }
+            IsolationScope::AfWorker => spec.af_worker.to_vec(),
         }
     }
 }
@@ -3298,6 +3349,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    sdk_required: false,
                 },
                 ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
             };
@@ -3361,6 +3413,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    sdk_required: false,
                 },
                 account_env: AccountEnvSpec {
                     profile_dir: ProfileDirEnv::Custom("NEXT_HOME"),

@@ -52,6 +52,131 @@ pub const CLAUDE_AF_WORKER_ISOLATION_ARGS: &[&str] = CLAUDE_SESSION_ISOLATION_AR
 pub const CLAUDE_BOT_ISOLATION_ARGS: &[&str] =
     &["--setting-sources", "", "--no-session-persistence"];
 
+fn split_claude_tool_specs(raw: &str) -> Vec<&str> {
+    let mut specs = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            ',' | ' ' | '\t' | '\n' | '\r' if depth == 0 => {
+                if let Some(s) = start.take() {
+                    let piece = raw[s..idx].trim();
+                    if !piece.is_empty() {
+                        specs.push(piece);
+                    }
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        let piece = raw[s..].trim();
+        if !piece.is_empty() {
+            specs.push(piece);
+        }
+    }
+    specs
+}
+
+fn is_claude_af_bash_tool_spec(spec: &str) -> bool {
+    if spec == "Bash" {
+        return true;
+    }
+    let Some(inner) = spec.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    matches!(inner.trim(), "*" | "af *" | "af:*")
+}
+
+fn read_claude_flag_value<'a>(
+    args: &'a [String],
+    index: usize,
+    names: &[&str],
+) -> Option<(&'a str, usize)> {
+    let token = args.get(index)?;
+    for name in names {
+        if token == name {
+            let value = args.get(index + 1)?;
+            return Some((value.as_str(), index + 1));
+        }
+        if let Some(rest) = token.strip_prefix(name)
+            && let Some(value) = rest.strip_prefix('=')
+        {
+            return Some((value, index));
+        }
+    }
+    None
+}
+
+pub fn claude_exec_args_non_interactive(exec_args: &[String]) -> bool {
+    let mut permission_mode: Option<&str> = None;
+    let mut dangerously_skip = false;
+    let mut allows_bash_tool = false;
+    let mut i = 0usize;
+    while i < exec_args.len() {
+        let tok = exec_args[i].as_str();
+        if tok == "--dangerously-skip-permissions" {
+            dangerously_skip = true;
+            i += 1;
+            continue;
+        }
+        if let Some((val, next)) = read_claude_flag_value(exec_args, i, &["--permission-mode"]) {
+            permission_mode = Some(val.trim());
+            dangerously_skip = false;
+            i = next + 1;
+            continue;
+        }
+        if tok == "--allowedTools" || tok == "--allowed-tools" {
+            i += 1;
+            while i < exec_args.len() && !exec_args[i].starts_with('-') {
+                if split_claude_tool_specs(&exec_args[i])
+                    .into_iter()
+                    .any(is_claude_af_bash_tool_spec)
+                {
+                    allows_bash_tool = true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(val) = tok
+            .strip_prefix("--allowedTools=")
+            .or_else(|| tok.strip_prefix("--allowed-tools="))
+        {
+            if split_claude_tool_specs(val)
+                .into_iter()
+                .any(is_claude_af_bash_tool_spec)
+            {
+                allows_bash_tool = true;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    if dangerously_skip {
+        return true;
+    }
+    match permission_mode {
+        Some("auto" | "bypassPermissions") => true,
+        Some("acceptEdits" | "dontAsk") => allows_bash_tool,
+        _ => false,
+    }
+}
+
 pub const CLAUDE_SESSION_NOT_FOUND_SIGNATURES: &[&str] = &[];
 
 pub fn matches_claude_session_not_found_signature(
@@ -1090,6 +1215,7 @@ impl ProviderAdapter for ClaudeAdapter {
             login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
             login_verification: LoginVerification::CliStatusCommand,
             legacy_account_aliases: &[],
+            sdk_required: true,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::SystemPromptEveryTurn,
@@ -1162,12 +1288,32 @@ impl ProviderAdapter for ClaudeAdapter {
             history_hide: false,
             hooks: true,
             skill_switches: true,
+            mcp_sse: true,
+            forbids_supervised_mutating_mcp: false,
             cli_memory: crate::providers::CliMemory::AutoSaves {
                 turn_off: turn_off_claude_auto_memory,
             },
         },
+        af_worker: super::AfWorkerSpec {
+            exec_args: super::WorkerExecArgs {
+                workspace_auto: &["--permission-mode", "auto"],
+                full_bypass: &["--dangerously-skip-permissions"],
+            },
+            managed_cost_unobserved: false,
+            model_flag: Some("--model"),
+            effort_arg: super::EffortArgFormat::Flag("--effort"),
+            non_interactive_exec_args: claude_exec_args_non_interactive,
+        },
+        isolation_args: super::IsolationArgs {
+            session: CLAUDE_SESSION_ISOLATION_ARGS,
+            bot_extra: CLAUDE_BOT_ISOLATION_ARGS,
+            af_worker: CLAUDE_AF_WORKER_ISOLATION_ARGS,
+        },
         skills: super::SkillSpec {
+            user_dir: Some(".claude/skills"),
             project_dir: Some(".claude/skills"),
+            subagent_dir: Some(".claude/agents"),
+            subagent_format: super::SubagentFormat::MarkdownFrontmatter,
             override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
         unrecorded_worker: true,
