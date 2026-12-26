@@ -1138,7 +1138,7 @@ final class MobileParityV024Tests: XCTestCase {
     }
 
     func testComposerModelFormattersGroupProvidersAndResolveEffortLabels() {
-        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy", providerLabel: "Server Label"), "Server Label")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy", providerLabel: "Server Label", providers: knownProviders), "Server Label")
         XCTAssertEqual(ComposerModelFormatters.providerDisplayName("claude", providers: knownProviders), "Claude")
         XCTAssertEqual(ComposerModelFormatters.providerDisplayName("codex", providers: knownProviders), "Codex")
         XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy", providers: knownProviders), "Antigravity")

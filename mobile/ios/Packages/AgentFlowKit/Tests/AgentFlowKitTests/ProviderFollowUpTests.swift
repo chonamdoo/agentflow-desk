@@ -140,8 +140,8 @@ final class ProviderFollowUpTests: XCTestCase {
         let payload = ReviewPolicyLogic.buildUpdatePayload(projectId: "p1", draft: stored)
         XCTAssertEqual(payload.policy.slots.map(\.primary.provider), ["aurora-cli"])
 
-        XCTAssertTrue(ReviewPolicyLogic.models(for: "aurora-cli", in: status).isEmpty)
-        let unlisted = ReviewPolicyLogic.addReviewerSlot(to: stored, status: status, accounts: [])
+        XCTAssertTrue(ReviewPolicyLogic.models(for: "aurora-cli", in: status, providers: ProviderDirectory()).isEmpty)
+        let unlisted = ReviewPolicyLogic.addReviewerSlot(to: stored, status: status, accounts: [], providers: ProviderDirectory())
         XCTAssertEqual(unlisted.slots.map(\.primary.provider), ["aurora-cli", "aurora"])
 
         let blocked = ReviewStatus(

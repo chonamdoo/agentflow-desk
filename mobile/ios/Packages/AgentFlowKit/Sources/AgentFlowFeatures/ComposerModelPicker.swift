@@ -90,7 +90,7 @@ enum ComposerModelFormatters {
     static func providerDisplayName(
         _ provider: String,
         providerLabel: String? = nil,
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> String {
         if let serverLabel = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !serverLabel.isEmpty {
@@ -140,7 +140,7 @@ enum ComposerModelFormatters {
 
     static func groupedByProvider(
         _ models: [ComposerModel],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> [(provider: String, models: [ComposerModel])] {
         let grouped = Dictionary(grouping: models) {
             $0.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

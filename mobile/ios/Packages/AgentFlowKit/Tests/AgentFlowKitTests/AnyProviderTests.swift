@@ -202,23 +202,23 @@ final class AnyProviderTests: XCTestCase {
             units: [ReviewUnit(provider: "aurora", usable: true, accountIds: ["a1"])]
         )
 
-        let draft = ReviewPolicyLogic.draft(from: status)
+        let draft = ReviewPolicyLogic.draft(from: status, providers: testProviders)
 
         XCTAssertEqual(draft.slots.map(\.primary.provider), ["aurora"])
         XCTAssertEqual(testProviders.name(for: draft.slots.first?.primary.provider), "오로라")
-        XCTAssertEqual(ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: []).slots.count, 2)
+        XCTAssertEqual(ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: [], providers: testProviders).slots.count, 2)
     }
 
     func testReviewSettingsCannotAddAReviewerWithoutServerProviders() {
         let status = ReviewStatus(projectId: "p1", supportsPolicyConfig: true, stackConflict: true)
 
-        let draft = ReviewPolicyLogic.draft(from: status)
+        let draft = ReviewPolicyLogic.draft(from: status, providers: ProviderDirectory())
 
         XCTAssertTrue(draft.slots.isEmpty)
-        XCTAssertEqual(ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: []), draft)
+        XCTAssertEqual(ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: [], providers: ProviderDirectory()), draft)
         XCTAssertFalse(
             ReviewPolicyLogic.canSaveDraft(
-                status: status, draft: draft, baseline: draft, canEditWorkspace: true, isSaving: false
+                status: status, draft: draft, baseline: draft, canEditWorkspace: true, isSaving: false, providers: ProviderDirectory()
             )
         )
     }

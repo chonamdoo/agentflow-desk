@@ -773,7 +773,7 @@ public enum ReviewPolicyLogic {
     public static func unitAccountOptions(
         unit: ReviewUnit?,
         accounts: [ReviewAccountRecord],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> [ReviewAccountOption] {
         guard let unit else {
             return [ReviewAccountOption(id: ReviewConfigContract.defaultAccountId, label: ReviewConfigContract.defaultAccountId)]
@@ -808,7 +808,7 @@ public enum ReviewPolicyLogic {
     public static func models(
         for provider: String,
         in status: ReviewStatus,
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> [ReviewModelOption] {
         let key = providers.key(for: provider)
         return status.availableModels[key] ?? status.availableModels[provider] ?? []
@@ -818,7 +818,7 @@ public enum ReviewPolicyLogic {
         for provider: String,
         modelId: String?,
         in status: ReviewStatus,
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> [String] {
         let key = providers.key(for: provider)
         let supported = status.supportsEffort[key] ?? status.supportsEffort[provider] ?? false
@@ -841,7 +841,7 @@ public enum ReviewPolicyLogic {
         status: ReviewStatus,
         accounts: [ReviewAccountRecord],
         preferredAccountId: String? = nil,
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> ReviewPolicyCandidate {
         let normalized = providers.key(for: provider)
         let unit = status.units.first(where: { providers.key(for: $0.provider) == normalized })
@@ -874,7 +874,7 @@ public enum ReviewPolicyLogic {
     public static func draft(
         from status: ReviewStatus,
         accounts: [ReviewAccountRecord] = [],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> ReviewPolicyDraft {
         let minCap = status.resolvedMinRounds
         let maxCap = status.resolvedMaxRounds
@@ -933,7 +933,7 @@ public enum ReviewPolicyLogic {
     public static func accountBlockers(
         draft: ReviewPolicyDraft,
         status: ReviewStatus,
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> [String] {
         var blockers: [String] = []
         func inspect(label: String, candidate: ReviewPolicyCandidate) {
@@ -983,7 +983,7 @@ public enum ReviewPolicyLogic {
         to draft: ReviewPolicyDraft,
         status: ReviewStatus,
         accounts: [ReviewAccountRecord],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> ReviewPolicyDraft {
         guard let provider = defaultProviderForNewSlot(
             status: status, existingSlots: draft.slots, providers: providers
@@ -1034,7 +1034,7 @@ public enum ReviewPolicyLogic {
         effort: String?? = nil,
         status: ReviewStatus,
         accounts: [ReviewAccountRecord],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> ReviewPolicyDraft {
         guard draft.slots.indices.contains(slotIndex) else { return draft }
         var next = draft
@@ -1062,7 +1062,7 @@ public enum ReviewPolicyLogic {
         slotIndex: Int,
         status: ReviewStatus,
         accounts: [ReviewAccountRecord],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> ReviewPolicyDraft {
         guard draft.slots.indices.contains(slotIndex) else { return draft }
         let target = draft.slots[slotIndex]
@@ -1114,7 +1114,7 @@ public enum ReviewPolicyLogic {
         effort: String?? = nil,
         status: ReviewStatus,
         accounts: [ReviewAccountRecord],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> ReviewPolicyDraft {
         guard draft.slots.indices.contains(slotIndex),
               draft.slots[slotIndex].backups.indices.contains(backupIndex) else { return draft }
@@ -1219,7 +1219,7 @@ public enum ReviewPolicyLogic {
         windows: [ReviewRateLimitWindow],
         projectHeld: Bool,
         activeRunSlots: [ReviewRunSlotSignal],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> [ReviewLifecycleBadge] {
         let providerKey = providers.key(for: unit.provider)
         var badges: [ReviewLifecycleBadge] = []
@@ -1531,7 +1531,7 @@ public enum ReviewPolicyLogic {
         canEditWorkspace: Bool,
         isSaving: Bool,
         isLoadingStatus: Bool = false,
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory
     ) -> Bool {
         guard let status, let draft, let baseline else { return false }
         guard canEditWorkspace, status.supportsPolicyConfig, !isSaving, !isLoadingStatus else { return false }

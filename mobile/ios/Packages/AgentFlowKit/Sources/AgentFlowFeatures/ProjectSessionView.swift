@@ -6,6 +6,7 @@ import SwiftUI
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.providerDirectory) private var providers
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -122,7 +123,7 @@ public struct ProjectSessionView: View {
                             CardStateBadge(state: linkedCardState)
                         }
                         if let provider = session?.provider {
-                            KindTag(ComposerModelFormatters.providerDisplayName(provider))
+                            KindTag(ComposerModelFormatters.providerDisplayName(provider, providers: providers))
                         }
                         if let model = session?.model {
                             KindTag(model)
