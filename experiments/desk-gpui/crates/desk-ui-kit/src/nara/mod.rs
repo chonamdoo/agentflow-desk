@@ -15,8 +15,8 @@ use crate::theme::{
 
 pub use bot_face::{
     NARA_LIMIT_SWITCH_REASON, NaraBotFaceShape, nara_bot_face, nara_bot_face_shaped,
-    nara_bot_face_with_status, nara_group_faces, nara_limit_switch_reason,
-    resolve_bot_face_identity,
+    nara_bot_face_with_status, nara_group_faces, nara_group_faces_with_status,
+    nara_limit_switch_reason, resolve_bot_face_identity,
 };
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,

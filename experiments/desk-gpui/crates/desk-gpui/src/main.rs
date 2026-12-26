@@ -20151,7 +20151,7 @@ impl DeskApp {
     ) -> gpui::Stateful<gpui::Div> {
         ui_components::render_secondary_button(id, "보관함", palette)
             .tab_index(0)
-            .focus(|s| s.border_color(palette.active_border()))
+            .focus(|s| s.border_color(rgb(palette.ring)))
             .on_click(cx.listener(|this, _, _, cx| this.open_project_archive(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -20196,7 +20196,7 @@ impl DeskApp {
         let header = nara_head(
             NaraHead {
                 title: project.name.clone(),
-                actions: vec![section_label.to_owned()],
+                actions: Vec::new(),
                 has_more: false,
                 state: PartState::Idle,
                 show_brand: false,
@@ -20211,24 +20211,48 @@ impl DeskApp {
             .flex_col()
             .gap(px(space::S3U))
             .text_size(px(type_scale::BODY))
-            .text_color(rgb(palette.fg));
-        if let Some(path) = source.map(|p| p.path.trim()).filter(|p| !p.is_empty()) {
-            body = body.child(
+            .text_color(rgb(palette.fg))
+            .child(
                 div()
-                    .w_full()
-                    .truncate()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child(path.to_owned()),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .text_size(px(type_scale::XS3))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child(section_label),
+                    )
+                    .when_some(
+                        source.map(|p| p.path.trim()).filter(|p| !p.is_empty()),
+                        |row, path| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(path.to_owned()),
+                            )
+                        },
+                    ),
             );
-        }
         if !self.surface_state.connection.connected {
             body = body.child(nara_note(
                 NaraNote {
                     title: "연결 끊김".to_owned(),
                     reason: "오프라인 · 마지막으로 받은 정보입니다.".to_owned(),
-                    action_label: "다시 연결".to_owned(),
+                    action_label: String::new(),
                     state: PartState::Offline,
                 },
                 palette,
@@ -20506,7 +20530,12 @@ impl DeskApp {
                         .tab_index(0)
                         .focus(|s| s.border_color(rgb(palette.ring)))
                         .max_w_full()
-                        .child(div().truncate().child(session.title))
+                        .child(
+                            div()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .truncate()
+                                .child(session.title),
+                        )
                         .child(session.detail)
                         .on_click(cx.listener(move |this, _, _, _| {
                             let _ = this

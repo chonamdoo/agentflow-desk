@@ -13,8 +13,8 @@ use crate::theme::{ThemePalette, border, component_size, nara_layout, radius, sp
 use crate::ui_components::nara::{
     NARA_LIMIT_SWITCH_REASON, NaraBotFaceShape, NaraDisplayLang, NaraHead, NaraNote, NaraNumCard,
     NaraRow, PartState, RowState, nara_action_button, nara_bot_face_shaped,
-    nara_bot_face_with_status, nara_group_faces, nara_head, nara_limit_switch_reason, nara_note,
-    nara_num, nara_row,
+    nara_bot_face_with_status, nara_group_faces_with_status, nara_head, nara_limit_switch_reason,
+    nara_note, nara_num, nara_row,
 };
 
 const PROJECT_SOURCES: &[&str] = &["project_header_bar.rs", "main.rs", "task_pane.rs"];
@@ -125,24 +125,40 @@ fn build_projects_view(
             return centered_scroll("gallery-nara-projects", &scroll, theme, root);
         }
 
-        root = root.child(nara_head(
-            NaraHead {
-                title: title.into(),
-                actions: vec!["개요".into()],
-                has_more: false,
-                state,
-                show_brand: false,
-                left_inset_px: nara_layout::ZERO_PX,
-            },
-            palette,
-        ));
+        root = root
+            .child(nara_head(
+                NaraHead {
+                    title: title.into(),
+                    actions: Vec::new(),
+                    has_more: false,
+                    state,
+                    show_brand: false,
+                    left_inset_px: nara_layout::ZERO_PX,
+                },
+                palette,
+            ))
+            .child(
+                div().flex().items_center().child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s2))
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child("개요"),
+                ),
+            );
 
         if offline {
             root = root.child(nara_note(
                 NaraNote {
                     title: "연결 끊김".into(),
                     reason: "오프라인 · 마지막으로 받은 정보입니다.".into(),
-                    action_label: "다시 연결".into(),
+                    action_label: String::new(),
                     state: PartState::Offline,
                 },
                 palette,
@@ -620,9 +636,16 @@ fn build_rooms_view(
                     .gap(px(space::S2U))
                     .min_w(px(nara_layout::ZERO_PX))
                     .flex_1()
-                    .child(nara_group_faces(
+                    .child(nara_group_faces_with_status(
                         &member_seeds,
                         component_size::AVATAR_SM,
+                        Some(if state == PartState::Running {
+                            palette.running
+                        } else if state == PartState::Failed {
+                            palette.failed
+                        } else {
+                            palette.done
+                        }),
                         palette.s1,
                         palette,
                     ))

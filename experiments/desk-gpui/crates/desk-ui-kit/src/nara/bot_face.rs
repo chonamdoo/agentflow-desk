@@ -107,6 +107,23 @@ pub fn nara_bot_face(seed: &str, size_px: f32, palette: &ThemePalette) -> Div {
     nara_bot_face_shaped(shape, hue_slot, size_px, palette)
 }
 
+fn render_status_pip(size_px: f32, pip_hex: u32, ground_hex: u32) -> Div {
+    let pip_px = if size_px >= component_size::AVATAR_MD {
+        nara_layout::STATUS_DOT_PX
+    } else {
+        space::S1_5U
+    };
+    div()
+        .absolute()
+        .right(px(nara_layout::ZERO_PX))
+        .bottom(px(nara_layout::ZERO_PX))
+        .size(px(pip_px))
+        .rounded(px(radius::PILL))
+        .bg(rgb(pip_hex))
+        .border(px(border::HAIRLINE))
+        .border_color(rgb(ground_hex))
+}
+
 pub fn nara_bot_face_with_status(
     seed: &str,
     size_px: f32,
@@ -120,22 +137,7 @@ pub fn nara_bot_face_with_status(
         .flex_shrink_0()
         .child(nara_bot_face(seed, size_px, palette));
     if let Some(pip_hex) = status_hex {
-        let pip_px = if size_px >= component_size::AVATAR_MD {
-            nara_layout::STATUS_DOT_PX
-        } else {
-            space::S1_5U
-        };
-        wrap = wrap.child(
-            div()
-                .absolute()
-                .right(px(nara_layout::ZERO_PX))
-                .bottom(px(nara_layout::ZERO_PX))
-                .size(px(pip_px))
-                .rounded(px(radius::PILL))
-                .bg(rgb(pip_hex))
-                .border(px(border::HAIRLINE))
-                .border_color(rgb(ground_hex)),
-        );
+        wrap = wrap.child(render_status_pip(size_px, pip_hex, ground_hex));
     }
     wrap
 }
@@ -146,9 +148,20 @@ pub fn nara_group_faces(
     ground_hex: u32,
     palette: &ThemePalette,
 ) -> Div {
+    nara_group_faces_with_status(seeds, size_px, None, ground_hex, palette)
+}
+
+pub fn nara_group_faces_with_status(
+    seeds: &[&str],
+    size_px: f32,
+    status_hex: Option<u32>,
+    ground_hex: u32,
+    palette: &ThemePalette,
+) -> Div {
     let visible: Vec<&str> = seeds.iter().copied().take(3).collect();
     if visible.is_empty() {
-        return div()
+        let mut empty = div()
+            .relative()
             .size(px(size_px))
             .flex_shrink_0()
             .flex()
@@ -159,9 +172,13 @@ pub fn nara_group_faces(
                 size_px.min(component_size::ICON_MD),
                 Hsla::from(rgb(palette.fg3)),
             ));
+        if let Some(pip_hex) = status_hex {
+            empty = empty.child(render_status_pip(size_px, pip_hex, ground_hex));
+        }
+        return empty;
     }
     if visible.len() == 1 {
-        return nara_bot_face(visible[0], size_px, palette);
+        return nara_bot_face_with_status(visible[0], size_px, status_hex, ground_hex, palette);
     }
     let slots = composite_group_avatar_slots(visible.len(), size_px);
     let mut cluster = div().relative().size(px(size_px)).flex_shrink_0();
@@ -179,6 +196,9 @@ pub fn nara_group_faces(
                 .justify_center()
                 .child(nara_bot_face(seed, slot.diameter, palette)),
         );
+    }
+    if let Some(pip_hex) = status_hex {
+        cluster = cluster.child(render_status_pip(size_px, pip_hex, ground_hex));
     }
     cluster
 }

@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, ThemePalette, border, component_size, nara_layout, primary_action_style,
+    MONO_FONT_FAMILY, ThemePalette, border, component_size, dim, nara_layout, primary_action_style,
     radius, space, transparent, type_scale,
 };
 
@@ -197,10 +197,9 @@ pub fn render_project_header_tab_bar(
             let branch_probe = probe.clone();
             d.child(
                 div()
-                    .max_w(px(nara_layout::HOST_ALERT_WIDTH_PX))
+                    .max_w(px(dim::legacy::D140))
                     .overflow_hidden()
                     .line_clamp(1)
-                    .whitespace_nowrap()
                     .text_ellipsis()
                     .px(px(space::S2U))
                     .py(px(space::S1U))

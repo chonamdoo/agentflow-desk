@@ -3220,9 +3220,10 @@ fn render_sidebar_room_row(
                     .flex_shrink_0()
                     .into_any_element()
                 } else {
-                    crate::ui_components::nara::nara_group_faces(
+                    crate::ui_components::nara::nara_group_faces_with_status(
                         &room_seed_slices,
                         component_size::ICON_MD,
+                        pip_hex,
                         ground_hex,
                         palette,
                     )

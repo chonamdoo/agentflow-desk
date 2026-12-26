@@ -13571,9 +13571,10 @@ impl BotsPane {
                     palette.s1,
                 )
             } else {
-                crate::ui_components::nara::nara_group_faces(
+                crate::ui_components::nara::nara_group_faces_with_status(
                     &room_member_seed_refs,
                     crate::theme::component_size::AVATAR_SM,
+                    header_pip_hex,
                     palette.s1,
                     palette,
                 )
