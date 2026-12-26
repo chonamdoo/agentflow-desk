@@ -863,3 +863,253 @@ async fn fourth_provider_emits_all_web_unblock_descriptor_fields_with_safe_defau
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
 }
+
+#[tokio::test]
+async fn d20_s3_synthetic_n_accounts_and_fail_closed_login() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "d20-s3-syn");
+    let srv = install.boot().await;
+    let local = SupportedProvider::SyntheticLocal;
+
+    for idx in 1..=3 {
+        let id = format!("acc-syn-{idx}");
+        let (st, created) = call(
+            srv.port(),
+            Method::POST,
+            "/api/provider-accounts",
+            json!({
+                "id": id,
+                "providerKind": NEW.id(),
+                "label": format!("Synthetic #{idx}"),
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}"),
+                "enabled": true
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st_list, list_body) = call(
+        srv.port(),
+        Method::GET,
+        "/api/provider-accounts",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_body}");
+    let syn_count = list_body["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .filter(|row| row["account"]["providerKind"] == NEW.id())
+        .count();
+    assert!(
+        syn_count >= 3,
+        "expected >=3 synthetic accounts, got {syn_count}"
+    );
+    let caps_by_provider = list_body["accountCapabilitiesByProvider"]
+        .as_object()
+        .expect("accountCapabilitiesByProvider");
+    for provider in [NEW, local] {
+        let wire_caps: af_protocol::ProviderAccountCapabilities =
+            serde_json::from_value(caps_by_provider[provider.id()].clone()).expect("caps");
+        assert_eq!(wire_caps, provider.account_capabilities());
+        assert!(!wire_caps.isolated_multi_profile);
+    }
+
+    let (st_syn_start, syn_start) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/acc-syn-1/login-command",
+        json!({"action": "start", "requestId": "d20-s3-syn-start"}),
+    )
+    .await;
+    assert_eq!(st_syn_start, StatusCode::CONFLICT, "{syn_start}");
+    assert_eq!(
+        syn_start["error"]["code"], "login_unsupported",
+        "{syn_start}"
+    );
+
+    let (st_loc, loc_created) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts",
+        json!({
+            "id": "acc-syn-local-1",
+            "providerKind": local.id(),
+            "label": "Synthetic Local #1",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-syn-local-1",
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(st_loc, StatusCode::CREATED, "{loc_created}");
+    let (st_loc_start, loc_start) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/acc-syn-local-1/login-command",
+        json!({"action": "start", "requestId": "d20-s3-syn-local-start"}),
+    )
+    .await;
+    assert_eq!(st_loc_start, StatusCode::CONFLICT, "{loc_start}");
+    assert_eq!(
+        loc_start["error"]["code"], "login_unsupported",
+        "{loc_start}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[test]
+fn fourth_provider_resolves_per_model_orchestration_through_registry_and_discovery() {
+    use af_desk_server::model_discovery::{
+        resolve_model_orchestration_for_entry, with_model_traits,
+    };
+    use af_desk_server::providers::synthetic::{
+        SYNTHETIC_LOCAL_MODEL_ID, SYNTHETIC_MODEL_ID, SYNTHETIC_SINGLE_MODEL_ID,
+        SYNTHETIC_SUBAGENT_MODEL_ID, SYNTHETIC_SWARM_MODEL_ID, SYNTHETIC_VERIFIED_CLI_VERSION,
+    };
+    use af_desk_server::providers::{
+        ModelOrchestrationQuery, ObservedNativeOrchestrationSignal, OrchestrationTransport,
+    };
+    use af_protocol::pm_delegation::{
+        ModelOrchestrationMode, OrchestrationCapability, OrchestrationEvidenceKind,
+    };
+
+    fn query<'a>(
+        model_id: &'a str,
+        cli_version: Option<&'a str>,
+        transport: OrchestrationTransport,
+        signal: ObservedNativeOrchestrationSignal,
+    ) -> ModelOrchestrationQuery<'a> {
+        ModelOrchestrationQuery {
+            model_id: Some(model_id),
+            resolved_model_id: None,
+            cli_version,
+            fingerprint_matched: true,
+            transport,
+            probe_ok: true,
+            observed_signal: signal,
+        }
+    }
+
+    let single = NEW.resolve_model_orchestration(&query(
+        SYNTHETIC_SINGLE_MODEL_ID,
+        Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        OrchestrationTransport::StreamJson,
+        ObservedNativeOrchestrationSignal::None,
+    ));
+    assert_eq!(
+        single.mode,
+        ModelOrchestrationMode::SingleAgentHarnessEligible
+    );
+    assert_eq!(
+        single.evidence,
+        OrchestrationEvidenceKind::VerifiedDescriptor
+    );
+    assert!(single.allows_host_exclusive());
+    assert!(!single.allows_native_exclusive());
+
+    let swarm = NEW.resolve_model_orchestration(&query(
+        SYNTHETIC_SWARM_MODEL_ID,
+        Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        OrchestrationTransport::StreamJson,
+        ObservedNativeOrchestrationSignal::None,
+    ));
+    assert_eq!(swarm.mode, ModelOrchestrationMode::NativeSwarm);
+    assert!(swarm.allows_native_exclusive());
+    assert!(!swarm.allows_host_exclusive());
+
+    let subagents = NEW.resolve_model_orchestration(&query(
+        SYNTHETIC_SUBAGENT_MODEL_ID,
+        Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        OrchestrationTransport::StreamJson,
+        ObservedNativeOrchestrationSignal::None,
+    ));
+    assert_eq!(subagents.mode, ModelOrchestrationMode::NativeSubagents);
+    assert!(subagents.allows_host_exclusive());
+    assert!(!subagents.allows_native_exclusive());
+
+    for failing in [
+        query(
+            SYNTHETIC_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            "default",
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some("9.9.9"),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::AcpStdio,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::ProbeFailed,
+        ),
+    ] {
+        assert_eq!(
+            NEW.resolve_model_orchestration(&failing),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+            "{failing:?}"
+        );
+    }
+
+    assert_eq!(
+        SupportedProvider::SyntheticLocal.resolve_model_orchestration(&query(
+            SYNTHETIC_LOCAL_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        )),
+        OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+    );
+
+    let discovered = with_model_traits(
+        NEW,
+        vec![
+            json!({ "id": SYNTHETIC_SINGLE_MODEL_ID, "cliVersion": SYNTHETIC_VERIFIED_CLI_VERSION }),
+            json!({ "id": SYNTHETIC_SWARM_MODEL_ID, "cliVersion": SYNTHETIC_VERIFIED_CLI_VERSION }),
+            json!({ "id": SYNTHETIC_MODEL_ID, "cliVersion": SYNTHETIC_VERIFIED_CLI_VERSION }),
+        ],
+    );
+    let d0: OrchestrationCapability =
+        serde_json::from_value(discovered[0]["orchestration"].clone()).expect("single");
+    let d1: OrchestrationCapability =
+        serde_json::from_value(discovered[1]["orchestration"].clone()).expect("swarm");
+    let d2: OrchestrationCapability =
+        serde_json::from_value(discovered[2]["orchestration"].clone()).expect("unknown");
+    assert_eq!(d0.mode, ModelOrchestrationMode::SingleAgentHarnessEligible);
+    assert_eq!(d1.mode, ModelOrchestrationMode::NativeSwarm);
+    assert_eq!(d2, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+
+    let entry_obj = discovered[0].as_object().expect("entry object");
+    assert_eq!(
+        resolve_model_orchestration_for_entry(NEW, entry_obj, false, true),
+        OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+    );
+}

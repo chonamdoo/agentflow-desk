@@ -402,6 +402,16 @@ export const BotEventMessage = z.object({
 });
 export type BotEventMessage = z.infer<typeof BotEventMessage>;
 
+export const WorkTasksEventMessage = z.object({
+  type: z.literal("work_tasks"),
+  action: z.literal("updated"),
+  projectId: Id,
+  sessionId: Id,
+  revision: z.string(),
+  at: Timestamp,
+});
+export type WorkTasksEventMessage = z.infer<typeof WorkTasksEventMessage>;
+
 export const ServerToClientMessage = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("hello"),
@@ -440,6 +450,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
     afInboxVersion: AfInboxVersion.optional(),
   }),
   BotEventMessage,
+  WorkTasksEventMessage,
   z.object({ type: z.literal("pong"), id: z.string() }),
   z.object({ type: z.literal("error"), error: ErrorInfo }),
 ]);

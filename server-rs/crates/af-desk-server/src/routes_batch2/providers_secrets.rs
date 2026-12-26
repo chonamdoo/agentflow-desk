@@ -2844,6 +2844,7 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "canRollback": false,
         "warning": Value::Null,
         "cliUpdateSummary": cli_update_summary,
+        "checkConfigured": feed_configured,
     });
 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
@@ -4231,10 +4232,18 @@ fn snapshot_to_auth_check_result(
 }
 
 fn pin_persisted_identity_if_present(ctx: &Batch2Context<'_>, account_id: &str) {
+    pin_persisted_identity_if_present_parts(&ctx.state.auth_checks, ctx.data_dir, account_id);
+}
+
+fn pin_persisted_identity_if_present_parts(
+    auth_checks: &crate::account_auth_runtime::AuthCheckCoordinator,
+    data_dir: &Path,
+    account_id: &str,
+) {
     if account_id.is_empty() {
         return;
     }
-    let probes = read_probes_map(ctx.data_dir);
+    let probes = read_probes_map(data_dir);
     if let Some(prev) = probes.get(account_id) {
         let sub = prev.bound_subject.clone().or_else(|| {
             (prev.effective_verification_state() == "verified")
@@ -4251,15 +4260,34 @@ fn pin_persisted_identity_if_present(ctx: &Batch2Context<'_>, account_id: &str) 
                 .flatten()
         });
         if sub.is_some() || org.is_some() {
-            ctx.state
-                .auth_checks
-                .pin_expected_identity(account_id, sub, org);
+            auth_checks.pin_expected_identity(account_id, sub, org);
         }
     }
 }
 
 async fn persist_checked_probe_outcome(
     ctx: &Batch2Context<'_>,
+    account_id: &str,
+    acc_gen: i64,
+    outcome: crate::account_auth_runtime::AuthCommitOutcome,
+    local_snapshot: Option<AccountProbeSnapshot>,
+) -> bool {
+    persist_checked_probe_outcome_parts(
+        ctx.db,
+        ctx.state,
+        ctx.data_dir,
+        account_id,
+        acc_gen,
+        outcome,
+        local_snapshot,
+    )
+    .await
+}
+
+async fn persist_checked_probe_outcome_parts(
+    db: &std::sync::Arc<af_desk_db::DeskDb>,
+    state: &std::sync::Arc<crate::batch2_state::Batch2State>,
+    data_dir: &Path,
     account_id: &str,
     acc_gen: i64,
     outcome: crate::account_auth_runtime::AuthCommitOutcome,
@@ -4274,7 +4302,7 @@ async fn persist_checked_probe_outcome(
         );
     }
     let gid = account_id.to_string();
-    let latest_account = run_db(ctx.db, move |db| db.get_provider_account(&gid))
+    let latest_account = run_db(db, move |db| db.get_provider_account(&gid))
         .await
         .ok();
     let Some(latest_acc) = latest_account.as_ref() else {
@@ -4289,7 +4317,7 @@ async fn persist_checked_probe_outcome(
     if latest_gen != acc_gen {
         return false;
     }
-    let prev = read_probes_map(ctx.data_dir)
+    let prev = read_probes_map(data_dir)
         .remove(account_id)
         .filter(|p| p.auth_generation.is_none_or(|g| g >= acc_gen));
     let prev_bound_sub = prev.as_ref().and_then(|p| p.bound_subject.clone());
@@ -4300,7 +4328,7 @@ async fn persist_checked_probe_outcome(
                 return res.verification_state
                     == crate::account_auth_runtime::AccountVerificationState::Verified;
             };
-            let backoff = ctx.state.auth_checks.backoff_state(account_id);
+            let backoff = state.auth_checks.backoff_state(account_id);
             snap.auth_generation = Some(snap.auth_generation.unwrap_or(acc_gen).max(acc_gen));
             snap.recheck_attempt = backoff.as_ref().map(|b| b.attempt);
             snap.next_retry_at = backoff.and_then(|b| b.next_retry_at);
@@ -4309,13 +4337,13 @@ async fn persist_checked_probe_outcome(
                     .or_else(|| snap.identity_subject.clone())
                     .or_else(|| snap.account_email.clone());
                 snap.bound_org = prev_bound_org.or_else(|| snap.identity_org.clone());
-                ctx.state.auth_checks.set_offline(account_id, false);
+                state.auth_checks.set_offline(account_id, false);
             } else {
                 snap.bound_subject = prev_bound_sub;
                 snap.bound_org = prev_bound_org;
             }
             let ok = snap.probe_ok();
-            persist_probe_entry(ctx.data_dir, account_id, &snap);
+            persist_probe_entry(data_dir, account_id, &snap);
             ok
         }
         crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch {
@@ -4343,7 +4371,7 @@ async fn persist_checked_probe_outcome(
             mismatch_snap.failure_class = Some("account_org_mismatch".to_string());
             mismatch_snap.bound_subject = prev_bound_sub;
             mismatch_snap.bound_org = prev_bound_org;
-            persist_probe_entry(ctx.data_dir, account_id, &mismatch_snap);
+            persist_probe_entry(data_dir, account_id, &mismatch_snap);
             false
         }
         crate::account_auth_runtime::AuthCommitOutcome::Cancelled
@@ -4913,9 +4941,15 @@ fn build_login_spec_from_payload(
     data_dir: &Path,
     rebind: bool,
     actor: &str,
+    probe_env: Option<&SetupProbeEnv>,
+    has_isolated_profile_dir: bool,
 ) -> Option<crate::provider_login_sessions::ProviderLoginSpec> {
     let argv = payload.get("argv")?.as_array()?;
-    let binary_name = argv.first()?.as_str()?.to_string();
+    let raw_binary = argv.first()?.as_str()?;
+    let binary_name = probe_env
+        .and_then(|env| find_executable(raw_binary, env))
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| raw_binary.to_string());
     let login_args = argv
         .iter()
         .skip(1)
@@ -4946,6 +4980,9 @@ fn build_login_spec_from_payload(
         .and_then(Value::as_str)
         .map(PathBuf::from)?;
     if !cwd.is_dir() {
+        if has_isolated_profile_dir {
+            return None;
+        }
         let fallback_home = resolve_user_home_dir(data_dir);
         if fallback_home.is_dir() {
             cwd = fallback_home;
@@ -4966,6 +5003,179 @@ fn build_login_spec_from_payload(
         cwd,
         interaction,
         rebind,
+    })
+}
+
+fn map_probe_verification_state(
+    raw: &str,
+) -> af_protocol::provider_login::ProviderLoginVerificationState {
+    match raw {
+        "verified" => af_protocol::provider_login::ProviderLoginVerificationState::Verified,
+        "needs_login" => af_protocol::provider_login::ProviderLoginVerificationState::NeedsLogin,
+        "unsupported" => af_protocol::provider_login::ProviderLoginVerificationState::Unsupported,
+        _ => af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+    }
+}
+
+fn build_post_login_verify_hook(
+    provider: SupportedProvider,
+    db: &std::sync::Arc<af_desk_db::DeskDb>,
+    state: &std::sync::Arc<crate::batch2_state::Batch2State>,
+    data_dir: &Path,
+    account_id: &str,
+    expected_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    probe_env: SetupProbeEnv,
+) -> crate::provider_login_sessions::VerifyAfterExitHook {
+    let verify_db = std::sync::Arc::clone(db);
+    let verify_state = std::sync::Arc::clone(state);
+    let verify_data_dir = data_dir.to_path_buf();
+    let verify_id = account_id.to_string();
+    Box::new(move || {
+        Box::pin(async move {
+            let expected = expected_gen.load(std::sync::atomic::Ordering::SeqCst);
+            let lookup_id = verify_id.clone();
+            let latest_acc =
+                match run_db(&verify_db, move |db| db.get_provider_account(&lookup_id)).await {
+                    Ok(acc) => acc,
+                    Err(_) => {
+                        return crate::provider_login_sessions::ProviderLoginVerificationResult {
+                        verified: false,
+                        verification_state:
+                            af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+                        reason_code: Some("account_unavailable".to_owned()),
+                        message: Some("Account could not be loaded for verification.".to_owned()),
+                    };
+                    }
+                };
+            if !latest_acc["archivedAt"].is_null() {
+                return crate::provider_login_sessions::ProviderLoginVerificationResult {
+                    verified: false,
+                    verification_state:
+                        af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+                    reason_code: Some("account_unavailable".to_owned()),
+                    message: Some("Account is archived.".to_owned()),
+                };
+            }
+            let acc_gen = latest_acc
+                .get("authGeneration")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if acc_gen.max(0) as u64 != expected {
+                return crate::provider_login_sessions::ProviderLoginVerificationResult {
+                    verified: false,
+                    verification_state:
+                        af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+                    reason_code: Some("auth_generation_changed".to_owned()),
+                    message: Some(
+                        "Account auth generation changed before verification completed.".to_owned(),
+                    ),
+                };
+            }
+            let mut snapshot =
+                probe_subscription_cli_account(provider, &latest_acc, &verify_data_dir, &probe_env)
+                    .await;
+            snapshot.auth_generation =
+                Some(snapshot.auth_generation.unwrap_or(acc_gen).max(acc_gen));
+            verify_state
+                .auth_checks
+                .sync_generation(&verify_id, acc_gen);
+            pin_persisted_identity_if_present_parts(
+                &verify_state.auth_checks,
+                &verify_data_dir,
+                &verify_id,
+            );
+            let auth_check_result = snapshot_to_auth_check_result(&verify_id, acc_gen, &snapshot);
+            let outcome = verify_state.auth_checks.commit_result(
+                &verify_id,
+                auth_check_result,
+                provider.min_usage_fetch_interval_secs(),
+            );
+            let is_committed = matches!(
+                outcome,
+                crate::account_auth_runtime::AuthCommitOutcome::Committed(_)
+            );
+            let committed_verified = matches!(
+                outcome,
+                crate::account_auth_runtime::AuthCommitOutcome::Committed(ref r)
+                    if r.verification_state
+                        == crate::account_auth_runtime::AccountVerificationState::Verified
+            );
+            let failure_reason = match &outcome {
+                crate::account_auth_runtime::AuthCommitOutcome::Committed(_) => {
+                    snapshot.failure_class.clone()
+                }
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch { .. }
+                | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch {
+                    ..
+                } => Some("account_org_mismatch".to_owned()),
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration {
+                    ..
+                } => Some("auth_generation_changed".to_owned()),
+                crate::account_auth_runtime::AuthCommitOutcome::Cancelled => {
+                    Some("verification_cancelled".to_owned())
+                }
+            };
+            let snapshot_verification_state =
+                map_probe_verification_state(snapshot.effective_verification_state());
+            let rejection_message = match &outcome {
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch { .. }
+                | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch {
+                    ..
+                } => Some("Account or organization mismatch during verification.".to_owned()),
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration {
+                    ..
+                } => Some(
+                    "Account auth generation changed before verification completed.".to_owned(),
+                ),
+                crate::account_auth_runtime::AuthCommitOutcome::Cancelled => {
+                    Some("Account verification was cancelled.".to_owned())
+                }
+                crate::account_auth_runtime::AuthCommitOutcome::Committed(_) => None,
+            };
+            let message = rejection_message
+                .or_else(|| snapshot.error_message.as_deref().map(redact_sensitive_text));
+            let ok = persist_checked_probe_outcome_parts(
+                &verify_db,
+                &verify_state,
+                &verify_data_dir,
+                &verify_id,
+                acc_gen,
+                outcome,
+                Some(snapshot),
+            )
+            .await;
+            if ok && committed_verified {
+                verify_state
+                    .provider_update
+                    .clear_auth_flow_window(provider, &verify_id);
+                if latest_acc.get("profileIsolation").and_then(Value::as_str)
+                    != Some("isolated_dir")
+                {
+                    verify_state
+                        .provider_update
+                        .clear_auth_flow_window(provider, &format!("setup:{}", provider.id()));
+                }
+                return crate::provider_login_sessions::ProviderLoginVerificationResult {
+                    verified: true,
+                    verification_state:
+                        af_protocol::provider_login::ProviderLoginVerificationState::Verified,
+                    reason_code: None,
+                    message: None,
+                };
+            }
+            let verification_state = if ok && is_committed {
+                snapshot_verification_state
+            } else {
+                af_protocol::provider_login::ProviderLoginVerificationState::Unverified
+            };
+            crate::provider_login_sessions::ProviderLoginVerificationResult {
+                verified: false,
+                verification_state,
+                reason_code: failure_reason.or_else(|| Some("verification_required".to_owned())),
+                message: message
+                    .or_else(|| Some("Account verification did not confirm login.".to_owned())),
+            }
+        })
     })
 }
 
@@ -5107,12 +5317,15 @@ async fn handle_provider_login_session(
                         .status_and_code();
                 return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
             };
+            let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
             let Some(spec) = build_login_spec_from_payload(
                 provider,
                 &payload,
                 ctx.data_dir,
                 rebind.unwrap_or(false),
                 ctx.actor,
+                Some(&probe_env),
+                validated_profile_dir.is_some(),
             ) else {
                 let (status, code, msg) =
                     crate::provider_login_sessions::ProviderLoginError::SpawnFailed(
@@ -5121,6 +5334,8 @@ async fn handle_provider_login_session(
                     .status_and_code();
                 return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
             };
+            let active_gen =
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(auth_generation));
             let generation_reader = account_opt
                 .as_ref()
                 .map(|_| build_db_auth_generation_reader(ctx.db, &acc_id));
@@ -5130,6 +5345,7 @@ async fn handle_provider_login_session(
                     let bump_state = std::sync::Arc::clone(ctx.state);
                     let bump_data_dir = ctx.data_dir.to_path_buf();
                     let bump_id = acc_id.clone();
+                    let bump_active_gen = std::sync::Arc::clone(&active_gen);
                     Some(Box::new(move || {
                         Box::pin(async move {
                             let lookup_id = bump_id.clone();
@@ -5150,12 +5366,25 @@ async fn handle_provider_login_session(
                                 bumped,
                             );
                             clear_probe_bound_identity(&bump_data_dir, &bump_id, bumped);
-                            Ok(bumped.max(0) as u64)
+                            let next_gen = bumped.max(0) as u64;
+                            bump_active_gen.store(next_gen, std::sync::atomic::Ordering::SeqCst);
+                            Ok(next_gen)
                         })
                     }))
                 } else {
                     None
                 };
+            let verify_after_exit = account_opt.as_ref().map(|_| {
+                build_post_login_verify_hook(
+                    provider,
+                    ctx.db,
+                    ctx.state,
+                    ctx.data_dir,
+                    &acc_id,
+                    active_gen,
+                    probe_env,
+                )
+            });
             let start_ctx = crate::provider_login_sessions::ProviderLoginStartContext {
                 account_id: acc_id.clone(),
                 owner_session: ctx.actor.to_string(),
@@ -5171,6 +5400,7 @@ async fn handle_provider_login_session(
                     crate::provider_login_sessions::ProviderLoginStartOptions {
                         generation_reader,
                         before_new_spawn,
+                        verify_after_exit,
                     },
                 )
                 .await
@@ -7143,10 +7373,24 @@ exit 1
             &dir,
             false,
             "desktop_owner:local-human",
+            None,
+            false,
         )
         .expect("login spec");
         assert_eq!(spec.cwd, super::resolve_user_home_dir(&dir));
         assert_ne!(spec.cwd, missing_cwd);
+        assert!(
+            super::build_login_spec_from_payload(
+                crate::providers::SupportedProvider::ALL[0],
+                &fallback_payload,
+                &dir,
+                false,
+                "desktop_owner:local-human",
+                None,
+                true,
+            )
+            .is_none()
+        );
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);
