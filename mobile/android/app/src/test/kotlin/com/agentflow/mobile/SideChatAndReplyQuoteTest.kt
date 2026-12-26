@@ -21,6 +21,8 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
@@ -356,6 +358,174 @@ class SideChatAndReplyQuoteTest {
         compose.onNodeWithTag("assistant-msg-more-m-a").performClick()
         compose.onNodeWithText("이 답변으로 이어 묻기").assertIsDisplayed().performClick()
         assertEquals("원래 글\n\n> 핵심 답변 내용", quoted)
+    }
+
+    @Test
+    fun unifiedAssistantMenuIsSingleEntryFailClosedForSideChatAndRefreshesCompactionSheetOnSave() {
+        var sideChatAvailable by mutableStateOf(false)
+        var providerSupportsReadOnly by mutableStateOf(true)
+        var isSideChat by mutableStateOf(false)
+        var openedSideChatPrefill: String? = null
+        var toldPm: String? = null
+        var exportedCount = 0
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                com.agentflow.mobile.ui.screens.ProjectSessionScreen(
+                    state = com.agentflow.mobile.viewmodel.ProjectSessionUiState(
+                        sessionId = "s-main",
+                        projectName = "proj",
+                        session = ProjectSessionSummary(
+                            sessionId = "s-main",
+                            projectId = "p-1",
+                            title = "메인 대화",
+                            status = "idle",
+                            role = "agent",
+                            forkKind = if (isSideChat) "side_chat" else null,
+                        ),
+                        messages = persistentListOf(
+                            ProjectSessionMessage("m-1", BotChatRole.ASSISTANT, "통합 메뉴 답변"),
+                        ),
+                    ),
+                    scope = com.agentflow.mobile.core.model.MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = com.agentflow.mobile.core.model.HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    sideChatAvailable = sideChatAvailable,
+                    providerSupportsReadOnly = providerSupportsReadOnly,
+                    onOpenSideChat = { openedSideChatPrefill = it },
+                    onTellPm = { _, _, text -> toldPm = text },
+                    onExportSessionJson = { onExported ->
+                        exportedCount += 1
+                        kotlinx.coroutines.runBlocking { onExported("{}") }
+                    },
+                )
+            }
+        }
+
+        compose.onAllNodesWithTag("answer-menu-m-1").assertCountEquals(0)
+        compose.onNodeWithTag("assistant-msg-more-m-1").assertIsDisplayed().performClick()
+        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+        compose.onAllNodesWithText("곁가지 질문").assertCountEquals(0)
+        compose.onNodeWithText("PM에게 전달").assertIsDisplayed()
+        compose.onNodeWithText("JSON 복사").assertIsDisplayed().performClick()
+        assertEquals(1, exportedCount)
+
+        compose.runOnIdle {
+            sideChatAvailable = true
+            providerSupportsReadOnly = false
+        }
+        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
+        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+        compose.onNodeWithText("PM에게 전달").performClick()
+        assertEquals("통합 메뉴 답변", toldPm)
+
+        compose.runOnIdle {
+            providerSupportsReadOnly = true
+            isSideChat = true
+        }
+        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
+        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+        compose.onNodeWithText("답변 복사").performClick()
+
+        compose.runOnIdle { isSideChat = false }
+        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
+        compose.onNodeWithText("하던 일은 두고 잠깐 물어보기").assertIsDisplayed().performClick()
+        assertEquals("> 통합 메뉴 답변", openedSideChatPrefill)
+    }
+
+    @Test
+    fun composerContextSheetImmediatelyRefreshesAfterCompactionPolicySave() {
+        var reads = 0
+        var policyRevision by mutableStateOf(0L)
+        var currentCompaction by mutableStateOf(
+            com.agentflow.mobile.core.model.SessionCompactionInfo(
+                owner = "provider",
+                source = "provider",
+                thresholdPercent = 80,
+            ),
+        )
+        val source = com.agentflow.mobile.ui.components.ComposerUsageSource(
+            hostId = "h1",
+            baseUrl = "https://host.ts.net",
+            pairedAt = 1L,
+            read = {
+                reads += 1
+                Result.success(
+                    com.agentflow.mobile.core.model.ComposerUsage(
+                        percent = 42.0,
+                        used = 42_000L,
+                        remaining = 58_000L,
+                        capacity = 100_000L,
+                        model = "test-model",
+                        compaction = currentCompaction,
+                    ),
+                )
+            },
+        )
+        val controller = NaraSheetController()
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller) {
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        com.agentflow.mobile.ui.components.LocalCompactionPolicyAction provides
+                            com.agentflow.mobile.ui.components.CompactionPolicyUiAction(
+                                canEdit = true,
+                                blockedReason = null,
+                                isSaving = false,
+                                noticeMessage = null,
+                                errorMessage = null,
+                                revision = policyRevision,
+                                onSave = { _, _ ->
+                                    currentCompaction = com.agentflow.mobile.core.model.SessionCompactionInfo(
+                                        owner = "session",
+                                        source = "session_override",
+                                        thresholdPercent = 65,
+                                    )
+                                    policyRevision += 1L
+                                },
+                            ),
+                    ) {
+                        com.agentflow.mobile.ui.components.ComposerContextButton(
+                            source = source,
+                            id = "s-comp",
+                            busy = false,
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.waitForIdle()
+        compose.onNodeWithTag("composer-usage").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("자동 압축 임계치  80%").assertIsDisplayed()
+        compose.onNodeWithText("적용 출처  프로바이더 기본 (상속)").assertIsDisplayed()
+
+        val readsBeforeSave = reads
+        compose.onNodeWithTag("compaction-policy-save-button")
+            .performScrollTo()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals(1L, policyRevision)
+        assertTrue(reads > readsBeforeSave)
+        compose.onNodeWithText("조기 압축 주체  이 세션").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("자동 압축 임계치  65%").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("적용 출처  이 세션 직접 지정").performScrollTo().assertIsDisplayed()
+
+        val readsBeforeClose = reads
+        controller.closeSheet()
+        compose.waitForIdle()
+        assertEquals(readsBeforeClose, reads)
+
+        policyRevision += 1L
+        compose.waitForIdle()
+        assertEquals(readsBeforeClose + 1, reads)
     }
 
     @Test

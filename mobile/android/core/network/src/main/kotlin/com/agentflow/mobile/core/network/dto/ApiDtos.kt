@@ -322,13 +322,14 @@ data class ProjectDto(
 
 @Serializable
 data class SessionForkedFromDto(
-    val sessionId: String = "",
-    val kind: String = "",
+    val sessionId: String? = null,
+    val kind: String? = null,
+    val turnId: String? = null,
 )
 
 @Serializable
 data class SideChatRequestDto(
-    val question: String,
+    val question: String? = null,
     val turnId: String? = null,
 )
 
@@ -336,7 +337,7 @@ data class SideChatRequestDto(
 data class SideChatResponseDto(
     val sessionId: String = "",
     val session: SessionDto? = null,
-    val seq: Long = 0L,
+    val seq: Long? = null,
 )
 
 @Serializable
@@ -359,6 +360,40 @@ data class SessionDto(
 )
 
 @Serializable
+data class SessionTurnDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val status: String = "",
+    val stopReason: String? = null,
+    val kind: String? = null,
+)
+
+@Serializable
+data class QueuedMessageDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val input: JsonElement? = null,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean? = null,
+)
+
+@Serializable
+data class SessionQueueResponseDto(
+    val ok: Boolean? = null,
+    val messages: List<QueuedMessageDto> = emptyList(),
+)
+
+@Serializable
+data class SendNowQueueResponseDto(
+    val ok: Boolean? = null,
+    val status: String? = null,
+    val sent: QueuedMessageDto? = null,
+    val messages: List<QueuedMessageDto> = emptyList(),
+    val turn: JsonObject? = null,
+)
+
+@Serializable
 data class SessionItemDto(
     val sessionId: String = "",
     val threadId: String = "",
@@ -378,24 +413,6 @@ data class SessionThreadDto(
     val title: String? = null,
     val agentType: String? = null,
     val createdAt: String? = null,
-)
-
-@Serializable
-data class QueuedMessageDto(
-    val id: String = "",
-    val sessionId: String = "",
-    val input: JsonElement? = null,
-    val sender: String? = null,
-    val createdAt: String = "",
-    val editable: Boolean? = null,
-)
-
-@Serializable
-data class SessionTurnDto(
-    val id: String = "",
-    val status: String = "",
-    val stopReason: String? = null,
-    val kind: String? = null,
 )
 
 @Serializable
@@ -424,11 +441,6 @@ data class SessionWindowResponseDto(
     val focused: SessionFocusedTurnDto? = null,
     val earlierTurns: Int = 0,
     val hasMoreTurns: Boolean = false,
-)
-
-@Serializable
-data class SessionQueueResponseDto(
-    val messages: List<QueuedMessageDto> = emptyList(),
 )
 
 @Serializable
@@ -920,6 +932,7 @@ data class PatchRoomRequestDto(
     val mode: String? = null,
     val maxHops: Int? = null,
     val coordinatorBotId: String? = null,
+    val turnSeq: Int? = null,
 )
 
 @Serializable
@@ -1151,7 +1164,36 @@ data class SessionContextDto(
 )
 
 @Serializable
-data class SessionCompactionDto(val owner: String? = null)
+data class SessionIdleCompactionDto(
+    val owner: String? = null,
+    val source: String? = null,
+    val minUsedPercent: Int? = null,
+    val minUsedTokens: Long? = null,
+    val cacheLifetimeMs: Long? = null,
+    val wouldTrigger: Boolean? = null,
+    val blockedReason: String? = null,
+    val idleCompactCount: Long = 0L,
+)
+
+@Serializable
+data class SessionCompactionDto(
+    val owner: String? = null,
+    val source: String? = null,
+    val inheritedFrom: String? = null,
+    val thresholdPercent: Int? = null,
+    val thresholdTokens: Long? = null,
+    val wouldTrigger: Boolean? = null,
+    val recentMessagesWindow: Int? = null,
+    val scope: String? = null,
+    val conversationId: String? = null,
+    val autoCompactCount: Long = 0L,
+    val manualCompactCount: Long = 0L,
+    val totalCompactCount: Long = 0L,
+    val deskCompactCount: Long = 0L,
+    val providerCompactCount: Long = 0L,
+    val countStatus: String? = null,
+    val idle: SessionIdleCompactionDto? = null,
+)
 
 @Serializable
 data class UsageReportDto(

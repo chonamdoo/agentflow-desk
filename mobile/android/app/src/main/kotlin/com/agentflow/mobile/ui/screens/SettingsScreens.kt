@@ -43,8 +43,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.BuildConfig
+import com.agentflow.mobile.notification.hasNotificationPermission
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -177,7 +181,19 @@ fun SettingsScreen(
     val strongAvailable = remember(context) { BiometricAuthGate.isStrongAvailable(context) }
     // 등록됨 means the host holds this device's key; the phone cannot claim it on its own.
     val keyRegistered: Boolean? = (devices as? Loadable.Loaded)?.value?.devices?.firstOrNull { it.isCurrent }?.biometricKeyRegistered
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var osNotificationsGranted by remember(context) { mutableStateOf(context.hasNotificationPermission()) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                osNotificationsGranted = context.hasNotificationPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        osNotificationsGranted = granted && context.hasNotificationPermission()
         onNotifications(granted)
     }
     var confirmSignOut by rememberSaveable(host?.id) { mutableStateOf(false) }
@@ -335,13 +351,22 @@ fun SettingsScreen(
             NaraForm {
                 NaraFormToggleRow(
                     label = "알림",
-                    checked = prefs.notificationsEnabled,
+                    checked = prefs.notificationsEnabled && osNotificationsGranted,
                     onCheckedChange = { on ->
-                        if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
+                        if (on && Build.VERSION.SDK_INT >= 33 && !osNotificationsGranted) {
+                            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            osNotificationsGranted = context.hasNotificationPermission()
+                            onNotifications(on)
+                        }
                     },
                 )
                 Text(
-                    text = approvalAlertWording(),
+                    text = if (prefs.notificationsEnabled && !osNotificationsGranted) {
+                        "기기 알림 권한이 꺼져 있어요. 스위치를 눌러 권한을 허용하세요."
+                    } else {
+                        approvalAlertWording()
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = tokens.fg3,
                     modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),

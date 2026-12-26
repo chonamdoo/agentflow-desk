@@ -134,6 +134,8 @@ fun BoardScreen(
     activeScope: String = "mobile:readonly",
     isResumingHost: Boolean = false,
     pendingQaCount: Int = 0,
+    pendingToolApprovalCount: Int = 0,
+    toolApprovalsSlot: (@Composable () -> Unit)? = null,
     onResumeHost: () -> Unit = {},
     onOpenHostDetail: () -> Unit = {},
     onOpenQaList: () -> Unit = {},
@@ -149,13 +151,18 @@ fun BoardScreen(
 
     ScreenList(modifier = modifier) {
         item {
+            val showToolApprovalCount = countsAvailable && !state.isHostOffline && !state.authExpired
             BoardHeader(
                 unreadCount = unreadCount,
                 estopActive = estopActive,
                 onOpenSettings = onOpenSettings,
                 onOpenNotifications = onOpenNotifications,
                 onOpenHalt = onOpenHalt,
-                title = if (countsAvailable && view != null) "확인 ${view.titleCount}" else "확인",
+                title = if (countsAvailable && view != null) {
+                    "확인 ${view.titleCount + if (showToolApprovalCount) pendingToolApprovalCount else 0}"
+                } else {
+                    "확인"
+                },
             )
         }
         item {
@@ -173,6 +180,11 @@ fun BoardScreen(
                     pendingApprovalCount = pendingQaCount,
                     onOpenQaList = onOpenQaList,
                 )
+            }
+            if (!state.authExpired && toolApprovalsSlot != null) {
+                item(key = "board-global-tool-approvals") {
+                    toolApprovalsSlot()
+                }
             }
         }
 

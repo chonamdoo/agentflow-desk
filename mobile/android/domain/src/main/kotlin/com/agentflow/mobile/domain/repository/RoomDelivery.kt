@@ -36,5 +36,9 @@ data class RoomSubmission(
     val replyTarget: RoomReplyTarget? = null,
 )
 
-class RoomDeliveryDeferred(val pending: PendingRoomDelivery, cause: Throwable) :
-    Exception(pending.notice, cause)
+class RoomDeliveryDeferred(
+    val pending: PendingRoomDelivery,
+    cause: Throwable,
+    val resumableToken: String? = null,
+    message: String = pending.notice,
+) : Exception(message, cause)

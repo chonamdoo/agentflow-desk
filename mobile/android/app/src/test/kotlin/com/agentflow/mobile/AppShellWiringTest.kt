@@ -269,6 +269,7 @@ class AppShellWiringTest {
                 devicePrefs = devicePrefs,
                 hostRepository = hostRepo,
                 notifier = OngoingStatusNotifier(context),
+                approvalNotifier = com.agentflow.mobile.notification.ApprovalNotifier(context),
                 accountFailoverRepository = object : AccountFailoverRepository {
                     override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
                     override suspend fun patchPolicy(
@@ -306,11 +307,14 @@ class AppShellWiringTest {
             advanceUntilIdle()
 
             var resyncCount = 0
+            var roomChangesCount = 0
             val estopSeen = mutableListOf<Boolean>()
             val resyncJob = backgroundScope.launch(testDispatcher) { vm.reconnectResyncs.collect { resyncCount += 1 } }
+            val roomJob = backgroundScope.launch(testDispatcher) { vm.roomChanges.collect { roomChangesCount += 1 } }
             val estopJob = backgroundScope.launch(testDispatcher) { vm.estopChanges.collect { estopSeen.add(it) } }
             advanceUntilIdle()
             assertEquals(1, resyncCount)
+            assertEquals(0, roomChangesCount)
             assertEquals(listOf(true), estopSeen)
 
             vm.syncRealtime(false)
@@ -320,9 +324,11 @@ class AppShellWiringTest {
             events.tryEmit(DeskRealtimeEvent.EstopChanged(false, 5L))
             advanceUntilIdle()
             assertEquals(1, resyncCount)
+            assertEquals(0, roomChangesCount)
             assertEquals(listOf(true), estopSeen)
 
             resyncJob.cancel()
+            roomJob.cancel()
             estopJob.cancel()
         } finally {
             Dispatchers.resetMain()

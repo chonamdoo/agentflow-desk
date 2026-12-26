@@ -697,6 +697,91 @@ class AndroidParityRepositoriesTest {
     }
 
     @Test
+    fun queueCompactionGlobalApprovalsAndSideChatEnforceScopeAndServerContracts() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val readonly = Harness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.sessionRepo.deleteQueuedMessage(readonly.host, "s1", "q1").exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.sessionRepo.sendQueuedMessageNow(readonly.host, "s1", "q1").exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.sessionRepo.updateCompactionPolicy(readonly.host, "s1", "custom", 70).exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.sessionRepo.createSideChat(readonly.host, "s1", "t1", "hi").exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"messages":[{"id":"turn-t1","sessionId":"s1","input":{"text":"대기 말"},"sender":"user","createdAt":"2026-01-01T00:00:00Z"}]}""",
+                ),
+            )
+            val queued = h.sessionRepo.listQueuedMessages(h.host, "s1").getOrThrow()
+            assertEquals(1, queued.size)
+            assertEquals("turn-t1", queued.single().id)
+            assertEquals("대기 말", queued.single().text)
+            assertEquals("GET /api/sessions/s1/queue", server.takeRequest().let { "${it.method} ${it.path}" })
+
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"already_sent","message":"already sent"}}"""))
+            val alreadySent = h.sessionRepo.sendQueuedMessageNow(h.host, "s1", "turn-t1").exceptionOrNull() as ParityFailureException
+            assertEquals("already_sent", alreadySent.code)
+            assertEquals(409, alreadySent.httpStatus)
+            assertEquals("POST /api/sessions/s1/queue/turn-t1/send-now", server.takeRequest().let { "${it.method} ${it.path}" })
+
+            server.enqueue(MockResponse().setBody("""{"ok":true,"messages":[]}"""))
+            assertTrue(h.sessionRepo.deleteQueuedMessage(h.host, "s1", "turn-t1").getOrThrow().isEmpty())
+            assertEquals("DELETE /api/sessions/s1/queue/turn-t1", server.takeRequest().let { "${it.method} ${it.path}" })
+
+            val invalidThreshold = h.sessionRepo.updateCompactionPolicy(h.host, "s1", "custom", 101).exceptionOrNull() as ParityFailureException
+            assertEquals("invalid_compaction_threshold", invalidThreshold.code)
+            server.enqueue(MockResponse().setBody("""{"id":"s1"}"""))
+            assertTrue(h.sessionRepo.updateCompactionPolicy(h.host, "s1", "custom", 65).isSuccess)
+            val patchReq = server.takeRequest()
+            assertEquals("PATCH /api/sessions/s1", "${patchReq.method} ${patchReq.path}")
+            assertEquals("""{"autoCompactMode":"custom","autoCompactThresholdPercent":65}""", patchReq.body.readUtf8())
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"approvals":[
+                        {"approvalId":"a1","sessionId":"s-one","turnId":"t1","provider":"claude","requestId":"r1","toolName":"Edit","riskLevel":"low","mobileApprovable":true,"actionHash":"$validHash","status":"pending","createdAt":"2026-01-01T00:00:00Z","expiresAt":"2026-01-01T01:00:00Z"},
+                        {"approvalId":"a2","sessionId":"s-two","turnId":"t2","provider":"custom-engine","requestId":"r2","toolName":"Bash","riskLevel":"medium","mobileApprovable":true,"actionHash":"$validHash","status":"pending","createdAt":"2026-01-01T00:00:00Z","expiresAt":"2026-01-01T01:00:00Z"}
+                    ]}""",
+                ),
+            )
+            val allApprovals = h.sessionRepo.listAllToolApprovals(h.host, "pending").getOrThrow()
+            assertEquals(listOf("s-one", "s-two"), allApprovals.map { it.sessionId })
+            assertEquals("GET /api/tool-approvals?status=pending", server.takeRequest().let { "${it.method} ${it.path}" })
+
+            server.enqueue(MockResponse().setResponseCode(201).setBody("""{"sessionId":"side-1","session":{"id":"side-1"}}"""))
+            assertEquals("side-1", h.sessionRepo.createSideChat(h.host, "s1", "t-9", "이유 알려줘").getOrThrow())
+            val sideReq = server.takeRequest()
+            assertEquals("POST /api/sessions/s1/side-chat", "${sideReq.method} ${sideReq.path}")
+            assertEquals("""{"question":"이유 알려줘","turnId":"t-9"}""", sideReq.body.readUtf8())
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"fileName":"s1.md","markdown":"# hi","jsonFileName":"s1.json","json":{"schemaVersion":1,"session":{"id":"s1"}}}""",
+                ),
+            )
+            val exported = h.sessionRepo.exportSessionJson(h.host, "s1").getOrThrow()
+            assertEquals("GET /api/sessions/s1/export", server.takeRequest().let { "${it.method} ${it.path}" })
+            assertEquals("""{"schemaVersion":1,"session":{"id":"s1"}}""", exported)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun dashboardMetricsDeleteAndRestoreCallExpectedRoutesAndPreserveUnknownValues() = runTest {
         val server = MockWebServer()
         server.start()

@@ -347,7 +347,15 @@ class RoomThreadViewModel @Inject constructor(
     }
 
     fun retryDelivery(record: PendingRoomDelivery) {
-        if (record.canRetry) deliver(retry = record, consumeText = false)
+        if (!record.canRetry) return
+        deliver(retry = record, confirmedResumeToken = null, consumeText = false)
+    }
+
+    fun resumeDelivery(record: PendingRoomDelivery, expectedResumeToken: String) {
+        if (!record.canRetry) return
+        val activeToken = (mutableState.value.heldExecutions[record.id] as? HeldExecutionState.Resumable)?.token
+        if (activeToken == null || activeToken != expectedResumeToken) return
+        deliver(retry = record, confirmedResumeToken = activeToken, consumeText = false)
     }
 
     private fun currentDelivery(epoch: Long, context: RoomDeliveryContext): Boolean {
@@ -372,7 +380,12 @@ class RoomThreadViewModel @Inject constructor(
             val error = result.exceptionOrNull()?.message?.let(::formatUserFacingNetworkError)
             val next = RoomThreadReducer.sendFailed(mutableState.value, error.orEmpty(), context.roomId)
             if (next.roomId == context.roomId) {
-                mutableState.value = next.copy(errorMessage = error, pending = if (result.isSuccess) null else record)
+                val clearedHeld = if (result.isSuccess) next.heldExecutions.toPersistentMap().removing(record.id) else next.heldExecutions
+                mutableState.value = next.copy(
+                    errorMessage = error,
+                    pending = if (result.isSuccess) null else record,
+                    heldExecutions = clearedHeld,
+                )
                 if (result.isFailure) refresh()
             } else {
                 mutableState.value = next
@@ -383,6 +396,7 @@ class RoomThreadViewModel @Inject constructor(
     private fun deliver(
         submission: RoomSubmission? = null,
         retry: PendingRoomDelivery? = null,
+        confirmedResumeToken: String? = null,
         consumeText: Boolean = true,
     ) {
         val current = mutableState.value
@@ -392,10 +406,14 @@ class RoomThreadViewModel @Inject constructor(
         val epoch = connection
         val attachments = submission?.attachments.orEmpty()
         val sentIds = attachments.mapTo(mutableSetOf()) { it.id }
-        mutableState.value = RoomThreadReducer.sendStarted(current, attachments.size, roomId)
+        val clearedHeld = if (retry != null) current.heldExecutions.toPersistentMap().removing(retry.id) else current.heldExecutions
+        mutableState.value = RoomThreadReducer.sendStarted(current.copy(heldExecutions = clearedHeld), attachments.size, roomId)
         viewModelScope.launch {
-            val result = if (submission != null) roomRepository.submit(context, submission)
-                else roomRepository.retry(context, requireNotNull(retry))
+            val result = when {
+                submission != null -> roomRepository.submit(context, submission)
+                confirmedResumeToken != null -> roomRepository.resumePendingDelivery(context, requireNotNull(retry), confirmedResumeToken)
+                else -> roomRepository.retry(context, requireNotNull(retry))
+            }
             if (!currentDelivery(epoch, context)) return@launch
             val error = result.exceptionOrNull()
             val delivered = result.getOrNull()
@@ -416,11 +434,25 @@ class RoomThreadViewModel @Inject constructor(
                 val message = formatUserFacingNetworkError(error.message ?: "그룹 메시지를 보내지 못했습니다")
                 next = RoomThreadReducer.sendFailed(next, message, roomId)
                 if (next.roomId == roomId) {
-                    if (error is RoomDeliveryDeferred) next = next.copy(pending = error.pending)
+                    if (error is RoomDeliveryDeferred) {
+                        val resumableToken = error.resumableToken
+                        val nextHeld = if (resumableToken != null) {
+                            next.heldExecutions.toPersistentMap().putting(
+                                error.pending.id,
+                                HeldExecutionState.Resumable(resumableToken),
+                            )
+                        } else {
+                            next.heldExecutions.toPersistentMap().removing(error.pending.id)
+                        }
+                        next = next.copy(pending = error.pending, heldExecutions = nextHeld)
+                    }
                     messageChannel.trySend(message)
                 }
             } else {
-                if (next.roomId == roomId) next = next.copy(pending = null)
+                if (next.roomId == roomId) {
+                    val cleanedHeld = if (retry != null) next.heldExecutions.toPersistentMap().removing(retry.id) else next.heldExecutions
+                    next = next.copy(pending = null, heldExecutions = cleanedHeld)
+                }
                 mutatedChannel.trySend(roomId)
             }
             mutableState.value = next
@@ -546,6 +578,7 @@ class RoomThreadViewModel @Inject constructor(
             messageChannel.trySend("그룹 대화는 2명 이상의 봇이 필요합니다")
             return
         }
+        val expectedTurnSeq = current.room?.turnSeq
         mutableState.value = RoomThreadReducer.updateStarted(current, roomId = roomId)
         viewModelScope.launch {
             roomRepository.updateRoom(
@@ -553,6 +586,7 @@ class RoomThreadViewModel @Inject constructor(
                 name = name,
                 botIds = botIds,
                 mode = mode,
+                turnSeq = expectedTurnSeq,
             )
                 .onSuccess { updated ->
                     mutableState.value = RoomThreadReducer.updateSucceeded(mutableState.value, updated, roomId = roomId)
@@ -564,6 +598,9 @@ class RoomThreadViewModel @Inject constructor(
                     mutableState.value = RoomThreadReducer.updateFailed(mutableState.value, msg, roomId = roomId)
                     if (mutableState.value.roomId == roomId) {
                         messageChannel.trySend(msg)
+                        if (msg.contains("다른 기기") || msg.contains("순서가 바뀌")) {
+                            refresh()
+                        }
                     }
                 }
         }

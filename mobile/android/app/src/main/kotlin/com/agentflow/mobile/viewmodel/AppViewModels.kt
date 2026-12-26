@@ -3631,6 +3631,7 @@ class SettingsViewModel @Inject constructor(
     private val devicePrefs: DevicePrefs,
     private val hostRepository: HostConnectionRepository,
     private val notifier: OngoingStatusNotifier,
+    private val approvalNotifier: ApprovalNotifier,
     private val accountFailoverRepository: AccountFailoverRepository,
     private val deskRealtime: DeskRealtimeRepository,
     private val pushRegistrar: PushRegistrar,
@@ -3657,6 +3658,9 @@ class SettingsViewModel @Inject constructor(
     private val mutableRealtimeEvents = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
     val realtimeEvents: SharedFlow<DeskRealtimeEvent> = mutableRealtimeEvents.asSharedFlow()
 
+    private val roomChangesChannel = Channel<Unit>(Channel.CONFLATED)
+    val roomChanges: Flow<Unit> = roomChangesChannel.receiveAsFlow()
+
     private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
     val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
 
@@ -3673,7 +3677,19 @@ class SettingsViewModel @Inject constructor(
     private var loadGeneration = 0L
     private var connectionEpoch = 0L
 
-    fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
+    fun setNotifications(value: Boolean) {
+        devicePrefs.setNotifications(value)
+        if (!value) {
+            notifier.clear()
+            approvalNotifier.clearAll(devicePrefs.notifiedApprovalIds())
+            devicePrefs.setNotifiedApprovalIds(emptySet())
+            if (pushRegistrar.enabled) {
+                viewModelScope.launch { pushRegistrar.unregister() }
+            }
+        } else if (pushRegistrar.enabled) {
+            viewModelScope.launch { pushRegistrar.sync() }
+        }
+    }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
     fun setQuietHours(value: Boolean) {
         devicePrefs.setQuietHours(value)
@@ -3707,6 +3723,8 @@ class SettingsViewModel @Inject constructor(
             hostRepository.signOutActiveDevice()
                 .onSuccess {
                     notifier.clear()
+                    approvalNotifier.clearAll(devicePrefs.notifiedApprovalIds())
+                    devicePrefs.setNotifiedApprovalIds(emptySet())
                     pushRegistrar.clearSyncedState()
                     effectChannel.trySend("이 기기의 연결을 끊었습니다")
                 }
@@ -3724,6 +3742,11 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
+                    is DeskRealtimeEvent.RoomUpdated,
+                    is DeskRealtimeEvent.RoomMessageReceived,
+                    is DeskRealtimeEvent.RoomCompleted,
+                    is DeskRealtimeEvent.RoomHalted,
+                    -> roomChangesChannel.trySend(Unit)
                     is DeskRealtimeEvent.ProvidersUpdated,
                     is DeskRealtimeEvent.SettingsUpdated,
                     -> loadAccountFailover()

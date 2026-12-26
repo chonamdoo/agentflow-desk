@@ -51,6 +51,7 @@ import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SessionQuestion
+import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionQuestionOption
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.SkillScriptApproval
@@ -1091,9 +1092,45 @@ object DeskMappers {
         }
     }
 
+    fun mapQueuedMessage(dto: QueuedMessageDto, fallbackSessionId: String = ""): SessionQueuedMessage? {
+        val cleanId = dto.id.trim()
+        if (cleanId.isEmpty()) return null
+        val inputObj = dto.input as? JsonObject
+        val text = firstNonBlank(
+            inputObj?.get("text").primitiveContentOrNull(),
+            dto.input.primitiveContentOrNull(),
+        )
+        val content = formatSessionMessageContent(
+            text = text,
+            attachmentsElement = inputObj?.get("attachments"),
+        ) ?: return null
+        return SessionQueuedMessage(
+            id = cleanId,
+            sessionId = dto.sessionId.trim().ifBlank { fallbackSessionId },
+            text = content,
+            sender = dto.sender?.trim()?.takeIf { it.isNotEmpty() },
+            createdAt = dto.createdAt,
+            editable = dto.editable,
+        )
+    }
+
     fun mapSessionDetail(dto: SessionDetailResponseDto, fallbackSessionId: String): ProjectSessionDetail {
         val sessionDto = dto.session ?: SessionDto(id = fallbackSessionId)
         val session = mapProjectSession(sessionDto)
+        val queuedMessages = dto.queuedMessages
+            .mapNotNull { q ->
+                val cleanId = q.id.trim()
+                if (cleanId.isEmpty()) return@mapNotNull null
+                val mapped = mapQueuedMessage(q, session.sessionId)
+                com.agentflow.mobile.core.model.QueuedSessionMessage(
+                    messageId = mapped?.id ?: cleanId,
+                    text = mapped?.text.orEmpty(),
+                    sender = mapped?.sender ?: q.sender?.trim()?.takeIf { it.isNotEmpty() },
+                    createdAt = mapped?.createdAt ?: q.createdAt,
+                    editable = (mapped?.editable ?: q.editable) == true,
+                )
+            }
+            .toImmutableList()
         val sortedItems = dto.items
             .sortedWith(
                 compareBy<SessionItemDto>(
@@ -1127,7 +1164,10 @@ object DeskMappers {
                         "${mapped.messageId}#$index"
                     }
                     messageIdsByIndex[index] = uniqueId
-                    if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
+                    mapped.copy(
+                        messageId = uniqueId,
+                        turnId = item.turnId.takeIf { it.isNotBlank() },
+                    )
                 }
             }
         val (queuedUserMessages, regularMessages) = rawMessages.partition {
@@ -1172,23 +1212,6 @@ object DeskMappers {
             ?.let { turnId -> dto.turns.firstOrNull { it.id == turnId }?.status }
             ?.let { status -> com.agentflow.mobile.core.model.resolveOuterTurnState(status) }
         val followups = extractActiveFollowups(sortedItems, threadsById, session.sessionId)
-        val queuedMessages = dto.queuedMessages
-            .filter { it.id.isNotBlank() }
-            .map { q ->
-                val text = when (val input = q.input) {
-                    is JsonObject -> input["text"].primitiveContentOrNull()?.trim().orEmpty()
-                    is JsonPrimitive -> input.contentOrNull?.trim().orEmpty()
-                    else -> ""
-                }
-                com.agentflow.mobile.core.model.QueuedSessionMessage(
-                    messageId = q.id,
-                    text = text,
-                    sender = q.sender,
-                    createdAt = q.createdAt,
-                    editable = q.editable == true,
-                )
-            }
-            .toImmutableList()
         return ProjectSessionDetail(
             session = session,
             messages = messages,

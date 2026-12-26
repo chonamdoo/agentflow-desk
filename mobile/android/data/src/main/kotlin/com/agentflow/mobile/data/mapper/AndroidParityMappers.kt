@@ -528,7 +528,7 @@ object AndroidParityMappers {
 
     fun mapToolApprovals(
         dto: SessionToolApprovalsListDto,
-        expectedSessionId: String,
+        expectedSessionId: String?,
     ): List<SessionToolApproval> {
         val raw = dto.approvals ?: dto.items ?: invalid("응답에 필수 값(approvals)이 없습니다.")
         return raw.map { mapToolApproval(it, expectedSessionId) }

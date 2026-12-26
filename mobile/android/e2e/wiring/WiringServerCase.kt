@@ -19,6 +19,7 @@ import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.File
 import java.net.URI
@@ -76,6 +77,7 @@ abstract class WiringServerCase {
         val bots = BotParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val browser = BotBrowserRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
+        val usage = UsageRepositoryImpl(hosts, api, registry)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
         val rooms = RoomRepositoryImpl(
             hosts,

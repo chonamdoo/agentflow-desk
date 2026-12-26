@@ -488,10 +488,24 @@ interface RoomRepository {
         maxHops: Int? = null,
         coordinatorBotId: String? = null,
     ): Result<RoomSummary>
+    suspend fun updateRoom(
+        roomId: String,
+        name: String? = null,
+        botIds: List<String>? = null,
+        mode: String? = null,
+        maxHops: Int? = null,
+        coordinatorBotId: String? = null,
+        turnSeq: Int?,
+    ): Result<RoomSummary> = updateRoom(roomId, name, botIds, mode, maxHops, coordinatorBotId)
     suspend fun openThread(roomId: String): Result<RoomThreadSnapshot>
     fun isCurrentDelivery(context: RoomDeliveryContext): Boolean
     suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult>
     suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery): Result<RoomSendResult>
+    suspend fun resumePendingDelivery(
+        context: RoomDeliveryContext,
+        pending: PendingRoomDelivery,
+        resumeToken: String,
+    ): Result<RoomSendResult> = Result.failure(UnsupportedOperationException("resumePendingDelivery not implemented"))
     suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery): Result<Unit>
     suspend fun stopRoom(
         roomId: String,

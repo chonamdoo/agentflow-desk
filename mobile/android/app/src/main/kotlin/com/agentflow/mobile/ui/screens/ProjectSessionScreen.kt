@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,13 +30,17 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
@@ -177,6 +182,9 @@ fun ProjectSessionScreen(
     swarmPlanSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
+    onTellPm: ((projectId: String, sessionTitle: String, answerText: String) -> Unit)? = null,
+    onExportSessionJson: ((suspend (String) -> Unit) -> Unit)? = null,
+    onDismissAnswerMenuNotice: (() -> Unit)? = null,
     focusItemId: String? = null,
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
@@ -492,11 +500,28 @@ fun ProjectSessionScreen(
                             onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
                         )
                     } else {
-                        val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
+                        val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true && !state.isDeleted
                         val sideChatAllowedNow = canSendRole && providerSupportsReadOnly
+                        val answerBlockedReason = when {
+                            state.isDeleted -> "다른 기기에서 삭제된 대화에서는 사용할 수 없어요."
+                            lockReason != null -> projectSessionLockNoticeText(lockReason)
+                            session?.isArchived == true -> "보관된 대화에서는 사용할 수 없어요."
+                            else -> null
+                        }
+                        val answerActionEnabled = canSendRole && session?.isArchived != true && !state.isDeleted
                         SessionMessageRow(
                             message = state.messages[index],
                             onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                            sessionId = state.sessionId,
+                            isSideChat = session?.isSideChat == true,
+                            projectId = session?.projectId,
+                            sessionRole = session?.role ?: "agent",
+                            sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
+                            answerActionEnabled = answerActionEnabled,
+                            answerActionBlockedReason = answerBlockedReason,
+                            isAnswerActionBusy = parityState.tellingPm || parityState.exportingSession,
+                            onTellPm = onTellPm,
+                            onExportSessionJson = onExportSessionJson,
                             isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
                             onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
                                 val nextInput = appendUnsentTextToDraft(state.inputText, text)
@@ -504,7 +529,7 @@ fun ProjectSessionScreen(
                             } else {
                                 null
                             },
-                            onFollowUpQuote = if (canSendRole && session?.isArchived != true && !effectiveOffline) {
+                            onFollowUpQuote = if (canSendRole && session?.isArchived != true && !effectiveOffline && !state.isDeleted) {
                                 { replyText ->
                                     onEditInput(appendQuotedReply(state.inputText, replyText))
                                     runCatching { composerFocusRequester.requestFocus() }
@@ -616,6 +641,24 @@ fun ProjectSessionScreen(
                         timeLabel = elapsedText,
                         state = if (state.isInterrupting) NaraLoadState.WAITING else NaraLoadState.RUNNING,
                     )
+                }
+            }
+        }
+        if (parityState.answerMenuNotice != null || parityState.answerMenuError != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s1_5u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                parityState.answerMenuNotice?.let { msg ->
+                    NoticeBox("답변 메뉴", msg, emphasized = false)
+                }
+                parityState.answerMenuError?.let { err ->
+                    NoticeBox("답변 메뉴 실패", err, tone = NoticeTone.DANGER)
+                }
+                if (onDismissAnswerMenuNotice != null) {
+                    TextButton(onClick = onDismissAnswerMenuNotice) { Text("닫기") }
                 }
             }
         }
@@ -975,7 +1018,7 @@ fun ProjectSessionScreen(
                 directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
             )
             if (showAttachmentSheet) {
-                val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
+                val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true && !state.isDeleted
                 val sideChatAllowed = canSendRole && providerSupportsReadOnly
                 val sideChatSubtitle = when {
                     lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 잠깐 물어보기를 쓸 수 없어요."
@@ -1050,6 +1093,16 @@ internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String):
 internal fun SessionMessageRow(
     message: ProjectSessionMessage,
     onChoiceSubmit: ((String) -> Unit)?,
+    sessionId: String = "",
+    isSideChat: Boolean = false,
+    projectId: String? = null,
+    sessionRole: String = "agent",
+    sessionTitle: String = "",
+    answerActionEnabled: Boolean = false,
+    answerActionBlockedReason: String? = null,
+    isAnswerActionBusy: Boolean = false,
+    onTellPm: ((projectId: String, sessionTitle: String, answerText: String) -> Unit)? = null,
+    onExportSessionJson: ((suspend (String) -> Unit) -> Unit)? = null,
     isSessionActive: Boolean = false,
     onRestoreUnsent: ((String) -> Unit)? = null,
     onFollowUpQuote: ((String) -> Unit)? = null,
@@ -1136,10 +1189,20 @@ internal fun SessionMessageRow(
                         color = tokens.fg3,
                     )
                     if (message.content.isNotBlank()) {
+                        val showTellPm = !projectId.isNullOrBlank() && sessionRole == "agent" && !isSideChat && onTellPm != null
+                        val hasPrimaryActions = onFollowUpQuote != null || onSideChatQuote != null || showTellPm
+                        val hasMenuActions = hasPrimaryActions || sessionId.isNotBlank()
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CopyTextButton(text = message.content)
-                            if (onFollowUpQuote != null || onSideChatQuote != null) {
+                            if (hasMenuActions) {
+                                val clipboard = LocalClipboard.current
+                                val copyScope = rememberCoroutineScope()
                                 var menuOpen by remember(message.messageId) { mutableStateOf(false) }
+                                fun copyText(value: String) {
+                                    copyScope.launch {
+                                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("agentflow", value)))
+                                    }
+                                }
                                 Box {
                                     TextButton(
                                         onClick = { menuOpen = true },
@@ -1169,6 +1232,69 @@ internal fun SessionMessageRow(
                                                 onClick = {
                                                     menuOpen = false
                                                     onSideChatQuote(message.content)
+                                                },
+                                            )
+                                        }
+                                        if (showTellPm) {
+                                            val pmProjectId = requireNotNull(projectId)
+                                            val tellPm = requireNotNull(onTellPm)
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text("PM에게 전달", color = tokens.fg)
+                                                        if (!answerActionEnabled && !answerActionBlockedReason.isNullOrBlank()) {
+                                                            Text(
+                                                                answerActionBlockedReason,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = tokens.fg3,
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                enabled = answerActionEnabled && !isAnswerActionBusy,
+                                                onClick = {
+                                                    menuOpen = false
+                                                    tellPm(pmProjectId, sessionTitle, message.content)
+                                                },
+                                            )
+                                        }
+                                        if (sessionId.isNotBlank()) {
+                                            if (hasPrimaryActions) {
+                                                HorizontalDivider(color = tokens.line)
+                                            }
+                                            DropdownMenuItem(
+                                                text = { Text("답변 복사", color = tokens.fg) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    copyText(message.content)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("마크다운 복사", color = tokens.fg) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    copyText(message.displayContent)
+                                                },
+                                            )
+                                            if (onExportSessionJson != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("JSON 복사", color = tokens.fg) },
+                                                    enabled = !isAnswerActionBusy,
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        onExportSessionJson { jsonText ->
+                                                            clipboard.setClipEntry(
+                                                                ClipEntry(ClipData.newPlainText("agentflow", jsonText)),
+                                                            )
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                            DropdownMenuItem(
+                                                text = { Text("세션 ID 복사", color = tokens.fg) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    copyText(sessionId)
                                                 },
                                             )
                                         }

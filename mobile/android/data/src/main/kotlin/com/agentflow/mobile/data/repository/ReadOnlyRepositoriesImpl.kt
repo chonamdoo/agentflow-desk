@@ -246,6 +246,37 @@ class UsageRepositoryImpl @Inject constructor(
             percent = summary.usedPercent,
             model = summary.model?.takeIf(String::isNotBlank),
             compactionOwner = summary.compaction?.owner?.takeIf(String::isNotBlank),
+            compaction = summary.compaction?.let { c ->
+                com.agentflow.mobile.core.model.SessionCompactionInfo(
+                    owner = c.owner?.takeIf(String::isNotBlank),
+                    source = c.source?.takeIf(String::isNotBlank),
+                    inheritedFrom = c.inheritedFrom?.takeIf(String::isNotBlank),
+                    thresholdPercent = c.thresholdPercent,
+                    thresholdTokens = c.thresholdTokens,
+                    wouldTrigger = c.wouldTrigger,
+                    recentMessagesWindow = c.recentMessagesWindow,
+                    scope = c.scope?.takeIf(String::isNotBlank),
+                    conversationId = c.conversationId?.takeIf(String::isNotBlank),
+                    autoCompactCount = c.autoCompactCount,
+                    manualCompactCount = c.manualCompactCount,
+                    totalCompactCount = c.totalCompactCount,
+                    deskCompactCount = c.deskCompactCount,
+                    providerCompactCount = c.providerCompactCount,
+                    countStatus = c.countStatus?.takeIf(String::isNotBlank),
+                    idle = c.idle?.let { idle ->
+                        com.agentflow.mobile.core.model.SessionIdleCompactionInfo(
+                            owner = idle.owner?.takeIf(String::isNotBlank),
+                            source = idle.source?.takeIf(String::isNotBlank),
+                            minUsedPercent = idle.minUsedPercent,
+                            minUsedTokens = idle.minUsedTokens,
+                            cacheLifetimeMs = idle.cacheLifetimeMs,
+                            wouldTrigger = idle.wouldTrigger,
+                            blockedReason = idle.blockedReason?.takeIf(String::isNotBlank),
+                            idleCompactCount = idle.idleCompactCount,
+                        )
+                    },
+                )
+            },
         )
     }
 
@@ -324,7 +355,7 @@ class UsageRepositoryImpl @Inject constructor(
             }
             return@runSuspendCatching body.skills
                 .asSequence()
-                .map { pin -> pin.name?.takeIf(String::isNotBlank) ?: pin.skillId }
+                .map { pin -> pin.skillId.takeIf(String::isNotBlank) ?: pin.name.orEmpty() }
                 .mapNotNull { normalizeComposerDirectoryEntry(it, skills = true) }
                 .distinct()
                 .toList()

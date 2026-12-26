@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
+import com.agentflow.mobile.domain.repository.RoomDeliveryDeferred
 import com.agentflow.mobile.domain.repository.RoomSubmission
 import com.agentflow.mobile.domain.repository.RoomThreadSnapshot
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -355,6 +356,16 @@ class RoomRepositoryImpl @Inject constructor(
         mode: String?,
         maxHops: Int?,
         coordinatorBotId: String?,
+    ): Result<RoomSummary> = updateRoom(roomId, name, botIds, mode, maxHops, coordinatorBotId, null)
+
+    override suspend fun updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: List<String>?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        turnSeq: Int?,
     ): Result<RoomSummary> = runCatching {
         val (active, snap) = requireMutableSession()
         val cleanMembers = botIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
@@ -371,6 +382,7 @@ class RoomRepositoryImpl @Inject constructor(
                 mode = mode?.trim()?.takeIf { it.isNotEmpty() },
                 maxHops = maxHops,
                 coordinatorBotId = coordinatorBotId?.trim()?.takeIf { it.isNotEmpty() },
+                turnSeq = turnSeq,
             ),
         )
         if (response.code() == 401) {
@@ -417,7 +429,61 @@ class RoomRepositoryImpl @Inject constructor(
 
     override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {
         requireMutableScope()
-        outbox.deliver(key(context), null, pending) { post(context, it) }
+        val deliveryState = checkHeldExecution(context, pending.id, resumeToken = null)
+            .getOrElse { error ->
+                if (error is UnauthorizedSessionException) throw RoomDeliveryDeferred(pending, error)
+                val msg = "전송 상태를 확인하지 못했습니다. 중복 전송을 막기 위해 잠시 후 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg, error), message = msg)
+            }
+        when (deliveryState) {
+            HeldExecutionState.Accepted -> {
+                outbox.discard(key(context), pending)
+                RoomSendResult(room = openThread(context.roomId).getOrNull()?.room)
+            }
+            HeldExecutionState.Waiting -> {
+                val msg = "메시지 실행 예약 상태를 확인 중입니다. 중복 전송을 막기 위해 잠시 후 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg), message = msg)
+            }
+            is HeldExecutionState.Resumable -> {
+                val msg = "미실행 상태가 확인되었습니다. 실행을 이어가려면 다시 실행을 눌러 확인해 주세요."
+                throw RoomDeliveryDeferred(
+                    pending = pending,
+                    cause = IllegalStateException(msg),
+                    resumableToken = deliveryState.token,
+                    message = msg,
+                )
+            }
+            is HeldExecutionState.Checking, HeldExecutionState.Unknown -> {
+                val msg = "전송 실행 여부를 아직 확인할 수 없습니다. 중복 전송을 막기 위해 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg), message = msg)
+            }
+        }
+    }
+
+    override suspend fun resumePendingDelivery(
+        context: RoomDeliveryContext,
+        pending: PendingRoomDelivery,
+        resumeToken: String,
+    ): Result<RoomSendResult> = runCatching {
+        requireMutableScope()
+        val cleanToken = resumeToken.trim()
+        require(cleanToken.isNotEmpty()) { "재개 토큰이 비어 있습니다. 상태를 다시 확인해 주세요." }
+        val resumed = checkHeldExecution(context, pending.id, resumeToken = cleanToken)
+            .getOrElse { error ->
+                if (error is UnauthorizedSessionException) throw RoomDeliveryDeferred(pending, error)
+                val msg = "재개 요청을 완료하지 못했습니다. 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg, error), message = msg)
+            }
+        when (resumed) {
+            HeldExecutionState.Accepted -> {
+                outbox.discard(key(context), pending)
+                RoomSendResult(room = openThread(context.roomId).getOrNull()?.room)
+            }
+            else -> {
+                val msg = "재개 요청을 완료하지 못했습니다. 상태를 다시 확인해 주세요."
+                throw RoomDeliveryDeferred(pending, IllegalStateException(msg), message = msg)
+            }
+        }
     }
 
     override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {
@@ -438,13 +504,22 @@ class RoomRepositoryImpl @Inject constructor(
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
             val code = response.code()
-            if (code in 400..499 && code != 408 && code != 425 && code != 429 && err?.code != null) {
+            val errCode = err?.code
+            if (code == 409 && (errCode == "room_queue_launch_uncertain" || errCode == "room_queue_launch_reserved")) {
+                val message = if (errCode == "room_queue_launch_uncertain") {
+                    "실행 여부를 확인하지 못했습니다. 중복 전송을 막기 위해 상태를 확인한 뒤 다시 시도해 주세요."
+                } else {
+                    "이미 실행 예약이 잡혀 있습니다. 잠시 후 상태를 다시 확인해 주세요."
+                }
+                throw IllegalStateException(message)
+            }
+            if (code in 400..499 && code != 408 && code != 425 && code != 429 && errCode != null) {
                 val message = when {
-                    err.code == "room_message_id_conflict" -> "같은 전송 번호로 다른 내용이 등록됐습니다"
-                    err.code == "turn_seq_conflict" -> "대화 순서가 바뀌어 전송이 거절됐습니다"
+                    errCode == "room_message_id_conflict" -> "같은 전송 번호로 다른 내용이 등록됐습니다"
+                    errCode == "turn_seq_conflict" -> "대화 순서가 바뀌어 전송이 거절됐습니다"
                     code == 403 -> "이 대화에 메시지를 보낼 권한이 없습니다"
                     code == 404 -> "대화방을 찾을 수 없습니다"
-                    else -> mapRoomError(code, err.code, null, "서버에서 전송을 거절했습니다 (HTTP $code)")
+                    else -> mapRoomError(code, errCode, null, "서버에서 전송을 거절했습니다 (HTTP $code)")
                 }
                 throw RoomPostRefused(message)
             }

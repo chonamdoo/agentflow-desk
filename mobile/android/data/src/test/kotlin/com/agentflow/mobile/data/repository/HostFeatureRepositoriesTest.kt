@@ -306,6 +306,7 @@ class HostFeatureRepositoriesTest {
                         "botId":"bot-1",
                         "skills":[
                             {"skillId":"qa-id","name":"qa-summary"},
+                            {"skillId":"korean-skill","name":"한국어 스킬 이름"},
                             {"skillId":"fallback-id","name":" "},
                             {"skillId":"null-name-id"},
                             {"skillId":"bad/id","name":"bad space"}
@@ -336,7 +337,7 @@ class HostFeatureRepositoriesTest {
                 repo.composerDirectory(host, ComposerDirectoryTarget.Session("sess-1"), skills = false).getOrThrow(),
             )
             assertEquals(
-                listOf("qa-summary", "fallback-id", "null-name-id"),
+                listOf("qa-id", "korean-skill", "fallback-id", "null-name-id"),
                 repo.composerDirectory(host, ComposerDirectoryTarget.Bot("bot-1"), skills = true).getOrThrow(),
             )
             assertEquals(

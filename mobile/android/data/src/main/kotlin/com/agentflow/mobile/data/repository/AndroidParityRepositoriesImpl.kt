@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.model.ProjectAddReceipt
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionCompactReceipt
+import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.knownServerErrorMessageKo
 import com.agentflow.mobile.core.model.serverErrorMessageKo
@@ -41,12 +42,16 @@ import com.agentflow.mobile.core.network.dto.MemoryUpdateRequestDto
 import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
+import com.agentflow.mobile.core.network.dto.SendMessageInputDto
+import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionAnswerDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
+import com.agentflow.mobile.core.network.dto.SideChatRequestDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.AndroidParityMappers
+import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.ReviewConfigMapper
 import com.agentflow.mobile.domain.repository.AfParityRepository
 import com.agentflow.mobile.domain.repository.BotParityRepository
@@ -667,6 +672,147 @@ class SessionParityRepositoryImpl @Inject constructor(
             "세션을 압축하지 못했습니다",
         )
         AndroidParityMappers.mapCompactReceipt(body, cleanSession)
+    }
+
+    override suspend fun updateCompactionPolicy(
+        host: HostProfile,
+        sessionId: String,
+        mode: String,
+        thresholdPercent: Int?,
+    ): Result<Unit> = guard.execute(host, write = true) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val normalizedMode = mode.trim().lowercase()
+        if (normalizedMode !in setOf("inherit", "provider", "custom")) {
+            throw ParityFailureException("invalid_compaction_threshold", "지원하지 않는 압축 정책입니다.")
+        }
+        if (normalizedMode == "custom" && (thresholdPercent == null || thresholdPercent !in 1..100)) {
+            throw ParityFailureException("invalid_compaction_threshold", "직접 지정 임계치는 1~100% 사이여야 합니다.")
+        }
+        val payload = buildJsonObject {
+            put("autoCompactMode", normalizedMode)
+            if (normalizedMode == "custom" && thresholdPercent != null) {
+                put("autoCompactThresholdPercent", thresholdPercent)
+            } else {
+                put("autoCompactThresholdPercent", JsonNull)
+            }
+        }
+        guard.unwrap(
+            api.patchSessionCompaction(binding, cleanSession, payload),
+            "압축 정책을 저장하지 못했습니다",
+        )
+        Unit
+    }
+
+    override suspend fun listQueuedMessages(
+        host: HostProfile,
+        sessionId: String,
+    ): Result<List<SessionQueuedMessage>> = guard.execute(host) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val body = guard.unwrap(
+            api.getSessionQueue(binding, cleanSession),
+            "대기 메시지 목록을 불러오지 못했습니다",
+        )
+        body.messages.mapNotNull { DeskMappers.mapQueuedMessage(it, cleanSession) }
+    }
+
+    override suspend fun deleteQueuedMessage(
+        host: HostProfile,
+        sessionId: String,
+        messageId: String,
+    ): Result<List<SessionQueuedMessage>> = guard.execute(host, write = true) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val cleanMessage = requireCleanId(messageId, "대기 메시지")
+        val body = guard.unwrap(
+            api.deleteQueuedMessage(binding, cleanSession, cleanMessage),
+            "대기 메시지를 삭제하지 못했습니다",
+        )
+        body.messages.mapNotNull { DeskMappers.mapQueuedMessage(it, cleanSession) }
+    }
+
+    override suspend fun sendQueuedMessageNow(
+        host: HostProfile,
+        sessionId: String,
+        messageId: String,
+    ): Result<List<SessionQueuedMessage>> = guard.execute(host, write = true) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val cleanMessage = requireCleanId(messageId, "대기 메시지")
+        val body = guard.unwrap(
+            api.sendNowQueuedMessage(binding, cleanSession, cleanMessage, EmptyJsonBodyDto()),
+            "대기 메시지를 지금 보내지 못했습니다",
+        )
+        body.messages.mapNotNull { DeskMappers.mapQueuedMessage(it, cleanSession) }
+    }
+
+    override suspend fun createSideChat(
+        host: HostProfile,
+        sessionId: String,
+        turnId: String?,
+        question: String?,
+    ): Result<String> = guard.execute(host, write = true) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val body = guard.unwrap(
+            api.createSideChat(
+                binding,
+                cleanSession,
+                SideChatRequestDto(
+                    question = question?.trim()?.takeIf { it.isNotEmpty() },
+                    turnId = turnId?.trim()?.takeIf { it.isNotEmpty() },
+                ),
+            ),
+            "곁가지 질문을 시작하지 못했습니다",
+        )
+        body.sessionId.trim().takeIf { it.isNotEmpty() }
+            ?: body.session?.id?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw ParityFailureException("invalid_response", "새 곁가지 대화 ID가 없습니다.")
+    }
+
+    override suspend fun exportSessionJson(
+        host: HostProfile,
+        sessionId: String,
+    ): Result<String> = guard.execute(host) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val body = guard.unwrap(
+            api.exportSession(binding, cleanSession),
+            "대화 JSON을 불러오지 못했습니다",
+        )
+        val exported = body["json"]
+            ?: throw ParityFailureException("invalid_response", "내보낼 대화 JSON이 없습니다.")
+        exported.toString()
+    }
+
+    override suspend fun tellPm(
+        host: HostProfile,
+        projectId: String,
+        text: String,
+    ): Result<String> = guard.execute(host, write = true) { binding ->
+        val cleanProject = requireCleanId(projectId, "프로젝트")
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) {
+            throw ParityFailureException("invalid_request", "전달할 내용이 비어 있습니다.")
+        }
+        val body = guard.unwrap(
+            api.sendProjectPmMessage(
+                binding,
+                cleanProject,
+                SendMessageRequestDto(
+                    input = SendMessageInputDto(text = cleanText),
+                    whenBusy = "queue",
+                ),
+            ),
+            "PM에게 전달하지 못했습니다",
+        )
+        body.status
+    }
+
+    override suspend fun listAllToolApprovals(
+        host: HostProfile,
+        status: String?,
+    ): Result<List<SessionToolApproval>> = guard.execute(host) { binding ->
+        val body = guard.unwrap(
+            api.allToolApprovals(binding, status?.trim()?.takeIf { it.isNotEmpty() }),
+            "전체 도구 승인 목록을 불러오지 못했습니다",
+        )
+        AndroidParityMappers.mapToolApprovals(body, expectedSessionId = null)
     }
 
     override suspend fun listToolApprovals(

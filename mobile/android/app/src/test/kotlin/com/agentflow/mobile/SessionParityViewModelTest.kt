@@ -6,8 +6,10 @@ import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -19,6 +21,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -121,5 +125,95 @@ class SessionParityViewModelTest {
         vm.compactSession()
         advanceUntilIdle()
         assertEquals(9L, vm.state.value.lastCompactReceipt?.seq)
+    }
+
+    @Test
+    fun globalApprovalErrorSurvivesRefreshPolicyIncrementsRevisionAndExportWaitsForAsyncCopy() = runTest {
+        val copyGate = CompletableDeferred<Unit>()
+        var queueCalls = 0
+        val repo = object : SessionParityRepository {
+            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+                Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
+            override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> =
+                Result.success(emptyList())
+            override suspend fun listAllToolApprovals(host: HostProfile, status: String?): Result<List<SessionToolApproval>> =
+                Result.success(emptyList())
+            override suspend fun decideToolApproval(host: HostProfile, sessionId: String, approvalId: String, decision: String, actionHash: String, reason: String?, nowEpochMs: Long): Result<SessionToolApproval> =
+                Result.failure(ParityFailureException("already_decided", "이미 처리된 승인입니다."))
+            override suspend fun respondToQuestion(host: HostProfile, sessionId: String, requestId: String, answers: Map<String, List<String>>): Result<Unit> =
+                error("Unexpected respondToQuestion")
+            override suspend fun listQueuedMessages(host: HostProfile, sessionId: String): Result<List<com.agentflow.mobile.core.model.SessionQueuedMessage>> {
+                queueCalls += 1
+                return Result.success(emptyList())
+            }
+            override suspend fun updateCompactionPolicy(host: HostProfile, sessionId: String, mode: String, thresholdPercent: Int?): Result<Unit> =
+                Result.success(Unit)
+            override suspend fun exportSessionJson(host: HostProfile, sessionId: String): Result<String> =
+                Result.success("""{"schemaVersion":1}""")
+        }
+        val vm = SessionParityViewModel(repo)
+        vm.bind(host, "s1")
+        advanceUntilIdle()
+        assertEquals(0, queueCalls)
+
+        vm.saveCompactionPolicy("custom", 70)
+        advanceUntilIdle()
+        assertEquals(1L, vm.state.value.compactionPolicyRevision)
+        assertEquals("압축 정책을 저장했어요.", vm.state.value.compactionPolicyNotice)
+
+        vm.refreshGlobalToolApprovals(host)
+        advanceUntilIdle()
+        vm.decideGlobalToolApproval(host, approval("a1"), "approve", nowEpochMs = 1_700_000_000_000L)
+        advanceUntilIdle()
+        assertEquals("이미 처리된 승인입니다.", vm.state.value.globalApprovalsError)
+
+        var copiedText: String? = null
+        vm.exportSessionJson { jsonText ->
+            copiedText = jsonText
+            copyGate.await()
+        }
+        runCurrent()
+        assertEquals("""{"schemaVersion":1}""", copiedText)
+        assertTrue(vm.state.value.exportingSession)
+        assertNull(vm.state.value.answerMenuNotice)
+
+        copyGate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.exportingSession)
+        assertEquals("대화 JSON을 복사했어요.", vm.state.value.answerMenuNotice)
+
+        vm.exportSessionJson {
+            throw IllegalStateException("클립보드 오류")
+        }
+        advanceUntilIdle()
+        assertNull(vm.state.value.answerMenuNotice)
+        assertEquals("클립보드 오류", vm.state.value.answerMenuError)
+    }
+
+    @Test
+    fun exportSessionJsonRethrowsCancellationExceptionWithoutSettingError() = runTest {
+        val repo = object : SessionParityRepository {
+            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+                Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
+            override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> =
+                Result.success(emptyList())
+            override suspend fun decideToolApproval(host: HostProfile, sessionId: String, approvalId: String, decision: String, actionHash: String, reason: String?, nowEpochMs: Long): Result<SessionToolApproval> =
+                Result.success(approval(approvalId).copy(status = "approved", decision = decision))
+            override suspend fun respondToQuestion(host: HostProfile, sessionId: String, requestId: String, answers: Map<String, List<String>>): Result<Unit> =
+                error("Unexpected respondToQuestion")
+            override suspend fun exportSessionJson(host: HostProfile, sessionId: String): Result<String> =
+                Result.success("""{"schemaVersion":1}""")
+        }
+        val vm = SessionParityViewModel(repo)
+        vm.bind(host, "s1")
+        advanceUntilIdle()
+
+        vm.exportSessionJson {
+            throw CancellationException("cancelled")
+        }
+        advanceUntilIdle()
+        assertFalse(vm.state.value.exportingSession)
+        assertNull(vm.state.value.answerMenuNotice)
+        assertNull(vm.state.value.answerMenuError)
     }
 }

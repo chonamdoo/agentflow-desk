@@ -124,8 +124,11 @@ import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.ui.components.CompactionPolicyUiAction
+import com.agentflow.mobile.ui.components.LocalCompactionPolicyAction
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
+import com.agentflow.mobile.ui.screens.GlobalToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
@@ -335,6 +338,11 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.reconnectResyncs.collect {
+            homeViewModel.refresh()
+        }
+    }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.roomChanges.collect {
             homeViewModel.refresh()
         }
     }
@@ -906,6 +914,14 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeHost?.id, realtimeConnected) {
                         if (realtimeConnected) homeViewModel.refresh()
                     }
+                    val globalToolApprovalsOnline = realtimeConnected && !homeState.isHostOffline && !homeState.authExpired
+                    LaunchedEffect(activeHost, globalToolApprovalsOnline, snapshot?.generatedAt) {
+                        if (globalToolApprovalsOnline && activeHost != null) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(activeHost)
+                        } else if (activeHost == null || homeState.authExpired || homeState.isHostOffline) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(null)
+                        }
+                    }
                     BoardScreen(
                         state = homeState,
                         unreadCount = unread,
@@ -927,6 +943,32 @@ fun AgentFlowAppShell(
                         activeScope = actionScope,
                         isResumingHost = qaState.isResumingHost,
                         pendingQaCount = qaState.pendingApprovalCount,
+                        pendingToolApprovalCount = if (globalToolApprovalsOnline) sessionParityState.globalToolApprovals.size else 0,
+                        toolApprovalsSlot = {
+                            GlobalToolApprovalsSection(
+                                approvals = sessionParityState.globalToolApprovals,
+                                loading = sessionParityState.loadingGlobalApprovals,
+                                busyIds = sessionParityState.busyGlobalApprovalIds,
+                                scope = actionScope,
+                                nowMs = nowMs,
+                                errorMessage = sessionParityState.globalApprovalsError,
+                                noticeMessage = sessionParityState.globalApprovalNotice,
+                                offline = homeState.isHostOffline,
+                                authExpired = homeState.authExpired,
+                                onRefresh = { sessionParityViewModel.refreshGlobalToolApprovals(activeHost) },
+                                onDecide = { approval, decision ->
+                                    sessionParityViewModel.decideGlobalToolApproval(
+                                        host = activeHost,
+                                        approval = approval,
+                                        decision = decision,
+                                        onSettled = homeViewModel::refresh,
+                                    )
+                                },
+                                onOpenSession = { targetSessionId ->
+                                    openSession(targetSessionId, "")
+                                },
+                            )
+                        },
                         onResumeHost = qaViewModel::resumeHost,
                         onOpenHostDetail = { push(AppDestination.HostModeDetail) },
                         onOpenQaList = {
@@ -1188,198 +1230,237 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    ProjectSessionScreen(
-                        state = projectSessionState,
-                        scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
-                        estopActive = snapshot?.estop?.active == true,
-                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
-                        authExpired = homeState.authExpired,
-                        isOffline = sessionOffline,
-                        sessionSynced = sessionSynced,
-                        focusItemId = key.focusItemId,
-                        onEditInput = projectSessionViewModel::editInput,
-                        onAddAttachment = projectSessionViewModel::addAttachment,
-                        onRemoveAttachment = projectSessionViewModel::removeAttachment,
-                        onAttachmentError = projectSessionViewModel::reportAttachmentError,
-                        onSendMessage = projectSessionViewModel::sendMessage,
-                        onChoiceSelected = projectSessionViewModel::submitChoice,
-                        onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
-                        onLoadModels = projectSessionViewModel::loadModels,
-                        onSelectModel = projectSessionViewModel::selectModel,
-                        onRefreshModels = refreshModels,
-                        onRetry = {
-                            homeViewModel.refresh()
-                            projectSessionViewModel.refresh()
-                            liveSurfaceViewModel.refreshSurfaces()
-                        },
-                        onBack = ::pop,
-                        onReconnect = { push(AppDestination.Pairing) },
-                        workItemsActions = projectSessionViewModel.workItemsActions,
-                        starterActions = projectSessionViewModel.starterActions,
-                        recallActions = projectSessionViewModel.recallActions,
-                        subagentActions = projectSessionViewModel.subagentActions,
-                        queueActions = projectSessionViewModel.queueActions,
-                        onOpenExistingSession = openSession,
-                        hostResourcesState = hostResourcesState,
-                        currentProjectId = currentHostProjectId,
-                        onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
-                        sideChatAvailable = snapshot?.sideChatAvailable == true,
-                        providerSupportsReadOnly = snapshot?.providers?.entry(
-                            projectSessionState.session?.provider ?: cachedMatch?.second?.provider,
-                        )?.supportsReadOnly == true,
-                        onOpenSideChat = { prefill ->
-                            val allSessions = snapshot?.projects.orEmpty().flatMap { it.sessions }
-                            projectSessionViewModel.syncSideChatHistory(allSessions)
-                            projectSessionViewModel.openSideChat(prefill)
-                        },
-                        onCloseSideChat = projectSessionViewModel::closeSideChat,
-                        onEditSideChatDraft = projectSessionViewModel::editSideChatDraft,
-                        onSelectSideChat = projectSessionViewModel::selectSideChat,
-                        onNewSideChatQuestion = projectSessionViewModel::startNewSideChatQuestion,
-                        onSendSideChat = projectSessionViewModel::sendSideChatQuestion,
-                        followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
-                        followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
-                        onSendFollowup = projectSessionViewModel::sendFollowup,
-                        compactAction = {
-                            SessionCompactAction(
-                                enabled = allowEdit && sessionSynced && !sessionOffline &&
-                                    snapshot?.estop?.active != true &&
-                                    projectSessionState.session != null &&
-                                    projectSessionState.session?.isArchived != true,
-                                isCompacting = sessionParityState.isCompacting,
-                                noticeMessage = sessionParityState.noticeMessage,
-                                errorMessage = sessionParityState.compactError,
-                                onCompact = {
-                                    sessionParityViewModel.compactSession {
-                                        projectSessionViewModel.refresh()
-                                    }
-                                },
-                            )
-                        },
-                        toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
-                            {
-                                SessionToolApprovalsSection(
-                                    state = sessionParityState,
-                                    scope = actionScope,
-                                    nowMs = nowMs,
-                                    onRefresh = sessionParityViewModel::refreshToolApprovals,
-                                    onDecide = { approval, decision ->
-                                        sessionParityViewModel.decideToolApproval(approval, decision)
-                                    },
-                                    offline = sessionOffline,
-                                    authExpired = homeState.authExpired,
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                        swarmPlanSlot = if (
-                            pmSessionProjectId != null &&
-                            homeState.activeHost != null &&
-                            swarmPlanState.hostId == homeState.activeHost?.id &&
-                            swarmPlanState.projectId == pmSessionProjectId
-                        ) {
-                            {
-                                SwarmPlanSection(
-                                    state = swarmPlanState,
-                                    canEdit = allowEdit && sessionSynced,
-                                    authExpired = homeState.authExpired,
-                                    isOffline = sessionOffline,
-                                    estopActive = snapshot?.estop?.active == true,
-                                    hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
-                                    actions = SwarmPlanActions(
-                                        onRefresh = swarmPlanViewModel::refresh,
-                                        onApprove = swarmPlanViewModel::approve,
-                                        onReject = swarmPlanViewModel::reject,
-                                        onRevise = swarmPlanViewModel::revise,
-                                        onRetry = swarmPlanViewModel::retry,
-                                        onDismissBatchMessage = swarmPlanViewModel::dismissBatchMessage,
-                                    ),
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                        parityState = sessionParityState,
-                        showsCompletionChecks = snapshot?.completionChecksAvailable == true,
-                        onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
-                            { requestId, answers ->
-                                sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
-                            }
-                        } else {
-                            null
-                        },
-                        liveSurfaceChipSlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceAvailable) {
-                            {
-                                com.agentflow.mobile.ui.components.LiveSurfaceChip(
-                                    state = liveSurfaceState,
-                                    onOpen = { liveSurfaceViewModel.openOverlay() },
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                        liveSurfaceOverlaySlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
-                            {
-                                val captureScope = androidx.compose.runtime.rememberCoroutineScope()
-                                com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
-                                    state = liveSurfaceState,
-                                    frameBytes = liveSurfaceFrame,
-                                    onClose = liveSurfaceViewModel::closeOverlay,
-                                    onSwitchSurface = liveSurfaceViewModel::switchSurface,
-                                    onReconnect = liveSurfaceViewModel::reconnect,
-                                    onClaimControl = liveSurfaceViewModel::claimControl,
-                                    onReleaseControl = liveSurfaceViewModel::releaseControl,
-                                    onTap = liveSurfaceViewModel::sendTap,
-                                    onSwipe = liveSurfaceViewModel::sendSwipe,
-                                    onKey = liveSurfaceViewModel::sendKey,
-                                    onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
-                                    onEditTextDraft = liveSurfaceViewModel::editTextDraft,
-                                    onSubmitText = { composing -> liveSurfaceViewModel.submitTextInput(composing) },
-                                    onCaptureScreenshot = {
-                                        val bytes = liveSurfaceFrame
-                                        val activeId = liveSurfaceState.activeSurfaceId ?: "screen"
-                                        val isJpeg = liveSurfaceState.latestFrameHeader?.codec ==
-                                            com.agentflow.mobile.core.model.LiveSurfaceFrameCodec.JPEG
-                                        val extension = if (isJpeg) "jpg" else "png"
-                                        val mimeType = if (isJpeg) "image/jpeg" else "image/png"
-                                        val currentAttachments = projectSessionState.attachments
-                                        val maxAttachments = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_ATTACHMENTS
-                                        val maxSingle = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_SINGLE_BYTES
-                                        val maxTotal = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_TOTAL_BYTES
-                                        when {
-                                            bytes == null || bytes.isEmpty() ->
-                                                liveSurfaceViewModel.reportScreenshotResult(false, "첨부할 화면이 아직 없어요.")
-                                            bytes.size.toLong() > maxSingle ->
-                                                liveSurfaceViewModel.reportScreenshotResult(false, "화면 크기가 8MB를 넘어 첨부할 수 없어요.")
-                                            currentAttachments.size >= maxAttachments ->
-                                                liveSurfaceViewModel.reportScreenshotResult(false, "첨부 파일은 최대 ${maxAttachments}개까지 넣을 수 있어요.")
-                                            currentAttachments.sumOf { it.sizeBytes } + bytes.size.toLong() > maxTotal ->
-                                                liveSurfaceViewModel.reportScreenshotResult(false, "전체 첨부 용량이 12MB를 넘어 넣을 수 없어요.")
-                                            else -> captureScope.launch {
-                                                val encoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                                    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                                                }
-                                                projectSessionViewModel.addAttachment(
-                                                    com.agentflow.mobile.core.model.ChatAttachmentDraft(
-                                                        id = "live-cap-${System.currentTimeMillis()}",
-                                                        name = "live-surface-$activeId.$extension",
-                                                        mimeType = mimeType,
-                                                        dataBase64 = encoded,
-                                                        sizeBytes = bytes.size.toLong(),
-                                                    ),
-                                                )
-                                                liveSurfaceViewModel.reportScreenshotResult(true, "현재 화면을 대화 첨부에 넣었어요.")
-                                            }
+                    val sessionArchived = projectSessionState.session?.isArchived == true
+                    val sessionActionBlockedReason = when {
+                        homeState.authExpired -> "기기 인증이 만료됐거나 해제됐어요. 다시 연결해 주세요."
+                        sessionOffline -> "연결이 끊겨 지금은 바꿀 수 없어요."
+                        snapshot?.estop?.active == true -> "전체 정지 중에는 바꿀 수 없어요."
+                        sessionArchived -> "보관된 대화에서는 바꿀 수 없어요."
+                        !allowEdit -> "보기만 권한에서는 바꿀 수 없어요."
+                        !sessionSynced -> "대화 상태를 확인하고 있어요."
+                        else -> null
+                    }
+                    val canMutateSession = allowEdit && sessionSynced && !sessionOffline &&
+                        snapshot?.estop?.active != true && !sessionArchived
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        LocalCompactionPolicyAction provides CompactionPolicyUiAction(
+                            canEdit = canMutateSession,
+                            blockedReason = sessionActionBlockedReason,
+                            isSaving = sessionParityState.savingCompactionPolicy,
+                            noticeMessage = sessionParityState.compactionPolicyNotice,
+                            errorMessage = sessionParityState.compactionPolicyError,
+                            revision = sessionParityState.compactionPolicyRevision,
+                            onSave = { mode, thresholdPercent ->
+                                sessionParityViewModel.saveCompactionPolicy(mode, thresholdPercent) {
+                                    projectSessionViewModel.refresh()
+                                }
+                            },
+                        ),
+                    ) {
+                        ProjectSessionScreen(
+                            state = projectSessionState,
+                            scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
+                            estopActive = snapshot?.estop?.active == true,
+                            hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                            authExpired = homeState.authExpired,
+                            isOffline = sessionOffline,
+                            sessionSynced = sessionSynced,
+                            focusItemId = key.focusItemId,
+                            onEditInput = projectSessionViewModel::editInput,
+                            onAddAttachment = projectSessionViewModel::addAttachment,
+                            onRemoveAttachment = projectSessionViewModel::removeAttachment,
+                            onAttachmentError = projectSessionViewModel::reportAttachmentError,
+                            onSendMessage = projectSessionViewModel::sendMessage,
+                            onChoiceSelected = projectSessionViewModel::submitChoice,
+                            onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
+                            onLoadModels = projectSessionViewModel::loadModels,
+                            onSelectModel = projectSessionViewModel::selectModel,
+                            onRefreshModels = refreshModels,
+                            onRetry = {
+                                homeViewModel.refresh()
+                                projectSessionViewModel.refresh()
+                                liveSurfaceViewModel.refreshSurfaces()
+                            },
+                            onBack = ::pop,
+                            onReconnect = { push(AppDestination.Pairing) },
+                            workItemsActions = projectSessionViewModel.workItemsActions,
+                            starterActions = projectSessionViewModel.starterActions,
+                            recallActions = projectSessionViewModel.recallActions,
+                            subagentActions = projectSessionViewModel.subagentActions,
+                            queueActions = projectSessionViewModel.queueActions,
+                            onOpenExistingSession = openSession,
+                            hostResourcesState = hostResourcesState,
+                            currentProjectId = currentHostProjectId,
+                            onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
+                            showsCompletionChecks = snapshot?.completionChecksAvailable == true,
+                            sideChatAvailable = snapshot?.sideChatAvailable == true,
+                            providerSupportsReadOnly = snapshot?.providers?.entry(
+                                projectSessionState.session?.provider ?: cachedMatch?.second?.provider,
+                            )?.supportsReadOnly == true,
+                            onOpenSideChat = { prefill ->
+                                val allSessions = snapshot?.projects.orEmpty().flatMap { it.sessions }
+                                projectSessionViewModel.syncSideChatHistory(allSessions)
+                                projectSessionViewModel.openSideChat(prefill)
+                            },
+                            onCloseSideChat = projectSessionViewModel::closeSideChat,
+                            onEditSideChatDraft = projectSessionViewModel::editSideChatDraft,
+                            onSelectSideChat = projectSessionViewModel::selectSideChat,
+                            onNewSideChatQuestion = projectSessionViewModel::startNewSideChatQuestion,
+                            onSendSideChat = projectSessionViewModel::sendSideChatQuestion,
+                            followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
+                            followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
+                            onSendFollowup = projectSessionViewModel::sendFollowup,
+                            compactAction = {
+                                SessionCompactAction(
+                                    enabled = canMutateSession && projectSessionState.session != null,
+                                    blockedReason = sessionActionBlockedReason,
+                                    isCompacting = sessionParityState.isCompacting,
+                                    noticeMessage = sessionParityState.noticeMessage,
+                                    errorMessage = sessionParityState.compactError,
+                                    onCompact = {
+                                        sessionParityViewModel.compactSession {
+                                            projectSessionViewModel.refresh()
                                         }
                                     },
-                                    onFrameRendered = liveSurfaceViewModel::acknowledgeFrame,
                                 )
-                            }
-                        } else {
-                            null
-                        },
-                    )
+                            },
+                            swarmPlanSlot = if (
+                                pmSessionProjectId != null &&
+                                homeState.activeHost != null &&
+                                swarmPlanState.hostId == homeState.activeHost?.id &&
+                                swarmPlanState.projectId == pmSessionProjectId
+                            ) {
+                                {
+                                    SwarmPlanSection(
+                                        state = swarmPlanState,
+                                        canEdit = allowEdit && sessionSynced,
+                                        authExpired = homeState.authExpired,
+                                        isOffline = sessionOffline,
+                                        estopActive = snapshot?.estop?.active == true,
+                                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                                        actions = SwarmPlanActions(
+                                            onRefresh = swarmPlanViewModel::refresh,
+                                            onApprove = swarmPlanViewModel::approve,
+                                            onReject = swarmPlanViewModel::reject,
+                                            onRevise = swarmPlanViewModel::revise,
+                                            onRetry = swarmPlanViewModel::retry,
+                                            onDismissBatchMessage = swarmPlanViewModel::dismissBatchMessage,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
+                                {
+                                    SessionToolApprovalsSection(
+                                        state = sessionParityState,
+                                        scope = actionScope,
+                                        nowMs = nowMs,
+                                        onRefresh = sessionParityViewModel::refreshToolApprovals,
+                                        onDecide = { approval, decision ->
+                                            sessionParityViewModel.decideToolApproval(approval, decision)
+                                        },
+                                        offline = sessionOffline,
+                                        authExpired = homeState.authExpired,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            parityState = sessionParityState,
+                            onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
+                                { requestId, answers ->
+                                    sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                                }
+                            } else {
+                                null
+                            },
+                            onTellPm = if (sessionParityState.sessionId == key.sessionId) {
+                                { projectId, sessionTitle, answerText ->
+                                    sessionParityViewModel.tellPm(projectId, sessionTitle, answerText)
+                                }
+                            } else {
+                                null
+                            },
+                            onExportSessionJson = if (sessionParityState.sessionId == key.sessionId) {
+                                sessionParityViewModel::exportSessionJson
+                            } else {
+                                null
+                            },
+                            onDismissAnswerMenuNotice = sessionParityViewModel::clearAnswerMenuNotice,
+                            liveSurfaceChipSlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceAvailable) {
+                                {
+                                    com.agentflow.mobile.ui.components.LiveSurfaceChip(
+                                        state = liveSurfaceState,
+                                        onOpen = { liveSurfaceViewModel.openOverlay() },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            liveSurfaceOverlaySlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
+                                {
+                                    val captureScope = androidx.compose.runtime.rememberCoroutineScope()
+                                    com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
+                                        state = liveSurfaceState,
+                                        frameBytes = liveSurfaceFrame,
+                                        onClose = liveSurfaceViewModel::closeOverlay,
+                                        onSwitchSurface = liveSurfaceViewModel::switchSurface,
+                                        onReconnect = liveSurfaceViewModel::reconnect,
+                                        onClaimControl = liveSurfaceViewModel::claimControl,
+                                        onReleaseControl = liveSurfaceViewModel::releaseControl,
+                                        onTap = liveSurfaceViewModel::sendTap,
+                                        onSwipe = liveSurfaceViewModel::sendSwipe,
+                                        onKey = liveSurfaceViewModel::sendKey,
+                                        onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
+                                        onEditTextDraft = liveSurfaceViewModel::editTextDraft,
+                                        onSubmitText = { composing -> liveSurfaceViewModel.submitTextInput(composing) },
+                                        onCaptureScreenshot = {
+                                            val bytes = liveSurfaceFrame
+                                            val activeId = liveSurfaceState.activeSurfaceId ?: "screen"
+                                            val isJpeg = liveSurfaceState.latestFrameHeader?.codec ==
+                                                com.agentflow.mobile.core.model.LiveSurfaceFrameCodec.JPEG
+                                            val extension = if (isJpeg) "jpg" else "png"
+                                            val mimeType = if (isJpeg) "image/jpeg" else "image/png"
+                                            val currentAttachments = projectSessionState.attachments
+                                            val maxAttachments = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_ATTACHMENTS
+                                            val maxSingle = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_SINGLE_BYTES
+                                            val maxTotal = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_TOTAL_BYTES
+                                            when {
+                                                bytes == null || bytes.isEmpty() ->
+                                                    liveSurfaceViewModel.reportScreenshotResult(false, "첨부할 화면이 아직 없어요.")
+                                                bytes.size.toLong() > maxSingle ->
+                                                    liveSurfaceViewModel.reportScreenshotResult(false, "화면 크기가 8MB를 넘어 첨부할 수 없어요.")
+                                                currentAttachments.size >= maxAttachments ->
+                                                    liveSurfaceViewModel.reportScreenshotResult(false, "첨부 파일은 최대 ${maxAttachments}개까지 넣을 수 있어요.")
+                                                currentAttachments.sumOf { it.sizeBytes } + bytes.size.toLong() > maxTotal ->
+                                                    liveSurfaceViewModel.reportScreenshotResult(false, "전체 첨부 용량이 12MB를 넘어 넣을 수 없어요.")
+                                                else -> captureScope.launch {
+                                                    val encoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                                        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                                                    }
+                                                    projectSessionViewModel.addAttachment(
+                                                        com.agentflow.mobile.core.model.ChatAttachmentDraft(
+                                                            id = "live-cap-${System.currentTimeMillis()}",
+                                                            name = "live-surface-$activeId.$extension",
+                                                            mimeType = mimeType,
+                                                            dataBase64 = encoded,
+                                                            sizeBytes = bytes.size.toLong(),
+                                                        ),
+                                                    )
+                                                    liveSurfaceViewModel.reportScreenshotResult(true, "현재 화면을 대화 첨부에 넣었어요.")
+                                                }
+                                            }
+                                        },
+                                        onFrameRendered = liveSurfaceViewModel::acknowledgeFrame,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 }
                 entry<AppDestination.Bots> {
                     LaunchedEffect(connected) {
@@ -1466,6 +1547,7 @@ fun AgentFlowAppShell(
                         onSendMessage = { roomThreadViewModel.sendMessage() },
                         onCheckExecution = if (homeState.isHostOffline) null else roomThreadViewModel::checkExecution,
                         onRetryDelivery = roomThreadViewModel::retryDelivery,
+                        onResumeDelivery = roomThreadViewModel::resumeDelivery,
                         onDiscardDelivery = roomThreadViewModel::discardDelivery,
                         onSelectSendMode = roomThreadViewModel::selectSendMode,
                         onSelectReplyTarget = roomThreadViewModel::selectReplyTarget,
@@ -1671,6 +1753,14 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Approval> { key ->
+                    val globalToolApprovalsOnline = realtimeConnected && !homeState.isHostOffline && !homeState.authExpired
+                    LaunchedEffect(activeHost, globalToolApprovalsOnline, homeState.authExpired, homeState.isHostOffline, key.approvalId) {
+                        if (globalToolApprovalsOnline && activeHost != null) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(activeHost)
+                        } else if (activeHost == null || homeState.authExpired || homeState.isHostOffline) {
+                            sessionParityViewModel.refreshGlobalToolApprovals(null)
+                        }
+                    }
                     val listedApprovals = snapshot?.approvals.orEmpty()
                     ApprovalScreen(
                         item = approvalCard(listedApprovals, inboxState, key.approvalId),
@@ -1690,6 +1780,31 @@ fun AgentFlowAppShell(
                         ),
                         onRetry = homeViewModel::refresh,
                         onReconnect = { push(AppDestination.Pairing) },
+                        toolApprovalsSlot = {
+                            GlobalToolApprovalsSection(
+                                approvals = sessionParityState.globalToolApprovals,
+                                loading = sessionParityState.loadingGlobalApprovals,
+                                busyIds = sessionParityState.busyGlobalApprovalIds,
+                                scope = actionScope,
+                                nowMs = nowMs,
+                                errorMessage = sessionParityState.globalApprovalsError,
+                                noticeMessage = sessionParityState.globalApprovalNotice,
+                                offline = homeState.isHostOffline,
+                                authExpired = homeState.authExpired,
+                                onRefresh = { sessionParityViewModel.refreshGlobalToolApprovals(activeHost) },
+                                onDecide = { approval, decision ->
+                                    sessionParityViewModel.decideGlobalToolApproval(
+                                        host = activeHost,
+                                        approval = approval,
+                                        decision = decision,
+                                        onSettled = homeViewModel::refresh,
+                                    )
+                                },
+                                onOpenSession = { targetSessionId ->
+                                    openSession(targetSessionId, "")
+                                },
+                            )
+                        },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->

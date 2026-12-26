@@ -107,6 +107,25 @@ class ApprovalNotifier @Inject constructor(
         deferredApprovalIds.clear()
     }
 
+    fun clearAll(knownApprovalIds: Set<String> = emptySet()) {
+        val managerCompat = NotificationManagerCompat.from(context)
+        val idsToCancel = synchronized(deferredApprovalIds) {
+            (deferredApprovalIds + knownApprovalIds).toSet().also { deferredApprovalIds.clear() }
+        }
+        idsToCancel.forEach { approvalId -> managerCompat.cancel(approvalId.hashCode()) }
+        if (Build.VERSION.SDK_INT >= 26) {
+            runCatching {
+                val manager = context.getSystemService(NotificationManager::class.java)
+                manager.activeNotifications
+                    .filter {
+                        it.notification.channelId == CHANNEL_ID ||
+                            it.notification.channelId == SILENT_CHANNEL_ID
+                    }
+                    .forEach { managerCompat.cancel(it.tag, it.id) }
+            }
+        }
+    }
+
     fun ensureChannels() {
         ensureChannel()
         ensureSilentChannel()

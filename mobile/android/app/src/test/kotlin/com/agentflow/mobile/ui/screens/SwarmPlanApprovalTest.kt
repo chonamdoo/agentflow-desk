@@ -688,6 +688,7 @@ class SwarmPlanApprovalTest {
             devicePrefs = devicePrefs,
             hostRepository = hostRepo,
             notifier = OngoingStatusNotifier(context),
+            approvalNotifier = com.agentflow.mobile.notification.ApprovalNotifier(context),
             accountFailoverRepository = object : AccountFailoverRepository {
                 override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
                 override suspend fun patchPolicy(

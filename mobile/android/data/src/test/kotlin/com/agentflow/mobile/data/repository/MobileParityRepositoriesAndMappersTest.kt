@@ -37,6 +37,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.domain.repository.RoomDeliveryDeferred
 import com.agentflow.mobile.domain.repository.RoomSubmission
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
@@ -526,6 +527,141 @@ class MobileParityRepositoriesAndMappersTest {
         assertEquals(BotMessagePhase.UNKNOWN, unknown.phase)
         assertEquals(true, unknown.isFinal)
         assertFalse(unknown.isFinalPhase)
+    }
+
+    @Test
+    fun roomRetryChecksDeliveryStatusNeverAutoResendsOnUnknownFailureOrResumableAndSeparatesExplicitResume() = runTest {
+        var sendAttempts = 0
+        var deliveryStatusChecks = 0
+        var resumeAttempts = 0
+        var lastResumeToken: String? = null
+        var patchedTurnSeq: Int? = null
+        val scope = "a".repeat(64)
+        var deliveryStatusReply = "unknown"
+        var deliveryStatusResumeToken: String? = null
+        var deliveryStatusFailure: Throwable? = null
+        var resumeDeliveryReply = "accepted"
+        val api = object : StubApiService() {
+            override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> =
+                Response.success(
+                    json.parseToJsonElement(
+                        """{"room":{"roomId":"$roomId","name":"R","mode":"coordinator","state":"IDLE","turnSeq":7,"members":["b1","b2"],"roomSendScope":"$scope"}}""",
+                    ).jsonObject,
+                )
+
+            override suspend fun updateRoom(roomId: String, request: PatchRoomRequestDto): Response<JsonObject> {
+                patchedTurnSeq = request.turnSeq
+                return Response.success(
+                    json.parseToJsonElement(
+                        """{"roomId":"$roomId","name":"R","mode":"coordinator","state":"IDLE","turnSeq":8,"members":["b1","b2"]}""",
+                    ).jsonObject,
+                )
+            }
+
+            override suspend fun sendRoomMessage(
+                roomId: String,
+                request: SendRoomMessageRequestDto,
+                binding: HostBinding,
+            ): Response<JsonObject> {
+                sendAttempts += 1
+                return Response.error(
+                    409,
+                    """{"error":{"code":"room_queue_launch_uncertain","message":"uncertain"}}"""
+                        .toResponseBody("application/json".toMediaType()),
+                )
+            }
+
+            override suspend fun roomDeliveryStatus(
+                roomId: String,
+                request: Map<String, String>,
+                binding: HostBinding,
+            ): Response<JsonObject> {
+                deliveryStatusChecks += 1
+                deliveryStatusFailure?.let { throw it }
+                val tokenPart = deliveryStatusResumeToken?.let { ""","resumeToken":"$it"""" }.orEmpty()
+                return Response.success(
+                    json.parseToJsonElement("""{"status":"$deliveryStatusReply"$tokenPart}""").jsonObject,
+                )
+            }
+
+            override suspend fun resumeRoomDelivery(
+                roomId: String,
+                request: Map<String, String>,
+                binding: HostBinding,
+            ): Response<JsonObject> {
+                resumeAttempts += 1
+                lastResumeToken = request["resumeToken"]
+                return Response.success(
+                    json.parseToJsonElement("""{"status":"$resumeDeliveryReply"}""").jsonObject,
+                )
+            }
+        }
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
+        repo.updateRoom(roomId = "room-1", name = "Renamed", turnSeq = 7).getOrThrow()
+        assertEquals(7, patchedTurnSeq)
+
+        val thread = repo.openThread("room-1").getOrThrow()
+        val ctx = requireNotNull(thread.context)
+        val firstErr = repo.submit(ctx, RoomSubmission(content = "안녕", turnSeq = 7)).exceptionOrNull()
+        assertTrue(firstErr is RoomDeliveryDeferred)
+        val pending = (firstErr as RoomDeliveryDeferred).pending
+        assertTrue(pending.canRetry)
+        assertNull(pending.refusal)
+        assertEquals(1, sendAttempts)
+
+        deliveryStatusReply = "unknown"
+        val unknownErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(unknownErr.resumableToken)
+        assertEquals(1, sendAttempts)
+        assertEquals(0, resumeAttempts)
+        assertEquals(pending, repo.openThread("room-1").getOrThrow().pending)
+
+        deliveryStatusFailure = java.io.IOException("timeout")
+        val lookupErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(lookupErr.resumableToken)
+        assertEquals(1, sendAttempts)
+        assertEquals(0, resumeAttempts)
+        deliveryStatusFailure = null
+
+        deliveryStatusReply = "reserved"
+        val waitingErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(waitingErr.resumableToken)
+        assertEquals(1, sendAttempts)
+        assertEquals(0, resumeAttempts)
+
+        deliveryStatusReply = "resumable"
+        deliveryStatusResumeToken = "tok-sig-123"
+        val resumableErr = repo.retry(ctx, pending).exceptionOrNull() as RoomDeliveryDeferred
+        assertEquals("tok-sig-123", resumableErr.resumableToken)
+        assertEquals(1, sendAttempts)
+        assertEquals(0, resumeAttempts)
+
+        resumeDeliveryReply = "unknown"
+        val failedResume = repo.resumePendingDelivery(ctx, pending, "tok-sig-123").exceptionOrNull() as RoomDeliveryDeferred
+        assertNull(failedResume.resumableToken)
+        assertEquals(1, resumeAttempts)
+        assertEquals("tok-sig-123", lastResumeToken)
+        assertEquals(pending, repo.openThread("room-1").getOrThrow().pending)
+
+        resumeDeliveryReply = "accepted"
+        val resumed = repo.resumePendingDelivery(ctx, pending, "tok-sig-123").getOrThrow()
+        assertEquals(2, resumeAttempts)
+        assertEquals(1, sendAttempts)
+        assertEquals("room-1", resumed.room?.roomId)
+        assertNull(repo.openThread("room-1").getOrThrow().pending)
+
+        val secondPending = (repo.submit(ctx, RoomSubmission(content = "둘째", turnSeq = 7)).exceptionOrNull() as RoomDeliveryDeferred).pending
+        assertEquals(2, sendAttempts)
+        deliveryStatusReply = "accepted"
+        deliveryStatusResumeToken = null
+        val accepted = repo.retry(ctx, secondPending).getOrThrow()
+        assertEquals(5, deliveryStatusChecks)
+        assertEquals(2, sendAttempts)
+        assertEquals("room-1", accepted.room?.roomId)
+        assertNull(repo.openThread("room-1").getOrThrow().pending)
     }
 
     private class ReadonlyHostRepository : com.agentflow.mobile.domain.repository.HostConnectionRepository {

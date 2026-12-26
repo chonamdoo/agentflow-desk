@@ -894,7 +894,7 @@ data class ProjectSessionSummary(
     val archivedAt: String? = null,
 ) {
     val isSideChat: Boolean
-        get() = forkKind == "side_chat"
+        get() = forkKind.equals("side_chat", ignoreCase = true)
 
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
@@ -964,6 +964,7 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val turnId: String? = null,
     val turnState: SessionMessageTurnState = SessionMessageTurnState.SENT,
     val hasAttachments: Boolean = false,
     val rawUserText: String? = null,
@@ -1112,6 +1113,16 @@ object InlineA2UiFences {
         }
     }
 }
+
+@Immutable
+data class SessionQueuedMessage(
+    val id: String,
+    val sessionId: String,
+    val text: String,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean? = null,
+)
 
 @Immutable
 data class QueuedSessionMessage(

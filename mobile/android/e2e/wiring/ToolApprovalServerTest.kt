@@ -139,6 +139,8 @@ class ToolApprovalServerTest : WiringServerCase() {
         assertTrue(approvals.state.value.toolApprovals.isEmpty())
 
         val first = ask("고쳐 줘")
+        val globalPending = runBlocking { phone.parity.listAllToolApprovals(phone.host, "pending").getOrThrow() }
+        assertTrue(globalPending.any { it.approvalId == first.approvalId && it.sessionId == sessionId })
         val refused = runBlocking {
             staleReadonly.parity.decideToolApproval(
                 staleReadonly.host,

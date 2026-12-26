@@ -20,6 +20,7 @@ import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +46,19 @@ data class SessionParityUiState(
     val answeringRequestIds: ImmutableSet<String> = persistentSetOf(),
     val answeredRequestIds: ImmutableSet<String> = persistentSetOf(),
     val questionErrors: ImmutableMap<String, String> = persistentMapOf(),
+    val savingCompactionPolicy: Boolean = false,
+    val compactionPolicyError: String? = null,
+    val compactionPolicyNotice: String? = null,
+    val compactionPolicyRevision: Long = 0L,
+    val tellingPm: Boolean = false,
+    val exportingSession: Boolean = false,
+    val answerMenuError: String? = null,
+    val answerMenuNotice: String? = null,
+    val globalToolApprovals: ImmutableList<SessionToolApproval> = persistentListOf(),
+    val loadingGlobalApprovals: Boolean = false,
+    val busyGlobalApprovalIds: ImmutableSet<String> = persistentSetOf(),
+    val globalApprovalsError: String? = null,
+    val globalApprovalNotice: String? = null,
 )
 
 @HiltViewModel
@@ -64,6 +78,10 @@ class SessionParityViewModel @Inject constructor(
     private val awaitingOutcome = mutableMapOf<String, SessionToolApproval>()
     private var lastQuestionId: String? = null
     private var unshownDecisionError: Pair<String, String>? = null
+    private var unshownGlobalApprovalError: String? = null
+    private var globalHost: HostProfile? = null
+    private var globalGeneration: Long = 0L
+    private var globalRefreshJob: Job? = null
 
     fun bind(host: HostProfile?, sessionId: String?) {
         val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() }
@@ -81,11 +99,18 @@ class SessionParityViewModel @Inject constructor(
         awaitingOutcome.clear()
         lastQuestionId = null
         unshownDecisionError = null
-        _state.value = SessionParityUiState(
-            hostId = host?.id,
-            sessionId = cleanSession,
-            writable = host != null && ParityPermissionPolicy.isWritable(host.scope),
-        )
+        _state.update { current ->
+            SessionParityUiState(
+                hostId = host?.id,
+                sessionId = cleanSession,
+                writable = host != null && ParityPermissionPolicy.isWritable(host.scope),
+                globalToolApprovals = if (globalHost == host) current.globalToolApprovals else persistentListOf(),
+                loadingGlobalApprovals = if (globalHost == host) current.loadingGlobalApprovals else false,
+                busyGlobalApprovalIds = if (globalHost == host) current.busyGlobalApprovalIds else persistentSetOf(),
+                globalApprovalsError = if (globalHost == host) current.globalApprovalsError else null,
+                globalApprovalNotice = if (globalHost == host) current.globalApprovalNotice else null,
+            )
+        }
         if (host != null && cleanSession != null) {
             refreshToolApprovals()
         }
@@ -99,6 +124,228 @@ class SessionParityViewModel @Inject constructor(
 
     private fun isCurrent(expectedGen: Long, host: HostProfile, sessionId: String): Boolean =
         generation == expectedGen && boundHost == host && boundSessionId == sessionId
+
+    fun saveCompactionPolicy(
+        mode: String,
+        thresholdPercent: Int?,
+        onSaved: (() -> Unit)? = null,
+    ) {
+        val host = boundHost ?: return
+        val sessionId = boundSessionId ?: return
+        if (!_state.value.writable || _state.value.savingCompactionPolicy) return
+        val expectedGen = generation
+        _state.update { it.copy(savingCompactionPolicy = true, compactionPolicyError = null, compactionPolicyNotice = null) }
+        viewModelScope.launch {
+            try {
+                repository.updateCompactionPolicy(host, sessionId, mode, thresholdPercent)
+                    .onSuccess {
+                        if (isCurrent(expectedGen, host, sessionId)) {
+                            _state.update {
+                                it.copy(
+                                    compactionPolicyNotice = "압축 정책을 저장했어요.",
+                                    compactionPolicyError = null,
+                                    compactionPolicyRevision = it.compactionPolicyRevision + 1L,
+                                )
+                            }
+                            onSaved?.invoke()
+                        }
+                    }
+                    .onFailure { err ->
+                        if (isCurrent(expectedGen, host, sessionId)) {
+                            _state.update { it.copy(compactionPolicyError = err.message ?: "압축 정책을 저장하지 못했어요.") }
+                        }
+                    }
+            } finally {
+                if (isCurrent(expectedGen, host, sessionId)) {
+                    _state.update { it.copy(savingCompactionPolicy = false) }
+                }
+            }
+        }
+    }
+
+    fun tellPm(
+        projectId: String,
+        sessionTitle: String,
+        answerText: String,
+    ) {
+        val host = boundHost ?: return
+        val sessionId = boundSessionId ?: return
+        if (!_state.value.writable || _state.value.tellingPm) return
+        val quoted = answerText.trim().take(2_000).lines().joinToString("\n") { "> $it" }
+        val payload = "이 답변을 작업으로 검토해 주세요.\n\n출처: $sessionTitle ($sessionId)\n\n$quoted"
+        val expectedGen = generation
+        _state.update { it.copy(tellingPm = true, answerMenuError = null, answerMenuNotice = null) }
+        viewModelScope.launch {
+            try {
+                repository.tellPm(host, projectId, payload)
+                    .onSuccess { status ->
+                        if (isCurrent(expectedGen, host, sessionId)) {
+                            val label = if (status == "queued") "PM 대기열에 전달했어요." else "PM에게 전달했어요."
+                            _state.update { it.copy(answerMenuNotice = label) }
+                        }
+                    }
+                    .onFailure { err ->
+                        if (isCurrent(expectedGen, host, sessionId)) {
+                            _state.update { it.copy(answerMenuError = err.message ?: "PM에게 전달하지 못했어요.") }
+                        }
+                    }
+            } finally {
+                if (isCurrent(expectedGen, host, sessionId)) {
+                    _state.update { it.copy(tellingPm = false) }
+                }
+            }
+        }
+    }
+
+    fun exportSessionJson(onExported: suspend (String) -> Unit) {
+        val host = boundHost ?: return
+        val sessionId = boundSessionId ?: return
+        if (_state.value.exportingSession) return
+        val expectedGen = generation
+        _state.update { it.copy(exportingSession = true, answerMenuError = null, answerMenuNotice = null) }
+        viewModelScope.launch {
+            try {
+                repository.exportSessionJson(host, sessionId)
+                    .onSuccess { jsonText ->
+                        if (isCurrent(expectedGen, host, sessionId)) {
+                            try {
+                                onExported(jsonText)
+                                if (isCurrent(expectedGen, host, sessionId)) {
+                                    _state.update { it.copy(answerMenuNotice = "대화 JSON을 복사했어요.") }
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (copyErr: Throwable) {
+                                if (isCurrent(expectedGen, host, sessionId)) {
+                                    _state.update { it.copy(answerMenuError = copyErr.message ?: "대화 JSON을 복사하지 못했어요.") }
+                                }
+                            }
+                        }
+                    }
+                    .onFailure { err ->
+                        if (isCurrent(expectedGen, host, sessionId)) {
+                            _state.update { it.copy(answerMenuError = err.message ?: "대화 JSON을 불러오지 못했어요.") }
+                        }
+                    }
+            } finally {
+                if (isCurrent(expectedGen, host, sessionId)) {
+                    _state.update { it.copy(exportingSession = false) }
+                }
+            }
+        }
+    }
+
+    fun clearAnswerMenuNotice() {
+        _state.update { it.copy(answerMenuNotice = null, answerMenuError = null) }
+    }
+
+    fun refreshGlobalToolApprovals(host: HostProfile?) {
+        if (host == null) {
+            globalHost = null
+            globalGeneration++
+            unshownGlobalApprovalError = null
+            globalRefreshJob?.cancel()
+            _state.update {
+                it.copy(
+                    globalToolApprovals = persistentListOf(),
+                    loadingGlobalApprovals = false,
+                    busyGlobalApprovalIds = persistentSetOf(),
+                    globalApprovalsError = null,
+                    globalApprovalNotice = null,
+                )
+            }
+            return
+        }
+        val hostChanged = globalHost != host
+        globalHost = host
+        if (hostChanged) unshownGlobalApprovalError = null
+        val expectedGen = if (hostChanged) ++globalGeneration else globalGeneration
+        globalRefreshJob?.cancel()
+        _state.update {
+            it.copy(
+                globalToolApprovals = if (hostChanged) persistentListOf() else it.globalToolApprovals,
+                loadingGlobalApprovals = true,
+                globalApprovalsError = if (hostChanged) null else it.globalApprovalsError,
+                globalApprovalNotice = if (hostChanged) null else it.globalApprovalNotice,
+            )
+        }
+        globalRefreshJob = viewModelScope.launch {
+            try {
+                repository.listAllToolApprovals(host, "pending")
+                    .onSuccess { items ->
+                        if (globalHost == host && globalGeneration == expectedGen) {
+                            val preservedError = unshownGlobalApprovalError
+                            unshownGlobalApprovalError = null
+                            _state.update { it.copy(globalToolApprovals = items.toImmutableList(), globalApprovalsError = preservedError) }
+                        }
+                    }
+                    .onFailure { err ->
+                        if (globalHost == host && globalGeneration == expectedGen && err !is UnsupportedOperationException) {
+                            unshownGlobalApprovalError = null
+                            _state.update { it.copy(globalApprovalsError = err.message ?: "전체 도구 승인을 불러오지 못했어요.") }
+                        }
+                    }
+            } finally {
+                if (globalHost == host && globalGeneration == expectedGen) {
+                    _state.update { it.copy(loadingGlobalApprovals = false) }
+                }
+            }
+        }
+    }
+
+    fun decideGlobalToolApproval(
+        host: HostProfile?,
+        approval: SessionToolApproval,
+        decision: String,
+        onSettled: (() -> Unit)? = null,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ) {
+        if (host == null || !ParityPermissionPolicy.isWritable(host.scope)) return
+        if (approval.approvalId in _state.value.busyGlobalApprovalIds) return
+        val expectedGen = globalGeneration
+        _state.update {
+            it.copy(
+                busyGlobalApprovalIds = (it.busyGlobalApprovalIds + approval.approvalId).toImmutableSet(),
+                globalApprovalsError = null,
+                globalApprovalNotice = null,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                repository.decideToolApproval(
+                    host = host,
+                    sessionId = approval.sessionId,
+                    approvalId = approval.approvalId,
+                    decision = decision,
+                    actionHash = approval.actionHash,
+                    reason = null,
+                    nowEpochMs = nowEpochMs,
+                ).onSuccess {
+                    if (globalHost == host && globalGeneration == expectedGen) {
+                        _state.update { current ->
+                            current.copy(
+                                globalToolApprovals = current.globalToolApprovals.filterNot { it.approvalId == approval.approvalId }.toImmutableList(),
+                                globalApprovalNotice = if (decision == "approve") "도구 실행을 승인했어요." else "도구 실행을 거절했어요.",
+                            )
+                        }
+                        if (boundSessionId == approval.sessionId) refreshToolApprovals()
+                        onSettled?.invoke()
+                    }
+                }.onFailure { err ->
+                    if (globalHost == host && globalGeneration == expectedGen) {
+                        val message = err.message ?: "도구 승인 결정을 처리하지 못했어요."
+                        unshownGlobalApprovalError = message
+                        _state.update { it.copy(globalApprovalsError = message) }
+                        refreshGlobalToolApprovals(host)
+                    }
+                }
+            } finally {
+                if (globalHost == host && globalGeneration == expectedGen) {
+                    _state.update { it.copy(busyGlobalApprovalIds = (it.busyGlobalApprovalIds - approval.approvalId).toImmutableSet()) }
+                }
+            }
+        }
+    }
 
     fun compactSession(onSuccess: (() -> Unit)? = null) {
         val host = boundHost ?: return

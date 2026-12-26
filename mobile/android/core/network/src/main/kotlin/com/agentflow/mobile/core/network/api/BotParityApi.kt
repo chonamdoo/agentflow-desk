@@ -28,9 +28,16 @@ import com.agentflow.mobile.core.network.dto.ProjectAddReceiptDto
 import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorReceiptDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
+import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
+import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SendNowQueueResponseDto
+import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionQueueResponseDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionReceiptDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
 import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
+import com.agentflow.mobile.core.network.dto.SideChatRequestDto
+import com.agentflow.mobile.core.network.dto.SideChatResponseDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.ToneResponseDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
@@ -200,6 +207,60 @@ interface BotParityApi {
         @Path("sessionId") sessionId: String,
         @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<CompactReceiptDto>
+
+    @PATCH("/api/sessions/{sessionId}")
+    suspend fun patchSessionCompaction(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Body request: JsonObject,
+    ): Response<SessionDto>
+
+    @GET("/api/sessions/{sessionId}/queue")
+    suspend fun getSessionQueue(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+    ): Response<SessionQueueResponseDto>
+
+    @DELETE("/api/sessions/{sessionId}/queue/{messageId}")
+    suspend fun deleteQueuedMessage(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Path("messageId") messageId: String,
+    ): Response<SessionQueueResponseDto>
+
+    @POST("/api/sessions/{sessionId}/queue/{messageId}/send-now")
+    suspend fun sendNowQueuedMessage(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Path("messageId") messageId: String,
+        @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<SendNowQueueResponseDto>
+
+    @POST("/api/sessions/{sessionId}/side-chat")
+    suspend fun createSideChat(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Body request: SideChatRequestDto,
+    ): Response<SideChatResponseDto>
+
+    @GET("/api/sessions/{sessionId}/export")
+    suspend fun exportSession(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+    ): Response<JsonObject>
+
+    @POST("/api/orchestration/projects/{projectId}/pm/messages")
+    suspend fun sendProjectPmMessage(
+        @Tag host: HostBinding,
+        @Path("projectId") projectId: String,
+        @Body request: SendMessageRequestDto,
+    ): Response<SendMessageResponseDto>
+
+    @GET("/api/tool-approvals")
+    suspend fun allToolApprovals(
+        @Tag host: HostBinding,
+        @Query("status") status: String? = null,
+    ): Response<SessionToolApprovalsListDto>
 
     @GET("/api/sessions/{sessionId}/tool-approvals")
     suspend fun toolApprovals(
