@@ -20,6 +20,7 @@ public final class CodeReviewSettingsViewModel {
     public private(set) var saveSuccessMessage: String?
     public var pendingFloorConfirmation: ReviewFloor?
     public var canEditWorkspace: Bool
+    public private(set) var providers = ProviderDirectory()
 
     private var contextSeq = 0
     private var statusSeq = 0
@@ -51,7 +52,7 @@ public final class CodeReviewSettingsViewModel {
 
     public var baselineDraft: ReviewPolicyDraft? {
         guard let status else { return nil }
-        return ReviewPolicyLogic.draft(from: status, accounts: accounts)
+        return ReviewPolicyLogic.draft(from: status, accounts: accounts, providers: providers)
     }
 
     public var activeDraft: ReviewPolicyDraft? {
@@ -68,7 +69,7 @@ public final class CodeReviewSettingsViewModel {
 
     public var accountBlockers: [String] {
         guard let status, let activeDraft else { return [] }
-        return ReviewPolicyLogic.accountBlockers(draft: activeDraft, status: status)
+        return ReviewPolicyLogic.accountBlockers(draft: activeDraft, status: status, providers: providers)
     }
 
     public var lockReasons: [String] {
@@ -104,8 +105,13 @@ public final class CodeReviewSettingsViewModel {
             baseline: baselineDraft,
             canEditWorkspace: canEditWorkspace,
             isSaving: isSaving,
-            isLoadingStatus: isLoadingStatus
+            isLoadingStatus: isLoadingStatus,
+            providers: providers
         )
+    }
+
+    public func syncProviders(_ providers: ProviderDirectory) {
+        self.providers = providers
     }
 
     public func syncConnection(canEditWorkspace: Bool) {
@@ -249,7 +255,9 @@ public final class CodeReviewSettingsViewModel {
     public func addSlot() {
         guard let status else { return }
         mutateDraft { draft in
-            draft = ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: accounts)
+            draft = ReviewPolicyLogic.addReviewerSlot(
+                to: draft, status: status, accounts: accounts, providers: providers
+            )
         }
     }
 
@@ -276,7 +284,8 @@ public final class CodeReviewSettingsViewModel {
                 model: model,
                 effort: effort,
                 status: status,
-                accounts: accounts
+                accounts: accounts,
+                providers: providers
             )
         }
     }
@@ -288,7 +297,8 @@ public final class CodeReviewSettingsViewModel {
                 to: draft,
                 slotIndex: slotIndex,
                 status: status,
-                accounts: accounts
+                accounts: accounts,
+                providers: providers
             )
         }
     }
@@ -312,7 +322,8 @@ public final class CodeReviewSettingsViewModel {
                 model: model,
                 effort: effort,
                 status: status,
-                accounts: accounts
+                accounts: accounts,
+                providers: providers
             )
         }
     }
@@ -498,6 +509,7 @@ struct SettingsCodeReviewGate: View {
 
 public struct CodeReviewSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable private var viewModel: CodeReviewSettingsViewModel
     private let client: any ReviewConfigClientProtocol
@@ -568,6 +580,7 @@ public struct CodeReviewSettingsView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("code-review-settings")
+        .onChange(of: providers, initial: true) { _, next in viewModel.syncProviders(next) }
         .naraManagedAlert(
             model: viewModel.pendingFloorConfirmation.map { targetFloor in
                 NaraAlertModel(
@@ -917,12 +930,15 @@ public struct CodeReviewSettingsView: View {
                         accounts: viewModel.accounts,
                         windows: viewModel.rateWindows,
                         projectHeld: viewModel.isProjectHeld,
-                        activeRunSlots: viewModel.activeRunSlots
+                        activeRunSlots: viewModel.activeRunSlots,
+                        providers: providers
                     )
-                    let options = ReviewPolicyLogic.unitAccountOptions(unit: unit, accounts: viewModel.accounts)
+                    let options = ReviewPolicyLogic.unitAccountOptions(
+                        unit: unit, accounts: viewModel.accounts, providers: providers
+                    )
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                            Text(ReviewConfigContract.providerDisplayName(unit.provider))
+                            Text(providers.name(for: unit.provider))
                                 .font(AgentFlowFont.ui.weight(.semibold))
                                 .foregroundStyle(palette.fg)
                             Text(
@@ -982,6 +998,14 @@ public struct CodeReviewSettingsView: View {
                 .buttonStyle(SurfaceSecondaryButtonStyle())
                 .disabled(!viewModel.canEditPolicy || status.units.isEmpty)
                 .accessibilityIdentifier("code-review-slot-add-btn")
+
+                if status.units.isEmpty {
+                    Text("연결된 컴퓨터가 리뷰에 쓸 프로바이더를 보내지 않아 리뷰어를 더할 수 없습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("code-review-no-provider-notice")
+                }
 
                 ForEach(Array(draft.slots.enumerated()), id: \.element.id) { slotIndex, slot in
                     slotCard(status: status, draft: draft, slotIndex: slotIndex, slot: slot, palette: palette)
@@ -1166,13 +1190,17 @@ public struct CodeReviewSettingsView: View {
         onEffortChange: @escaping (String?) -> Void,
         palette: AgentFlowPalette
     ) -> some View {
-        let normalizedProvider = ReviewConfigContract.normalizeProvider(candidate.provider)
+        let normalizedProvider = providers.key(for: candidate.provider)
         let matchedUnit = status.units.first(where: {
-            ReviewConfigContract.normalizeProvider($0.provider) == normalizedProvider
+            providers.key(for: $0.provider) == normalizedProvider
         })
-        let accountOptions = ReviewPolicyLogic.unitAccountOptions(unit: matchedUnit, accounts: viewModel.accounts)
-        let modelOptions = ReviewPolicyLogic.models(for: candidate.provider, in: status)
-        let effortOptions = ReviewPolicyLogic.efforts(for: candidate.provider, modelId: candidate.model, in: status)
+        let accountOptions = ReviewPolicyLogic.unitAccountOptions(
+            unit: matchedUnit, accounts: viewModel.accounts, providers: providers
+        )
+        let modelOptions = ReviewPolicyLogic.models(for: candidate.provider, in: status, providers: providers)
+        let effortOptions = ReviewPolicyLogic.efforts(
+            for: candidate.provider, modelId: candidate.model, in: status, providers: providers
+        )
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             pickerRow(title: "제공자", palette: palette) {
@@ -1184,11 +1212,11 @@ public struct CodeReviewSettingsView: View {
                     )
                 ) {
                     if matchedUnit == nil && !candidate.provider.isEmpty {
-                        Text(ReviewConfigContract.providerDisplayName(candidate.provider))
+                        Text(providers.name(for: candidate.provider))
                             .tag(candidate.provider)
                     }
                     ForEach(status.units) { unit in
-                        Text(ReviewConfigContract.providerDisplayName(unit.provider))
+                        Text(providers.name(for: unit.provider))
                             .tag(unit.provider)
                     }
                 }

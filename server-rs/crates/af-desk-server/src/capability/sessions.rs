@@ -210,6 +210,11 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
         state: completion_checks_state,
     },
+    Row {
+        capability: Capability::SessionsInlineReports,
+        routes: &[],
+        state: inline_reports_state,
+    },
 ];
 
 #[cfg(test)]

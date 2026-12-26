@@ -21,17 +21,20 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
     public let projectsMaterials: ServerCapabilityAvailability
     public let sessionsMaterialRefGuard: ServerCapabilityAvailability
     public let botsResultChecklists: ServerCapabilityAvailability
+    public let liveSurface: LiveSurfaceCapabilities
 
     public init(
         schema: Int? = nil,
         projectsMaterials: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsMaterialRefGuard: ServerCapabilityAvailability = .unavailable(reason: nil),
-        botsResultChecklists: ServerCapabilityAvailability = .unavailable(reason: nil)
+        botsResultChecklists: ServerCapabilityAvailability = .unavailable(reason: nil),
+        liveSurface: LiveSurfaceCapabilities = LiveSurfaceCapabilities()
     ) {
         self.schema = schema
         self.projectsMaterials = projectsMaterials
         self.sessionsMaterialRefGuard = sessionsMaterialRefGuard
         self.botsResultChecklists = botsResultChecklists
+        self.liveSurface = liveSurface
     }
 
     public static let unavailable = PhaseBServerCapabilities()
@@ -66,7 +69,14 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
             schema: schema,
             projectsMaterials: items[PhaseBCapabilityContract.projectsMaterials] ?? .unavailable(reason: nil),
             sessionsMaterialRefGuard: items[PhaseBCapabilityContract.sessionsMaterialRefGuard] ?? .unavailable(reason: nil),
-            botsResultChecklists: items[PhaseBCapabilityContract.botsResultChecklists] ?? .unavailable(reason: nil)
+            botsResultChecklists: items[PhaseBCapabilityContract.botsResultChecklists] ?? .unavailable(reason: nil),
+            liveSurface: LiveSurfaceCapabilities(
+                surface: items[LiveSurfaceContract.capLiveSurface]?.isAvailable == true,
+                android: items[LiveSurfaceContract.capLiveAndroid]?.isAvailable == true,
+                ios: items[LiveSurfaceContract.capLiveIOS]?.isAvailable == true,
+                chrome: items[LiveSurfaceContract.capLiveChrome]?.isAvailable == true,
+                remoteControl: items[LiveSurfaceContract.capLiveRemoteControl]?.isAvailable == true
+            )
         )
     }
 }
