@@ -5489,6 +5489,25 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
     })
     .expect("seed conflicts");
     let free = free_session.as_str();
+    let create_todo_session = |project: &str, dir: &str, title: &str| {
+        db.create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "projectId": project,
+                "cwd": fx.root.join(dir).to_string_lossy(),
+                "title": title
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create todo session")
+        .0
+        .id
+    };
+    let alpha_todo = create_todo_session("proj-alpha", "work-alpha", "Alpha Todo Session");
+    let bravo_todo = create_todo_session("proj-bravosecret", "work-bravo", "Bravo Todo Session");
+    let alpha_todo = alpha_todo.as_str();
+    let bravo_todo = bravo_todo.as_str();
     events.extend([
         (
             "connector.created",
@@ -5577,9 +5596,9 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         ),
         (
             "session.todo_plan.changed",
-            Some(alpha),
+            Some(alpha_todo),
             json!({
-                "sessionId": alpha,
+                "sessionId": alpha_todo,
                 "planId": "plan-alpha",
                 "planRevision": 1,
                 "semantics": "replace_complete",
@@ -5594,9 +5613,9 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         ),
         (
             "session.todo_plan.changed",
-            Some(bravo),
+            Some(bravo_todo),
             json!({
-                "sessionId": bravo,
+                "sessionId": bravo_todo,
                 "planId": "plan-bravo",
                 "planRevision": 1,
                 "semantics": "replace_complete",
