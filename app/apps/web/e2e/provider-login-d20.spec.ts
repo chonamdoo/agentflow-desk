@@ -76,6 +76,14 @@ test("D20 settings provider accounts renders rows, manual default switch, legacy
     await page.getByTestId(`provider-account-login-btn-${cliAcc.account.id}`).click();
     const loginDialog = page.getByTestId("login-command-dialog");
     await expect(loginDialog).toBeVisible();
+    const copyFallbackBtn = page.getByTestId("login-session-copy-fallback-btn");
+    const loginSessionStatus = page.getByTestId("login-session-status");
+    await expect(loginSessionStatus).toBeVisible();
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "login-session-light-1440.png") });
+    }
+    await expect(copyFallbackBtn).toBeVisible();
+    await copyFallbackBtn.click();
     await expect(page.getByTestId("login-command-text")).toContainText("CLAUDE_CONFIG_DIR=");
     if (evidenceDir) {
       await page.screenshot({ path: join(evidenceDir, "login-dialog-light-1440.png") });
@@ -101,6 +109,8 @@ test("D20 settings provider accounts renders rows, manual default switch, legacy
     }
 
     await page.getByTestId(`provider-account-login-btn-${cliAcc.account.id}`).click();
+    await expect(page.getByTestId("login-session-status")).toBeVisible();
+    await page.getByTestId("login-session-copy-fallback-btn").click();
     await expect(page.getByTestId("login-command-text")).toContainText("CLAUDE_CONFIG_DIR=");
     if (evidenceDir) {
       await page.screenshot({ path: join(evidenceDir, "login-dialog-dark-1440.png") });

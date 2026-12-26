@@ -40,6 +40,7 @@ import {
 } from "@/components/settings/provider-login-dialog";
 import { ApiRequestError } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { isUnsupportedLoginSessionError } from "@/lib/api/provider-accounts-api";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -900,5 +901,21 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     await screen.findByTestId("login-host-only-notice");
     expect(blockedStart).not.toHaveBeenCalled();
     disabledCapView.unmount();
+  });
+
+  it("treats 409 login_unsupported as legacy login fallback without masking other 409 errors", () => {
+    expect(
+      isUnsupportedLoginSessionError(
+        new ApiRequestError(409, "login_unsupported", "Interactive login unsupported"),
+      ),
+    ).toBe(true);
+    expect(
+      isUnsupportedLoginSessionError(
+        new ApiRequestError(409, "login_already_running", "Login already running"),
+      ),
+    ).toBe(false);
+    expect(
+      isUnsupportedLoginSessionError(new ApiRequestError(501, "not_implemented", "Unsupported")),
+    ).toBe(true);
   });
 });

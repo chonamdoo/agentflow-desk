@@ -565,6 +565,7 @@ export function isUnsupportedLoginSessionError(error: unknown): boolean {
     error.status === 400 ||
     error.status === 404 ||
     error.status === 405 ||
+    (error.status === 409 && error.code === "login_unsupported") ||
     error.status === 501 ||
     error.code === "capability_unavailable"
   );
