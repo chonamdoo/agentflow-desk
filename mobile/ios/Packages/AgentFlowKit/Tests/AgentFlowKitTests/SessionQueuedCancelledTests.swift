@@ -503,6 +503,16 @@ final class SessionQueuedCancelledTests: XCTestCase {
         )
         XCTAssertTrue(visibleOnlyDuplicate.isEmpty)
 
+        let queuedMessageBubble = try XCTUnwrap(detail.messages.first { $0.id == "m-q1" })
+        XCTAssertEqual(
+            ProjectSessionView.matchedQueuedMessage(for: queuedMessageBubble, in: detail.queuedMessages)?.id,
+            "turn-t-q1"
+        )
+        let assistantMessage = try XCTUnwrap(detail.messages.first { $0.id == "m-a" })
+        XCTAssertNil(
+            ProjectSessionView.matchedQueuedMessage(for: assistantMessage, in: detail.queuedMessages)
+        )
+
         #if os(macOS)
         let runningSession = detail.session
         var duplicateOnlyState = ProjectSessionState(
@@ -512,10 +522,16 @@ final class SessionQueuedCancelledTests: XCTestCase {
             messages: detail.messages
         )
         duplicateOnlyState.queuedMessages = [try XCTUnwrap(detail.queuedMessages.first)]
+        var sentNowIds: [String] = []
         let duplicateOnlyStore = ProjectSessionStore(
             initialState: duplicateOnlyState,
             reducer: ProjectSessionReducer()
-        ) { _, _ in }
+        ) { effect, _ in
+            if case .postSendQueuedNow(let sessionId, let messageId) = effect {
+                XCTAssertEqual(sessionId, "s-dedup")
+                sentNowIds.append(messageId)
+            }
+        }
         let duplicateOnlyScreen = HostedScreen(
             ProjectSessionView(
                 sessionId: "s-dedup",
@@ -529,9 +545,80 @@ final class SessionQueuedCancelledTests: XCTestCase {
             height: 1200
         )
         defer { duplicateOnlyScreen.close() }
-        XCTAssertTrue(duplicateOnlyScreen.shows("중복 방지 대기 말"))
+        XCTAssertEqual(
+            duplicateOnlyScreen.texts().filter { $0 == "중복 방지 대기 말" }.count,
+            1
+        )
         XCTAssertTrue(duplicateOnlyScreen.shows("답변이 끝나면 이어서 볼게요"))
         XCTAssertNil(duplicateOnlyScreen.element("session-queued-message-bubble"))
+        XCTAssertNotNil(duplicateOnlyScreen.element("session-queue-send-now"))
+        XCTAssertNotNil(duplicateOnlyScreen.element("session-queue-hold"))
+        XCTAssertNotNil(duplicateOnlyScreen.element("session-queue-cancel"))
+        XCTAssertNotNil(duplicateOnlyScreen.element("session-queue-stop-warning"))
+
+        XCTAssertTrue(duplicateOnlyScreen.press("session-queue-hold"))
+        XCTAssertEqual(duplicateOnlyStore.state.heldQueuedMessageIds, ["turn-t-q1"])
+
+        XCTAssertTrue(duplicateOnlyScreen.press("session-queue-send-now"))
+        XCTAssertEqual(sentNowIds, ["turn-t-q1"])
+        XCTAssertEqual(duplicateOnlyStore.state.queueActionMessageId, "turn-t-q1")
+        XCTAssertFalse(duplicateOnlyScreen.isEnabled("session-queue-send-now"))
+        XCTAssertFalse(duplicateOnlyScreen.isEnabled("session-queue-hold"))
+        XCTAssertFalse(duplicateOnlyScreen.isEnabled("session-queue-cancel"))
+
+        var cancelledIds: [String] = []
+        let cancelStore = ProjectSessionStore(
+            initialState: duplicateOnlyState,
+            reducer: ProjectSessionReducer()
+        ) { effect, _ in
+            if case .deleteQueuedMessage(let sessionId, let messageId, let restoredText, _) = effect {
+                XCTAssertEqual(sessionId, "s-dedup")
+                XCTAssertEqual(restoredText, "중복 방지 대기 말")
+                cancelledIds.append(messageId)
+            }
+        }
+        let cancelScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-dedup",
+                projectName: "P",
+                initialTitle: "중복",
+                store: cancelStore,
+                cachedSession: runningSession,
+                sessionScope: .standard
+            ),
+            width: 390,
+            height: 1200
+        )
+        defer { cancelScreen.close() }
+        XCTAssertTrue(cancelScreen.press("session-queue-cancel"))
+        XCTAssertEqual(cancelledIds, ["turn-t-q1"])
+
+        let roDuplicateStore = ProjectSessionStore(
+            initialState: duplicateOnlyState,
+            reducer: ProjectSessionReducer()
+        ) { _, _ in }
+        let roDuplicateScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-dedup",
+                projectName: "P",
+                initialTitle: "중복",
+                store: roDuplicateStore,
+                cachedSession: runningSession,
+                sessionScope: .readonly
+            ),
+            width: 390,
+            height: 1200
+        )
+        defer { roDuplicateScreen.close() }
+        XCTAssertEqual(
+            roDuplicateScreen.texts().filter { $0 == "중복 방지 대기 말" }.count,
+            1
+        )
+        XCTAssertTrue(roDuplicateScreen.shows("답변이 끝나면 이어서 볼게요"))
+        XCTAssertNil(roDuplicateScreen.element("session-queue-send-now"))
+        XCTAssertNil(roDuplicateScreen.element("session-queue-hold"))
+        XCTAssertNil(roDuplicateScreen.element("session-queue-cancel"))
+        XCTAssertNil(roDuplicateScreen.element("session-queue-stop-warning"))
 
         var mixedState = ProjectSessionState(
             sessionId: "s-dedup",
@@ -557,8 +644,14 @@ final class SessionQueuedCancelledTests: XCTestCase {
             height: 1200
         )
         defer { mixedScreen.close() }
-        XCTAssertTrue(mixedScreen.shows("중복 방지 대기 말"))
-        XCTAssertTrue(mixedScreen.shows("별도 대기열 항목"))
+        XCTAssertEqual(
+            mixedScreen.texts().filter { $0 == "중복 방지 대기 말" }.count,
+            1
+        )
+        XCTAssertEqual(
+            mixedScreen.texts().filter { $0 == "별도 대기열 항목" }.count,
+            1
+        )
         XCTAssertNotNil(mixedScreen.element("session-queued-message-bubble"))
         XCTAssertNil(mixedScreen.element("session-queue-earlier-toggle"))
         #endif

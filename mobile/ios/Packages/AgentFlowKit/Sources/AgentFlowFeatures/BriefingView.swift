@@ -170,7 +170,8 @@ public struct BriefingView: View {
                     conversationCanvas(
                         boardState: boardState,
                         orchestratorState: state,
-                        isConnected: isConnected
+                        isConnected: isConnected,
+                        isUnreachable: isUnreachable
                     )
                     #if os(iOS)
                     .background(ChatBottomAnchor(tracker: activeScrollToEnd))
@@ -622,15 +623,17 @@ public struct BriefingView: View {
     static func canRestoreUnsent(
         canEditWorkspace: Bool,
         isConnected: Bool,
+        isUnreachable: Bool,
         estopActive: Bool
     ) -> Bool {
-        canEditWorkspace && isConnected && !estopActive
+        canEditWorkspace && isConnected && !isUnreachable && !estopActive
     }
 
     private func conversationCanvas(
         boardState: BoardState,
         orchestratorState: OrchestratorState,
-        isConnected: Bool
+        isConnected: Bool,
+        isUnreachable: Bool
     ) -> some View {
         let latestChoiceId = OrchestratorState.latestChoiceMessageId(in: orchestratorState.messages)
         let regularMessages = orchestratorState.messages.filter { !($0.role == .user && $0.turnState == .queued) }
@@ -639,6 +642,7 @@ public struct BriefingView: View {
         let allowRestoreUnsent = Self.canRestoreUnsent(
             canEditWorkspace: connection.state.canEditWorkspace,
             isConnected: isConnected,
+            isUnreachable: isUnreachable,
             estopActive: estopActive
         )
         let choiceBlocked = !canSubmit || orchestratorState.isSending || orchestratorState.showsThinkingIndicator

@@ -1351,10 +1351,20 @@ final class HomeProjectStartPhaseATests: XCTestCase {
             "아직 보내지 않았어요"
         )
         XCTAssertFalse(
-            BriefingView.canRestoreUnsent(canEditWorkspace: false, isConnected: true, estopActive: false)
+            BriefingView.canRestoreUnsent(
+                canEditWorkspace: false,
+                isConnected: true,
+                isUnreachable: false,
+                estopActive: false
+            )
         )
         XCTAssertTrue(
-            BriefingView.canRestoreUnsent(canEditWorkspace: true, isConnected: true, estopActive: false)
+            BriefingView.canRestoreUnsent(
+                canEditWorkspace: true,
+                isConnected: true,
+                isUnreachable: false,
+                estopActive: false
+            )
         )
 
         #if os(macOS)
@@ -1433,6 +1443,75 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         defer { roScreen.close() }
         XCTAssertTrue(roScreen.shows("보내지 않은 말이에요. 첨부는 다시 골라 주세요."))
         XCTAssertNil(roScreen.element("home-msg-restore-button"))
+        #endif
+    }
+
+    @MainActor
+    func testBriefingViewHidesRestoreUnsentButtonWhenConnectionIsUnreachable() throws {
+        XCTAssertFalse(
+            BriefingView.canRestoreUnsent(
+                canEditWorkspace: true,
+                isConnected: true,
+                isUnreachable: true,
+                estopActive: false
+            )
+        )
+
+        #if os(macOS)
+        let profile = RemoteHostProfile(
+            id: "https://home-unreachable.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://home-unreachable.tail.ts.net")),
+            scope: .standard
+        )
+        var connectionState = ConnectionState(
+            profiles: [profile],
+            activeProfileId: profile.id
+        )
+        connectionState.requiresRepair = false
+        connectionState.health = nil
+        connectionState.isCheckingHealth = false
+        connectionState.errorMessage = "서버에 연결할 수 없어요"
+        XCTAssertTrue(connectionState.canEditWorkspace)
+
+        let connection = ConnectionStore(
+            initialState: connectionState,
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        let orchestrator = OrchestratorStore(
+            initialState: OrchestratorState(
+                sessionId: "orch-unreachable",
+                messages: [
+                    OrchestratorMessage(
+                        id: "m-user-cancelled",
+                        turnId: "t-1",
+                        role: .user,
+                        text: "연결 끊김 취소 말",
+                        rawText: "연결 끊김 취소 말",
+                        timestamp: Date(),
+                        turnState: .cancelled,
+                        hasAttachments: false
+                    )
+                ]
+            ),
+            reducer: OrchestratorReducer()
+        ) { _, _ in }
+        let boardStore = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let screen = HostedScreen(
+            BriefingView(
+                board: boardStore,
+                orchestrator: orchestrator,
+                connection: connection,
+                unreadCount: 0,
+                qaPendingCount: 0,
+                estopActive: false
+            ),
+            width: 390,
+            height: 1600
+        )
+        defer { screen.close() }
+        XCTAssertTrue(screen.shows("보내지 않은 말이에요."))
+        XCTAssertNil(screen.element("home-msg-restore-button"))
         #endif
     }
 }

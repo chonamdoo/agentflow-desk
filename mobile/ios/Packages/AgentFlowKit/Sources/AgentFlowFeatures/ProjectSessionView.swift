@@ -379,6 +379,12 @@ public struct ProjectSessionView: View {
         )
     }
 
+    private var isReadonlyScope: Bool {
+        sessionScope == nil
+            || sessionScope == .readonly
+            || connectionStore?.state.activeProfile?.scope == .readonly
+    }
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && connectionStore?.state.activeProfile?.scope != .readonly
@@ -621,7 +627,7 @@ public struct ProjectSessionView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
-                queuedMessagesSection(state: state, disconnected: disconnected, palette: palette)
+                queuedMessagesSection(state: state, session: session, disconnected: disconnected, palette: palette)
                 if !liveSurfaceModel.isShowingOverlay, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
                     NaraNote(
                         message: notice,
@@ -1006,7 +1012,14 @@ public struct ProjectSessionView: View {
         } else if isTurnInFlight {
             turnProgressRow(state: state, session: session)
         }
+        let isQueueBusy = state.queueActionMessageId != nil
+        let canActOnQueued = canCompose
+            && !disconnected
+            && !state.accessState.isUnavailable
+            && session?.isArchived != true
+            && !isQueueBusy
         ForEach(queuedUserMessages) { message in
+            let matchedQueued = Self.matchedQueuedMessage(for: message, in: state.queuedMessages)
             if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
             messageCard(
                 message,
@@ -1014,7 +1027,10 @@ public struct ProjectSessionView: View {
                 canChoose: false,
                 isDisconnected: disconnected,
                 isSessionActive: isSessionActive,
-                onRestoreUnsent: nil
+                onRestoreUnsent: nil,
+                matchedQueuedMessage: matchedQueued,
+                isQueuedHeld: matchedQueued.map { state.heldQueuedMessageIds.contains($0.id) } ?? false,
+                canActOnQueued: canActOnQueued
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
         }
@@ -1204,6 +1220,21 @@ public struct ProjectSessionView: View {
         }
     }
 
+    static func matchedQueuedMessage(
+        for message: ProjectSessionMessage,
+        in queuedMessages: [QueuedSessionMessage]
+    ) -> QueuedSessionMessage? {
+        guard message.role == .user,
+              message.turnState == .queued,
+              let cleanTurnId = message.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cleanTurnId.isEmpty else {
+            return nil
+        }
+        return queuedMessages.first { queued in
+            queued.resolvedTurnId == cleanTurnId || queued.id == cleanTurnId
+        }
+    }
+
     static func visibleQueuedMessages(
         queuedMessages: [QueuedSessionMessage],
         messages: [ProjectSessionMessage]
@@ -1225,8 +1256,74 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
+    private func queuedActionControls(
+        messageId: String,
+        isHeld: Bool,
+        canAct: Bool,
+        showStatusLabel: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        if !isReadonlyScope {
+            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if showStatusLabel {
+                        Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                    Button {
+                        store.send(.sendQueuedMessageNow(messageId: messageId))
+                    } label: {
+                        Text("지금 보내기")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAct)
+                    .accessibilityIdentifier("session-queue-send-now")
+                    Button {
+                        store.send(.holdQueuedMessage(messageId: messageId))
+                    } label: {
+                        Text("끝난 뒤")
+                            .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
+                            .foregroundStyle(isHeld ? palette.fg : palette.fg2)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAct)
+                    .accessibilityIdentifier("session-queue-hold")
+                    Button {
+                        store.send(.cancelQueuedMessage(messageId: messageId))
+                    } label: {
+                        Text("취소")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAct)
+                    .accessibilityIdentifier("session-queue-cancel")
+                }
+                Text("지금 보내면 하던 답을 멈춰요")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityIdentifier("session-queue-stop-warning")
+            }
+        } else if showStatusLabel {
+            Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                .font(AgentFlowFont.xxxs)
+                .foregroundStyle(palette.fg3)
+        }
+    }
+
+    @ViewBuilder
     private func queuedMessagesSection(
         state: ProjectSessionState,
+        session: ProjectSessionSummary?,
         disconnected: Bool,
         palette: AgentFlowPalette
     ) -> some View {
@@ -1238,7 +1335,11 @@ public struct ProjectSessionView: View {
             let earlier = Array(visibleQueued.dropLast())
             let isHeld = state.heldQueuedMessageIds.contains(latest.id)
             let isBusy = state.queueActionMessageId != nil
-            let canAct = canCompose && !disconnected && !state.accessState.isUnavailable && !isBusy
+            let canAct = canCompose
+                && !disconnected
+                && !state.accessState.isUnavailable
+                && session?.isArchived != true
+                && !isBusy
             let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
                 if !earlier.isEmpty {
@@ -1273,51 +1374,13 @@ public struct ProjectSessionView: View {
                         .padding(.vertical, AgentFlowSpace.u2)
                         .background(bubbleShape.fill(palette.hov))
                         .overlay(bubbleShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg3)
-                        Button {
-                            store.send(.sendQueuedMessageNow(messageId: latest.id))
-                        } label: {
-                            Text("지금 보내기")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                                .foregroundStyle(palette.fg)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAct)
-                        .accessibilityIdentifier("session-queue-send-now")
-                        Button {
-                            store.send(.holdQueuedMessage(messageId: latest.id))
-                        } label: {
-                            Text("끝난 뒤")
-                                .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
-                                .foregroundStyle(isHeld ? palette.fg : palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAct)
-                        .accessibilityIdentifier("session-queue-hold")
-                        Button {
-                            store.send(.cancelQueuedMessage(messageId: latest.id))
-                        } label: {
-                            Text("취소")
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAct)
-                        .accessibilityIdentifier("session-queue-cancel")
-                    }
-                    Text("지금 보내면 하던 답을 멈춰요")
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.fg3)
-                        .accessibilityIdentifier("session-queue-stop-warning")
+                    queuedActionControls(
+                        messageId: latest.id,
+                        isHeld: isHeld,
+                        canAct: canAct,
+                        showStatusLabel: true,
+                        palette: palette
+                    )
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1334,7 +1397,10 @@ public struct ProjectSessionView: View {
         canChoose: Bool,
         isDisconnected: Bool,
         isSessionActive: Bool = false,
-        onRestoreUnsent: ((String) -> Void)? = nil
+        onRestoreUnsent: ((String) -> Void)? = nil,
+        matchedQueuedMessage: QueuedSessionMessage? = nil,
+        isQueuedHeld: Bool = false,
+        canActOnQueued: Bool = false
     ) -> some View {
         if message.role == .user {
             let isQueued = message.turnState == .queued
@@ -1365,6 +1431,15 @@ public struct ProjectSessionView: View {
                             .accessibilityIdentifier(
                                 isQueued ? "session-msg-queued-caption" : "session-msg-cancelled-caption"
                             )
+                    }
+                    if isQueued, let matchedQueuedMessage {
+                        queuedActionControls(
+                            messageId: matchedQueuedMessage.id,
+                            isHeld: isQueuedHeld,
+                            canAct: canActOnQueued,
+                            showStatusLabel: false,
+                            palette: palette
+                        )
                     }
                     if isCancelled,
                        let onRestoreUnsent,
