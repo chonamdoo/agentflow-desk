@@ -14,6 +14,7 @@ import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.prefs.ReadAloudScope
 import com.agentflow.mobile.ui.FinishedAnswers
 import com.agentflow.mobile.ui.LocalSpeaker
 import com.agentflow.mobile.ui.ReadFinishedAnswers
@@ -204,6 +205,70 @@ class ReadAloudTest {
         )
         assertEquals(listOf("가나 다라", "마바"), spokenChunks("가나 다라 마바", 5))
         assertEquals(listOf("abc", "def", "gh"), spokenChunks("abcdefgh", 3))
+        assertEquals(emptyList<String>(), spokenChunks("   ", 10))
+        assertEquals(emptyList<String>(), spokenChunks("abc", 0))
+    }
+
+    @Test
+    fun nestedFencedIndentedAndPreCodeBlocksAreNotSpoken() {
+        val nested = "앞이에요.\n````markdown\n```kotlin\nval secret = 1\n```\n````\n뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(nested))
+
+        val nestedTilde = "앞이에요.\n~~~~~\n~~~\nsecret\n~~~\n~~~~~\n뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(nestedTilde))
+
+        val indented = "앞이에요.\n    val secret = 1\n\tval secret2 = 2\n뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(indented))
+
+        val nestedList = "앞이에요.\n- 항목\n    - 하위 항목"
+        assertEquals("앞이에요. 항목 하위 항목", speechText(nestedList))
+
+        val preCode = "앞이에요.\n<pre><code class=\"kotlin\">\nval secret = 1\n</code></pre>\n뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(preCode))
+
+        val unclosedPre = "앞이에요.\n<pre><code>val secret = 1"
+        assertEquals("앞이에요.", speechText(unclosedPre))
+
+        val inlineFence = "앞이에요. ```val secret = 1``` 뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(inlineFence))
+
+        val numberedIndentedFence = "1. 예시예요.\n    ```kotlin\n    val secret = 1\n    ```\n뒤예요."
+        assertEquals("예시예요. 뒤예요.", speechText(numberedIndentedFence))
+
+        val blockquoteFence = "> 앞이에요.\n> ```\n> rm -rf /\n> ```\n> 뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(blockquoteFence))
+
+        val quotedLineInsidePlainFence = "앞이에요.\n```\n> ```\nval secret = 1\n```\n뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(quotedLineInsidePlainFence))
+
+        val indentedLineInsidePlainFence = "앞이에요.\n```\n    ```\nval secret = 1\n```\n뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(indentedLineInsidePlainFence))
+
+        val indentedTwoSpaceOpeningFence = "앞이에요.\n  ```\n    ```\nval secret = 1\n  ```\n뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(indentedTwoSpaceOpeningFence))
+    }
+
+    @Test
+    fun summaryScopeShortensLongAnswersAndFullKeepsThem() {
+        val long = "첫 문장이에요. 둘째 문장이에요. " + "셋째 문장이 이어져요. ".repeat(30)
+        assertEquals("첫 문장이에요. 둘째 문장이에요.", speechText(long, ReadAloudScope.SUMMARY))
+        assertEquals(long.trim(), speechText(long, ReadAloudScope.FULL))
+    }
+
+    @Test
+    fun blankOrCodeOnlyAnswersSpeakNothingAndClosedSpeakerIgnoresLateInit() {
+        assertEquals("", speechText(""))
+        assertEquals("", speechText("   \n\t  "))
+        assertEquals("", speechText("```kotlin\nval x = 1\n```"))
+
+        val engine = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow = shadowOf(engine)
+        val speaker = Speaker()
+        speaker.attach(engine)
+        speaker.close()
+        speaker.ready(engine)
+        speaker.speak("닫힌 뒤에는 읽지 않아요")
+        assertNull(shadow.lastSpokenText)
     }
 
     private fun readySpeaker(): Pair<Speaker, ShadowTextToSpeech> {

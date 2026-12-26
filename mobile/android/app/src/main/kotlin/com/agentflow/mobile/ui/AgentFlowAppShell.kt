@@ -1899,6 +1899,7 @@ fun AgentFlowAppShell(
                         prefs = prefs,
                         onNotifications = settingsViewModel::setNotifications,
                         onReadAloud = settingsViewModel::setReadAloud,
+                        onReadAloudScope = settingsViewModel::setReadAloudScope,
                         onQuietHours = settingsViewModel::setQuietHours,
                         onQuietRange = settingsViewModel::setQuietRange,
                         onDisplayMode = settingsViewModel::setDisplayMode,

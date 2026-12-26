@@ -110,6 +110,7 @@ import com.agentflow.mobile.domain.usecase.withoutDamagedReplacements
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.prefs.ReadAloudScope
 import java.time.LocalTime
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.supervisorScope
@@ -783,6 +784,7 @@ class BotLiveViewModel @Inject constructor(
     private var botGeneration = 0L
     private var loadHistoryGeneration = 0L
     private var freshEpoch = 0
+    private var hasSeenRealtimeDisconnect = false
     private var genUiHydrateGeneration = 0L
     private var hydratedGenUiBotId: String? = null
     private var hydratedGenUiBlocks: List<GenUiGateResult> = emptyList()
@@ -1127,6 +1129,7 @@ class BotLiveViewModel @Inject constructor(
             historySyncJob = null
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
+            hasSeenRealtimeDisconnect = false
             freshEpoch += 1
             mutableState.value = BotLiveUiState(
                 bot = bot,
@@ -1681,8 +1684,17 @@ class BotLiveViewModel @Inject constructor(
 
     private fun handleRealtimeEvent(botId: String, event: DeskRealtimeEvent) {
         val intent = when (event) {
+            is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
+                if (!hasSeenRealtimeDisconnect) freshEpoch += 1
+                hasSeenRealtimeDisconnect = true
+                return
+            }
             is DeskRealtimeEvent.Reconnected -> {
-                if (event.reason != "ws_connected") freshEpoch += 1
+                val isRealReconnect = !event.sameConnection && (event.reason != "ws_connected" || hasSeenRealtimeDisconnect)
+                if (isRealReconnect) {
+                    hasSeenRealtimeDisconnect = false
+                    freshEpoch += 1
+                }
                 refreshHistory(botId)
                 return
             }
@@ -3667,6 +3679,7 @@ class SettingsViewModel @Inject constructor(
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
+    fun setReadAloudScope(scope: ReadAloudScope) = devicePrefs.setReadAloudScope(scope)
     fun setQuietHours(value: Boolean) {
         devicePrefs.setQuietHours(value)
         syncQuietHours()

@@ -71,8 +71,10 @@ private val HTML_TAG = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+private val PRE_BLOCK = Regex("<pre\\b[^>]*>[\\s\\S]*?(?:</pre>|\\z)", RegexOption.IGNORE_CASE)
+private val INDENTED_LIST_ITEM = Regex("^\\s*(?:[-*+]|\\d+\\.)\\s+")
+
 private val SPOKEN_AS = listOf(
-    Regex("(```|~~~)[\\s\\S]*?(\\1|\\z)") to " ",
     Regex("`([^`]+)`") to "$1",
     Regex("!\\[[^\\]]*\\]\\([^)]*\\)") to " ",
     Regex("\\[([^\\]]+)\\]\\([^)]*\\)") to "$1",
@@ -89,8 +91,159 @@ private val SPOKEN_AS = listOf(
     Regex("\\s+") to " ",
 )
 
+private data class OpenFence(
+    val char: Char,
+    val count: Int,
+    val blockquoteDepth: Int,
+    val maxClosingIndent: Int,
+)
+
+private data class FenceRun(
+    val start: Int,
+    val end: Int,
+    val char: Char,
+    val count: Int,
+)
+
+private fun removeCodeBlocks(markdown: String): String {
+    val kept = mutableListOf<String>()
+    var fence: OpenFence? = null
+    for (line in markdown.split('\n')) {
+        val active = fence
+        if (active != null) {
+            if (isClosingFence(line, active)) fence = null
+            continue
+        }
+        val (depth, strippedForFence) = stripBlockquotePrefix(line)
+        var openedFence: OpenFence? = null
+        val opened = consumeInlineFences(strippedForFence, depth) { openedFence = it }
+        fence = openedFence
+        if (opened != null) {
+            if (fence == null && isIndentedCodeLine(line)) continue
+            kept += opened
+        }
+    }
+    return PRE_BLOCK.replace(kept.joinToString("\n"), " ")
+}
+
+private fun stripBlockquotePrefix(line: String): Pair<Int, String> {
+    var idx = 0
+    var depth = 0
+    while (idx < line.length) {
+        var scan = idx
+        while (scan < line.length && (line[scan] == ' ' || line[scan] == '\t')) scan += 1
+        if (scan >= line.length || line[scan] != '>') break
+        depth += 1
+        scan += 1
+        if (scan < line.length && line[scan] == ' ') scan += 1
+        idx = scan
+    }
+    return depth to line.substring(idx)
+}
+
+private fun leadingIndentWidth(text: String): Pair<Int, Int> {
+    var idx = 0
+    var width = 0
+    while (idx < text.length) {
+        when (text[idx]) {
+            ' ' -> width += 1
+            '\t' -> width += 4
+            else -> break
+        }
+        idx += 1
+    }
+    return width to idx
+}
+
+private fun isClosingFence(line: String, active: OpenFence): Boolean {
+    val (depth, stripped) = stripBlockquotePrefix(line)
+    if (depth != active.blockquoteDepth) return false
+    val (indent, idxStart) = leadingIndentWidth(stripped)
+    if (indent > active.maxClosingIndent) return false
+    var idx = idxStart
+    var run = 0
+    while (idx < stripped.length && stripped[idx] == active.char) {
+        run += 1
+        idx += 1
+    }
+    if (run < active.count) return false
+    return (idx until stripped.length).all { i ->
+        val ch = stripped[i]
+        ch == ' ' || ch == '\t' || ch == '\r'
+    }
+}
+
+private fun consumeInlineFences(
+    line: String,
+    blockquoteDepth: Int,
+    onOpen: (OpenFence) -> Unit,
+): String? {
+    val output = StringBuilder()
+    var cursor = 0
+    while (cursor < line.length) {
+        val run = nextFenceRun(line, cursor)
+        if (run == null) {
+            output.append(line, cursor, line.length)
+            return output.toString()
+        }
+        val prefix = line.substring(cursor, run.start)
+        val close = nextFenceRun(line, run.end, required = run.char, minCount = run.count)
+        if (close != null) {
+            output.append(prefix)
+            output.append(' ')
+            cursor = close.end
+        } else {
+            val onlyIndentBefore = cursor == 0 && prefix.all { it == ' ' || it == '\t' }
+            val openingIndent = if (onlyIndentBefore) leadingIndentWidth(prefix).first else 0
+            onOpen(
+                OpenFence(
+                    char = run.char,
+                    count = run.count,
+                    blockquoteDepth = blockquoteDepth,
+                    maxClosingIndent = if (openingIndent <= 3) 3 else openingIndent + 3,
+                ),
+            )
+            output.append(prefix)
+            return output.toString().takeIf { it.isNotBlank() }
+        }
+    }
+    return output.toString()
+}
+
+private fun nextFenceRun(
+    line: String,
+    from: Int,
+    required: Char? = null,
+    minCount: Int = 3,
+): FenceRun? {
+    var idx = from
+    while (idx < line.length) {
+        val ch = line[idx]
+        if ((ch == '`' || ch == '~') && (required == null || required == ch)) {
+            var end = idx
+            var count = 0
+            while (end < line.length && line[end] == ch) {
+                count += 1
+                end += 1
+            }
+            if (count >= minCount) return FenceRun(idx, end, ch, count)
+            idx = end
+        } else {
+            idx += 1
+        }
+    }
+    return null
+}
+
+private fun isIndentedCodeLine(line: String): Boolean {
+    if (!line.startsWith("    ") && !line.startsWith("\t")) return false
+    return !INDENTED_LIST_ITEM.containsMatchIn(line)
+}
+
 internal fun speechText(markdown: String, scope: ReadAloudScope = ReadAloudScope.FULL): String {
-    val plain = SPOKEN_AS.fold(withoutThinking(markdown)) { text, (pattern, spoken) -> pattern.replace(text, spoken) }.trim()
+    if (markdown.isBlank()) return ""
+    val withoutCode = removeCodeBlocks(withoutThinking(markdown))
+    val plain = SPOKEN_AS.fold(withoutCode) { text, (pattern, spoken) -> pattern.replace(text, spoken) }.trim()
     if (plain.length <= scope.maxChars) return plain
     var spoken = ""
     for (sentence in plain.split(Regex("(?<=[.!?])\\s+")).take(scope.maxSentences)) {
