@@ -651,6 +651,16 @@ export const enSettings = {
   "settings.network.pw.setToast": "Password set",
   "settings.network.pw.changedToast": "Password changed, every device signed out",
   "settings.network.pw.failed": "Password not saved",
+  "settings.network.pw.unprotected": "This password doesn't protect access right now.",
+  "settings.network.pw.delete": "Delete saved password",
+  "settings.network.pw.deleteTitle": "Delete saved password?",
+  "settings.network.pw.deleteDesc":
+    "The saved password will be deleted. It isn't protecting access right now. Connect your phone over Tailscale.",
+  "settings.network.pw.deleteConfirm": "Delete",
+  "settings.network.pw.deleteCancel": "Cancel",
+  "settings.network.pw.deletedToast": "Saved password deleted",
+  "settings.network.pw.deleteUnsupported": "This server can't delete the saved password",
+  "settings.network.pw.deleteFailed": "Couldn't delete the password",
   "settings.network.pw.signsOut": "Changing it signs out every phone and tablet.",
   "settings.network.pw.rule":
     "Use at least {min} characters. A short sentence or a few random words works well. Very common passwords, repeated characters and simple sequences such as abcdef… or 12345… are refused.",
@@ -667,7 +677,7 @@ export const enSettings = {
   "settings.network.addressesOffDesc":
     "Right now only this computer can open these. Connect your phone over Tailscale.",
   "settings.network.vpnTip":
-    "A Tailscale address appears here by itself when Tailscale is on. Tip: on your phone, open Nara and use 'Add to Home Screen'.",
+    "When you turn on Tailscale mobile ingress, your Tailscale address appears here.",
   "settings.network.signedInDevices": "Signed-in devices",
   "settings.network.signedInDevicesDesc":
     "Each device stays signed in for 90 days, or until you sign it out.",
