@@ -318,6 +318,14 @@ pub(super) struct Summary {
 }
 
 impl Summary {
+    pub(super) fn is_cli(&self) -> bool {
+        self.axis == Some(Axis::Cli)
+    }
+
+    pub(super) fn is_cli_for(&self, providers: &[Provider]) -> bool {
+        self.is_cli() && providers.contains(&self.provider)
+    }
+
     pub(super) fn without_recommendation(&self) -> Self {
         let mut out = self.clone();
         if out.decision == "recommend" {

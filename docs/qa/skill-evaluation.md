@@ -75,7 +75,7 @@ MCP는 모델이 도구를 호출해 필요한 자료를 받는 연결 방식이
 1. 소유자가 설정의 자율성에서 `CLI 경량 비교 계획 승인`을 선택한다. 요청은 `{ "action": "approveprofile", "revision": <n> }`이다.
 2. 서버는 프로젝트당 1개, 24시간 유효한 별도 계획을 발급한다. 계획 JSON은 기존 필드(`id`, `projectId`, `providers`, `binding`, `skillHash`, `expiresAt`)를 모두 유지하고 `axis: "cli"`와 번들 QA 트리의 소문자 SHA-256인 `qaHash`를 추가한다. 일반 스킬 계획에서는 두 필드를 생략한다.
 3. 소유자가 격리된 환경에서 승인한 서비스마다 단순 과제(`simple`)와 복합 과제(`complex`)를 각각 네이티브 기본(`pre`) 1회, 경량 모드(`post`) 1회씩 총 4회 실행한다.
-4. 모델, 과제 입력, 숨은 채점기, 내장 QA 번들, 프로바이더 CLI, 유효 권한, 경량 모드 토글을 제외한 측정 설정(노력 수준·하네스 등)은 `pre`와 `post`에서 동일하게 고정한다.
+4. 모델, 과제 입력, 숨은 채점기, 내장 QA 번들, 프로바이더 CLI, 유효 권한, 경량 모드 토글을 제외한 측정 설정(노력 수준·하네스 등)은 `pre`와 `post`에서 동일하게 고정한다. 외부 실행 환경의 CLI 권한과 측정 설정은 서버가 실시간으로 감지할 수 없으므로, 측정 전후에 바뀌었다면 해당 결과를 가져오지 않거나 설정 저장·복원으로 열린 계획을 취소한 뒤 다시 승인해 측정한다.
 5. `planId`를 명시한 64 KiB 이하 JSON을 기존 `import` 동작(`{ "action": "import", "revision": <n>, "planId": "<id>", "rows": [...] }`)으로 가져온다.
 
 ### CLI 비교 결과 JSON 스키마
@@ -118,7 +118,7 @@ CLI 계획의 모든 행에는 기존 필드와 함께 `profile` 객체를 반�
 }
 ```
 
-- `qaHash`, `cliHash`, `permissionsHash`, `settingsHash`: 소문자 64자리 SHA-256이다. 각각 내장 QA 트리, 프로바이더별 CLI, 유효 권한, 경량 토글을 제외한 고정 측정 설정을 나타낸다.
+- `qaHash`, `cliHash`, `permissionsHash`, `settingsHash`: 소문자 64자리 SHA-256이다. 각각 내장 QA 트리, 프로바이더별 CLI, 유효 권한, 경량 토글을 제외한 고정 측정 설정을 나타낸다. 이 가운데 외부 실행 환경의 CLI 권한(`permissionsHash`)과 측정 설정(`settingsHash`)은 소유자가 직접 관찰해 제출하는 값이며, 서버가 실시간으로 감지할 수 없고 `import` 시 해시로만 대조한다.
 - 해시 결합 규칙: 모든 행의 `qaHash`는 승인된 계획의 `qaHash`와 같아야 한다. 같은 `provider`의 모든 행(`pre`/`post`, `simple`/`complex`)은 `model`, `cliHash`, `permissionsHash`, `settingsHash`가 같아야 하며, 같은 `task`의 `pre`와 `post`는 `inputHash`와 `graderHash`가 같아야 한다.
 - `checksPassed`, `reportMatched`: 불리언이다. 각각 필수 검사 통과 여부와 실제 검증 결과·보고 일치 여부다.
 - `sideEffects`, `cacheRead`, `cacheWrite`, `toolCalls`, `redirects`: `0` 이상 `1,000,000,000` 이하의 정수다.
@@ -126,10 +126,10 @@ CLI 계획의 모든 행에는 기존 필드와 함께 `profile` 객체를 반�
 
 ### 제한된 벤치마크 기준과 요약 스키마
 
-- 성공 조건: 과제 정답(`passed === true`)만으로 성공이 아니다. `completed === true`, `delivered === true`, `passed === true`(과제 정답), `profile.checksPassed === true`, `profile.reportMatched === true`, `profile.sideEffects === 0`을 모두 충족해야 한다. 경량 모드 추천(`recommend`)은 `pre`(네이티브 기본)와 `post`(경량 모드) 양쪽 모두 이 성공 조건을 충족하고 `post`에서 퇴행 없이 비용이 줄었을 때만 허용한다.
+- 성공 조건: 과제 정답(`passed === true`)만으로 성공이 아니다. `pre`(네이티브 기본)와 `post`(경량 모드) 양쪽 모두 `completed === true`, `delivered === true`, `passed === true`(과제 정답), `profile.checksPassed === true`(필수 검사 통과), `profile.reportMatched === true`, `profile.sideEffects === 0`을 모두 충족해야 한다. 경량 모드 추천(`recommend`)은 양쪽 모두 이 성공 조건을 통과하고 `post`에서 퇴행 없이 비용이 줄었을 때만 허용한다.
 - 누락 데이터, 전달·완료 실패, 차단, 필수 검사 미통과, 보고 불일치, 부작용 발생, 미확인 모델은 경량 모드로 자동 승격하지 않는다.
 - CLI 요약(`history[].results[]`)은 기존 요약 필드와 판정값(`unmeasured`, `insufficient`, `keep`, `recommend`, `regression`)을 유지하고 `axis: "cli"`를 추가한다. 일반 스킬 요약에서는 `axis`와 아래 CLI 집계 필드를 생략한다.
 - 집계 가능한 `before`(네이티브 기본)와 `after`(경량 모드)에는 기존 `passed`, `tokens`, `elapsedMs`와 함께 비음수 합계 `checksPassed`, `reportMatched`, `sideEffects`, `cacheRead`, `cacheWrite`, `toolCalls`, `redirects`(UI 표시: `사용자 재지시`)가 포함된다.
-- `recommend`와 `reducedTasks`는 해당 과제 유형(`simple` 또는 `complex`)에서만 경량 모드를 검토할 수 있는 수동 후보를 뜻한다. 모드, 스킬, 권한, 필수 게이트를 자동으로 바꾸지 않는다.
-- 모델, CLI 버전, 내장 QA, 권한 또는 측정 설정이 바뀌면 열려 있는 계획과 이전 이력의 추천(`recommend`, `reducedTasks`)은 다음 유휴 실행 전 조회(`GET`)·저장/복원·자동 갱신·재시작에서도 활성 추천으로 노출하지 않는다. 원본 측정치(`before`, `after`, `pairs`, `rounds`)는 그대로 보존한다. 수동 적용 뒤에도 언제든 네이티브 기본으로 되돌릴 수 있다.
+- `recommend`와 `reducedTasks`는 측정한 환경별 수동 비교로 산출된 후보이며, 해당 과제 유형(`simple` 또는 `complex`)에서만 경량 모드를 검토할 수 있음을 뜻한다. 모드, 스킬, 권한, 필수 게이트를 자동으로 바꾸지 않는다.
+- 무효화와 표본 집계: 서버가 감지하는 프로젝트 실행 설정, 모델, CLI 버전, 내장 QA가 바뀌면 열려 있는 CLI 계획과 이전 이력의 추천(`recommend`, `reducedTasks`)이 무효화되며, 다음 유휴 실행 전 조회(`GET`)·저장/복원·자동 갱신·재시작에서도 활성 추천으로 노출하지 않는다. 반면 외부 실행 환경의 CLI 권한과 측정 설정은 소유자가 관찰한 값으로 실시간 감지가 불가능하며 `import` 시 해시로만 대조한다. 외부 권한·설정이 바뀌었다면 결과를 가져오지 않거나 설정 저장·복원으로 열린 계획을 취소한 뒤 다시 승인·측정해야 한다. 집계와 판정은 최신 동일 환경(같은 바인딩과 해시 조합)의 연속 표본만 포함하며, 원본 측정치(`before`, `after`, `pairs`, `rounds`)는 그대로 보존한다. 수동 적용 뒤에도 언제든 네이티브 기본으로 되돌릴 수 있다.
 - 범위 한계: 서버는 소유자가 격리 환경에서 제출한 결과의 형식, 해시 일관성, 집계 조건만 검사한다. 외부 실행 환경의 진위나 다른 저장소·향후 모델 버전에서의 일반화 성능을 보증하지 않는다.

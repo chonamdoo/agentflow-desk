@@ -172,9 +172,11 @@ function Results({ run }: { run: Run }) {
               </div>
               {isCli && (
                 <p className="ink3">
-                  양쪽 모두 내장 QA 필수(QA 제거 아님) · 과제 정답만으로 성공이 아니며
-                  완료·전달·필수 검사·보고 일치·부작용 0건을 모두 충족해야 합니다 ·
-                  모델·CLI·QA·권한이 바뀌면 이전 비교 근거는 무효화됩니다.
+                  양쪽 모두 내장 QA 필수(QA 제거 아님) · 측정한 환경별 수동 비교입니다. 과제
+                  정답만으로 성공이 아니며, 양쪽 모두 완료·전달·필수 검사 통과·보고 일치·부작용
+                  0건을 충족해야 합니다. 감지된 프로젝트 실행 설정·모델·CLI·QA가 바뀌면 이전 추천은
+                  무효화됩니다. 외부 CLI 권한·설정은 가져오기 시 해시로만 대조하며 최신 동일 환경의
+                  연속 표본만 집계합니다.
                 </p>
               )}
               {mcp && (
@@ -192,8 +194,8 @@ function Results({ run }: { run: Run }) {
               )}
               {isCli && decision === "recommend" && (
                 <p className="ink3">
-                  해당 과제 유형의 수동 검토 후보입니다. 기본 모드·권한·필수 검사는 자동으로 바뀌지
-                  않으며 언제든 네이티브 기본으로 되돌릴 수 있습니다.
+                  측정한 환경 기준 해당 과제 유형의 수동 검토 후보입니다. 기본 모드·권한·필수 검사는
+                  자동으로 바뀌지 않으며 언제든 네이티브 기본으로 되돌릴 수 있습니다.
                 </p>
               )}
               {isCli && decision === "insufficient" && (
@@ -313,9 +315,11 @@ function CliProfileApproval({
           <AlertDialogDescription className="[overflow-wrap:anywhere]">
             {project.name}에서 {config.providers.map((id) => services[id]).join(", ")} 구독을
             사용합니다. 단순·복합 과제를 각각 네이티브 기본(pre)과 경량 모드(post)로 한 번씩 실행해
-            서비스당 4회, 총 최대 {config.providers.length * 4}회입니다. 양쪽 모두 내장 QA 검사를
-            필수로 유지하며 QA를 제거하는 실험이 아닙니다. 승인 자체로 구독을 호출하지 않으며,
-            추천이 나오더라도 설정은 자동으로 바뀌지 않고 모델·CLI·QA 변경 시 근거가 무효화됩니다.
+            서비스당 4회, 총 최대 {config.providers.length * 4}회입니다. 양쪽 모두 내장 QA와 필수
+            검사를 유지하는 환경별 수동 비교이며 QA를 제거하는 실험이 아닙니다. 승인 자체로 구독을
+            호출하지 않고 설정도 자동으로 바뀌지 않습니다. 감지된 프로젝트 실행 설정·모델·CLI·QA가
+            바뀌면 계획과 이전 추천이 무효화되며, 외부 CLI 권한·설정은 가져오기 시 해시로만
+            대조하므로 변경 시 다시 측정해야 합니다.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

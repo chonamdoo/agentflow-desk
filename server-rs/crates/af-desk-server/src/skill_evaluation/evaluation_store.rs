@@ -1,11 +1,18 @@
 use super::{
-    Action, Axis, DeskDb, Outcome, Provider, Request, Signals, State, digest, qa_hash, score,
-    skill_hash,
+    Action, Axis, DeskDb, Outcome, Provider, Reason, Request, Signals, State, digest, qa_hash,
+    score, skill_hash,
 };
+use af_desk_db::ProjectRecord;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, io::Read, path::Path, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::Path,
+    sync::Mutex,
+};
 
 pub(super) const ROOT: &str = "skill-evaluation";
 const LIMIT: u64 = 4 * 1024 * 1024;
@@ -89,6 +96,184 @@ pub(super) fn repeated(db: &DeskDb, pid: &str, provider: Provider) -> Outcome<Op
     }).map_err(|_|"storage_error")
 }
 
+#[derive(Serialize)]
+struct ProviderDefaultsScope<'a> {
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    account_id: Option<&'a str>,
+}
+
+fn provider_defaults(
+    obj: Option<&serde_json::Map<String, Value>>,
+) -> Option<ProviderDefaultsScope<'_>> {
+    let obj = obj?;
+    let provider = obj
+        .get("provider")
+        .or_else(|| obj.get("defaultProvider"))
+        .and_then(Value::as_str);
+    let model = obj
+        .get("model")
+        .or_else(|| obj.get("defaultModel"))
+        .and_then(Value::as_str);
+    let effort = obj
+        .get("effort")
+        .or_else(|| obj.get("defaultEffort"))
+        .and_then(Value::as_str);
+    let account_id = obj.get("accountId").and_then(Value::as_str);
+    (provider.is_some() || model.is_some() || effort.is_some() || account_id.is_some()).then_some(
+        ProviderDefaultsScope {
+            provider,
+            model,
+            effort,
+            account_id,
+        },
+    )
+}
+
+#[derive(Serialize)]
+struct SettingsScope<'a> {
+    execution_backend: &'a str,
+    agent_ci_env: bool,
+    autonomy_mode: &'a str,
+    autonomy: Option<&'a str>,
+    default_provider: Option<&'a str>,
+    default_model: Option<&'a str>,
+    default_effort: Option<&'a str>,
+    default_accounts: &'a BTreeMap<String, String>,
+    no_comment_policy: bool,
+    kill_switch: bool,
+    owner_autonomy_cap: Option<&'static str>,
+    unattended_autonomy_cap: Option<&'static str>,
+    default_autonomy: Option<&'static str>,
+    default_session_provider: String,
+    settings_project_autonomy: Option<&'static str>,
+    settings_project_defaults: Option<ProviderDefaultsScope<'a>>,
+    provider_project_override: Option<ProviderDefaultsScope<'a>>,
+    provider_project_agent_override: Option<ProviderDefaultsScope<'a>>,
+    provider_role_agent_defaults: Option<ProviderDefaultsScope<'a>>,
+    disabled_providers: BTreeSet<String>,
+    provider_default_models: BTreeMap<String, String>,
+    provider_allowlist: Option<BTreeSet<(String, String, String)>>,
+    token_saver_level: &'static str,
+    skills_auto_load: bool,
+    completion_checks_enabled: bool,
+    completion_checks_hash: Option<String>,
+    agy_read_only_sandbox: Option<bool>,
+    claude_force_live_preflight: Option<bool>,
+    auto_compact_threshold_percent: Option<u64>,
+    response_style_preset: String,
+    response_style_custom_hash: String,
+    factory_kill_switch: bool,
+}
+
+fn project_settings_digest(dir: &Path, project: &ProjectRecord) -> Option<String> {
+    let server = af_desk_db::settings::try_read_settings_json(dir).ok()?;
+    let default_autonomy = af_desk_db::settings::normalize_autonomy_level(
+        server
+            .get("autonomy")
+            .and_then(|a| a.get("default"))
+            .and_then(Value::as_str),
+    );
+    let default_session_provider = af_desk_db::settings::resolve_default_provider_for_kind(
+        af_desk_db::settings::DefaultProviderKind::Session,
+        &server,
+    );
+    let settings_project_entry =
+        af_desk_db::settings::read_project_settings_entry(&server, &project.id);
+    let settings_project_autonomy = settings_project_entry
+        .and_then(|entry| entry.get("autonomy").and_then(Value::as_str))
+        .and_then(|raw| af_desk_db::settings::normalize_autonomy_level(Some(raw)));
+    let provider_project_obj = server
+        .get("providers")
+        .and_then(|p| p.get("projects"))
+        .and_then(|p| p.get(&project.id))
+        .and_then(Value::as_object);
+    let provider_role_agent_obj = server
+        .get("providers")
+        .and_then(|p| p.get("roles"))
+        .and_then(|r| r.get("agent"))
+        .and_then(Value::as_object);
+    let disabled_providers = af_desk_db::settings::disabled_providers_from_settings(&server)
+        .into_iter()
+        .collect();
+    let provider_allowlist =
+        af_desk_db::settings::read_provider_allowlist(&server).map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| (entry.provider, entry.model, entry.account))
+                .collect()
+        });
+    let skills_auto_load = server
+        .get("skills")
+        .and_then(|s| s.get("autoLoad"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let completion_checks =
+        af_desk_db::completion_checks::read_project_completion_checks_setting(&server, &project.id);
+    let agy_read_only_sandbox = server
+        .get("providers")
+        .and_then(|p| p.get("agyReadOnlySandbox"))
+        .and_then(Value::as_bool);
+    let claude_force_live_preflight = server
+        .get("providers")
+        .and_then(|p| p.get("claudeForceLivePreflight"))
+        .and_then(Value::as_bool);
+    let auto_compact_threshold_percent = server
+        .pointer("/compaction/autoCompactThresholdPercent")
+        .or_else(|| server.get("autoCompactThresholdPercent"))
+        .and_then(Value::as_u64);
+    let response_style = af_desk_db::settings::read_response_style_settings(&server);
+    let factory_kill_switch = server
+        .get("factory")
+        .and_then(|factory| factory.get("killSwitch"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(digest(&SettingsScope {
+        execution_backend: &project.execution.backend,
+        agent_ci_env: project.agent_ci_env,
+        autonomy_mode: &project.autonomy_mode,
+        autonomy: project.autonomy.as_deref(),
+        default_provider: project.default_provider.as_deref(),
+        default_model: project.default_model.as_deref(),
+        default_effort: project.default_effort.as_deref(),
+        default_accounts: &project.default_accounts,
+        no_comment_policy: project.no_comment_policy,
+        kill_switch: project.kill_switch,
+        owner_autonomy_cap: af_desk_db::settings::read_owner_autonomy_cap(&server),
+        unattended_autonomy_cap: af_desk_db::settings::read_unattended_autonomy_cap(&server),
+        default_autonomy,
+        default_session_provider,
+        settings_project_autonomy,
+        settings_project_defaults: provider_defaults(settings_project_entry),
+        provider_project_override: provider_defaults(provider_project_obj),
+        provider_project_agent_override: provider_defaults(
+            provider_project_obj
+                .and_then(|obj| obj.get("agent"))
+                .and_then(Value::as_object),
+        ),
+        provider_role_agent_defaults: provider_defaults(provider_role_agent_obj),
+        disabled_providers,
+        provider_default_models: af_desk_db::settings::read_provider_default_models(&server),
+        provider_allowlist,
+        token_saver_level: af_desk_db::settings::read_token_saver_level(
+            &server,
+            "agent",
+            Some(&project.id),
+        )
+        .as_str(),
+        skills_auto_load,
+        completion_checks_enabled: completion_checks.enabled,
+        completion_checks_hash: completion_checks.approved_hash,
+        agy_read_only_sandbox,
+        claude_force_live_preflight,
+        auto_compact_threshold_percent,
+        response_style_preset: response_style.preset,
+        response_style_custom_hash: digest(&response_style.custom_text),
+        factory_kill_switch,
+    }))
+}
+
 pub(super) struct Bundles {
     pub skill: Outcome<String>,
     pub qa: Outcome<String>,
@@ -99,11 +284,13 @@ fn signals_with(
     pid: &str,
     state: &State,
     discovered: &Signals,
+    settings: Option<String>,
     bundles: Bundles,
 ) -> Outcome<Signals> {
     let mut signals = Signals {
         skill: bundles.skill?,
         qa: bundles.qa.ok(),
+        settings,
         ..Default::default()
     };
     for &p in &state.config.providers {
@@ -126,10 +313,16 @@ fn signals_with(
     Ok(signals)
 }
 
-fn view_signals(state: &State, discovered: &Signals, bundles: Bundles) -> Option<Signals> {
+fn view_signals(
+    state: &State,
+    discovered: &Signals,
+    settings: Option<String>,
+    bundles: Bundles,
+) -> Option<Signals> {
     let mut current = Signals {
         skill: bundles.skill.ok()?,
         qa: bundles.qa.ok(),
+        settings,
         ..Default::default()
     };
     for &p in &state.config.providers {
@@ -182,6 +375,7 @@ pub(super) fn access_with(
     if root.is_symlink() {
         return Err("storage_error");
     }
+    let settings = project_settings_digest(dir, &project);
     let mut state = load(&root, pid)?;
     let now = Utc::now();
     state.refresh(now);
@@ -194,29 +388,39 @@ pub(super) fn access_with(
         if change {
             state.apply(pid, req.action, now)?;
             if state.config.enabled {
-                state.signals = signals_with(db, pid, &state, &discovered, bundles())?;
+                let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
+                state.sync_signals(next);
                 has_current = true;
-            } else if let Some(observed) = view_signals(&state, &discovered, bundles()) {
-                state.signals = observed;
+            } else if let Some(observed) = view_signals(&state, &discovered, settings, bundles()) {
+                state.sync_signals(observed);
                 has_current = true;
+            } else {
+                state.retire_cli();
             }
         } else {
-            let next = signals_with(db, pid, &state, &discovered, bundles())?;
+            let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
             if state.config.enabled
-                && matches!(
-                    &req.action,
-                    Action::Import { plan_id, .. }
-                        if state.plan.as_ref().is_some_and(|p| {
-                            p.axis == Some(Axis::Cli)
-                                && p.id == *plan_id
-                                && p.project_id == pid
-                                && p.expires_at > now
-                                && p.providers == state.config.providers
-                        })
-                )
-                && !next.qa.as_deref().is_some_and(score::valid_hash)
+                && let Action::Import { plan_id, .. } = &req.action
+                && let Some(plan) = state.plan.as_ref()
+                && plan.id == *plan_id
+                && plan.project_id == pid
+                && plan.expires_at > now
+                && plan.providers == state.config.providers
             {
-                return Err("qa_missing");
+                if plan.axis == Some(Axis::Cli)
+                    && !next.qa.as_deref().is_some_and(score::valid_hash)
+                {
+                    return Err("qa_missing");
+                }
+                if !state.plan_matches_signals(plan, &next) {
+                    return Err("stale_plan");
+                }
+            }
+            if state.config.enabled
+                && matches!(req.action, Action::ApproveProfile {})
+                && next.settings.is_none()
+            {
+                return Err("storage_error");
             }
             state.observe(next);
             state.apply(pid, req.action, now)?;
@@ -226,7 +430,7 @@ pub(super) fn access_with(
         if !state.config.enabled {
             return Ok(Value::Null);
         }
-        let next = signals_with(db, pid, &state, &discovered, bundles())?;
+        let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
         let changed = state.signals != next;
         let had_plan = state.plan.is_some();
         state.observe(next);
@@ -240,7 +444,7 @@ pub(super) fn access_with(
             return Ok(Value::Null);
         }
     } else {
-        let current = view_signals(&state, &discovered, bundles());
+        let current = view_signals(&state, &discovered, settings, bundles());
         return Ok(state.response_for(current.as_ref(), now));
     }
     state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
@@ -251,6 +455,85 @@ pub(super) fn access_with(
     };
     save(&root, pid, state)?;
     Ok(result)
+}
+
+pub fn snapshot_project_settings(dir: &Path, db: &DeskDb, pid: &str) -> Option<Option<String>> {
+    let root = dir.join(ROOT);
+    if root.is_symlink() || !location(&root, pid).is_file() {
+        return None;
+    }
+    let project = db.get_project(pid).ok()?;
+    Some(project_settings_digest(dir, &project))
+}
+
+pub fn snapshot_tracked_settings(dir: &Path, db: &DeskDb) -> Vec<(String, Option<String>)> {
+    let root = dir.join(ROOT);
+    if root.is_symlink() || !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(projects) = db.list_projects(false) else {
+        return Vec::new();
+    };
+    projects
+        .into_iter()
+        .filter(|p| location(&root, &p.id).is_file())
+        .map(|p| {
+            let digest = project_settings_digest(dir, &p);
+            (p.id, digest)
+        })
+        .collect()
+}
+
+pub fn notify_project_settings_changed(
+    dir: &Path,
+    db: &DeskDb,
+    pid: &str,
+    before: Option<Option<String>>,
+) {
+    let Some(before_digest) = before else {
+        return;
+    };
+    let root = dir.join(ROOT);
+    if root.is_symlink() || !location(&root, pid).is_file() {
+        return;
+    }
+    let Ok(project) = db.get_project(pid) else {
+        return;
+    };
+    let after_digest = project_settings_digest(dir, &project);
+    let Ok(_guard) = WRITE.lock() else {
+        return;
+    };
+    let Ok(mut state) = load(&root, pid) else {
+        return;
+    };
+    let mutated = before_digest != after_digest;
+    let drifted = state.signals.settings.is_some() && state.signals.settings != after_digest;
+    if !mutated && !drifted {
+        return;
+    }
+    let now = Utc::now();
+    state.refresh(now);
+    let had_cli_state = state.has_cli_state();
+    state.retire_cli();
+    if state.config.enabled && state.config.on_cli && (state.signals.settings.is_some() || mutated)
+    {
+        state.pending = Some(Reason::Cli);
+    }
+    state.signals.settings = after_digest;
+    if !had_cli_state && !state.config.enabled {
+        return;
+    }
+    if let Some(rev) = state.revision.checked_add(1) {
+        state.revision = rev;
+        let _ = save(&root, pid, state);
+    }
+}
+
+pub fn notify_settings_changed(dir: &Path, db: &DeskDb, before: &[(String, Option<String>)]) {
+    for (pid, before_digest) in before {
+        notify_project_settings_changed(dir, db, pid, Some(before_digest.clone()));
+    }
 }
 
 pub(super) fn tick(dir: &Path, db: &DeskDb, observed: Signals) {

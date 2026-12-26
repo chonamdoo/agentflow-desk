@@ -33,7 +33,7 @@ fn batch(s: &State, rows: Value) -> Batch {
 
 fn scores(s: &State) -> Value {
     let skill = s.signals.binding();
-    let cli = s.signals.cli_binding();
+    let cli = s.signals.cli_binding(s.cli_epoch);
     json!(score::evaluate(
         &s.config.providers,
         &s.signals.models,
@@ -525,7 +525,7 @@ fn cli_rows(i: usize, qa: &str, cli_h: &str, perm_h: &str, set_h: &str) -> Value
 
 fn cli_batch(s: &State, rows: Value) -> Batch {
     Batch::new_for_axis(
-        s.signals.cli_binding(),
+        s.signals.cli_binding(s.cli_epoch),
         Some(Axis::Cli),
         serde_json::from_value(rows).unwrap(),
     )
@@ -1949,5 +1949,343 @@ fn legacy_unbound_recommendations_project_conservatively_and_non_cli_mode_stays_
         "insufficient"
     );
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn cli_entry(entry: &Value) -> Value {
+    entry["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["axis"] == "cli")
+        .cloned()
+        .unwrap()
+}
+
+fn seeded_cli_state(cli_h: &str, perm_h: &str, set_h: &str, now: DateTime<Utc>) -> State {
+    let mut s = cli_fixture();
+    s.config.monthly_limit = 40;
+    let qa = s.signals.qa.clone().unwrap();
+    for i in 0..16 {
+        s.batches
+            .insert(0, cli_batch(&s, cli_rows(i, &qa, cli_h, perm_h, set_h)));
+    }
+    s.run(Reason::Records, now).unwrap();
+    s
+}
+
+fn approve_and_import_cli(
+    s: &mut State,
+    i: usize,
+    qa: &str,
+    cli_h: &str,
+    perm_h: &str,
+    set_h: &str,
+    now: DateTime<Utc>,
+) -> Outcome<()> {
+    s.apply("p", Action::ApproveProfile {}, now)?;
+    let plan_id = s.plan.as_ref().unwrap().id.clone();
+    s.apply(
+        "p",
+        Action::Import {
+            plan_id,
+            rows: serde_json::from_value(cli_rows(i, qa, cli_h, perm_h, set_h)).unwrap(),
+        },
+        now,
+    )
+}
+
+#[test]
+fn cli_revert_and_qa_revert_durably_retire_batches_and_recommendations() {
+    let now = Utc::now();
+    let (cli_h, perm_h, set_h) = (digest(&"claude-bin"), digest(&"perm-1"), digest(&"set-1"));
+
+    let mut s = seeded_cli_state(&cli_h, &perm_h, &set_h, now);
+    s.apply("p", Action::ApproveProfile {}, now).unwrap();
+    let orig = s.signals.clone();
+    s.observe(orig.clone());
+    assert_eq!(s.cli_epoch, 0);
+    assert!(!s.response()["planId"].is_null());
+    assert_eq!(
+        cli_entry(&s.response()["history"][0])["decision"],
+        "recommend"
+    );
+
+    let mut changed = orig.clone();
+    changed
+        .cli
+        .insert(Provider(ProviderId::Claude), digest(&"cli-v2"));
+    s.observe(changed);
+    s.observe(orig);
+    let reverted = s.response();
+    assert!(reverted["plan"].is_null());
+    assert_eq!(
+        cli_entry(&reverted["history"][0])["decision"],
+        "insufficient"
+    );
+    assert_eq!(
+        cli_entry(&reverted["history"][0])["reducedTasks"],
+        json!([])
+    );
+    assert_eq!(cli_entry(&reverted["history"][0])["pairs"], 32);
+    assert_eq!(cli_entry(&reverted["history"][0])["before"]["tokens"], 3200);
+    s.apply("p", Action::Evaluate {}, now).unwrap();
+    assert_eq!(
+        cli_entry(&s.response()["history"][0])["decision"],
+        "unmeasured"
+    );
+    assert_eq!(cli_entry(&s.response()["history"][0])["pairs"], 0);
+
+    let mut q = seeded_cli_state(&cli_h, &perm_h, &set_h, now);
+    let (q1, q2) = (q.signals.qa.clone().unwrap(), digest(&"qa-v2"));
+    let sig_q1 = q.signals.clone();
+    let mut sig_q2 = sig_q1.clone();
+    sig_q2.qa = Some(q2.clone());
+    q.observe(sig_q2);
+    approve_and_import_cli(&mut q, 16, &q2, &cli_h, &perm_h, &set_h, now).unwrap();
+    q.observe(sig_q1);
+    assert!(
+        q.response()["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| cli_entry(entry)["decision"] != "recommend")
+    );
+    q.apply("p", Action::Evaluate {}, now).unwrap();
+    assert_eq!(
+        cli_entry(&q.response()["history"][0])["decision"],
+        "unmeasured"
+    );
+    assert_eq!(cli_entry(&q.response()["history"][0])["pairs"], 0);
+    assert_eq!(
+        approve_and_import_cli(&mut q, 0, &q1, &cli_h, &perm_h, &set_h, now),
+        Err("invalid_evidence")
+    );
+    q.plan = None;
+    approve_and_import_cli(&mut q, 17, &q1, &cli_h, &perm_h, &set_h, now).unwrap();
+    assert_eq!(
+        cli_entry(&q.response()["history"][0])["decision"],
+        "insufficient"
+    );
+    assert_eq!(cli_entry(&q.response()["history"][0])["pairs"], 2);
+}
+
+#[test]
+fn project_settings_binding_masks_stale_cli_and_retires_across_paths() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    let pid = db
+        .create_project(&json!({"name":"Settings","path":dir}))
+        .unwrap()
+        .0
+        .id;
+    let (qa, cli_h, perm_h, set_h) = (
+        qa_hash().unwrap(),
+        digest(&"claude-bin-v1"),
+        digest(&"perm-1"),
+        digest(&"set-1"),
+    );
+    let mut discovered = Signals::default();
+    discovered
+        .cli
+        .insert(Provider(ProviderId::Claude), digest(&"cli-v1"));
+    discovered
+        .models
+        .insert(Provider(ProviderId::Claude), vec!["test-1".into()]);
+    let req = |revision, action, sig: Signals| {
+        evaluation_store::access(
+            &dir,
+            &db,
+            &pid,
+            sig,
+            Some(Request { revision, action }),
+            false,
+        )
+    };
+    let get = |sig: Signals| evaluation_store::access(&dir, &db, &pid, sig, None, false).unwrap();
+    let patch_project = |patch: Value| {
+        let before = evaluation_store::snapshot_project_settings(&dir, &db, &pid);
+        db.update_project(&pid, &patch).unwrap();
+        evaluation_store::notify_project_settings_changed(&dir, &db, &pid, before);
+    };
+    let mutate_settings_file = |content: Option<Value>| {
+        let before = evaluation_store::snapshot_tracked_settings(&dir, &db);
+        let settings_file = dir.join("settings.json");
+        match content {
+            Some(val) => std::fs::write(&settings_file, val.to_string()).unwrap(),
+            None => std::fs::remove_file(&settings_file).unwrap(),
+        }
+        evaluation_store::notify_settings_changed(&dir, &db, &before);
+    };
+
+    let cfg = Config {
+        monthly_limit: 50,
+        ..fixture().config
+    };
+    let mut rev = req(0, Action::Save { config: cfg }, discovered.clone()).unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+    let legacy_plan = req(rev, Action::Approve {}, discovered.clone()).unwrap();
+    rev = legacy_plan["revision"].as_u64().unwrap();
+    let legacy_id = legacy_plan["planId"].as_str().unwrap().to_owned();
+    db.update_project(&pid, &json!({"noCommentPolicy": true}))
+        .unwrap();
+    assert_eq!(get(discovered.clone())["planId"], legacy_id);
+    rev = req(
+        rev,
+        Action::Import {
+            plan_id: legacy_id,
+            rows: serde_json::from_value(rows(0)).unwrap(),
+        },
+        discovered.clone(),
+    )
+    .unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+
+    for i in 0..16 {
+        let ap = req(rev, Action::ApproveProfile {}, discovered.clone()).unwrap();
+        rev = ap["revision"].as_u64().unwrap();
+        rev = req(
+            rev,
+            Action::Import {
+                plan_id: ap["planId"].as_str().unwrap().into(),
+                rows: serde_json::from_value(cli_rows(i, &qa, &cli_h, &perm_h, &set_h)).unwrap(),
+            },
+            discovered.clone(),
+        )
+        .unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+    }
+    let open = req(rev, Action::ApproveProfile {}, discovered.clone()).unwrap();
+    rev = open["revision"].as_u64().unwrap();
+    let open_id = open["planId"].as_str().unwrap().to_owned();
+
+    patch_project(json!({"name": "Renamed"}));
+    assert_eq!(get(discovered.clone())["revision"], rev);
+    assert_eq!(get(discovered.clone())["planId"], open_id);
+    assert_eq!(
+        cli_entry(&get(discovered.clone())["history"][0])["decision"],
+        "recommend"
+    );
+
+    db.update_project(&pid, &json!({"autonomy": "read_only"}))
+        .unwrap();
+    let stale = get(discovered.clone());
+    assert_eq!(stale["revision"], rev);
+    assert!(stale["plan"].is_null() && stale["planId"].is_null());
+    assert_eq!(cli_entry(&stale["history"][0])["decision"], "insufficient");
+    assert_eq!(cli_entry(&stale["history"][0])["reducedTasks"], json!([]));
+    assert_eq!(cli_entry(&stale["history"][0])["pairs"], 32);
+    assert_eq!(cli_entry(&stale["history"][0])["before"]["tokens"], 3200);
+    assert_eq!(
+        req(
+            rev,
+            Action::Import {
+                plan_id: open_id.clone(),
+                rows: serde_json::from_value(cli_rows(16, &qa, &cli_h, &perm_h, &set_h)).unwrap(),
+            },
+            discovered.clone(),
+        ),
+        Err("stale_plan")
+    );
+
+    db.update_project(&pid, &json!({"autonomy": Value::Null}))
+        .unwrap();
+    mutate_settings_file(Some(json!({"autonomy": {"ownerCap": "read_only"}})));
+    assert!(get(discovered.clone())["plan"].is_null());
+    assert_eq!(
+        cli_entry(&get(discovered.clone())["history"][0])["decision"],
+        "insufficient"
+    );
+    mutate_settings_file(None);
+    let after_revert = get(discovered.clone());
+    rev = after_revert["revision"].as_u64().unwrap();
+    assert!(after_revert["plan"].is_null() && after_revert["planId"].is_null());
+    assert_eq!(
+        cli_entry(&after_revert["history"][0])["decision"],
+        "insufficient"
+    );
+
+    let skills_plan = req(rev, Action::ApproveProfile {}, discovered.clone()).unwrap();
+    let skills_rev = skills_plan["revision"].as_u64().unwrap();
+    assert!(!skills_plan["planId"].is_null());
+    mutate_settings_file(Some(json!({"skills": {"autoLoad": false}})));
+    assert!(get(discovered.clone())["plan"].is_null());
+    mutate_settings_file(Some(json!({"skills": {"autoLoad": true}})));
+    let after_skills_revert = get(discovered.clone());
+    rev = after_skills_revert["revision"].as_u64().unwrap();
+    assert!(rev > skills_rev);
+    assert!(after_skills_revert["plan"].is_null());
+
+    let ci_plan = req(rev, Action::ApproveProfile {}, discovered.clone()).unwrap();
+    let ci_rev = ci_plan["revision"].as_u64().unwrap();
+    assert!(!ci_plan["planId"].is_null());
+    patch_project(json!({"agentCiEnv": false}));
+    assert!(get(discovered.clone())["plan"].is_null());
+    patch_project(json!({"agentCiEnv": true}));
+    let after_ci_revert = get(discovered.clone());
+    assert!(after_ci_revert["revision"].as_u64().unwrap() > ci_rev);
+    assert!(after_ci_revert["plan"].is_null());
+
+    db.create_session(
+        &json!({"projectId":pid,"title":"Busy","provider":"claude"}),
+        af_desk_db::UsageInitiatorKind::Unknown,
+    )
+    .unwrap();
+    db.update_project(&pid, &json!({"autonomy": "read_only"}))
+        .unwrap();
+    evaluation_store::tick(&dir, &db, discovered.clone());
+    db.update_project(&pid, &json!({"autonomy": Value::Null}))
+        .unwrap();
+    let after_tick = get(Signals::default());
+    rev = after_tick["revision"].as_u64().unwrap();
+    assert!(after_tick["plan"].is_null());
+    assert_eq!(
+        cli_entry(&after_tick["history"][0])["decision"],
+        "insufficient"
+    );
+    assert_eq!(after_tick["used"], 17);
+
+    rev = req(
+        rev,
+        Action::Save {
+            config: Config::default(),
+        },
+        discovered.clone(),
+    )
+    .unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+    rev = req(rev, Action::Restore {}, Signals::default()).unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        cli_entry(&get(Signals::default())["history"][0])["decision"],
+        "insufficient"
+    );
+    let evaluated = req(rev, Action::Evaluate {}, discovered.clone()).unwrap();
+    rev = evaluated["revision"].as_u64().unwrap();
+    assert_eq!(
+        cli_entry(&evaluated["history"][0])["decision"],
+        "unmeasured"
+    );
+    assert_eq!(cli_entry(&evaluated["history"][0])["pairs"], 0);
+    assert_eq!(evaluated["used"], 18);
+
+    let fresh = req(rev, Action::ApproveProfile {}, discovered.clone()).unwrap();
+    assert_eq!(
+        req(
+            fresh["revision"].as_u64().unwrap(),
+            Action::Import {
+                plan_id: fresh["planId"].as_str().unwrap().into(),
+                rows: serde_json::from_value(cli_rows(0, &qa, &cli_h, &perm_h, &set_h)).unwrap(),
+            },
+            discovered,
+        ),
+        Err("invalid_evidence")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -101,6 +101,8 @@ struct Signals {
     skill: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qa: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<String>,
     cli: BTreeMap<Provider, String>,
     models: BTreeMap<Provider, Vec<String>>,
     failures: BTreeMap<Provider, String>,
@@ -111,14 +113,25 @@ impl Signals {
         digest(&(&self.skill, &self.cli))
     }
 
-    fn cli_binding(&self) -> String {
-        digest(&("cli", &self.skill, &self.qa, &self.cli, &self.models))
+    fn cli_context(&self) -> String {
+        digest(&(
+            "cli",
+            &self.skill,
+            &self.qa,
+            &self.settings,
+            &self.cli,
+            &self.models,
+        ))
     }
 
-    fn binding_for(&self, axis: Option<Axis>) -> String {
+    fn cli_binding(&self, epoch: u64) -> String {
+        digest(&("cli", epoch, self.cli_context()))
+    }
+
+    fn binding_for(&self, axis: Option<Axis>, cli_epoch: u64) -> String {
         match axis {
             None => self.binding(),
-            Some(Axis::Cli) => self.cli_binding(),
+            Some(Axis::Cli) => self.cli_binding(cli_epoch),
         }
     }
 
@@ -127,7 +140,10 @@ impl Signals {
             && (self.skill != previous.skill || (previous.qa.is_some() && self.qa != previous.qa))
         {
             Some(Reason::Skill)
-        } else if config.on_cli && self.cli != previous.cli {
+        } else if config.on_cli
+            && (self.cli != previous.cli
+                || (previous.settings.is_some() && self.settings != previous.settings))
+        {
             Some(Reason::Cli)
         } else if config.on_model && self.models != previous.models {
             Some(Reason::Model)
@@ -189,6 +205,10 @@ struct Plan {
     qa_hash: Option<String>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct State {
     revision: u64,
@@ -201,6 +221,8 @@ struct State {
     history: Vec<Run>,
     plan: Option<Plan>,
     batches: Vec<Batch>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cli_epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -240,9 +262,42 @@ impl State {
         }
     }
 
+    fn has_cli_state(&self) -> bool {
+        self.batches.iter().any(Batch::is_cli)
+            || self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.axis == Some(Axis::Cli))
+            || self
+                .history
+                .iter()
+                .any(|run| run.results.iter().any(Summary::is_cli))
+    }
+
+    fn retire_cli(&mut self) {
+        if self.has_cli_state() {
+            self.cli_epoch = self.cli_epoch.saturating_add(1);
+            retire_all_cli_history(&mut self.history);
+        }
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.axis == Some(Axis::Cli))
+        {
+            self.plan = None;
+        }
+    }
+
+    fn sync_signals(&mut self, signals: Signals) {
+        if self.signals.cli_context() != signals.cli_context() {
+            self.retire_cli();
+        }
+        self.signals = signals;
+    }
+
     fn plan_matches_signals(&self, plan: &Plan, signals: &Signals) -> bool {
         plan.providers == self.config.providers
-            && plan.binding == signals.binding_for(plan.axis)
+            && plan.binding == signals.binding_for(plan.axis, self.cli_epoch)
             && (plan.axis != Some(Axis::Cli)
                 || (plan.qa_hash.as_deref().is_some_and(score::valid_hash)
                     && plan.qa_hash == signals.qa))
@@ -259,7 +314,8 @@ impl State {
                 .as_ref()
                 .filter(|plan| plan.expires_at > now && self.plan_matches_signals(plan, signals))
         });
-        let active = current.map(|signals| (signals.binding(), signals.cli_binding()));
+        let active =
+            current.map(|signals| (signals.binding(), signals.cli_binding(self.cli_epoch)));
         let history: Vec<Value> = self
             .history
             .iter()
@@ -315,7 +371,7 @@ impl State {
             return Err("monthly_limit");
         }
         let skill_binding = self.signals.binding();
-        let cli_binding = self.signals.cli_binding();
+        let cli_binding = self.signals.cli_binding(self.cli_epoch);
         let results = score::evaluate(
             &self.config.providers,
             &self.signals.models,
@@ -346,8 +402,12 @@ impl State {
     }
 
     fn observe(&mut self, signals: Signals) {
+        let cli_changed = self.signals.cli_context() != signals.cli_context();
         if let Some(reason) = signals.changed(&self.signals, &self.config) {
             self.pending = Some(reason);
+        }
+        if cli_changed {
+            self.retire_cli();
         }
         if self
             .plan
@@ -413,7 +473,7 @@ impl State {
                     providers: self.config.providers.clone(),
                     skill_hash: self.signals.skill.clone(),
                     expires_at: now + chrono::Duration::hours(24),
-                    binding: self.signals.cli_binding(),
+                    binding: self.signals.cli_binding(self.cli_epoch),
                     axis: Some(Axis::Cli),
                     qa_hash: Some(qa_hash),
                 });
@@ -457,21 +517,20 @@ impl State {
     }
 }
 
-fn is_cli_summary_for_providers(summary: &Summary, providers: &[Provider]) -> bool {
-    let Ok(value) = serde_json::to_value(summary) else {
-        return false;
-    };
-    value.get("axis").and_then(Value::as_str) == Some("cli")
-        && value
-            .get("provider")
-            .and_then(Value::as_str)
-            .is_some_and(|id| providers.iter().any(|p| p.id() == id))
+fn retire_all_cli_history(history: &mut [Run]) {
+    for run in history {
+        for summary in &mut run.results {
+            if summary.is_cli() {
+                *summary = summary.without_recommendation();
+            }
+        }
+    }
 }
 
 fn retire_cli_history(history: &mut [Run], providers: &[Provider]) {
     for run in history {
         for summary in &mut run.results {
-            if is_cli_summary_for_providers(summary, providers) {
+            if summary.is_cli_for(providers) {
                 *summary = summary.without_recommendation();
             }
         }
@@ -644,6 +703,11 @@ pub fn spawn(
         }
     });
 }
+
+pub use evaluation_store::{
+    notify_project_settings_changed, notify_settings_changed, snapshot_project_settings,
+    snapshot_tracked_settings,
+};
 
 #[cfg(test)]
 mod tests;
