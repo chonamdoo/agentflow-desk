@@ -123,6 +123,22 @@ data class ApprovalSummaryDto(
 )
 
 @Serializable
+data class SkillScriptFileDto(
+    val relPath: String = "",
+    val sha256: String = "",
+    val bytes: Long = 0L,
+)
+
+@Serializable
+data class SkillScriptApprovalDto(
+    val skillId: String = "",
+    val skillName: String = "",
+    val treeSha256: String = "",
+    val files: List<SkillScriptFileDto> = emptyList(),
+    val keptUntil: String = "",
+)
+
+@Serializable
 data class BotApprovalDto(
     val approvalId: String,
     val cardId: String = "",
@@ -143,6 +159,7 @@ data class BotApprovalDto(
     val summary: ApprovalSummaryDto? = null,
     @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
 )
 
@@ -166,6 +183,7 @@ data class NeedsYouCardDto(
     val summary: ApprovalSummaryDto? = null,
     @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
     val source: String = "",
     val status: String = "",

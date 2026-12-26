@@ -139,6 +139,24 @@ data class ApprovalSummary(
 
 @Immutable
 @Serializable
+data class SkillScriptFile(
+    val relPath: String,
+    val sha256: String,
+    val bytes: Long,
+)
+
+@Immutable
+@Serializable
+data class SkillScriptApproval(
+    val skillId: String,
+    val skillName: String,
+    val treeSha256: String,
+    val files: ImmutableList<SkillScriptFile> = persistentListOf(),
+    val keptUntil: String = "",
+)
+
+@Immutable
+@Serializable
 data class BotApprovalItem(
     val approvalId: String,
     val botId: String,
@@ -153,6 +171,7 @@ data class BotApprovalItem(
     val cardId: String = "",
     val summary: ApprovalSummary? = null,
     val sendPreview: OutboundSendPreview? = null,
+    val skillScript: SkillScriptApproval? = null,
     val stoppedRun: Boolean = false,
     val awaitingSend: Boolean = false,
 )
