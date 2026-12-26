@@ -134,7 +134,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         })
         .await;
         return Some(match res {
-            Ok(list) => json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp),
+            Ok(list) => {
+                let mut resp =
+                    json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp);
+                super::etag::mark(&mut resp, false, Vec::new());
+                resp
+            }
             Err(err) => db_error_response(err, ctx),
         });
     }
@@ -220,6 +225,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     if attached_control {
                         resp.headers_mut()
                             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    } else {
+                        super::etag::mark(&mut resp, false, Vec::new());
                     }
                     resp
                 }
