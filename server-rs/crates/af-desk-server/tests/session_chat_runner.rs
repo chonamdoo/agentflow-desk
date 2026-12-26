@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
-use af_desk_server::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::project_materials::encode_material_id;
 use af_desk_server::server::spawn_server;
@@ -1163,14 +1162,10 @@ done
     let captured = fs::read_to_string(&captured_env_file).expect("read captured agy home");
     assert_eq!(captured.trim(), agy_profile.display().to_string());
     let args = fs::read_to_string(&captured_args_file).expect("read captured agy args");
-    let expected_skills_dir =
-        fs::canonicalize(root.join("data").join(READONLY_STAGED_SKILLS_DIR_NAME))
-            .expect("canonical staged skills dir");
     assert_eq!(
         args.trim(),
         format!(
-            "acp --stdio --process-per-session --add-dir {} --gemini-dir {} --app-data-dir review",
-            expected_skills_dir.display(),
+            "acp --stdio --process-per-session --gemini-dir {} --app-data-dir review",
             af_desk_server::agy_account::isolated_acp_home(&agy_profile)
                 .unwrap()
                 .display()
@@ -2656,11 +2651,9 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     assert!(call2.contains("ARG:--skip-git-repo-check\n"));
     assert!(!call2.contains("[Role & Workspace Context]"));
     assert!(!call2.contains("[Auto-Loaded Stack Skills]"));
-    if call2.contains("[Active Stack Skills Reminder]") {
-        assert!(call2.contains("[User Message]\n현재 상태 알려줘\n"));
-    } else {
-        assert!(call2.contains("ARG:현재 상태 알려줘\n"));
-    }
+    assert!(!call2.contains("[Active Stack Skills Reminder]"));
+    assert!(call2.contains("[Turn Context]"));
+    assert!(call2.contains("[User Message]\n현재 상태 알려줘\n"));
 
     let call3 = fs::read_to_string(args_dir.join("call-3.txt")).expect("call 3 args");
     assert!(call3.contains("ARG:--skip-git-repo-check\n"));
