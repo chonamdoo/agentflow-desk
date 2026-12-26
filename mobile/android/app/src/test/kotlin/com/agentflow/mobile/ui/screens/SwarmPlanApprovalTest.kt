@@ -22,6 +22,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextClearance
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -43,7 +44,9 @@ import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSlicePatch
 import com.agentflow.mobile.core.model.SwarmSliceStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SwarmBatchRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
 import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
@@ -60,7 +63,9 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -100,6 +105,7 @@ class SwarmPlanApprovalTest {
         planSha: String = "abcdef0123456789ffff",
         withComposition: Boolean = true,
         retryable: Boolean = false,
+        completion: String? = null,
     ): SwarmBatch = SwarmBatch(
         batchId = "batch-1",
         planSha = planSha,
@@ -111,12 +117,17 @@ class SwarmPlanApprovalTest {
                 sliceId = "slice-1",
                 status = if (retryable) SwarmSliceStatus.FAILED else SwarmSliceStatus.PROPOSED,
                 task = "Implement approval UI",
-                ownedPaths = persistentListOf("mobile/android/app/src/main/kotlin/A.kt"),
-                acceptanceCommand = "gradle test",
+                completion = completion,
+                ownedPaths = if (completion == null || completion == "checks") {
+                    persistentListOf("mobile/android/app/src/main/kotlin/A.kt")
+                } else {
+                    persistentListOf()
+                },
+                acceptanceCommand = if (completion == null || completion == "checks") "gradle test" else "",
                 provider = "provider-alpha",
                 model = "model-beta",
                 effort = "high",
-                composition = if (withComposition) {
+                composition = if (withComposition && (completion == null || completion == "checks")) {
                     PlanCompositionInfo(
                         selector = ".af/workflows/ship.json",
                         label = "Ship Flow",
@@ -148,7 +159,10 @@ class SwarmPlanApprovalTest {
     ) : SwarmBatchRepository {
         var listCalls = 0
         var approveCalls = 0
+        var reviseCalls = 0
+        var retryCalls = 0
         val approveShownArgs = mutableListOf<Boolean>()
+        val retriedRefArgs = mutableListOf<List<String>?>()
 
         override suspend fun listBatches(projectId: String, state: String, limit: Int): Result<List<SwarmBatch>> {
             listCalls++
@@ -181,14 +195,21 @@ class SwarmPlanApprovalTest {
             planSha: String,
             baseOid: String?,
             slices: List<SwarmSlicePatch>,
-        ): Result<SwarmBatch> = onRevise(batchId, planSha, baseOid, slices)
+        ): Result<SwarmBatch> {
+            reviseCalls++
+            return onRevise(batchId, planSha, baseOid, slices)
+        }
 
         override suspend fun retryBatch(
             projectId: String,
             batchId: String,
             planSha: String,
             sliceRefs: List<String>?,
-        ): Result<SwarmBatchDecisionOutcome> = onRetry(batchId, planSha, sliceRefs)
+        ): Result<SwarmBatchDecisionOutcome> {
+            retryCalls++
+            retriedRefArgs.add(sliceRefs)
+            return onRetry(batchId, planSha, sliceRefs)
+        }
     }
 
     @Test
@@ -267,6 +288,92 @@ class SwarmPlanApprovalTest {
     }
 
     @Test
+    fun viewModelClearsStaleStateOn404AndUnauthorizedExpiry() = runTest(testDispatcher) {
+        Dispatchers.setMain(testDispatcher)
+        val initial = sampleBatch()
+        var nextList: Result<List<SwarmBatch>> = Result.success(listOf(initial))
+        val repo = FakeRepo(onList = { nextList })
+        val expiry = SessionExpiry()
+        val activeHost = host("h1")
+        val vm = SwarmPlanViewModel(repo, expiry)
+        vm.bind(activeHost, "proj-1")
+        advanceUntilIdle()
+        assertEquals(1, vm.state.value.batches.size)
+
+        nextList = Result.failure(
+            SwarmPlanException(404, "project_not_found", "not found"),
+        )
+        vm.refresh()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.batches.isEmpty())
+        assertEquals(404, vm.state.value.loadErrorHttpStatus)
+        assertEquals("project_not_found", vm.state.value.loadErrorCode)
+
+        nextList = Result.success(listOf(initial))
+        vm.refresh()
+        advanceUntilIdle()
+        assertEquals(1, vm.state.value.batches.size)
+
+        nextList = Result.failure(UnauthorizedSessionException())
+        vm.refresh()
+        advanceUntilIdle()
+        assertTrue(expiry.isExpired(activeHost))
+        assertTrue(vm.state.value.batches.isEmpty())
+        assertEquals(401, vm.state.value.loadErrorHttpStatus)
+        assertFalse(vm.state.value.canEdit)
+    }
+
+    @Test
+    fun viewModelBlocksStaleReviseAndNonRetryableSlices() = runTest(testDispatcher) {
+        Dispatchers.setMain(testDispatcher)
+        val currentBatch = sampleBatch(planSha = "sha-current", state = SwarmBatchState.PROPOSED)
+        val nonRetryableBatch = SwarmBatch(
+            batchId = "batch-partial",
+            planSha = "sha-partial",
+            state = SwarmBatchState.PARTIAL_FAILURE,
+            slices = persistentListOf(
+                SwarmSlice(ref = "s1", status = SwarmSliceStatus.FAILED, retryable = true),
+                SwarmSlice(ref = "s2", status = SwarmSliceStatus.UNKNOWN, retryable = false),
+            ),
+        )
+        val noRetryableBatch = SwarmBatch(
+            batchId = "batch-none",
+            planSha = "sha-none",
+            state = SwarmBatchState.PARTIAL_FAILURE,
+            slices = persistentListOf(
+                SwarmSlice(ref = "s1", status = SwarmSliceStatus.UNKNOWN, retryable = false),
+            ),
+        )
+        val repo = FakeRepo(onList = { Result.success(listOf(currentBatch, nonRetryableBatch, noRetryableBatch)) })
+        val vm = SwarmPlanViewModel(repo)
+        vm.bind(host("h1"), "proj-1")
+        advanceUntilIdle()
+
+        assertFalse(noRetryableBatch.canRetry)
+        assertTrue(nonRetryableBatch.canRetry)
+
+        vm.revise(currentBatch.copy(planSha = "sha-stale"), "base-1", emptyList())
+        advanceUntilIdle()
+        assertEquals(0, repo.reviseCalls)
+        assertNotNull(vm.state.value.batchErrors[currentBatch.batchId])
+
+        vm.retry(nonRetryableBatch, listOf("s2"))
+        advanceUntilIdle()
+        assertEquals(0, repo.retryCalls)
+        assertNotNull(vm.state.value.batchErrors[nonRetryableBatch.batchId])
+
+        vm.retry(noRetryableBatch, null)
+        advanceUntilIdle()
+        assertEquals(0, repo.retryCalls)
+        assertNotNull(vm.state.value.batchErrors[noRetryableBatch.batchId])
+
+        vm.retry(nonRetryableBatch, listOf("s1"))
+        advanceUntilIdle()
+        assertEquals(1, repo.retryCalls)
+        assertEquals(listOf(listOf("s1")), repo.retriedRefArgs)
+    }
+
+    @Test
     fun uiDisplaysCompositionDetailsAndPassesShownTrueOnApprove() {
         val batch = sampleBatch(withComposition = true)
         var approvedShown: Boolean? = null
@@ -275,6 +382,7 @@ class SwarmPlanApprovalTest {
                 ProvideNaraSheetHost {
                     SwarmPlanSection(
                         state = SwarmPlanUiState(
+                            hostId = "h1",
                             projectId = "proj-1",
                             canEdit = true,
                             batches = persistentListOf(batch),
@@ -304,7 +412,7 @@ class SwarmPlanApprovalTest {
     }
 
     @Test
-    fun uiEditSheetOmitsUnchangedOptionalFieldsAndSupportsExplicitClear() {
+    fun uiEditSheetOmitsUnchangedOptionalFieldsSupportsClearAndBlocksBlankSet() {
         val batch = sampleBatch(withComposition = true)
         var savedPatches: List<SwarmSlicePatch>? = null
         composeRule.setContent {
@@ -312,6 +420,7 @@ class SwarmPlanApprovalTest {
                 ProvideNaraSheetHost {
                     SwarmPlanSection(
                         state = SwarmPlanUiState(
+                            hostId = "h1",
                             projectId = "proj-1",
                             canEdit = true,
                             batches = persistentListOf(batch),
@@ -334,6 +443,16 @@ class SwarmPlanApprovalTest {
         composeRule.onNodeWithTag("swarm-plan-edit-batch-1").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("swarm-plan-edit-sheet").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("swarm-plan-edit-effort-s1-set")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("swarm-plan-edit-effort-s1-input").performTextClearance()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("수정 저장").assertIsNotEnabled()
+
+        composeRule.onNodeWithTag("swarm-plan-edit-effort-s1-keep")
+            .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.onNodeWithTag("swarm-plan-edit-composition-s1-clear")
             .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.onNodeWithText("수정 저장")
@@ -346,6 +465,66 @@ class SwarmPlanApprovalTest {
     }
 
     @Test
+    fun uiEditSheetHidesCodingOnlyFieldsForNonChecksSliceAndBlocksStalePlanSha() {
+        val nonCodingBatch = sampleBatch(withComposition = false, completion = "human_choice")
+        var currentState by mutableStateOf(
+            SwarmPlanUiState(
+                hostId = "h1",
+                projectId = "proj-1",
+                canEdit = true,
+                batches = persistentListOf(nonCodingBatch),
+            ),
+        )
+        var savedPatches: List<SwarmSlicePatch>? = null
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    SwarmPlanSection(
+                        state = currentState,
+                        canEdit = true,
+                        authExpired = false,
+                        isOffline = false,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        actions = SwarmPlanActions(
+                            onRevise = { _, _, slices, onSuccess ->
+                                savedPatches = slices
+                                onSuccess()
+                            },
+                        ),
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("swarm-plan-edit-batch-1").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("swarm-plan-edit-paths-s1").assertDoesNotExist()
+        composeRule.onNodeWithTag("swarm-plan-edit-acceptance-s1").assertDoesNotExist()
+        composeRule.onNodeWithTag("swarm-plan-edit-composition-s1-keep").assertDoesNotExist()
+
+        composeRule.runOnIdle {
+            currentState = currentState.copy(
+                batches = persistentListOf(nonCodingBatch.copy(planSha = "sha-updated-remotely")),
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("swarm-plan-edit-stale").assertIsDisplayed()
+        composeRule.onNodeWithText("수정 저장").assertIsNotEnabled()
+        assertNull(savedPatches)
+
+        composeRule.runOnIdle {
+            currentState = currentState.copy(batches = persistentListOf(nonCodingBatch))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("수정 저장").performSemanticsAction(SemanticsActions.OnClick)
+        val patch = savedPatches?.single()
+        assertNotNull(patch)
+        assertEquals(emptyList<String>(), patch?.ownedPaths)
+        assertEquals("", patch?.acceptanceCommand)
+        assertEquals(OptionalFieldPatch.Unchanged, patch?.compositionChange)
+    }
+
+    @Test
     fun uiRejectUsesNaraAlertConfirmAndCancel() {
         val proposed = sampleBatch(state = SwarmBatchState.PROPOSED)
         var rejectedId: String? = null
@@ -354,6 +533,7 @@ class SwarmPlanApprovalTest {
                 ProvideNaraSheetHost {
                     SwarmPlanSection(
                         state = SwarmPlanUiState(
+                            hostId = "h1",
                             projectId = "proj-1",
                             canEdit = true,
                             batches = persistentListOf(proposed),
@@ -389,17 +569,20 @@ class SwarmPlanApprovalTest {
     }
 
     @Test
-    fun uiRetryButtonInvokesActionWithRetryableSliceRefs() {
+    fun uiRetryButtonInvokesActionWithRetryableSliceRefsAndHidesWhenNoneRetryable() {
         val retryBatch = sampleBatch(state = SwarmBatchState.PARTIAL_FAILURE, retryable = true)
+        val nonRetryableBatch = sampleBatch(state = SwarmBatchState.PARTIAL_FAILURE, retryable = false)
+            .copy(batchId = "batch-2")
         var retriedRefs: List<String>? = null
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
                 ProvideNaraSheetHost {
                     SwarmPlanSection(
                         state = SwarmPlanUiState(
+                            hostId = "h1",
                             projectId = "proj-1",
                             canEdit = true,
-                            batches = persistentListOf(retryBatch),
+                            batches = persistentListOf(retryBatch, nonRetryableBatch),
                         ),
                         canEdit = true,
                         authExpired = false,
@@ -415,6 +598,7 @@ class SwarmPlanApprovalTest {
         }
         composeRule.onNodeWithTag("swarm-plan-retry-batch-1").assertIsDisplayed().performClick()
         assertEquals(listOf("s1"), retriedRefs)
+        composeRule.onNodeWithTag("swarm-plan-retry-batch-2").assertDoesNotExist()
     }
 
     @Test
@@ -425,6 +609,7 @@ class SwarmPlanApprovalTest {
                 ProvideNaraSheetHost {
                     SwarmPlanSection(
                         state = SwarmPlanUiState(
+                            hostId = "h1",
                             projectId = "proj-1",
                             canEdit = false,
                             loadError = "보기만 권한(mobile:readonly)이거나 권한이 없어 계획을 변경할 수 없습니다 (HTTP 403).",
@@ -476,6 +661,7 @@ class SwarmPlanApprovalTest {
                     ) {
                         SwarmPlanSection(
                             state = SwarmPlanUiState(
+                                hostId = "h1",
                                 projectId = "proj-1",
                                 canEdit = true,
                                 batches = persistentListOf(batch),

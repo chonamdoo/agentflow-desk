@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OptionalFieldPatch
 import com.agentflow.mobile.core.model.PlanCompositionInfo
@@ -25,10 +26,16 @@ import com.agentflow.mobile.core.network.api.SwarmDispatchErrorDto
 import com.agentflow.mobile.core.network.api.SwarmRuntimeConflictDto
 import com.agentflow.mobile.core.network.api.SwarmScopeDriftDto
 import com.agentflow.mobile.core.network.api.SwarmSliceDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SwarmBatchRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.collections.immutable.toImmutableList
@@ -44,15 +51,33 @@ import retrofit2.Response
 class SwarmBatchRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: SwarmBatchApi,
+    private val registry: ActiveHostRegistry,
+    private val sessionExpiry: SessionExpiry,
 ) : SwarmBatchRepository {
+
+    private data class BoundHost(
+        val profile: HostProfile,
+        val endpoint: ActiveHostEndpoint,
+    ) {
+        val binding: HostBinding
+            get() = endpoint.binding
+    }
 
     override suspend fun listBatches(
         projectId: String,
         state: String,
         limit: Int,
     ): Result<List<SwarmBatch>> = runCatchingSuspend {
-        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
-        val body = unwrapResponse(api.listBatches(projectId = projectId, state = state, limit = limit))
+        val bound = activeHostBinding(requireWritable = false)
+        val body = unwrapResponse(
+            bound = bound,
+            response = api.listBatches(
+                projectId = projectId,
+                state = state,
+                limit = limit,
+                binding = bound.binding,
+            ),
+        )
         body.batches.map(::mapBatch)
     }
 
@@ -60,8 +85,17 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         projectId: String,
         batchId: String,
     ): Result<SwarmBatch> = runCatchingSuspend {
-        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
-        mapBatch(unwrapResponse(api.inspectBatch(projectId = projectId, batchId = batchId)))
+        val bound = activeHostBinding(requireWritable = false)
+        mapBatch(
+            unwrapResponse(
+                bound = bound,
+                response = api.inspectBatch(
+                    projectId = projectId,
+                    batchId = batchId,
+                    binding = bound.binding,
+                ),
+            ),
+        )
     }
 
     override suspend fun approveBatch(
@@ -70,12 +104,14 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         planSha: String,
         compositionsShown: Boolean,
     ): Result<SwarmBatchDecisionOutcome> = runCatchingSuspend {
-        requireWritableHost()
+        val bound = activeHostBinding(requireWritable = true)
         val body = unwrapResponse(
-            api.approveBatch(
+            bound = bound,
+            response = api.approveBatch(
                 projectId = projectId,
                 batchId = batchId,
                 body = buildApproveBody(planSha = planSha, compositionsShown = compositionsShown),
+                binding = bound.binding,
             ),
         )
         SwarmBatchDecisionOutcome(
@@ -89,12 +125,14 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         batchId: String,
         planSha: String,
     ): Result<SwarmBatchDecisionOutcome> = runCatchingSuspend {
-        requireWritableHost()
+        val bound = activeHostBinding(requireWritable = true)
         val body = unwrapResponse(
-            api.rejectBatch(
+            bound = bound,
+            response = api.rejectBatch(
                 projectId = projectId,
                 batchId = batchId,
                 body = buildRejectBody(planSha = planSha),
+                binding = bound.binding,
             ),
         )
         SwarmBatchDecisionOutcome(
@@ -110,9 +148,10 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         baseOid: String?,
         slices: List<SwarmSlicePatch>,
     ): Result<SwarmBatch> = runCatchingSuspend {
-        requireWritableHost()
+        val bound = activeHostBinding(requireWritable = true)
         val body = unwrapResponse(
-            api.reviseBatch(
+            bound = bound,
+            response = api.reviseBatch(
                 projectId = projectId,
                 batchId = batchId,
                 body = buildReviseBody(
@@ -120,6 +159,7 @@ class SwarmBatchRepositoryImpl @Inject constructor(
                     baseOid = baseOid,
                     slices = slices,
                 ),
+                binding = bound.binding,
             ),
         )
         mapBatch(body)
@@ -131,12 +171,14 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         planSha: String,
         sliceRefs: List<String>?,
     ): Result<SwarmBatchDecisionOutcome> = runCatchingSuspend {
-        requireWritableHost()
+        val bound = activeHostBinding(requireWritable = true)
         val body = unwrapResponse(
-            api.retryBatch(
+            bound = bound,
+            response = api.retryBatch(
                 projectId = projectId,
                 batchId = batchId,
                 body = buildRetryBody(planSha = planSha, sliceRefs = sliceRefs),
+                binding = bound.binding,
             ),
         )
         SwarmBatchDecisionOutcome(
@@ -149,9 +191,24 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         )
     }
 
-    private fun requireWritableHost() {
+    private fun activeHostBinding(requireWritable: Boolean): BoundHost {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
-        if (!MobileScope.isMobileOwner(active.scope)) {
+        if (sessionExpiry.isExpired(active)) {
+            throw UnauthorizedSessionException()
+        }
+        val endpoint = registry.snapshot()
+        val matchesHost = endpoint != null &&
+            endpoint.baseUrl == active.baseUrl &&
+            (endpoint.hostId == null || endpoint.hostId == active.id) &&
+            (endpoint.pairedAtEpochMs == 0L || endpoint.pairedAtEpochMs == active.pairedAtEpochMs)
+        if (!matchesHost) {
+            throw HostNotConnectedException()
+        }
+        if (endpoint.isRevoked) {
+            sessionExpiry.expire(active)
+            throw UnauthorizedSessionException()
+        }
+        if (requireWritable && !MobileScope.isMobileOwner(active.scope)) {
             throw SwarmPlanException(
                 httpStatus = 403,
                 errorCode = "forbidden",
@@ -159,11 +216,31 @@ class SwarmBatchRepositoryImpl @Inject constructor(
                 needsRefresh = false,
             )
         }
+        return BoundHost(active, endpoint)
     }
 
-    private fun <T> unwrapResponse(response: Response<T>): T {
+    private fun isStillBound(bound: BoundHost): Boolean {
+        val currentProfile = hostRepository.activeProfile.value ?: return false
+        val currentEndpoint = registry.snapshot() ?: return false
+        return currentEndpoint === bound.endpoint &&
+            currentProfile == bound.profile &&
+            !currentEndpoint.isRevoked
+    }
+
+    private fun <T> unwrapResponse(bound: BoundHost, response: Response<T>): T {
         val code = response.code()
-        if (code == 401) throw UnauthorizedSessionException()
+        if (code == 401) {
+            val currentProfile = hostRepository.activeProfile.value
+            val currentEndpoint = registry.snapshot()
+            if (currentEndpoint === bound.endpoint && currentProfile == bound.profile) {
+                sessionExpiry.expire(bound.profile)
+                throw UnauthorizedSessionException()
+            }
+            throw IOException(DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE)
+        }
+        if (!isStillBound(bound)) {
+            throw IOException(DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE)
+        }
         val body = response.body()
         if (response.isSuccessful && body != null) return body
         val rawErr = response.errorBody()?.string()
@@ -324,12 +401,34 @@ class SwarmBatchRepositoryImpl @Inject constructor(
                                 when (val effort = slice.effortChange) {
                                     OptionalFieldPatch.Unchanged -> Unit
                                     OptionalFieldPatch.Clear -> put("effort", JsonNull)
-                                    is OptionalFieldPatch.Set -> put("effort", JsonPrimitive(effort.value))
+                                    is OptionalFieldPatch.Set -> {
+                                        val clean = effort.value.trim()
+                                        if (clean.isEmpty()) {
+                                            throw SwarmPlanException(
+                                                httpStatus = 400,
+                                                errorCode = "invalid_request",
+                                                message = "effort 값을 입력하거나 비우기를 선택해 주세요.",
+                                                needsRefresh = false,
+                                            )
+                                        }
+                                        put("effort", JsonPrimitive(clean))
+                                    }
                                 }
                                 when (val composition = slice.compositionChange) {
                                     OptionalFieldPatch.Unchanged -> Unit
                                     OptionalFieldPatch.Clear -> put("composition", JsonNull)
-                                    is OptionalFieldPatch.Set -> put("composition", JsonPrimitive(composition.value))
+                                    is OptionalFieldPatch.Set -> {
+                                        val clean = composition.value.trim()
+                                        if (clean.isEmpty()) {
+                                            throw SwarmPlanException(
+                                                httpStatus = 400,
+                                                errorCode = "invalid_request",
+                                                message = "작업 흐름 값을 입력하거나 비우기를 선택해 주세요.",
+                                                needsRefresh = false,
+                                            )
+                                        }
+                                        put("composition", JsonPrimitive(clean))
+                                    }
                                 }
                             },
                         )

@@ -81,6 +81,7 @@ private enum class OptionalEditMode(val labelKo: String) {
 
 private class SliceEditDraft(
     val ref: String,
+    val usesChecks: Boolean,
     initialTask: String,
     initialOwnedPaths: List<String>,
     initialAcceptanceCommand: String,
@@ -99,32 +100,32 @@ private class SliceEditDraft(
     var compositionMode by mutableStateOf(OptionalEditMode.KEEP)
     var compositionText by mutableStateOf(initialCompositionSelector.orEmpty())
 
-    fun toPatch(): SwarmSlicePatch {
-        val parsedPaths = ownedPathsText
+    val parsedOwnedPaths: List<String>
+        get() = ownedPathsText
             .split('\n', ',')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+
+    fun toPatch(): SwarmSlicePatch {
         val effortPatch = when (effortMode) {
             OptionalEditMode.KEEP -> OptionalFieldPatch.Unchanged
             OptionalEditMode.CLEAR -> OptionalFieldPatch.Clear
-            OptionalEditMode.SET -> {
-                val trimmed = effortText.trim()
-                if (trimmed.isEmpty()) OptionalFieldPatch.Clear else OptionalFieldPatch.Set(trimmed)
-            }
+            OptionalEditMode.SET -> OptionalFieldPatch.Set(effortText.trim())
         }
-        val compositionPatch = when (compositionMode) {
-            OptionalEditMode.KEEP -> OptionalFieldPatch.Unchanged
-            OptionalEditMode.CLEAR -> OptionalFieldPatch.Clear
-            OptionalEditMode.SET -> {
-                val trimmed = compositionText.trim()
-                if (trimmed.isEmpty()) OptionalFieldPatch.Clear else OptionalFieldPatch.Set(trimmed)
+        val compositionPatch = if (!usesChecks) {
+            OptionalFieldPatch.Unchanged
+        } else {
+            when (compositionMode) {
+                OptionalEditMode.KEEP -> OptionalFieldPatch.Unchanged
+                OptionalEditMode.CLEAR -> OptionalFieldPatch.Clear
+                OptionalEditMode.SET -> OptionalFieldPatch.Set(compositionText.trim())
             }
         }
         return SwarmSlicePatch(
             ref = ref,
             task = task.trim(),
-            ownedPaths = parsedPaths,
-            acceptanceCommand = acceptanceCommand.trim(),
+            ownedPaths = if (usesChecks) parsedOwnedPaths else emptyList(),
+            acceptanceCommand = if (usesChecks) acceptanceCommand.trim() else "",
             provider = provider.trim(),
             model = model.trim(),
             effortChange = effortPatch,
@@ -133,9 +134,17 @@ private class SliceEditDraft(
     }
 
     val isValid: Boolean
-        get() = task.trim().isNotEmpty() &&
-            provider.trim().isNotEmpty() &&
-            model.trim().isNotEmpty()
+        get() {
+            val baseValid = task.trim().isNotEmpty() &&
+                provider.trim().isNotEmpty() &&
+                model.trim().isNotEmpty() &&
+                (effortMode != OptionalEditMode.SET || effortText.trim().isNotEmpty())
+            if (!baseValid) return false
+            if (!usesChecks) return true
+            return parsedOwnedPaths.isNotEmpty() &&
+                acceptanceCommand.trim().isNotEmpty() &&
+                (compositionMode != OptionalEditMode.SET || compositionText.trim().isNotEmpty())
+        }
 }
 
 @Composable
@@ -154,9 +163,16 @@ internal fun SwarmPlanSection(
     }
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
-    val displayedCompositionKeys = remember(state.projectId) { mutableStateMapOf<String, Boolean>() }
-    var editingBatch by remember(state.projectId) { mutableStateOf<SwarmBatch?>(null) }
-    var rejectingBatch by remember(state.projectId) { mutableStateOf<SwarmBatch?>(null) }
+    val displayedCompositionKeys = remember(state.hostId, state.projectId) { mutableStateMapOf<String, Boolean>() }
+    var editingBatch by remember(state.hostId, state.projectId) { mutableStateOf<SwarmBatch?>(null) }
+    var rejectingBatch by remember(state.hostId, state.projectId) { mutableStateOf<SwarmBatch?>(null) }
+
+    LaunchedEffect(authExpired, state.hostId, state.projectId) {
+        if (authExpired) {
+            editingBatch = null
+            rejectingBatch = null
+        }
+    }
 
     val blockedReason = swarmPlanBlockedReason(
         canEdit = canEdit && state.canEdit,
@@ -167,6 +183,21 @@ internal fun SwarmPlanSection(
     )
     val canMutateNormal = blockedReason == null && hostMode == HostMode.NORMAL
     val canReject = blockedReason == null
+
+    val liveEditingBatch = editingBatch?.let { opened ->
+        state.batches.firstOrNull { it.batchId == opened.batchId }
+    }
+    val editStaleReason = editingBatch?.let { opened ->
+        when {
+            liveEditingBatch == null ->
+                "계획이 목록에서 사라져 저장할 수 없습니다. 시트를 닫고 최신 상태를 확인해 주세요."
+            liveEditingBatch.state != SwarmBatchState.PROPOSED ->
+                "계획 상태가 '${liveEditingBatch.state.labelKo}'로 바뀌어 수정할 수 없습니다."
+            liveEditingBatch.planSha != opened.planSha ->
+                "다른 곳에서 계획이 수정되어 버전이 다릅니다. 시트를 닫고 최신 계획을 다시 열어 주세요."
+            else -> null
+        }
+    }
 
     val openRejectConfirm: (SwarmBatch) -> Unit = { batch ->
         val spec = NaraAlertSpec(
@@ -212,11 +243,20 @@ internal fun SwarmPlanSection(
         SwarmPlanEditSheet(
             batch = batch,
             isSaving = batch.batchId in state.inFlightBatchIds,
+            canMutate = canMutateNormal,
+            staleReason = editStaleReason,
             errorMessage = state.batchErrors[batch.batchId],
             onDismiss = { editingBatch = null },
             onSave = { slices ->
-                actions.onRevise(batch, batch.baseOid, slices) {
-                    editingBatch = null
+                val current = state.batches.firstOrNull { it.batchId == batch.batchId }
+                if (canMutateNormal &&
+                    current != null &&
+                    current.state == SwarmBatchState.PROPOSED &&
+                    current.planSha == batch.planSha
+                ) {
+                    actions.onRevise(batch, batch.baseOid, slices) {
+                        editingBatch = null
+                    }
                 }
             },
         )
@@ -241,7 +281,7 @@ internal fun SwarmPlanSection(
             SecondaryActionButton(
                 label = "새로고침",
                 onClick = actions.onRefresh,
-                enabled = !state.isLoading,
+                enabled = !state.isLoading && !authExpired,
                 modifier = Modifier.testTag("swarm-plan-refresh"),
             )
         }
@@ -250,8 +290,8 @@ internal fun SwarmPlanSection(
             NaraNote(
                 title = "계획을 불러오지 못했어요",
                 reason = state.loadError,
-                actionLabel = "다시 시도",
-                onAction = actions.onRefresh,
+                actionLabel = if (authExpired) null else "다시 시도",
+                onAction = if (authExpired) null else actions.onRefresh,
                 isError = true,
                 modifier = Modifier.testTag("swarm-plan-load-error"),
             )
@@ -298,8 +338,10 @@ internal fun SwarmPlanSection(
                 onEdit = { editingBatch = batch },
                 onReject = { openRejectConfirm(batch) },
                 onRetry = {
-                    val refs = batch.retryableSliceRefs.takeIf { it.isNotEmpty() }
-                    actions.onRetry(batch, refs)
+                    val refs = batch.retryableSliceRefs
+                    if (refs.isNotEmpty()) {
+                        actions.onRetry(batch, refs)
+                    }
                 },
                 compositionsDisplayed = compositionsReady,
             )
@@ -447,10 +489,16 @@ private fun SwarmPlanCard(
             PrimaryActionButton(
                 label = if (inFlight) "재시도 중…" else "다시 시도",
                 onClick = onRetry,
-                enabled = canApproveOrReviseOrRetry,
+                enabled = canApproveOrReviseOrRetry && batch.retryableSliceRefs.isNotEmpty(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("swarm-plan-retry-${batch.batchId}"),
+            )
+        } else if (batch.state == SwarmBatchState.PARTIAL_FAILURE) {
+            Text(
+                text = "다시 시도할 수 있는 작업이 없습니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
             )
         } else if (batch.state == SwarmBatchState.UNKNOWN) {
             Text(
@@ -498,26 +546,29 @@ private fun SwarmSliceRow(slice: SwarmSlice) {
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             MonoTag(slice.ref)
+            if (!slice.usesChecks) MonoTag(slice.effectiveCompletion)
             if (slice.provider.isNotBlank()) MonoTag(slice.provider)
             if (slice.model.isNotBlank()) MonoTag(slice.model)
             slice.effort?.takeIf { it.isNotBlank() }?.let { MonoTag("effort:$it") }
         }
-        if (slice.ownedPaths.isNotEmpty()) {
+        if (slice.usesChecks && slice.ownedPaths.isNotEmpty()) {
             Text(
                 text = "경로: ${slice.ownedPaths.joinToString(", ")}",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                 color = tokens.fg3,
             )
         }
-        if (slice.acceptanceCommand.isNotBlank()) {
+        if (slice.usesChecks && slice.acceptanceCommand.isNotBlank()) {
             Text(
                 text = "검증: ${slice.acceptanceCommand}",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                 color = tokens.fg3,
             )
         }
-        slice.composition?.let { composition ->
-            SwarmCompositionCard(sliceRef = slice.ref, composition = composition)
+        if (slice.usesChecks) {
+            slice.composition?.let { composition ->
+                SwarmCompositionCard(sliceRef = slice.ref, composition = composition)
+            }
         }
     }
 }
@@ -562,6 +613,8 @@ private fun SwarmCompositionCard(
 private fun SwarmPlanEditSheet(
     batch: SwarmBatch,
     isSaving: Boolean,
+    canMutate: Boolean,
+    staleReason: String?,
     errorMessage: String?,
     onDismiss: () -> Unit,
     onSave: (List<SwarmSlicePatch>) -> Unit,
@@ -571,6 +624,7 @@ private fun SwarmPlanEditSheet(
         batch.slices.map { slice ->
             SliceEditDraft(
                 ref = slice.ref,
+                usesChecks = slice.usesChecks,
                 initialTask = slice.task,
                 initialOwnedPaths = slice.ownedPaths,
                 initialAcceptanceCommand = slice.acceptanceCommand,
@@ -581,7 +635,8 @@ private fun SwarmPlanEditSheet(
             )
         }
     }
-    val allValid = drafts.all { it.isValid }
+    val allValid = drafts.isNotEmpty() && drafts.all { it.isValid }
+    val canSave = !isSaving && allValid && canMutate && staleReason == null
     val fieldShape = RoundedCornerShape(AgentFlowRadius.md)
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedTextColor = tokens.fg,
@@ -597,10 +652,22 @@ private fun SwarmPlanEditSheet(
         onDismiss = onDismiss,
         sheetId = "swarm-plan-edit-${batch.batchId}",
         primaryLabel = if (isSaving) "저장 중…" else "수정 저장",
-        primaryEnabled = !isSaving && allValid,
-        onPrimary = { onSave(drafts.map { it.toPatch() }) },
+        primaryEnabled = canSave,
+        onPrimary = {
+            if (canSave) {
+                onSave(drafts.map { it.toPatch() })
+            }
+        },
         modifier = Modifier.testTag("swarm-plan-edit-sheet"),
     ) {
+        if (staleReason != null) {
+            NoticeBox(
+                title = "최신 계획 확인 필요",
+                body = staleReason,
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("swarm-plan-edit-stale"),
+            )
+        }
         if (errorMessage != null) {
             NoticeBox(
                 title = "수정 실패",
@@ -665,27 +732,29 @@ private fun SwarmPlanEditSheet(
                             .fillMaxWidth()
                             .testTag("swarm-plan-edit-model-${draft.ref}"),
                     )
-                    OutlinedTextField(
-                        value = draft.ownedPathsText,
-                        onValueChange = { draft.ownedPathsText = it },
-                        label = { Text("소유 경로 (줄바꿈 또는 쉼표 구분)") },
-                        shape = fieldShape,
-                        colors = fieldColors,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("swarm-plan-edit-paths-${draft.ref}"),
-                    )
-                    OutlinedTextField(
-                        value = draft.acceptanceCommand,
-                        onValueChange = { draft.acceptanceCommand = it },
-                        label = { Text("검증 명령") },
-                        singleLine = true,
-                        shape = fieldShape,
-                        colors = fieldColors,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("swarm-plan-edit-acceptance-${draft.ref}"),
-                    )
+                    if (draft.usesChecks) {
+                        OutlinedTextField(
+                            value = draft.ownedPathsText,
+                            onValueChange = { draft.ownedPathsText = it },
+                            label = { Text("소유 경로 (줄바꿈 또는 쉼표 구분)") },
+                            shape = fieldShape,
+                            colors = fieldColors,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("swarm-plan-edit-paths-${draft.ref}"),
+                        )
+                        OutlinedTextField(
+                            value = draft.acceptanceCommand,
+                            onValueChange = { draft.acceptanceCommand = it },
+                            label = { Text("검증 명령") },
+                            singleLine = true,
+                            shape = fieldShape,
+                            colors = fieldColors,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("swarm-plan-edit-acceptance-${draft.ref}"),
+                        )
+                    }
                     OptionalFieldEditor(
                         label = "effort",
                         currentSummary = draft.initialEffort ?: "없음",
@@ -695,15 +764,17 @@ private fun SwarmPlanEditSheet(
                         onModeChange = { draft.effortMode = it },
                         onValueChange = { draft.effortText = it },
                     )
-                    OptionalFieldEditor(
-                        label = "작업 흐름 (selector)",
-                        currentSummary = draft.initialCompositionSelector ?: "없음",
-                        mode = draft.compositionMode,
-                        value = draft.compositionText,
-                        tagPrefix = "swarm-plan-edit-composition-${draft.ref}",
-                        onModeChange = { draft.compositionMode = it },
-                        onValueChange = { draft.compositionText = it },
-                    )
+                    if (draft.usesChecks) {
+                        OptionalFieldEditor(
+                            label = "작업 흐름 (selector)",
+                            currentSummary = draft.initialCompositionSelector ?: "없음",
+                            mode = draft.compositionMode,
+                            value = draft.compositionText,
+                            tagPrefix = "swarm-plan-edit-composition-${draft.ref}",
+                            onModeChange = { draft.compositionMode = it },
+                            onValueChange = { draft.compositionText = it },
+                        )
+                    }
                 }
             }
         }
@@ -758,10 +829,17 @@ private fun OptionalFieldEditor(
             }
         }
         if (mode == OptionalEditMode.SET) {
+            val isBlankSet = value.trim().isEmpty()
             OutlinedTextField(
                 value = value,
                 onValueChange = onValueChange,
                 label = { Text(label) },
+                isError = isBlankSet,
+                supportingText = if (isBlankSet) {
+                    { Text("변경할 값을 입력하거나 비우기를 선택하세요.") }
+                } else {
+                    null
+                },
                 singleLine = true,
                 shape = fieldShape,
                 colors = fieldColors,

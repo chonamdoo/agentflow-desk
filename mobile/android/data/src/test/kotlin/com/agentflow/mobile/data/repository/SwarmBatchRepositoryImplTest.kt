@@ -16,8 +16,12 @@ import com.agentflow.mobile.core.network.api.SwarmBatchApi
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -26,6 +30,7 @@ import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
@@ -35,16 +40,21 @@ import org.junit.Test
 
 class SwarmBatchRepositoryImplTest {
 
-    private class FakeHostRepo(scope: String) : HostConnectionRepository {
-        private val host = HostProfile(
-            id = "host-3281",
-            displayName = "Host 3281",
-            baseUrl = "http://127.0.0.1:19381",
+    private class FakeHostRepo(
+        baseUrl: String,
+        scope: String,
+        id: String = "host-3281",
+        pairedAtEpochMs: Long = 100L,
+    ) : HostConnectionRepository {
+        val host = HostProfile(
+            id = id,
+            displayName = "Host $id",
+            baseUrl = baseUrl,
             transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
-            environmentId = "env-3281",
+            environmentId = "env-$id",
             scope = scope,
             isActive = true,
-            pairedAtEpochMs = 100L,
+            pairedAtEpochMs = pairedAtEpochMs,
         )
         override val profiles = MutableStateFlow(listOf(host))
         override val activeProfile = MutableStateFlow<HostProfile?>(host)
@@ -59,13 +69,36 @@ class SwarmBatchRepositoryImplTest {
         override suspend fun previewHost(baseUrl: String) = HostPreview()
     }
 
-    private fun buildApi(server: MockWebServer): SwarmBatchApi {
+    private data class RepoHarness(
+        val repo: SwarmBatchRepositoryImpl,
+        val hosts: FakeHostRepo,
+        val registry: ActiveHostRegistry,
+        val sessionExpiry: SessionExpiry,
+        val seenBindings: MutableList<HostBinding?>,
+    )
+
+    private fun buildHarness(
+        server: MockWebServer,
+        scope: String = MobileScope.MOBILE_STANDARD.wire,
+    ): RepoHarness {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val hosts = FakeHostRepo(baseUrl = baseUrl, scope = scope)
         val registry = ActiveHostRegistry().apply {
-            update(server.url("/").toString().trimEnd('/'), "tok-3281")
+            update(baseUrl, "tok-3281", hosts.host.id, hosts.host.pairedAtEpochMs)
         }
+        val sessionExpiry = SessionExpiry()
+        val seenBindings = mutableListOf<HostBinding?>()
         val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            .newBuilder()
+            .addInterceptor { chain ->
+                seenBindings.add(chain.request().tag(HostBinding::class.java))
+                chain.proceed(chain.request())
+            }
+            .build()
         val retrofit = NetworkModule.provideRetrofit(okHttp, NetworkModule.provideJson())
-        return NetworkModule.provideSwarmBatchApi(retrofit)
+        val api: SwarmBatchApi = NetworkModule.provideSwarmBatchApi(retrofit)
+        val repo = SwarmBatchRepositoryImpl(hosts, api, registry, sessionExpiry)
+        return RepoHarness(repo, hosts, registry, sessionExpiry, seenBindings)
     }
 
     @Test
@@ -73,7 +106,7 @@ class SwarmBatchRepositoryImplTest {
         val server = MockWebServer()
         server.start()
         try {
-            val repo = SwarmBatchRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
+            val harness = buildHarness(server)
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
                     """
@@ -110,10 +143,11 @@ class SwarmBatchRepositoryImplTest {
                     """.trimIndent(),
                 ),
             )
-            val listed = repo.listBatches("proj-1", state = "all", limit = 20).getOrThrow()
+            val listed = harness.repo.listBatches("proj-1", state = "all", limit = 20).getOrThrow()
             val listReq = server.takeRequest()
             assertEquals("GET", listReq.method)
             assertEquals("/api/projects/proj-1/swarm/batches?state=all&limit=20", listReq.path)
+            assertTrue(harness.seenBindings.single() === harness.registry.snapshot()?.binding)
             assertEquals(1, listed.size)
             val batch = listed.first()
             assertEquals(SwarmBatchState.PARTIAL_FAILURE, batch.state)
@@ -121,6 +155,8 @@ class SwarmBatchRepositoryImplTest {
             assertEquals(listOf("s1"), batch.retryableSliceRefs)
             val slice = batch.slices.first()
             assertEquals(SwarmSliceStatus.FAILED, slice.status)
+            assertTrue(slice.usesChecks)
+            assertEquals("checks", slice.effectiveCompletion)
             assertEquals("Ship Flow", slice.composition?.label)
             assertEquals("strict", slice.composition?.disposition)
             assertEquals("ship.json", slice.composition?.fileName)
@@ -135,7 +171,7 @@ class SwarmBatchRepositoryImplTest {
         val server = MockWebServer()
         server.start()
         try {
-            val repo = SwarmBatchRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
+            val harness = buildHarness(server)
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
                     """
@@ -146,7 +182,7 @@ class SwarmBatchRepositoryImplTest {
                     """.trimIndent(),
                 ),
             )
-            val ok = repo.approveBatch("proj-1", "batch-1", "sha-1", compositionsShown = false).getOrThrow()
+            val ok = harness.repo.approveBatch("proj-1", "batch-1", "sha-1", compositionsShown = false).getOrThrow()
             val firstReq = server.takeRequest()
             assertEquals("POST", firstReq.method)
             assertEquals("/api/projects/proj-1/swarm/batches/batch-1/approve", firstReq.path)
@@ -161,7 +197,7 @@ class SwarmBatchRepositoryImplTest {
                         """{"error":{"code":"$code","message":"conflict"}}""",
                     ),
                 )
-                val err = repo.approveBatch("proj-1", "batch-1", "sha-1", compositionsShown = true)
+                val err = harness.repo.approveBatch("proj-1", "batch-1", "sha-1", compositionsShown = true)
                     .exceptionOrNull() as SwarmPlanException
                 val req = server.takeRequest()
                 val reqBody = Json.parseToJsonElement(req.body.readUtf8()).jsonObject
@@ -176,11 +212,11 @@ class SwarmBatchRepositoryImplTest {
     }
 
     @Test
-    fun revisePreservesOmitNullAndSetSemanticsForEffortAndComposition() = runTest {
+    fun revisePreservesOmitNullAndSetSemanticsAndRejectsBlankSet() = runTest {
         val server = MockWebServer()
         server.start()
         try {
-            val repo = SwarmBatchRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
+            val harness = buildHarness(server)
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
                     """
@@ -194,7 +230,7 @@ class SwarmBatchRepositoryImplTest {
                     """.trimIndent(),
                 ),
             )
-            val revised = repo.reviseBatch(
+            val revised = harness.repo.reviseBatch(
                 projectId = "proj-1",
                 batchId = "batch-1",
                 planSha = "sha-old",
@@ -256,17 +292,39 @@ class SwarmBatchRepositoryImplTest {
             val s3 = slices[2].jsonObject
             assertEquals("high", s3["effort"]?.jsonPrimitive?.content)
             assertEquals("ship", s3["composition"]?.jsonPrimitive?.content)
+
+            val blankErr = harness.repo.reviseBatch(
+                projectId = "proj-1",
+                batchId = "batch-1",
+                planSha = "sha-new",
+                baseOid = "base-1",
+                slices = listOf(
+                    SwarmSlicePatch(
+                        ref = "s1",
+                        task = "Blank set",
+                        ownedPaths = listOf("a.kt"),
+                        acceptanceCommand = "test",
+                        provider = "p1",
+                        model = "m1",
+                        effortChange = OptionalFieldPatch.Set("   "),
+                        compositionChange = OptionalFieldPatch.Unchanged,
+                    ),
+                ),
+            ).exceptionOrNull() as SwarmPlanException
+            assertEquals(400, blankErr.httpStatus)
+            assertEquals("invalid_request", blankErr.errorCode)
+            assertEquals(1, server.requestCount)
         } finally {
             server.shutdown()
         }
     }
 
     @Test
-    fun retryAndPermissionAndAuthErrorsAreMappedAccurately() = runTest {
+    fun retryPermissionAuthExpiryAndHostIsolationAreEnforced() = runTest {
         val server = MockWebServer()
         server.start()
         try {
-            val stdRepo = SwarmBatchRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
+            val harness = buildHarness(server)
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
                     """
@@ -280,7 +338,7 @@ class SwarmBatchRepositoryImplTest {
                     """.trimIndent(),
                 ),
             )
-            val retried = stdRepo.retryBatch("proj-1", "batch-1", "sha-1", listOf("s1")).getOrThrow()
+            val retried = harness.repo.retryBatch("proj-1", "batch-1", "sha-1", listOf("s1")).getOrThrow()
             val retryReq = server.takeRequest()
             assertEquals("POST", retryReq.method)
             assertEquals("/api/projects/proj-1/swarm/batches/batch-1/retry", retryReq.path)
@@ -327,7 +385,7 @@ class SwarmBatchRepositoryImplTest {
                     """.trimIndent(),
                 ),
             )
-            val conflictBatch = stdRepo.listBatches("proj-1").getOrThrow().single()
+            val conflictBatch = harness.repo.listBatches("proj-1").getOrThrow().single()
             server.takeRequest()
             assertEquals("git_timeout", conflictBatch.scope.degraded)
             assertEquals("run-1", conflictBatch.scope.conflicts.single().runA)
@@ -338,31 +396,111 @@ class SwarmBatchRepositoryImplTest {
             assertEquals("outside_owned_paths", conflictBatch.slices.single().scopeDrift.single().kind)
 
             server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"owner_required","message":"no"}}"""))
-            val ownerErr = stdRepo.rejectBatch("proj-1", "batch-1", "sha-1").exceptionOrNull() as SwarmPlanException
+            val ownerErr = harness.repo.rejectBatch("proj-1", "batch-1", "sha-1").exceptionOrNull() as SwarmPlanException
             server.takeRequest()
             assertEquals(403, ownerErr.httpStatus)
             assertEquals("owner_required", ownerErr.errorCode)
             assertFalse(ownerErr.needsRefresh)
 
             server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"project_not_found","message":"no"}}"""))
-            val projectErr = stdRepo.listBatches("other-proj").exceptionOrNull() as SwarmPlanException
+            val projectErr = harness.repo.listBatches("other-proj").exceptionOrNull() as SwarmPlanException
             server.takeRequest()
             assertEquals(404, projectErr.httpStatus)
             assertEquals("project_not_found", projectErr.errorCode)
 
+            assertFalse(harness.sessionExpiry.isExpired(harness.hosts.host))
             server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized","message":"revoked"}}"""))
-            val authErr = stdRepo.listBatches("proj-1").exceptionOrNull()
+            val authErr = harness.repo.listBatches("proj-1").exceptionOrNull()
             server.takeRequest()
             assertTrue(authErr is UnauthorizedSessionException)
+            assertTrue(harness.sessionExpiry.isExpired(harness.hosts.host))
 
-            val roRepo = SwarmBatchRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_READONLY.wire), buildApi(server))
-            val roErr = roRepo.approveBatch("proj-1", "batch-1", "sha-1", compositionsShown = false)
+            val afterExpiry = harness.repo.listBatches("proj-1").exceptionOrNull()
+            assertTrue(afterExpiry is UnauthorizedSessionException)
+            assertEquals(5, server.requestCount)
+
+            val roHarness = buildHarness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            val roErr = roHarness.repo.approveBatch("proj-1", "batch-1", "sha-1", compositionsShown = false)
                 .exceptionOrNull() as SwarmPlanException
             assertEquals(403, roErr.httpStatus)
             assertEquals("forbidden", roErr.errorCode)
-            assertEquals(0, server.requestCount - 5)
+            assertEquals(5, server.requestCount)
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun hostSwitchBlocksDispatchAndDiscardsStaleBindingResponses() = runTest {
+        val serverA = MockWebServer()
+        val serverB = MockWebServer()
+        serverA.start()
+        serverB.start()
+        try {
+            val baseUrlA = serverA.url("/").toString().trimEnd('/')
+            val baseUrlB = serverB.url("/").toString().trimEnd('/')
+            val hosts = FakeHostRepo(baseUrl = baseUrlA, scope = MobileScope.MOBILE_STANDARD.wire, id = "host-a")
+            val registry = ActiveHostRegistry().apply {
+                update(baseUrlA, "tok-a", "host-a", 100L)
+            }
+            val sessionExpiry = SessionExpiry()
+            val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val retrofit = NetworkModule.provideRetrofit(okHttp, NetworkModule.provideJson())
+            val repo = SwarmBatchRepositoryImpl(hosts, NetworkModule.provideSwarmBatchApi(retrofit), registry, sessionExpiry)
+
+            registry.update(baseUrlB, "tok-b", "host-b", 200L)
+            val mismatchErr = repo.listBatches("proj-1").exceptionOrNull()
+            assertTrue(mismatchErr is HostNotConnectedException)
+            assertEquals(0, serverA.requestCount)
+            assertEquals(0, serverB.requestCount)
+
+            registry.update(baseUrlA, "tok-a", "host-a", 100L)
+            val preDispatchClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    registry.update(baseUrlB, "tok-b", "host-b", 200L)
+                    chain.proceed(chain.request())
+                }
+                .addInterceptor(DynamicHostInterceptor(registry))
+                .build()
+            val preDispatchRetrofit = NetworkModule.provideRetrofit(preDispatchClient, NetworkModule.provideJson())
+            val preDispatchRepo = SwarmBatchRepositoryImpl(
+                hosts,
+                NetworkModule.provideSwarmBatchApi(preDispatchRetrofit),
+                registry,
+                sessionExpiry,
+            )
+            serverB.enqueue(MockResponse().setResponseCode(200).setBody("""{"batches":[]}"""))
+            val preDispatchErr = preDispatchRepo.listBatches("proj-1").exceptionOrNull()
+            assertTrue(preDispatchErr is IOException)
+            assertEquals(DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE, preDispatchErr?.message)
+            assertEquals(0, serverA.requestCount)
+            assertEquals(0, serverB.requestCount)
+
+            registry.update(baseUrlA, "tok-a", "host-a", 100L)
+            val postDispatchClient = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                .newBuilder()
+                .addInterceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    registry.update(baseUrlB, "tok-b", "host-b", 200L)
+                    response
+                }
+                .build()
+            val postDispatchRetrofit = NetworkModule.provideRetrofit(postDispatchClient, NetworkModule.provideJson())
+            val postDispatchRepo = SwarmBatchRepositoryImpl(
+                hosts,
+                NetworkModule.provideSwarmBatchApi(postDispatchRetrofit),
+                registry,
+                sessionExpiry,
+            )
+            serverA.enqueue(MockResponse().setResponseCode(200).setBody("""{"batches":[]}"""))
+            val postDispatchErr = postDispatchRepo.listBatches("proj-1").exceptionOrNull()
+            assertTrue(postDispatchErr is IOException)
+            assertEquals(DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE, postDispatchErr?.message)
+            assertEquals(1, serverA.requestCount)
+            assertEquals(0, serverB.requestCount)
+        } finally {
+            serverA.shutdown()
+            serverB.shutdown()
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.api
 
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -10,6 +11,7 @@ import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
+import retrofit2.http.Tag
 
 @Serializable
 data class PlanCompositionDto(
@@ -141,12 +143,14 @@ interface SwarmBatchApi {
         @Path("project") projectId: String,
         @Query("state") state: String = "all",
         @Query("limit") limit: Int = 50,
+        @Tag binding: HostBinding? = null,
     ): Response<SwarmBatchListResponseDto>
 
     @GET("/api/projects/{project}/swarm/batches/{batch}")
     suspend fun inspectBatch(
         @Path("project") projectId: String,
         @Path("batch") batchId: String,
+        @Tag binding: HostBinding? = null,
     ): Response<SwarmBatchDto>
 
     @POST("/api/projects/{project}/swarm/batches/{batch}/approve")
@@ -154,6 +158,7 @@ interface SwarmBatchApi {
         @Path("project") projectId: String,
         @Path("batch") batchId: String,
         @Body body: JsonObject,
+        @Tag binding: HostBinding? = null,
     ): Response<SwarmBatchDecisionResponseDto>
 
     @POST("/api/projects/{project}/swarm/batches/{batch}/reject")
@@ -161,6 +166,7 @@ interface SwarmBatchApi {
         @Path("project") projectId: String,
         @Path("batch") batchId: String,
         @Body body: JsonObject,
+        @Tag binding: HostBinding? = null,
     ): Response<SwarmBatchDecisionResponseDto>
 
     @PATCH("/api/projects/{project}/swarm/batches/{batch}")
@@ -168,6 +174,7 @@ interface SwarmBatchApi {
         @Path("project") projectId: String,
         @Path("batch") batchId: String,
         @Body body: JsonObject,
+        @Tag binding: HostBinding? = null,
     ): Response<SwarmBatchDto>
 
     @POST("/api/projects/{project}/swarm/batches/{batch}/retry")
@@ -175,5 +182,6 @@ interface SwarmBatchApi {
         @Path("project") projectId: String,
         @Path("batch") batchId: String,
         @Body body: JsonObject,
+        @Tag binding: HostBinding? = null,
     ): Response<SwarmBatchRetryResponseDto>
 }

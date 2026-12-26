@@ -1107,15 +1107,15 @@ fun AgentFlowAppShell(
                         ?.takeIf { sessionSynced && it.role.equals("pm", ignoreCase = true) }
                         ?.projectId
                         ?.takeIf { it.isNotBlank() }
-                    LaunchedEffect(homeState.activeHost, key.sessionId, pmSessionProjectId) {
-                        if (pmSessionProjectId != null && homeState.activeHost != null) {
+                    LaunchedEffect(homeState.activeHost, key.sessionId, pmSessionProjectId, homeState.authExpired) {
+                        if (pmSessionProjectId != null && homeState.activeHost != null && !homeState.authExpired) {
                             swarmPlanViewModel.bind(homeState.activeHost, pmSessionProjectId)
                         } else {
                             swarmPlanViewModel.clear()
                         }
                     }
-                    LaunchedEffect(settingsViewModel, pmSessionProjectId) {
-                        if (pmSessionProjectId != null) {
+                    LaunchedEffect(settingsViewModel, homeState.activeHost, pmSessionProjectId, homeState.authExpired) {
+                        if (pmSessionProjectId != null && homeState.activeHost != null && !homeState.authExpired) {
                             settingsViewModel.swarmBatchRefreshSignals.collect { targetProjectId ->
                                 if (targetProjectId.isEmpty() || targetProjectId == pmSessionProjectId) {
                                     swarmPlanViewModel.refresh()
@@ -1123,9 +1123,13 @@ fun AgentFlowAppShell(
                             }
                         }
                     }
-                    DisposableEffect(lifecycle, key.sessionId, pmSessionProjectId) {
+                    DisposableEffect(lifecycle, key.sessionId, homeState.activeHost, pmSessionProjectId, homeState.authExpired) {
                         val swarmObserver = LifecycleEventObserver { _, event ->
-                            if (event == Lifecycle.Event.ON_START && pmSessionProjectId != null) {
+                            if (event == Lifecycle.Event.ON_START &&
+                                pmSessionProjectId != null &&
+                                homeState.activeHost != null &&
+                                !homeState.authExpired
+                            ) {
                                 swarmPlanViewModel.refresh()
                             }
                         }
@@ -1222,7 +1226,12 @@ fun AgentFlowAppShell(
                         } else {
                             null
                         },
-                        swarmPlanSlot = if (pmSessionProjectId != null && swarmPlanState.projectId == pmSessionProjectId) {
+                        swarmPlanSlot = if (
+                            pmSessionProjectId != null &&
+                            homeState.activeHost != null &&
+                            swarmPlanState.hostId == homeState.activeHost?.id &&
+                            swarmPlanState.projectId == pmSessionProjectId
+                        ) {
                             {
                                 SwarmPlanSection(
                                     state = swarmPlanState,

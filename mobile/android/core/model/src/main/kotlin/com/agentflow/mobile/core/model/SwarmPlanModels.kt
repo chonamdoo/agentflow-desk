@@ -118,7 +118,13 @@ data class SwarmSlice(
     val scopeDrift: ImmutableList<SwarmScopeDrift> = persistentListOf(),
     val includedInIntegration: Boolean = false,
     val retryable: Boolean = false,
-)
+) {
+    val effectiveCompletion: String
+        get() = completion?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "checks"
+
+    val usesChecks: Boolean
+        get() = effectiveCompletion == "checks"
+}
 
 @Immutable
 data class SwarmBatchScope(
@@ -168,7 +174,10 @@ data class SwarmBatch(
         get() = state == SwarmBatchState.PROPOSED
 
     val canRetry: Boolean
-        get() = state == SwarmBatchState.PARTIAL_FAILURE || retryableSliceRefs.isNotEmpty()
+        get() = state != SwarmBatchState.PROPOSED &&
+            state != SwarmBatchState.REJECTED &&
+            state != SwarmBatchState.COMPLETED &&
+            retryableSliceRefs.isNotEmpty()
 }
 
 @Immutable
@@ -240,7 +249,7 @@ fun swarmPlanErrorMessageKo(
             "계획을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요."
         "project_not_found" ->
             "이 프로젝트에 접근할 수 없거나 찾을 수 없습니다 (HTTP 404)."
-        "forbidden" ->
+        "forbidden", "mobile_readonly", "readonly_forbidden" ->
             "보기만 권한(mobile:readonly)이거나 권한이 없어 계획을 변경할 수 없습니다 (HTTP 403)."
         "owner_required" ->
             "사람 소유자만 계획을 승인·거절·수정·재시도할 수 있습니다 (HTTP 403)."
