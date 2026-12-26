@@ -1,3 +1,4 @@
+use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -27,21 +28,32 @@ pub struct MobilePushTokenRecord {
     pub quiet_hours: Option<MobilePushQuietHours>,
 }
 
-fn quiet_hours_from_columns(
-    enabled: Option<i64>,
-    start: Option<String>,
-    end: Option<String>,
-    timezone: Option<String>,
-) -> Option<MobilePushQuietHours> {
-    match (enabled, start, end, timezone) {
-        (Some(enabled), Some(start), Some(end), Some(timezone)) => Some(MobilePushQuietHours {
-            enabled: enabled != 0,
-            start,
-            end,
-            timezone,
-        }),
+fn quiet_hours_enabled_from_ref(val: Result<ValueRef<'_>, rusqlite::Error>) -> Option<bool> {
+    match val {
+        Ok(ValueRef::Integer(0)) => Some(false),
+        Ok(ValueRef::Integer(1)) => Some(true),
         _ => None,
     }
+}
+
+fn quiet_hours_text_from_ref(val: Result<ValueRef<'_>, rusqlite::Error>) -> Option<String> {
+    match val {
+        Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn quiet_hours_from_row(row: &rusqlite::Row<'_>) -> Option<MobilePushQuietHours> {
+    let enabled = quiet_hours_enabled_from_ref(row.get_ref(4))?;
+    let start = quiet_hours_text_from_ref(row.get_ref(5))?;
+    let end = quiet_hours_text_from_ref(row.get_ref(6))?;
+    let timezone = quiet_hours_text_from_ref(row.get_ref(7))?;
+    Some(MobilePushQuietHours {
+        enabled,
+        start,
+        end,
+        timezone,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,12 +233,7 @@ impl BaseDb<'_> {
                     platform: row.get(1)?,
                     token: row.get(2)?,
                     updated_at: row.get(3)?,
-                    quiet_hours: quiet_hours_from_columns(
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ),
+                    quiet_hours: quiet_hours_from_row(row),
                 })
             })?;
             let mut out = Vec::new();

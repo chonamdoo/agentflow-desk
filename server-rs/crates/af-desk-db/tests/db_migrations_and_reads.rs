@@ -1155,3 +1155,64 @@ fn mobile_push_quiet_hours_migration_upgrades_legacy_rows_and_survives_restart()
 
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn mobile_push_quiet_hours_isolates_corrupt_rows_and_accepts_only_bool_flags() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let good_quiet = af_desk_db::mobile_push::MobilePushQuietHours {
+        enabled: true,
+        start: "22:00".to_string(),
+        end: "07:00".to_string(),
+        timezone: "Asia/Seoul".to_string(),
+    };
+    let off_quiet = af_desk_db::mobile_push::MobilePushQuietHours {
+        enabled: false,
+        start: "23:00".to_string(),
+        end: "06:00".to_string(),
+        timezone: "UTC".to_string(),
+    };
+    db.upsert_mobile_push_token_with_quiet_hours(
+        "dev-good",
+        "apns",
+        "tok-good",
+        Some(good_quiet.clone()),
+    )
+    .expect("seed good row");
+    db.upsert_mobile_push_token_with_quiet_hours(
+        "dev-off",
+        "fcm",
+        "tok-off",
+        Some(off_quiet.clone()),
+    )
+    .expect("seed disabled row");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO mobile_push_tokens (
+                 device_id, platform, token, created_at, updated_at,
+                 quiet_hours_enabled, quiet_hours_start, quiet_hours_end, quiet_hours_timezone
+             ) VALUES
+                 ('dev-bad-type', 'apns', 'tok-bad-type', 100, 100, 'bad', '22:00', '07:00', 'Asia/Seoul'),
+                 ('dev-bad-two', 'fcm', 'tok-bad-two', 100, 100, 2, '22:00', '07:00', 'Asia/Seoul'),
+                 ('dev-bad-neg', 'apns', 'tok-bad-neg', 100, 100, -1, '22:00', '07:00', 'Asia/Seoul'),
+                 ('dev-bad-blob', 'fcm', 'tok-bad-blob', 100, 100, 1, X'FF', '07:00', 'Asia/Seoul');",
+        )?;
+        Ok(())
+    })
+    .expect("seed corrupt rows");
+
+    let rows = db
+        .list_mobile_push_tokens()
+        .expect("corrupt row must not fail list_mobile_push_tokens");
+    assert_eq!(rows.len(), 6);
+
+    let find = |id: &str| {
+        rows.iter()
+            .find(|r| r.device_id == id)
+            .unwrap_or_else(|| panic!("missing row {id}"))
+    };
+    assert_eq!(find("dev-good").quiet_hours, Some(good_quiet));
+    assert_eq!(find("dev-off").quiet_hours, Some(off_quiet));
+    for bad_id in ["dev-bad-type", "dev-bad-two", "dev-bad-neg", "dev-bad-blob"] {
+        assert_eq!(find(bad_id).quiet_hours, None, "{bad_id}");
+    }
+}
