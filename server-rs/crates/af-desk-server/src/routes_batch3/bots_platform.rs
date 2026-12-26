@@ -3227,12 +3227,8 @@ async fn handle_rooms_route(
                 cancel_active_room_run(&ctx.state.bot, &rid);
                 let rid_db = rid.clone();
                 let res = run_db(ctx.db, move |db| {
-                    db.get_p4_room(&rid_db)?;
-                    let _ = db.halt_p4_room(
-                        &rid_db,
-                        &json!({ "state": "ARCHIVED", "reason": "owner_deleted" }),
-                    );
-                    db.enqueue_history_purge("room", &rid_db)?;
+                    db.delete_p4_room(&rid_db)?;
+                    crate::policy_shadow::clear_room_turn_grants_db(db, &rid_db);
                     Ok(())
                 })
                 .await;
@@ -5565,12 +5561,22 @@ pub async fn handle(
             let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let res = run_db(ctx.db, move |db| {
-                let updated = db.update_bot_with_actor(&bot_id, &body, &patch_actor, is_owner)?;
-                crate::bot_write_scope::with_effective_write_scope(db, &direct_api, updated)
+                let (updated, halted_rooms) = db.update_bot_with_actor_and_halted_rooms(
+                    &bot_id,
+                    &body,
+                    &patch_actor,
+                    is_owner,
+                )?;
+                let bot =
+                    crate::bot_write_scope::with_effective_write_scope(db, &direct_api, updated)?;
+                Ok((bot, halted_rooms))
             })
             .await;
             return Some(match res {
-                Ok(bot) => {
+                Ok((bot, halted_rooms)) => {
+                    for room_id in halted_rooms {
+                        cancel_active_room_run(&ctx.state.bot, &room_id);
+                    }
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(
                         StatusCode::OK,
@@ -5585,15 +5591,17 @@ pub async fn handle(
         if *method == Method::DELETE {
             let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let res = run_db(ctx.db, move |db| {
-                crate::bot_write_scope::with_effective_write_scope(
-                    db,
-                    &direct_api,
-                    db.archive_bot(&bot_id)?,
-                )
+                let (archived, halted_rooms) = db.archive_bot_and_halted_rooms(&bot_id)?;
+                let bot =
+                    crate::bot_write_scope::with_effective_write_scope(db, &direct_api, archived)?;
+                Ok((bot, halted_rooms))
             })
             .await;
             return Some(match res {
-                Ok(bot) => {
+                Ok((bot, halted_rooms)) => {
+                    for room_id in halted_rooms {
+                        cancel_active_room_run(&ctx.state.bot, &room_id);
+                    }
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(
                         StatusCode::OK,

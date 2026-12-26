@@ -779,6 +779,23 @@ fn hide_purged_history_on_conn(
     Ok(())
 }
 
+pub fn enqueue_history_purge_tx(
+    tx: &Connection,
+    kind: &str,
+    owner_id: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    hide_purged_history_on_conn(tx, kind, owner_id, now, None)?;
+    tx.execute(
+        "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+         VALUES (?1, ?2, -1, ?3, 0, NULL)
+         ON CONFLICT(kind, owner_id) DO NOTHING",
+        params![kind, owner_id, now],
+    )?;
+    tombstone_conversation_refs_on_conn(tx, kind, owner_id)?;
+    Ok(())
+}
+
 pub fn reconcile_staged_memory_tombstones(
     staged_db_path: &Path,
     live_snapshot: &MemoryRestoreSnapshot,
@@ -1950,6 +1967,7 @@ impl BaseDb<'_> {
     }
 
     /// Enqueues an explicit user history purge job for a room or 1:1 bot conversation without touching `bot_run_events`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn enqueue_history_purge(&self, kind: &str, owner_id: &str) -> Result<(), DbError> {
         if !matches!(kind, "room" | "bot_conversation") {
             return Err(DbError::InvalidInput {
@@ -1959,17 +1977,7 @@ impl BaseDb<'_> {
         }
         let now = now_millis();
         self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                hide_purged_history_on_conn(tx, kind, owner_id, now, None)?;
-                tx.execute(
-                    "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
-                     VALUES (?1, ?2, -1, ?3, 0, NULL)
-                     ON CONFLICT(kind, owner_id) DO NOTHING",
-                    params![kind, owner_id, now],
-                )?;
-                tombstone_conversation_refs_on_conn(tx, kind, owner_id)?;
-                Ok(())
-            })
+            with_write_tx(conn, |tx| enqueue_history_purge_tx(tx, kind, owner_id, now))
         })
     }
 

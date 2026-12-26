@@ -63,6 +63,8 @@ pub struct SessionCompactionCounts {
     pub last_threshold_tokens: Option<i64>,
     #[serde(default)]
     pub last_context_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_handoff_pending: bool,
 }
 
 const fn is_zero_count(count: &u64) -> bool {
@@ -144,6 +146,93 @@ pub(crate) fn read_session_compaction_counts_on_conn(
 ) -> Result<SessionCompactionCounts, DbError> {
     let key = format!("session_compact_counts:{}", session_id.trim());
     read_compaction_counts_by_key_on_conn(conn, &key)
+}
+
+fn is_manual_compact_noop_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    let row: Option<(Option<String>, String, Option<String>)> = conn
+        .query_row(
+            "SELECT resume_token, status, archived_at FROM sessions WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((resume_token, status, archived_at)) = row else {
+        return Ok(false);
+    };
+    if is_session_archived_state(archived_at.as_deref(), &status) {
+        return Ok(false);
+    }
+    if resume_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Ok(false);
+    }
+    Ok(read_session_compaction_counts_on_conn(conn, session_id)?.manual_handoff_pending)
+}
+
+fn record_session_compaction_event_on_tx(
+    tx: &Connection,
+    session_id: &str,
+    is_manual: bool,
+    reason: &str,
+    threshold_owner: &str,
+    threshold_tokens: Option<i64>,
+    context_tokens: Option<i64>,
+) -> Result<SessionCompactionCounts, DbError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let key = format!("session_compact_counts:{session_id}");
+    let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+    if is_manual {
+        counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
+        counts.manual_handoff_pending = true;
+    } else {
+        counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+        let is_desk_reseed = reason.eq_ignore_ascii_case("threshold_exceeded")
+            || reason.eq_ignore_ascii_case("desk_bot_window")
+            || reason.eq_ignore_ascii_case("desk_bot_threshold")
+            || reason.to_ascii_lowercase().starts_with("desk_");
+        let is_provider_signal = matches!(
+            reason.to_ascii_lowercase().as_str(),
+            "compact_boundary" | "context_token_drop" | "intra_turn_context_drop"
+        );
+        if reason == crate::idle_compaction::IDLE_COMPACTION_REASON {
+            counts.idle_compact_count = counts.idle_compact_count.saturating_add(1);
+        }
+        if is_desk_reseed {
+            counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
+        } else if is_provider_signal || threshold_owner.eq_ignore_ascii_case("provider") {
+            counts.provider_compact_count = counts.provider_compact_count.saturating_add(1);
+        } else {
+            counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
+        }
+    }
+    counts.last_reason = (!reason.is_empty()).then_some(reason.to_string());
+    counts.last_threshold_owner =
+        (!threshold_owner.is_empty()).then_some(threshold_owner.to_string());
+    counts.last_threshold_tokens = threshold_tokens;
+    counts.last_context_tokens = context_tokens;
+    write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
+    Ok(counts)
+}
+
+fn clear_session_manual_compact_handoff_pending_on_tx(
+    tx: &Connection,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let key = format!("session_compact_counts:{}", session_id.trim());
+    let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+    if !counts.manual_handoff_pending {
+        return Ok(false);
+    }
+    counts.manual_handoff_pending = false;
+    let encoded = serde_json::to_string(&counts)?;
+    tx.execute(
+        "UPDATE desk_flags SET value = ?2 WHERE key = ?1",
+        params![key, encoded],
+    )?;
+    Ok(true)
 }
 
 fn push_recorded_provider_turn_id(counts: &mut SessionCompactionCounts, turn_id: &str) -> bool {
@@ -2891,43 +2980,45 @@ impl DeskDb {
         let sid = session_id.trim().to_string();
         let reason_str = reason.trim().to_string();
         let owner_str = threshold_owner.trim().to_string();
-        let now_ms = chrono::Utc::now().timestamp_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let key = format!("session_compact_counts:{sid}");
-                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
-                if is_manual {
-                    counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
-                } else {
-                    counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
-                    let is_desk_reseed = reason_str.eq_ignore_ascii_case("threshold_exceeded")
-                        || reason_str.eq_ignore_ascii_case("desk_bot_window")
-                        || reason_str.eq_ignore_ascii_case("desk_bot_threshold")
-                        || reason_str.to_ascii_lowercase().starts_with("desk_");
-                    let is_provider_signal = matches!(
-                        reason_str.to_ascii_lowercase().as_str(),
-                        "compact_boundary" | "context_token_drop" | "intra_turn_context_drop"
-                    );
-                    if reason_str == crate::idle_compaction::IDLE_COMPACTION_REASON {
-                        counts.idle_compact_count = counts.idle_compact_count.saturating_add(1);
-                    }
-                    if is_desk_reseed {
-                        counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
-                    } else if is_provider_signal || owner_str.eq_ignore_ascii_case("provider") {
-                        counts.provider_compact_count =
-                            counts.provider_compact_count.saturating_add(1);
-                    } else {
-                        counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
-                    }
-                }
-                counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
-                counts.last_threshold_owner = (!owner_str.is_empty()).then_some(owner_str.clone());
-                counts.last_threshold_tokens = threshold_tokens;
-                counts.last_context_tokens = context_tokens;
-                write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
-                Ok(counts)
+                record_session_compaction_event_on_tx(
+                    tx,
+                    &sid,
+                    is_manual,
+                    &reason_str,
+                    &owner_str,
+                    threshold_tokens,
+                    context_tokens,
+                )
             })
         })
+    }
+
+    pub fn has_session_manual_compact_handoff_pending(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(read_session_compaction_counts_on_conn(conn, session_id)?.manual_handoff_pending)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_session_manual_compact_handoff_pending(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
+        let sid = session_id.trim().to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)
+            })
+        })
+    }
+
+    pub fn is_session_manual_compact_noop(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| is_manual_compact_noop_on_conn(conn, session_id))
     }
 
     pub fn record_bot_provider_compaction_event(
@@ -3455,6 +3546,37 @@ impl DeskDb {
                     .map(ToString::to_string)
                     .or(session.root_thread_id.clone())
                     .unwrap_or_else(|| sid.clone());
+                if act == "compact" && is_manual_compact_noop_on_conn(tx, &sid)? {
+                    let last_seq: i64 = tx.query_row(
+                        "SELECT MAX(seq) FROM (
+                             SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?1
+                             UNION ALL
+                             SELECT COALESCE(seq, 0) AS seq FROM session_event_head WHERE session_id = ?1
+                         )",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    let has_queued: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('queued', 'running', 'starting'))",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    let compact_status = if session.status != "idle" && has_queued {
+                        "queued"
+                    } else {
+                        "idle"
+                    };
+                    return Ok(json!({
+                        "ok": true,
+                        "seq": last_seq,
+                        "sessionId": sid,
+                        "threadId": thread_id,
+                        "turnId": Value::Null,
+                        "itemId": Value::Null,
+                        "status": compact_status,
+                        "duplicate": true
+                    }));
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
                     params![sid, thread_id, now],
@@ -3617,6 +3739,15 @@ impl DeskDb {
                     tx.execute(
                         "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
                         params![anchor_key, account_key],
+                    )?;
+                    record_session_compaction_event_on_tx(
+                        tx,
+                        &sid,
+                        true,
+                        "manual_compact",
+                        "manual",
+                        None,
+                        None,
                     )?;
                     let eff_thread_id = last_open_turn
                         .as_ref()
@@ -4443,6 +4574,7 @@ impl DeskDb {
                 if identity_matches {
                     let reseed_key = format!("session_account_reseed:{sid}");
                     tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&reseed_key])?;
+                    clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
@@ -7479,5 +7611,114 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn manual_compact_sets_handoff_flag_atomically_and_only_complete_clears_it() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET resume_token = 'tok-atomic-1' WHERE id = ?1",
+                [sess.id.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("set resume token");
+
+        let first = db
+            .append_session_turn_message(&sess.id, "compact", &json!({}), TurnOrigin::Host)
+            .expect("first compact");
+        assert!(first.get("duplicate").is_none());
+        assert!(
+            db.has_session_manual_compact_handoff_pending(&sess.id)
+                .expect("read pending after compact")
+        );
+        assert!(
+            db.is_session_manual_compact_noop(&sess.id)
+                .expect("noop after compact")
+        );
+        let (manual_count_1, updated_at_before): (u64, i64) = db
+            .with_conn(|conn| {
+                let (raw, updated_at): (String, i64) = conn.query_row(
+                    "SELECT value, updated_at FROM desk_flags WHERE key = ?1",
+                    [format!("session_compact_counts:{}", sess.id)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse counts");
+                Ok((
+                    parsed["manualCompactCount"].as_u64().unwrap_or(0),
+                    updated_at,
+                ))
+            })
+            .expect("read compact flag");
+        assert_eq!(manual_count_1, 1);
+
+        let second = db
+            .append_session_turn_message(&sess.id, "compact", &json!({}), TurnOrigin::Host)
+            .expect("second compact");
+        assert_eq!(second["duplicate"], true);
+
+        let t1 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "retry me" }),
+                TurnOrigin::Host,
+            )
+            .expect("append t1");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        let t1_thid = t1["threadId"].as_str().expect("t1 thid").to_string();
+        db.fail_session_turn(
+            &sess.id,
+            &t1_thid,
+            &t1_id,
+            "empty_cli_response",
+            "empty",
+            None,
+        )
+        .expect("fail t1 with empty_cli_response");
+        assert!(
+            db.has_session_manual_compact_handoff_pending(&sess.id)
+                .expect("pending must survive empty_cli_response"),
+            "empty_cli_response must not clear manual_handoff_pending"
+        );
+
+        let t2 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "succeeded" }),
+                TurnOrigin::Host,
+            )
+            .expect("append t2");
+        let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
+        let t2_thid = t2["threadId"].as_str().expect("t2 thid").to_string();
+        let committed = db
+            .complete_session_turn(&sess.id, &t2_thid, &t2_id, "real reply", None, None)
+            .expect("complete t2");
+        assert_eq!(committed["identityMatches"], true);
+        assert!(
+            !db.has_session_manual_compact_handoff_pending(&sess.id)
+                .expect("pending cleared after commit"),
+            "successful turn commit must clear manual_handoff_pending in the same tx"
+        );
+        let updated_at_after: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT updated_at FROM desk_flags WHERE key = ?1",
+                    [format!("session_compact_counts:{}", sess.id)],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read updated_at after commit");
+        assert_eq!(updated_at_after, updated_at_before);
     }
 }

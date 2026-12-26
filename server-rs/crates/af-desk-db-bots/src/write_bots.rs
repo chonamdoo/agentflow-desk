@@ -3001,10 +3001,12 @@ impl BotsDb<'_> {
         self.get_bot(&bot_id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot(&self, bot_id: &str, patch: &Value) -> Result<Value, DbError> {
         self.update_bot_with_actor(bot_id, patch, "desktop_owner:local", true)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_with_actor(
         &self,
         bot_id: &str,
@@ -3012,6 +3014,23 @@ impl BotsDb<'_> {
         actor: &str,
         is_owner: bool,
     ) -> Result<Value, DbError> {
+        self.update_bot_with_actor_and_on_archive(bot_id, patch, actor, is_owner, |_, _, _| {
+            Ok(Vec::new())
+        })
+        .map(|(bot, _)| bot)
+    }
+
+    pub fn update_bot_with_actor_and_on_archive<F>(
+        &self,
+        bot_id: &str,
+        patch: &Value,
+        actor: &str,
+        is_owner: bool,
+        on_archive_tx: F,
+    ) -> Result<(Value, Vec<String>), DbError>
+    where
+        F: FnOnce(&Connection, &str, i64) -> Result<Vec<String>, DbError>,
+    {
         let settings = BotChatSettingsPatch::parse(patch)?;
         let capabilities = parse_capability_list(patch)?;
         let parsed_approval_level = parse_bot_approval_mode(patch)?;
@@ -3058,12 +3077,14 @@ impl BotsDb<'_> {
                     )
                 })
             }) {
-                return self.switch_bot_binding_as(
-                    &bid,
-                    new_binding,
-                    expected_gen,
-                    (!is_owner).then(|| actor.trim()),
-                );
+                return self
+                    .switch_bot_binding_as(
+                        &bid,
+                        new_binding,
+                        expected_gen,
+                        (!is_owner).then(|| actor.trim()),
+                    )
+                    .map(|bot| (bot, Vec::new()));
             }
             binding_switch = Some((
                 validate_binding_switch_input(new_binding, expected_gen)?,
@@ -3072,7 +3093,7 @@ impl BotsDb<'_> {
         }
         let now = now_millis();
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
-        self.with_conn(|conn| {
+        let halted_rooms = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let refreshed = get_bot_on_conn(tx, &bid)?;
                 let display_name = patch
@@ -3250,7 +3271,7 @@ impl BotsDb<'_> {
                     "bot.updated",
                     &json!({ "botId": bid, "state": state, "action": action }),
                 )?;
-                if state == "archived" {
+                let halted_rooms = if state == "archived" {
                     append_schedule_updated_on_conn(
                         tx,
                         &ScheduleUpdatedEvent {
@@ -3262,13 +3283,17 @@ impl BotsDb<'_> {
                             estop: None,
                         },
                     )?;
-                }
-                Ok(())
+                    on_archive_tx(tx, &bid, now)?
+                } else {
+                    Vec::new()
+                };
+                Ok(halted_rooms)
             })
         })?;
-        self.get_bot(&bid)
+        Ok((self.get_bot(&bid)?, halted_rooms))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn archive_bot(&self, bot_id: &str) -> Result<Value, DbError> {
         self.update_bot(bot_id, &json!({ "state": "archived" }))
     }

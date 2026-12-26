@@ -196,6 +196,85 @@ fn parse_optional_bool_field(
     }
 }
 
+pub struct ParsedProjectDefaults {
+    pub default_provider: Option<Option<String>>,
+    pub default_model: Option<Option<String>>,
+    pub default_effort: Option<Option<String>>,
+}
+
+pub fn parse_project_default_fields(patch: &Value) -> Result<ParsedProjectDefaults, DbError> {
+    let default_provider = match patch.get("defaultProvider") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            Some(Some(crate::write_sessions::new_session_provider_id(raw)?))
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "unknown_provider",
+                message: "Field 'defaultProvider' must be a registered provider ID string or null"
+                    .to_string(),
+            });
+        }
+    };
+    let default_model = match patch.get("defaultModel") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 200
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_default_model",
+                    message:
+                        "Field 'defaultModel' must be a non-empty model ID string (1-200 chars) or null"
+                            .to_string(),
+                });
+            }
+            Some(Some(trimmed.to_string()))
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_default_model",
+                message:
+                    "Field 'defaultModel' must be a non-empty model ID string (1-200 chars) or null"
+                        .to_string(),
+            });
+        }
+    };
+    let default_effort = match patch.get("defaultEffort") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if !crate::settings_contract::is_valid_reasoning_effort(&normalized) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_default_effort",
+                    message:
+                        "Field 'defaultEffort' must be 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or null"
+                            .to_string(),
+                });
+            }
+            Some(Some(normalized))
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_default_effort",
+                message:
+                    "Field 'defaultEffort' must be 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or null"
+                        .to_string(),
+            });
+        }
+    };
+    Ok(ParsedProjectDefaults {
+        default_provider,
+        default_model,
+        default_effort,
+    })
+}
+
 fn read_automation_run_on_conn(
     conn: &Connection,
     run_id: &str,
@@ -505,6 +584,7 @@ impl DeskDb {
         let no_comment_policy =
             parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
         let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
+        let parsed_defaults = parse_project_default_fields(patch)?;
         let _ = self.get_project(id)?;
         let now = now_iso();
         let pid = id.to_string();
@@ -556,22 +636,22 @@ impl DeskDb {
                         params![val.as_str(), now, pid],
                     )?;
                 }
-                if let Some(val) = patch_clone.get("defaultProvider") {
+                if let Some(default_provider) = parsed_defaults.default_provider.as_ref() {
                     tx.execute(
                         "UPDATE projects SET default_provider = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![val.as_str(), now, pid],
+                        params![default_provider.as_deref(), now, pid],
                     )?;
                 }
-                if let Some(val) = patch_clone.get("defaultModel") {
+                if let Some(default_model) = parsed_defaults.default_model.as_ref() {
                     tx.execute(
                         "UPDATE projects SET default_model = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![val.as_str(), now, pid],
+                        params![default_model.as_deref(), now, pid],
                     )?;
                 }
-                if let Some(val) = patch_clone.get("defaultEffort") {
+                if let Some(default_effort) = parsed_defaults.default_effort.as_ref() {
                     tx.execute(
                         "UPDATE projects SET default_effort = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![val.as_str(), now, pid],
+                        params![default_effort.as_deref(), now, pid],
                     )?;
                 }
                 if let Some(val) = patch_clone.get("defaultAccounts") {
@@ -6259,5 +6339,97 @@ mod automation_actor_tests {
         assert_eq!(prs_b[0]["sessionId"], json!("sess-55"));
 
         let _ = fs::remove_dir_all(&p_path);
+    }
+
+    #[test]
+    fn update_project_validates_default_provider_model_and_effort() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let (project, _) = db
+            .create_project(&json!({ "path": "/tmp/proj-defaults-test", "name": "Defaults" }))
+            .expect("create project");
+        let valid_provider = af_protocol::providers::ProviderId::ALL[0].id();
+
+        let updated = db
+            .update_project(
+                &project.id,
+                &json!({
+                    "defaultProvider": valid_provider,
+                    "defaultModel": "  model-v1  ",
+                    "defaultEffort": "HIGH"
+                }),
+            )
+            .expect("valid project defaults");
+        assert_eq!(updated.default_provider.as_deref(), Some(valid_provider));
+        assert_eq!(updated.default_model.as_deref(), Some("model-v1"));
+        assert_eq!(updated.default_effort.as_deref(), Some("high"));
+
+        let long_model = "m".repeat(201);
+        let multibyte_ok = "가".repeat(67);
+        let multibyte_200 = "가".repeat(200);
+        let multibyte_201 = "가".repeat(201);
+        for ok_model in [multibyte_ok.as_str(), multibyte_200.as_str()] {
+            let mb_updated = db
+                .update_project(&project.id, &json!({ "defaultModel": ok_model }))
+                .expect("multibyte model <= 200 chars must succeed");
+            assert_eq!(mb_updated.default_model.as_deref(), Some(ok_model));
+        }
+        db.update_project(&project.id, &json!({ "defaultModel": "  model-v1  " }))
+            .expect("restore model-v1");
+        for (patch, expected_code) in [
+            (
+                json!({ "defaultProvider": "unknown-xyz" }),
+                "unknown_provider",
+            ),
+            (json!({ "defaultProvider": 123 }), "unknown_provider"),
+            (json!({ "defaultModel": "" }), "invalid_default_model"),
+            (json!({ "defaultModel": "   " }), "invalid_default_model"),
+            (
+                json!({ "defaultModel": "bad\nmodel" }),
+                "invalid_default_model",
+            ),
+            (
+                json!({ "defaultModel": long_model }),
+                "invalid_default_model",
+            ),
+            (
+                json!({ "defaultModel": multibyte_201 }),
+                "invalid_default_model",
+            ),
+            (json!({ "defaultModel": 42 }), "invalid_default_model"),
+            (
+                json!({ "defaultEffort": "ultra" }),
+                "invalid_default_effort",
+            ),
+            (json!({ "defaultEffort": "" }), "invalid_default_effort"),
+            (json!({ "defaultEffort": true }), "invalid_default_effort"),
+        ] {
+            let err = db
+                .update_project(&project.id, &patch)
+                .expect_err("invalid patch must fail");
+            assert!(
+                matches!(err, DbError::InvalidInput { code, .. } if code == expected_code),
+                "{patch} -> {err:?}"
+            );
+        }
+
+        let preserved = db.get_project(&project.id).expect("reload project");
+        assert_eq!(preserved.default_provider.as_deref(), Some(valid_provider));
+        assert_eq!(preserved.default_model.as_deref(), Some("model-v1"));
+        assert_eq!(preserved.default_effort.as_deref(), Some("high"));
+
+        let cleared = db
+            .update_project(
+                &project.id,
+                &json!({
+                    "defaultProvider": Value::Null,
+                    "defaultModel": Value::Null,
+                    "defaultEffort": Value::Null
+                }),
+            )
+            .expect("null clears project defaults");
+        assert_eq!(cleared.default_provider, None);
+        assert_eq!(cleared.default_model, None);
+        assert_eq!(cleared.default_effort, None);
     }
 }

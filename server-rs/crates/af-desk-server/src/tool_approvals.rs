@@ -396,10 +396,16 @@ impl TurnToolApprovalContext {
         .await
         {
             Ok(pair) => pair,
-            Err(af_desk_db::DbError::Forbidden {
-                code: "estop_active",
-                ..
-            }) => {
+            Err(
+                af_desk_db::DbError::Forbidden {
+                    code: "estop_active",
+                    ..
+                }
+                | af_desk_db::DbError::Conflict {
+                    code: "session_archived",
+                    ..
+                },
+            ) => {
                 return ToolApprovalVerdict::Cancelled;
             }
             Err(_) => {

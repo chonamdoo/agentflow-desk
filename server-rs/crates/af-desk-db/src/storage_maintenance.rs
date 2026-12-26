@@ -73,6 +73,7 @@ impl DeskDb {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn enqueue_history_purge(&self, kind: &str, owner_id: &str) -> Result<(), DbError> {
         BaseDb(&self.handle).enqueue_history_purge(kind, owner_id)
     }

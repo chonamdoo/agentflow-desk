@@ -405,6 +405,9 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
+                    if let Err(err) = af_desk_db::write::parse_project_default_fields(&body) {
+                        return Some(db_error_response(err, &b1));
+                    }
                     if let Err((status, code, msg)) =
                         crate::factory::validate_factory_settings_write(
                             body.get("factoryLimits"),

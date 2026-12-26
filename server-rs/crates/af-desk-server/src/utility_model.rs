@@ -904,7 +904,6 @@ pub(crate) fn spawn_post_turn_utility_jobs(
         static DEDUP: std::sync::OnceLock<UtilityDedupCache> = std::sync::OnceLock::new();
         let dedup = DEDUP.get_or_init(UtilityDedupCache::default);
 
-        let mut emitted_any = false;
         let first_line_title = {
             let db_t = Arc::clone(&db);
             let sid_t = session_id.clone();
@@ -965,7 +964,7 @@ pub(crate) fn spawn_post_turn_utility_jobs(
                 })
                 .await
                 {
-                    emitted_any = true;
+                    sync_db_events_and_notify(&db, &realtime).await;
                 }
             }
         }
@@ -1012,14 +1011,10 @@ pub(crate) fn spawn_post_turn_utility_jobs(
                     })
                     .await
                     {
-                        emitted_any = true;
+                        sync_db_events_and_notify(&db, &realtime).await;
                     }
                 }
             }
-        }
-
-        if emitted_any {
-            sync_db_events_and_notify(&db, &realtime).await;
         }
     });
 }
@@ -1849,5 +1844,107 @@ mod tests {
         assert_eq!(first.source, "utility_model");
         assert!(second.dedup_skipped);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_post_turn_utility_jobs_notifies_automatic_title_before_followups_finish() {
+        struct BlockingFollowupsExecutor {
+            release_followups: Arc<tokio::sync::Notify>,
+        }
+
+        impl UtilityModelExecutor for BlockingFollowupsExecutor {
+            fn execute<'a>(
+                &'a self,
+                _provider: &'a str,
+                _model: Option<&'a str>,
+                request: &'a UtilityModelRequest,
+            ) -> UtilityModelFuture<'a> {
+                match request.job {
+                    UtilityJob::SessionTitles => {
+                        Box::pin(async move { Ok("Instant Auto Title".to_string()) })
+                    }
+                    UtilityJob::Followups => {
+                        let gate = Arc::clone(&self.release_followups);
+                        Box::pin(async move {
+                            gate.notified().await;
+                            Ok("- Follow up".to_string())
+                        })
+                    }
+                    _ => Box::pin(async move { Ok("ok".to_string()) }),
+                }
+            }
+        }
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("mem db"),
+        );
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "startedBy": { "kind": "user" } }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create sess");
+        let state = Arc::new(SessionRuntimeState::new(Arc::new(
+            crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            )),
+        )));
+        let release_followups = Arc::new(tokio::sync::Notify::new());
+        *state.test_utility_executor.lock().expect("lock") =
+            Some(Arc::new(BlockingFollowupsExecutor {
+                release_followups: Arc::clone(&release_followups),
+            }));
+        let realtime = Arc::new(crate::event_hub::Batch4State::default());
+        sync_db_events_and_notify(&db, &realtime).await;
+        let mut rx = realtime.subscribe();
+
+        let data_dir =
+            std::env::temp_dir().join(format!("af-auto-title-notify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+        let settings = json!({
+            "providers": {
+                "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }]
+            },
+            "utilityModel": {
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "jobs": {
+                    "sessionTitles": true,
+                    "followups": true
+                }
+            },
+            "followups": { "enabled": true }
+        });
+        let turn_id = format!("t-auto-title-{}", uuid::Uuid::new_v4());
+        spawn_post_turn_utility_jobs(
+            PostTurnRuntime {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: data_dir.clone(),
+            },
+            &sess,
+            &turn_id,
+            "Assistant response body",
+            settings,
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let item = rx.recv().await.expect("realtime event");
+                if item.event_type == "session.updated"
+                    && item.session_id.as_deref() == Some(sess.id.as_str())
+                {
+                    break item;
+                }
+            }
+        })
+        .await
+        .expect("session.updated must arrive before followups finish");
+        assert_eq!(ev.payload["session"]["title"], "Instant Auto Title");
+
+        release_followups.notify_one();
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
