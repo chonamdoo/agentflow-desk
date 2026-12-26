@@ -626,6 +626,88 @@ class ChangeSelection(unittest.TestCase):
                 self.assertEqual(full_plan["scope"], "full")
                 self.assertFalse(full_plan["skipped_full_server"])
 
+    def test_changed_matches_sub_binary_modules_and_sibling_src_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/af-desk-db-bots", "crates/af-desk-db"]\n'
+            )
+            bots = root / "server-rs/crates/af-desk-db-bots"
+            (bots / "src").mkdir(parents=True)
+            (bots / "Cargo.toml").write_text('[package]\nname = "af-desk-db-bots"\n')
+            (bots / "src/lib.rs").write_text(
+                "pub mod bot_policy;\n#[cfg(test)]\nmod bot_policy_tests;\n"
+            )
+            (bots / "src/bot_policy.rs").write_text("pub fn decide() {}\n")
+            (bots / "src/bot_policy_tests.rs").write_text("#[test]\nfn ok() {}\n")
+
+            db = root / "server-rs/crates/af-desk-db"
+            (db / "src").mkdir(parents=True)
+            (db / "tests/suite").mkdir(parents=True)
+            (db / "tests/db_bots").mkdir(parents=True)
+            (db / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-db"\nautotests = false\n'
+                '[dependencies]\naf-desk-db-bots = { path = "../af-desk-db-bots" }\n'
+                '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\n'
+                '[[test]]\nname = "db_bots"\npath = "tests/db_bots/main.rs"\n'
+            )
+            (db / "src/lib.rs").write_text("pub mod bot_templates;\npub mod write_bots;\n")
+            (db / "src/bot_templates.rs").write_text("pub fn load() {}\n")
+            (db / "src/write_bots.rs").write_text("pub fn save() {}\n")
+            (db / "tests/suite/all.rs").write_text("")
+            (db / "tests/db_bots/main.rs").write_text(
+                "mod bot_templates_db;\nmod write_bots_tests;\n"
+            )
+            (db / "tests/db_bots/bot_templates_db.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/db_bots/write_bots_tests.rs").write_text("#[test]\nfn ok() {}\n")
+
+            with patch.dict(API, ROOT=root):
+                policy_steps, policy_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db-bots/src/bot_policy.rs"]
+                )
+                self.assertEqual(policy_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-db-bots"]),
+                    ("server", ["-p", "af-desk-db-bots", "--lib", "--", "bot_policy_tests::"]),
+                ])
+                self.assertEqual(policy_srv["unmatched"], [])
+
+                tpl_steps, tpl_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/src/bot_templates.rs"]
+                )
+                self.assertEqual(tpl_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots", "--", "bot_templates_db::"]),
+                ])
+                self.assertEqual(tpl_srv["unmatched"], [])
+
+                wb_steps, wb_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/src/write_bots.rs"]
+                )
+                self.assertEqual(wb_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots", "--", "write_bots_tests::"]),
+                ])
+                self.assertEqual(wb_srv["unmatched"], [])
+
+                mod_steps, mod_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/db_bots/bot_templates_db.rs"]
+                )
+                self.assertEqual(mod_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots"]),
+                ])
+                self.assertEqual(mod_srv["unmatched"], [])
+
+                main_steps, main_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/db_bots/main.rs"]
+                )
+                self.assertEqual(main_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots"]),
+                ])
+                self.assertEqual(main_srv["unmatched"], [])
+
     def test_changed_client_only_enables_parallel_and_mixed_keeps_serial(self):
         for files, server_steps, expected in [
             (["app/apps/web/src/main.tsx"], [], [("web", True), ("web-shared", True)]),

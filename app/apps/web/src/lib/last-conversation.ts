@@ -16,7 +16,8 @@ function isProjectConversation(session: Session): boolean {
     !session.archivedAt &&
     Boolean(session.projectId) &&
     session.role !== "orchestrator" &&
-    !isSideChatSession(session)
+    !isSideChatSession(session) &&
+    session.purpose !== "work_task"
   );
 }
 
