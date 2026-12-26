@@ -33,6 +33,7 @@ import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { useFactoryStatus } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSessionLookups, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { isWorkSession } from "@/lib/session-filter";
 import { keepOpenOnToast } from "@/lib/side-chat";
 
 const CHAT_KEY = "codeden.factoryView.chat";
@@ -96,7 +97,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       sessionList.filter(
         (s) =>
           s.projectId === projectId &&
-          s.role === "agent" &&
+          isWorkSession(s) &&
           isActiveSession(s) &&
           !factoryOwnedSet.has(s.id),
       ).length,
