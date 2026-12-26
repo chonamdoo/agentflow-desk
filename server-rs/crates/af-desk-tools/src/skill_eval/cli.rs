@@ -533,6 +533,7 @@ fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
     let mut holdout: Option<PathBuf> = None;
     let mut external_holdout_dir: Option<PathBuf> = None;
     let mut seal_path: Option<PathBuf> = None;
+    let mut holdout_manifest: Option<PathBuf> = None;
     let mut repo_root: Option<PathBuf> = None;
     let mut receipt_out: Option<PathBuf> = None;
     let mut require_sealed_holdout = false;
@@ -555,14 +556,14 @@ fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
                 require_arg(args, i, "--external-holdout-dir")
                     .map(|v| external_holdout_dir = Some(PathBuf::from(v)))
             }
-            "--seal" | "--holdout-manifest" => {
-                let flag = if args[i] == "--seal" {
-                    "--seal"
-                } else {
-                    "--holdout-manifest"
-                };
+            "--seal" => {
                 i += 1;
-                require_arg(args, i, flag).map(|v| seal_path = Some(PathBuf::from(v)))
+                require_arg(args, i, "--seal").map(|v| seal_path = Some(PathBuf::from(v)))
+            }
+            "--holdout-manifest" => {
+                i += 1;
+                require_arg(args, i, "--holdout-manifest")
+                    .map(|v| holdout_manifest = Some(PathBuf::from(v)))
             }
             "--repo-root" => {
                 i += 1;
@@ -612,11 +613,28 @@ fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
         return EXIT_USAGE_ERROR;
     };
 
+    if holdout.is_some() && external_holdout_dir.is_some() {
+        let _ = writeln!(
+            stderr,
+            "ERROR: verify-sealed accepts either --holdout or --external-holdout-dir, not both"
+        );
+        return EXIT_USAGE_ERROR;
+    }
+
+    if holdout_manifest.is_some() && external_holdout_dir.is_none() {
+        let _ = writeln!(
+            stderr,
+            "ERROR: --holdout-manifest requires --external-holdout-dir"
+        );
+        return EXIT_USAGE_ERROR;
+    }
+
     if let Some(holdout_dir) = external_holdout_dir {
         let min_cases = min_holdout_cases.unwrap_or(DEFAULT_MIN_HOLDOUT_CASES);
+        let dir_manifest = holdout_manifest.as_deref().or(seal_path.as_deref());
         let dir_seal = match capture_external_holdout_dir(
             &holdout_dir,
-            seal_path.as_deref(),
+            dir_manifest,
             repo_root.as_deref(),
             true,
             min_cases,

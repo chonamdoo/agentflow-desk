@@ -17,8 +17,8 @@ use super::constants::{
 };
 use super::evaluator::evaluate_skill_bundle;
 use super::gates::{
-    evaluate_cost_parity, evaluate_noise_floor, extract_cost_metrics, extract_trial_scores,
-    validate_cost_ratio, validate_min_delta, validate_noise_floor_multiplier,
+    evaluate_cost_parity_with_cases, evaluate_noise_floor, extract_cost_metrics_with_cases,
+    extract_trial_scores, validate_cost_ratio, validate_min_delta, validate_noise_floor_multiplier,
 };
 use super::sealed::{
     BenchmarkSeal, BenchmarkTamperedError, HoldoutDirSeal, HoldoutValidationError,
@@ -172,6 +172,11 @@ impl HillClimbConfig {
         if self.require_sealed_holdout && self.external_holdout_dir.is_none() {
             return Err(ConfigValidationError(
                 "external_holdout_dir_required: --require-sealed-holdout requires --external-holdout-dir".to_string(),
+            ));
+        }
+        if self.holdout_manifest.is_some() && self.external_holdout_dir.is_none() {
+            return Err(ConfigValidationError(
+                "holdout_manifest_requires_external_holdout_dir: --holdout-manifest requires --external-holdout-dir".to_string(),
             ));
         }
         Ok(())
@@ -515,6 +520,44 @@ fn verify_and_evaluate_holdout(
     Ok((verdict, passed))
 }
 
+fn finalize_non_pass_with_holdout(
+    mut report: Value,
+    incumbent_path: &Path,
+    holdout_seal: Option<&HoldoutDirSeal>,
+    min_cases: usize,
+    rounds_history: &[Value],
+    max_rounds: usize,
+    prior_rounds_used: usize,
+) -> Value {
+    let Some(hseal) = holdout_seal else {
+        return report;
+    };
+    if let Err(err) = verify_external_holdout_dir_seal(hseal) {
+        let mut tampered = tampered_report(
+            incumbent_path,
+            &hseal.holdout_dir,
+            &err,
+            rounds_history,
+            max_rounds,
+            prior_rounds_used,
+        );
+        attach_holdout_verdict(
+            &mut tampered,
+            Some(holdout_verdict_from_error(
+                &hseal.holdout_dir,
+                &HoldoutValidationError::Tampered(err),
+                min_cases,
+            )),
+        );
+        return tampered;
+    }
+    attach_holdout_verdict(
+        &mut report,
+        Some(holdout_verdict_from_dir_seal(hseal, min_cases, None, None)),
+    );
+    report
+}
+
 pub fn run_hill_climb<F>(
     skill_path: &Path,
     benchmark_path: &Path,
@@ -532,6 +575,9 @@ where
     let min_holdout_cases = config
         .min_holdout_cases
         .unwrap_or(DEFAULT_MIN_HOLDOUT_CASES);
+    let cost_parity_required = config.enforce_cost_parity || config.max_cost_ratio.is_some();
+    let noise_floor_requested =
+        config.min_delta.is_some() || config.noise_floor_multiplier.is_some();
 
     let mut rounds_history: Vec<Value> = Vec::new();
     let holdout_seal = if let Some(ref holdout_dir) = config.external_holdout_dir {
@@ -559,14 +605,11 @@ where
     } else {
         None
     };
-    let initial_holdout_verdict = holdout_seal
-        .as_ref()
-        .map(|s| holdout_verdict_from_dir_seal(s, min_holdout_cases, None, None));
 
     let seal = match capture_benchmark_seal(benchmark_path, manifest_path, true) {
         Ok(s) => s,
         Err(err) => {
-            let mut report = tampered_report(
+            let report = tampered_report(
                 skill_path,
                 benchmark_path,
                 &err,
@@ -574,15 +617,30 @@ where
                 max_rounds,
                 config_rounds_used,
             );
-            attach_holdout_verdict(&mut report, initial_holdout_verdict);
-            return Ok(report);
+            return Ok(finalize_non_pass_with_holdout(
+                report,
+                skill_path,
+                holdout_seal.as_ref(),
+                min_holdout_cases,
+                &rounds_history,
+                max_rounds,
+                config_rounds_used,
+            ));
         }
     };
 
     let mut incumbent_outcome =
         evaluate_skill_bundle(skill_path, Some(&seal.benchmark_doc), baseline_traces)?;
-    let mut incumbent_cost = extract_cost_metrics(baseline_traces)?;
-    let mut incumbent_trial_scores = extract_trial_scores(baseline_traces)?;
+    let baseline_cost = if cost_parity_required {
+        extract_cost_metrics_with_cases(baseline_traces)?
+    } else {
+        extract_cost_metrics_with_cases(baseline_traces).unwrap_or_default()
+    };
+    let mut incumbent_trial_scores = if noise_floor_requested {
+        extract_trial_scores(baseline_traces)?
+    } else {
+        extract_trial_scores(baseline_traces).unwrap_or_default()
+    };
     let mut incumbent_path = skill_path.to_path_buf();
     let baseline_score = incumbent_outcome
         .report
@@ -691,13 +749,22 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if has_arch_gap {
-        return Ok(arch_gap_report(
+        let report = arch_gap_report(
             &incumbent_outcome.report,
             &seal.benchmark_path,
             &seal,
             &rounds_history,
             max_rounds,
             &incumbent_outcome.failure_objects,
+            prior_rounds_used,
+        );
+        return Ok(finalize_non_pass_with_holdout(
+            report,
+            &incumbent_path,
+            holdout_seal.as_ref(),
+            min_holdout_cases,
+            &rounds_history,
+            max_rounds,
             prior_rounds_used,
         ));
     }
@@ -708,7 +775,7 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !patch_allowed {
-        return Ok(json!({
+        let report = json!({
             "schemaVersion": SCHEMA_VERSION,
             "verdict": VERDICT_ESCALATE_STEP_BACK,
             "exitCode": EXIT_ESCALATE_STEP_BACK,
@@ -727,7 +794,16 @@ where
             "incumbentSkillPath": incumbent_path.display().to_string(),
             "incumbent": incumbent_outcome.report,
             "rounds": rounds_history,
-        }));
+        });
+        return Ok(finalize_non_pass_with_holdout(
+            report,
+            &incumbent_path,
+            holdout_seal.as_ref(),
+            min_holdout_cases,
+            &rounds_history,
+            max_rounds,
+            prior_rounds_used,
+        ));
     }
 
     let remaining_rounds = MAX_HILL_ROUNDS.saturating_sub(prior_rounds_used);
@@ -739,7 +815,7 @@ where
             prior_rounds_used,
             VERDICT_ESCALATE_STEP_BACK,
         )?;
-        return Ok(json!({
+        let report = json!({
             "schemaVersion": SCHEMA_VERSION,
             "verdict": VERDICT_ESCALATE_STEP_BACK,
             "exitCode": EXIT_ESCALATE_STEP_BACK,
@@ -758,7 +834,16 @@ where
             "incumbentSkillPath": incumbent_path.display().to_string(),
             "incumbent": incumbent_outcome.report,
             "rounds": rounds_history,
-        }));
+        });
+        return Ok(finalize_non_pass_with_holdout(
+            report,
+            &incumbent_path,
+            holdout_seal.as_ref(),
+            min_holdout_cases,
+            &rounds_history,
+            max_rounds,
+            prior_rounds_used,
+        ));
     }
 
     let mut spent_usd = 0.0_f64;
@@ -766,10 +851,19 @@ where
 
     for round_number in 1..=bounded_limit {
         if let Err(err) = verify_benchmark_seal(&seal) {
-            return Ok(tampered_report(
+            let report = tampered_report(
                 &incumbent_path,
                 &seal.benchmark_path,
                 &err,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            );
+            return Ok(finalize_non_pass_with_holdout(
+                report,
+                &incumbent_path,
+                holdout_seal.as_ref(),
+                min_holdout_cases,
                 &rounds_history,
                 max_rounds,
                 prior_rounds_used,
@@ -781,10 +875,19 @@ where
             .and_then(|p| p(round_number, &incumbent_outcome.report));
 
         if let Err(err) = verify_benchmark_seal(&seal) {
-            return Ok(tampered_report(
+            let report = tampered_report(
                 &incumbent_path,
                 &seal.benchmark_path,
                 &err,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            );
+            return Ok(finalize_non_pass_with_holdout(
+                report,
+                &incumbent_path,
+                holdout_seal.as_ref(),
+                min_holdout_cases,
                 &rounds_history,
                 max_rounds,
                 prior_rounds_used,
@@ -812,7 +915,7 @@ where
                 cumulative_now,
                 VERDICT_BUDGET_EXCEEDED,
             )?;
-            return Ok(json!({
+            let report = json!({
                 "schemaVersion": SCHEMA_VERSION,
                 "verdict": VERDICT_BUDGET_EXCEEDED,
                 "exitCode": EXIT_BUDGET_EXCEEDED,
@@ -832,19 +935,30 @@ where
                 "incumbentSkillPath": incumbent_path.display().to_string(),
                 "incumbent": incumbent_outcome.report,
                 "rounds": rounds_history,
-            }));
+            });
+            return Ok(finalize_non_pass_with_holdout(
+                report,
+                &incumbent_path,
+                holdout_seal.as_ref(),
+                min_holdout_cases,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            ));
         }
 
         spent_usd += proposal.estimated_cost_usd;
-        let cost_parity_required = config.enforce_cost_parity || config.max_cost_ratio.is_some();
         let candidate_traces = proposal.traces.as_ref().or(baseline_traces);
-        let candidate_cost_source = if cost_parity_required {
-            proposal.traces.as_ref()
+        let candidate_cost = if cost_parity_required {
+            extract_cost_metrics_with_cases(proposal.traces.as_ref())?
         } else {
-            candidate_traces
+            extract_cost_metrics_with_cases(proposal.traces.as_ref()).unwrap_or_default()
         };
-        let candidate_cost = extract_cost_metrics(candidate_cost_source)?;
-        let candidate_trial_scores = extract_trial_scores(proposal.traces.as_ref())?;
+        let candidate_trial_scores = if noise_floor_requested {
+            extract_trial_scores(proposal.traces.as_ref())?
+        } else {
+            extract_trial_scores(proposal.traces.as_ref()).unwrap_or_default()
+        };
         let candidate_outcome = evaluate_skill_bundle(
             &proposal.skill_path,
             Some(&seal.benchmark_doc),
@@ -852,10 +966,19 @@ where
         )?;
 
         if let Err(err) = verify_benchmark_seal(&seal) {
-            return Ok(tampered_report(
+            let report = tampered_report(
                 &incumbent_path,
                 &seal.benchmark_path,
                 &err,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            );
+            return Ok(finalize_non_pass_with_holdout(
+                report,
+                &incumbent_path,
+                holdout_seal.as_ref(),
+                min_holdout_cases,
                 &rounds_history,
                 max_rounds,
                 prior_rounds_used,
@@ -885,13 +1008,22 @@ where
                 prior_rounds_used + rounds_history.len(),
                 VERDICT_BLOCKED_ARCH_GAP,
             )?;
-            return Ok(arch_gap_report(
+            let report = arch_gap_report(
                 &incumbent_outcome.report,
                 &seal.benchmark_path,
                 &seal,
                 &rounds_history,
                 max_rounds,
                 &candidate_outcome.failure_objects,
+                prior_rounds_used,
+            );
+            return Ok(finalize_non_pass_with_holdout(
+                report,
+                &incumbent_path,
+                holdout_seal.as_ref(),
+                min_holdout_cases,
+                &rounds_history,
+                max_rounds,
                 prior_rounds_used,
             ));
         }
@@ -929,8 +1061,8 @@ where
         }
 
         let cost_parity_verdict = if improved {
-            evaluate_cost_parity(
-                &incumbent_cost,
+            evaluate_cost_parity_with_cases(
+                &baseline_cost,
                 &candidate_cost,
                 config.max_cost_ratio,
                 cost_parity_required,
@@ -971,10 +1103,7 @@ where
         if improved {
             incumbent_outcome = candidate_outcome;
             incumbent_path = proposal.skill_path;
-            if candidate_cost.has_any() {
-                incumbent_cost = candidate_cost;
-            }
-            if !candidate_trial_scores.is_empty() {
+            if candidate_trial_scores.len() >= 2 {
                 incumbent_trial_scores = candidate_trial_scores;
             }
             if incumbent_outcome
@@ -1065,7 +1194,7 @@ where
         cumulative_final,
         VERDICT_ESCALATE_STEP_BACK,
     )?;
-    let mut report = json!({
+    let report = json!({
         "schemaVersion": SCHEMA_VERSION,
         "verdict": VERDICT_ESCALATE_STEP_BACK,
         "exitCode": EXIT_ESCALATE_STEP_BACK,
@@ -1086,6 +1215,13 @@ where
         "incumbent": incumbent_outcome.report,
         "rounds": rounds_history,
     });
-    attach_holdout_verdict(&mut report, initial_holdout_verdict);
-    Ok(report)
+    Ok(finalize_non_pass_with_holdout(
+        report,
+        &incumbent_path,
+        holdout_seal.as_ref(),
+        min_holdout_cases,
+        &rounds_history,
+        max_rounds,
+        prior_rounds_used,
+    ))
 }
