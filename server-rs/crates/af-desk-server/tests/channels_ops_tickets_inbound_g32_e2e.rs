@@ -13,12 +13,15 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
+use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "channels-ops-g32-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -7740,4 +7743,255 @@ async fn reply_card_is_not_created_when_the_pairing_ends_during_the_answer() {
     );
     assert!(reply_card_bots(&fx.h.db()).is_empty());
     fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolving_a_script_by_ticket_emits_and_broadcasts_approval_events() {
+    let h = Harness::start("script-ticket-events").await;
+    let p = h.port();
+    let db = h.db();
+
+    let (st, _, bot_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "name": "Ticket Event Bot",
+            "domain": "inbox",
+            "role": "ops",
+            "provider": "claude",
+            "model": "sonnet",
+            "systemPrompt": "Handle script approvals",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+    let bot_id = bot_resp["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot_resp["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let deny_approval_id = "appr-evt-deny";
+    let deny_run_id = "run-evt-deny";
+    let approve_approval_id = "appr-evt-approve";
+    let approve_run_id = "run-evt-approve";
+    let action_id = "skill_script:sk-script";
+    let payload_sha = "a".repeat(64);
+    let now = now_millis();
+
+    let policy_epoch: i64 = db
+        .with_conn(|conn| {
+            let epoch: i64 = conn.query_row(
+                "SELECT policy_epoch FROM bots WHERE bot_id = ?1",
+                [&bot_id],
+                |r| r.get(0),
+            )?;
+            for (run_id, approval_id) in [
+                (deny_run_id, deny_approval_id),
+                (approve_run_id, approve_approval_id),
+            ] {
+                conn.execute(
+                    "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+                     VALUES (?1, ?2, 'inbox', ?3, 'owner', 0, 2, ?4, 'WAITING_APPROVAL', 1000, ?5, ?5)",
+                    af_desk_db::rusqlite::params![run_id, &bot_id, format!("chain-{run_id}"), epoch, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'write_scoped', 0, 1, ?5, ?6, 'pending', ?7, ?8)",
+                    af_desk_db::rusqlite::params![
+                        approval_id,
+                        &bot_id,
+                        run_id,
+                        action_id,
+                        &payload_sha,
+                        epoch,
+                        now,
+                        now + 600_000,
+                    ],
+                )?;
+            }
+            Ok(epoch)
+        })
+        .expect("seed script approval rows");
+
+    let mut upgrade = format!("ws://127.0.0.1:{p}/ws")
+        .into_client_request()
+        .expect("ws request");
+    upgrade.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("auth header"),
+    );
+    let (mut screen, _) = tokio_tungstenite::connect_async(upgrade)
+        .await
+        .expect("connect ws");
+    let wait = std::time::Duration::from_secs(10);
+    tokio::time::timeout(wait, screen.next())
+        .await
+        .expect("first frame")
+        .expect("open socket")
+        .expect("readable frame");
+
+    let (st, _, issued_deny) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": deny_approval_id,
+            "action": "deny",
+            "payloadSha256": &payload_sha,
+            "policyEpoch": policy_epoch,
+            "channel": "mobile",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{issued_deny}");
+    let deny_ticket = issued_deny["ticket"].clone();
+
+    let (st, _, deny_res) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "ticket": deny_ticket.clone(),
+            "reason": "  blocked by reviewer  ",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{deny_res}");
+    assert_eq!(deny_res["status"], "denied", "{deny_res}");
+
+    let (reuse_st, _, reuse_body) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": deny_ticket })),
+    )
+    .await;
+    assert_eq!(reuse_st, StatusCode::CONFLICT, "{reuse_body}");
+    assert_eq!(reuse_body["error"]["code"], "ticket_already_consumed");
+
+    let (st, _, issued_approve) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approve_approval_id,
+            "action": "approve",
+            "payloadSha256": &payload_sha,
+            "policyEpoch": policy_epoch,
+            "channel": "mobile",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{issued_approve}");
+    let approve_ticket = issued_approve["ticket"].clone();
+
+    let (st, _, approve_res) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": approve_ticket.clone() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approve_res}");
+    assert_eq!(approve_res["status"], "approved", "{approve_res}");
+
+    let (reuse_ok_st, _, reuse_ok_body) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": approve_ticket })),
+    )
+    .await;
+    assert_eq!(reuse_ok_st, StatusCode::CONFLICT, "{reuse_ok_body}");
+    assert_eq!(reuse_ok_body["error"]["code"], "ticket_already_consumed");
+
+    let mut events: Vec<Value> = Vec::new();
+    while !events.iter().any(|ev| ev["type"] == "bot.approval.denied")
+        || !events
+            .iter()
+            .any(|ev| ev["type"] == "bot.approval.approved")
+    {
+        let frame = tokio::time::timeout(wait, screen.next())
+            .await
+            .expect("approval events reach subscriber")
+            .expect("open socket")
+            .expect("readable frame");
+        if let Message::Text(text) = frame {
+            let frame: Value = serde_json::from_str(&text).expect("json frame");
+            if frame["type"] == "events" {
+                events.extend(frame["events"].as_array().expect("events").iter().cloned());
+            }
+        }
+    }
+
+    let ws_denied: Vec<&Value> = events
+        .iter()
+        .filter(|ev| ev["type"] == "bot.approval.denied")
+        .collect();
+    assert_eq!(ws_denied.len(), 1, "{events:?}");
+    let ws_denied_payload = &ws_denied[0]["payload"];
+    assert_eq!(ws_denied_payload["approvalId"], deny_approval_id);
+    assert_eq!(ws_denied_payload["botId"], bot_id);
+    assert_eq!(ws_denied_payload["runId"], deny_run_id);
+    assert_eq!(ws_denied_payload["actionId"], action_id);
+    assert_eq!(ws_denied_payload["reason"], "blocked by reviewer");
+    let deny_actor = ws_denied_payload["actor"].as_str().expect("actor");
+    assert!(!deny_actor.is_empty());
+
+    let ws_approved: Vec<&Value> = events
+        .iter()
+        .filter(|ev| ev["type"] == "bot.approval.approved")
+        .collect();
+    assert_eq!(ws_approved.len(), 1, "{events:?}");
+    let ws_approved_payload = &ws_approved[0]["payload"];
+    assert_eq!(ws_approved_payload["approvalId"], approve_approval_id);
+    assert_eq!(ws_approved_payload["botId"], bot_id);
+    assert_eq!(ws_approved_payload["runId"], approve_run_id);
+    assert_eq!(ws_approved_payload["actionId"], action_id);
+    assert_eq!(ws_approved_payload["approvedBy"], deny_actor);
+
+    let stored_denied: Vec<String> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events WHERE type = 'bot.approval.denied' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("query bot.approval.denied events");
+    assert_eq!(stored_denied.len(), 1, "{stored_denied:?}");
+    let denied_payload: Value = serde_json::from_str(&stored_denied[0]).expect("parse payload");
+    assert_eq!(denied_payload["approvalId"], deny_approval_id);
+    assert_eq!(denied_payload["botId"], bot_id);
+    assert_eq!(denied_payload["runId"], deny_run_id);
+    assert_eq!(denied_payload["actionId"], action_id);
+    assert_eq!(denied_payload["reason"], "blocked by reviewer");
+    assert_eq!(denied_payload["actor"], deny_actor);
+
+    let stored_approved: Vec<String> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events WHERE type = 'bot.approval.approved' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("query bot.approval.approved events");
+    assert_eq!(stored_approved.len(), 1, "{stored_approved:?}");
+    let approved_payload: Value = serde_json::from_str(&stored_approved[0]).expect("parse payload");
+    assert_eq!(approved_payload["approvalId"], approve_approval_id);
+    assert_eq!(approved_payload["botId"], bot_id);
+    assert_eq!(approved_payload["runId"], approve_run_id);
+    assert_eq!(approved_payload["actionId"], action_id);
+    assert_eq!(approved_payload["approvedBy"], deny_actor);
+
+    drop(db);
+    h.shutdown().await;
 }
