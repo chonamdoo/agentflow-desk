@@ -685,6 +685,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다. 일반 Desk 세션의 워크트리 등록·보관·기간 정리·수동 삭제는 §49를 따른다.
 
+- **바뀐 것이 없는 읽기 (`#3140`).** `GET /api/sessions`(`?ids=...` 포함), `GET /api/sessions/:id`, `GET /api/snapshot`은 범위 필터가 끝난 최종 응답 본문으로 `ETag`를 계산해 싣고, `Cache-Control: no-cache`(기존 `no-store`가 없으면)와 `Vary: Authorization, Cookie`(기존 토큰 보존)를 붙인다. `GET /api/sessions`와 `GET /api/sessions/:id`는 강한 태그(`"..."`), `GET /api/snapshot`은 시각(`generatedAt`)과 목록 판 번호(`afInboxVersion.revision`)를 뺀 약한 태그(`W/"..."`)다. 요청의 `If-None-Match`가 RFC 9110 약한 비교(쉼표 목록, `*` 포함)로 지금 값과 같으면 본문·`Content-Type`·`Content-Length` 없이 `ETag`·`Cache-Control`·`Vary`를 실어 `304`를 돌려준다. `Cache-Control: no-store` 응답과 오류 응답에는 `ETag`나 `304`를 붙이지 않는다. 이 헤더를 보내지 않은 요청의 응답 본문은 지금과 같다.
+
 - **손으로 압축 (`#2831`).** `POST /api/sessions/:id/compact`는 도는 턴만 멈춘다. 줄 선 말은 지우지 않고 압축한 뒤 차례로 보낸다. 쉬는 대화를 압축하면 남아 있던 말은 그대로 두고, 압축 때문에 보내지 않는다. 응답 `status`는 압축 전 상태가 `idle`이 아니고 줄 선 말이 남으면 `queued`, 나머지는 `idle`이다. 자동 압축도 줄 선 말을 건드리지 않는다. `stop`과 `interrupt`는 이전처럼 줄 선 말을 취소한다.
 
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
@@ -3030,6 +3032,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 1. **결정 1 = A (기존 응답 키 유지).**
    - `GET /api/updates`(`UpdateStatus` 21개 키: TS `UpdateStatus` 19개 + 호환 별칭 `currentVersion`·`available` 2개)와 `GET /api/updates/notes`(`ReleaseNotes`)의 공개 응답 키를 그대로 유지한다(Web·GPUI·기존 E2E 하위 호환; `#1996`에서 추가된 선택 캐시 읽기 전용 배열 `cliUpdateSummary`는 기존 21개 키를 유지하며 앱·웹 번들 버전과 분리된다, §32.5).
    - 조회 실패·오류 시 직전 성공 캐시의 `latest`·`checkedAt`을 보존하고 `error`를 채우며 `updateAvailable = false`(호환 별칭 `available = false` 동기화)로 fail-closed 처리한다.
+   - 기존 키에 더해 `checkConfigured: boolean`을 준다. 확인 주소(`AFDESK_UPDATE_CHECK_URL`)가 비어 있으면 `false`이며, 앱은 이때 `error`를 실패가 아니라 "확인하지 않는 서버"로 보여 준다(`#3316`).
 2. **결정 2 = A (플랫폼별 공식 출처 구분 + 서버는 로컬/테스트 피드 및 공통 판정).**
    - 원격 Desk 서버 버전(`serverVersion` / `ctx.version`)이나 프로바이더 CLI 버전(`provider-updates.json`)을 기기 앱·웹 번들 버전으로 혼용하지 않는다.
    - 플랫폼별 현재 버전 및 공식 배포 출처:
@@ -3048,6 +3051,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    - **4플랫폼 공통 판정·표현 불변식:**
      - `(제품, 플랫폼, 채널, 현재 빌드 버전)`이 모두 일치하는 공식 배포 정보만 비교한다. 비-SemVer(`"dev"`, `"unknown"`, 빈 값)·피드 미설정·출처 불명·오프라인·채널 불일치·기기별 미배포 시 `updateAvailable = false`이며 "최신 버전" 또는 "설치 가능"으로 표시하지 않는다.
      - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
+     - `checkConfigured`가 `false`면 결정 1의 예외를 따른다(`#3316`).
      - 상태 표시는 미확인(조회 전/미설정) · 조회 실패/오프라인 · 스토어 단계적 미배포 · 설치 완료(재기동·재로딩 뒤 실행 중 버전 재확인 후에만)를 구분한다. "나중에"는 현재 실행 세션의 해당 버전에만 숨기며 설정에서 즉시 해제할 수 있어야 한다.
 5. **Desk 서버의 배포 결과 (`#2575`, 2026-12-22 소유자 승인. 구현 전: `#2577`·`#2578`).**
    - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
@@ -4887,6 +4891,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-26 · #38 PR 병합 시 `sha`/`headSha` 필수화
 
 `§11`에 `POST /api/prs/:id/merge`의 `sha`/`headSha` 필수 계약을 추가했다. 프로젝트 권한·PR 조회 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 권한 없는 호출자의 `403 project_forbidden`, 불일치·형식 오류의 `400 invalid_request`, 오래된 head SHA의 `409 head_sha_mismatch`는 유지한다. 소유자 승인("전체다 하자")을 받았다. 영향 범위는 `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다.
+
+### 2026-12-25 · #3316 업데이트 확인 주소가 없을 때 (`§38`)
+
+소유자 승인(2026-12-25)에 따라 업데이트 응답에 `checkConfigured`를 더했다. 확인 주소가 없는 서버를 앱이 실패로 보였기 때문이다. `error`의 뜻은 그대로다. 적용 대상은 `af-desk-server`와 네 앱이다.
+
+### 2026-12-25 · #3140 바뀐 것이 없는 대화와 스냅샷 읽기의 `304`
+
+`§7.4`에 `GET /api/sessions`(`?ids=...` 포함), `GET /api/sessions/:id`, `GET /api/snapshot`의 `ETag`·`Cache-Control: no-cache`·`Vary`·`304` 규칙을 더했다. 휴대폰이 바뀐 것이 없어도 전체를 다시 받던 것을 줄인다. 태그는 범위 필터가 끝난 최종 본문에서 계산하며 `no-store`·오류 응답에는 붙이지 않는다. 응답 본문, 권한, 오류 코드, DB 스키마는 바뀌지 않는다. 소유자가 2026-12-25에 승인했다.
 
 ### 2026-12-25 · #3409 저절로 나가는 줄 선 말의 권한 (§7.4)
 

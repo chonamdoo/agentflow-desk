@@ -575,12 +575,117 @@ class SideChatAndReplyQuoteTest {
     }
 
     @Test
+    fun closeAndReopenSameSessionResetsSideChatSendingAndResumesChildPolling() {
+        val dispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        try {
+            runTest(dispatcher) {
+                val parent = ProjectSessionSummary("p1", "proj", "부모", "idle")
+                var deliverAnswer = false
+                val repo = object : ProjectSessionRepository {
+                    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                        if (sessionId == "c1") {
+                            val msgs = if (deliverAnswer) {
+                                persistentListOf(
+                                    ProjectSessionMessage("u1", BotChatRole.USER, "재개 질문"),
+                                    ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "재개 후 도착한 답"),
+                                )
+                            } else {
+                                persistentListOf(ProjectSessionMessage("u1", BotChatRole.USER, "재개 질문"))
+                            }
+                            Result.success(
+                                ProjectSessionDetail(
+                                    session = ProjectSessionSummary(
+                                        "c1",
+                                        "proj",
+                                        "재개 질문",
+                                        if (deliverAnswer) "idle" else "running",
+                                        parentSessionId = "p1",
+                                        forkKind = "side_chat",
+                                    ),
+                                    messages = msgs,
+                                ),
+                            )
+                        } else {
+                            Result.success(ProjectSessionDetail(session = parent, messages = persistentListOf()))
+                        }
+
+                    override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?) =
+                        Result.success(sessionId)
+
+                    override suspend fun sendMessage(
+                        sessionId: String,
+                        text: String,
+                        selection: ChatModelOption?,
+                        attachments: List<ChatAttachmentDraft>,
+                        quoteRefs: List<QuoteRef>,
+                        excludeMemoryIds: List<String>,
+                        clientMessageId: String?,
+                    ): Result<String> {
+                        delay(5_000L)
+                        return Result.success("accepted")
+                    }
+
+                    override suspend fun interruptSession(sessionId: String) = Result.success("ok")
+                    override suspend fun stopSubagent(sessionId: String, itemId: String, controlId: String): Result<SubagentStopResult> =
+                        Result.failure(UnsupportedOperationException())
+
+                    override suspend fun createSideChat(parentSessionId: String, question: String): Result<ProjectSessionSummary> {
+                        delay(5_000L)
+                        return Result.success(
+                            ProjectSessionSummary("c-delayed", "proj", question, "idle", parentSessionId = parentSessionId, forkKind = "side_chat"),
+                        )
+                    }
+                }
+                val vm = ProjectSessionViewModel(repo, activePollIntervalMs = 200L)
+                vm.openSession("p1")
+                try {
+                    runCurrent()
+                    vm.syncSideChatHistory(
+                        listOf(
+                            ProjectSessionSummary("c1", "proj", "재개 질문", "running", parentSessionId = "p1", forkKind = "side_chat"),
+                        ),
+                    )
+                    vm.openSideChat()
+                    vm.selectSideChat("c1")
+                    runCurrent()
+                    assertFalse(vm.state.value.sideChat.messages.any { it.content == "재개 후 도착한 답" })
+
+                    vm.startNewSideChatQuestion()
+                    vm.editSideChatDraft("보내다 나간 질문")
+                    vm.sendSideChatQuestion()
+                    runCurrent()
+                    assertTrue(vm.state.value.sideChat.isSending)
+
+                    vm.closeSession("p1")
+                    assertFalse(vm.state.value.sideChat.isSending)
+
+                    vm.selectSideChat("c1")
+                    vm.closeSession("p1")
+                    deliverAnswer = true
+                    vm.openSession("p1")
+                    runCurrent()
+                    advanceTimeBy(300L)
+                    runCurrent()
+                    assertFalse(vm.state.value.sideChat.isSending)
+                    assertTrue(vm.state.value.sideChat.messages.any { it.content == "재개 후 도착한 답" })
+                } finally {
+                    vm.closeSession("p1")
+                    vm.resetConnection()
+                }
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     @Config(sdk = [34], qualifiers = "w320dp-h640dp-xhdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun captureSideChatSheetAt320dpLightAndDark() {
         var darkTheme by mutableStateOf(false)
         var hostView: View? = null
-        val outDir = File("build/reports/screenshots/side-chat")
+        val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/side-chat")
         val history = listOf(
             ProjectSessionSummary("c1", "p1", "원인 질문", "idle", parentSessionId = "p1", forkKind = "side_chat"),
         ).toImmutableList()
@@ -639,6 +744,5 @@ class SideChatAndReplyQuoteTest {
             assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
         }
         assertTrue(outFile.exists() && outFile.length() > 0L)
-        bitmap.recycle()
     }
 }

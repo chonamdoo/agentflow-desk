@@ -1058,6 +1058,9 @@ fun AgentFlowAppShell(
                         onSelectSideChat = projectSessionViewModel::selectSideChat,
                         onNewSideChatQuestion = projectSessionViewModel::startNewSideChatQuestion,
                         onSendSideChat = projectSessionViewModel::sendSideChatQuestion,
+                        followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
+                        followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
+                        onSendFollowup = projectSessionViewModel::sendFollowup,
                         compactAction = {
                             SessionCompactAction(
                                 enabled = allowEdit && sessionSynced && !sessionOffline &&

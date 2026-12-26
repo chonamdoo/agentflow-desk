@@ -180,6 +180,9 @@ fun ProjectSessionScreen(
     onSelectSideChat: (String) -> Unit = {},
     onNewSideChatQuestion: () -> Unit = {},
     onSendSideChat: () -> Unit = {},
+    followupsEnabled: Boolean = true,
+    followupsSendOnClick: Boolean = false,
+    onSendFollowup: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -463,7 +466,25 @@ fun ProjectSessionScreen(
                     },
                 )
             }
-            reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            if (state.activeTodoPlan != null) {
+                val outerTurn = when {
+                    session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank() ->
+                        com.agentflow.mobile.core.model.TodoOuterTurnState.ACTIVE
+                    state.activeTodoPlanOuterTurnState != null -> state.activeTodoPlanOuterTurnState
+                    else -> when (session?.status?.trim()?.lowercase()) {
+                        "interrupted", "cancelled", "canceled", "failed", "stopped", "aborted", "error" ->
+                            com.agentflow.mobile.core.model.TodoOuterTurnState.INTERRUPTED
+                        else -> com.agentflow.mobile.core.model.TodoOuterTurnState.COMPLETED
+                    }
+                }
+                activeTodoPlanItem(
+                    plan = state.activeTodoPlan,
+                    outerTurnState = outerTurn,
+                    onOpenList = { todoSheetOpen = true },
+                )
+            } else {
+                reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            }
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()
@@ -585,17 +606,32 @@ fun ProjectSessionScreen(
                     ),
                 )
             }
-            val todoList = state.reportedTodo
-            if (todoList != null && todoList.todos.isNotEmpty()) {
-                add(
-                    NaraDeckEntry(
-                        id = "todo",
-                        title = "진행 현황 · ${todoList.completedCount}건 끝남",
-                        detail = "전체 ${todoList.activeCount}건 · 목록 열기",
-                        icon = DsIcons.CheckCircle,
-                        onClick = { todoSheetOpen = true },
-                    ),
-                )
+            val activePlan = state.activeTodoPlan
+            if (activePlan != null) {
+                if (!activePlan.isExplicitClear && activePlan.entries.isNotEmpty()) {
+                    add(
+                        NaraDeckEntry(
+                            id = "todo",
+                            title = "진행 현황 · ${activePlan.completedCount}건 끝남",
+                            detail = "전체 ${activePlan.activeCount}건 · 목록 열기",
+                            icon = DsIcons.CheckCircle,
+                            onClick = { todoSheetOpen = true },
+                        ),
+                    )
+                }
+            } else {
+                val todoList = state.reportedTodo
+                if (todoList != null && todoList.todos.isNotEmpty()) {
+                    add(
+                        NaraDeckEntry(
+                            id = "todo",
+                            title = "진행 현황 · ${todoList.completedCount}건 끝남",
+                            detail = "전체 ${todoList.activeCount}건 · 목록 열기",
+                            icon = DsIcons.CheckCircle,
+                            onClick = { todoSheetOpen = true },
+                        ),
+                    )
+                }
             }
             if (state.subagents.items.isNotEmpty()) {
                 val runningSubagents = state.subagents.items.count {
@@ -728,6 +764,31 @@ fun ProjectSessionScreen(
                 }
                 else -> null
             }
+            val lastMessageHasDecisionCard = state.messages.lastOrNull()?.genuiBlocks
+                ?.any { block ->
+                    val allowed = block as? com.agentflow.mobile.core.model.GenUiGateResult.Allowed
+                        ?: return@any false
+                    allowed.isOpen && (
+                        allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.FORM ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.SELECT_LIST ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.TOGGLE_GROUP
+                        )
+                } == true
+            val hasBlockingQuestionOrChoice = state.messages.any { it.userQuestion?.isPending == true } ||
+                (state.canSubmitChoice && lastMessageHasDecisionCard)
+            val visibleFollowups = if (
+                followupsEnabled &&
+                session?.isArchived != true &&
+                !isTurnActive &&
+                !composerBusy &&
+                !hasBlockingQuestionOrChoice &&
+                state.attachments.isEmpty() &&
+                state.inputText.isEmpty()
+            ) {
+                state.followups
+            } else {
+                null
+            }
             UnifiedChatComposer(
                 value = state.inputText,
                 placeholder = "프로젝트 대화에 메시지 보내기",
@@ -752,6 +813,10 @@ fun ProjectSessionScreen(
                 errorBanner = starterNoticeBanner,
                 focusRequester = composerFocusRequester,
                 cursorToEndRevision = state.starter.cursorToEndRevision,
+                followupSuggestions = visibleFollowups?.suggestions.orEmpty(),
+                followupItemId = visibleFollowups?.itemId.orEmpty(),
+                followupsSendOnClick = followupsSendOnClick,
+                onSendFollowup = onSendFollowup,
                 headerContextSlot = {
                     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                         val recipientLabel = state.projectName.takeIf { it.isNotBlank() } ?: session?.title
