@@ -620,17 +620,11 @@ fn strip_inline_skill_block(section: &str, inline_header: &str) -> String {
     out
 }
 
-pub fn attach_behavior_qa_procedure(
-    section: &mut String,
-    skill: &ResolvedAutoSkill,
-    max_bytes: usize,
-) -> bool {
-    let Some((body, guide)) = reviewed_behavior_qa_parts(skill) else {
-        return false;
-    };
+fn behavior_qa_attachment(section: &str, skill: &ResolvedAutoSkill) -> Option<String> {
+    let (body, guide) = reviewed_behavior_qa_parts(skill)?;
     let qa_ref_marker = format!("qa/{BEHAVIOR_QA_REFERENCE_PATH}\n");
     if section.contains(guide) || section.contains(&qa_ref_marker) {
-        return true;
+        return Some(section.to_string());
     }
     let trimmed = trim_redundant_qa_index_lines(section, skill);
     let inline_header = format!("### Skill: {}\n", skill.pinned_ref());
@@ -649,10 +643,132 @@ pub fn attach_behavior_qa_procedure(
             "\n\n{BEHAVIOR_QA_GUIDANCE}\n\nqa/SKILL.md\n{body}\n\nqa/{BEHAVIOR_QA_REFERENCE_PATH}\n{guide}"
         )
     };
-    if base.len().saturating_add(addon.len()) > max_bytes {
+    Some(format!("{base}{addon}"))
+}
+
+fn inline_skill_body_slice<'a>(section: &'a str, pinned_ref: &str) -> Option<&'a str> {
+    let header = format!("### Skill: {pinned_ref}\n");
+    let start = section.find(&header)? + header.len();
+    let tail = &section[start..];
+    let end = tail.find("\n\n### Skill: ").unwrap_or(tail.len());
+    Some(&tail[..end])
+}
+
+pub fn inline_section_preserves_mandatory(
+    before: &AutoSkillResolution,
+    before_section: &str,
+    after: &AutoSkillResolution,
+    after_section: &str,
+) -> bool {
+    for skill in &before.skills {
+        if !is_mandatory_skill_for_task(&skill.id, before.task_kind) {
+            continue;
+        }
+        let Some(before_body) = inline_skill_body_slice(before_section, &skill.pinned_ref()) else {
+            continue;
+        };
+        let Some(after_body) = inline_skill_body_slice(after_section, &skill.pinned_ref()) else {
+            return false;
+        };
+        if after_body.len() < before_body.len()
+            || !after
+                .skills
+                .iter()
+                .any(|s| s.id == skill.id && s.sha256 == skill.sha256)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn behavior_qa_inline_budgets(
+    resolution: &AutoSkillResolution,
+    section: &str,
+    max_skills: usize,
+    policy_budget: usize,
+) -> Vec<usize> {
+    let Some(qa_skill) = resolution.skills.iter().find(|skill| skill.id == "qa") else {
+        return Vec::new();
+    };
+    let Some((body, guide)) = reviewed_behavior_qa_parts(qa_skill) else {
+        return Vec::new();
+    };
+    if behavior_qa_attachment(section, qa_skill)
+        .is_some_and(|attached| attached.len() <= policy_budget)
+    {
+        return Vec::new();
+    }
+    let mandatory_bodies: usize = resolution
+        .skills
+        .iter()
+        .filter(|skill| is_mandatory_skill_for_task(&skill.id, resolution.task_kind))
+        .map(|skill| {
+            "\n\n### Skill: ".len()
+                + skill.pinned_ref().len()
+                + 1
+                + skill.instructions_md.len().min(6_144)
+        })
+        .sum();
+    let mandatory_floor = if mandatory_bodies == 0 {
+        0
+    } else {
+        let framing = section.find("\n\n### Skill: ").unwrap_or(section.len());
+        let extra_receipt_slots = max_skills.saturating_sub(resolution.skills.len());
+        framing
+            .saturating_add(mandatory_bodies)
+            .saturating_add(extra_receipt_slots.saturating_mul(160))
+    };
+    let remaining_after_mandatory = policy_budget.saturating_sub(mandatory_floor);
+    if remaining_after_mandatory == 0 {
+        return Vec::new();
+    }
+    let guide_addon_len = "\n\n".len()
+        + BEHAVIOR_QA_GUIDANCE.len()
+        + "\n\nqa/".len()
+        + BEHAVIOR_QA_REFERENCE_PATH.len()
+        + 1
+        + guide.len();
+    let full_addon_len = "\n\n".len()
+        + BEHAVIOR_QA_GUIDANCE.len()
+        + "\n\nqa/SKILL.md\n".len()
+        + body.len()
+        + "\n\nqa/".len()
+        + BEHAVIOR_QA_REFERENCE_PATH.len()
+        + 1
+        + guide.len();
+    let reserve_guide = BEHAVIOR_QA_INLINE_RESERVE_BYTES
+        .max(guide_addon_len)
+        .min(remaining_after_mandatory);
+    let reserve_full = full_addon_len.min(remaining_after_mandatory);
+    let mut budgets = Vec::with_capacity(2);
+    if reserve_guide > 0 {
+        let budget = policy_budget.saturating_sub(reserve_guide);
+        if budget > 0 {
+            budgets.push(budget);
+        }
+    }
+    if reserve_full > reserve_guide {
+        let budget = policy_budget.saturating_sub(reserve_full);
+        if budget > 0 && !budgets.contains(&budget) {
+            budgets.push(budget);
+        }
+    }
+    budgets
+}
+
+pub fn attach_behavior_qa_procedure(
+    section: &mut String,
+    skill: &ResolvedAutoSkill,
+    max_bytes: usize,
+) -> bool {
+    let Some(attached) = behavior_qa_attachment(section, skill) else {
+        return false;
+    };
+    if attached.len() > max_bytes {
         return false;
     }
-    *section = format!("{base}{addon}");
+    *section = attached;
     true
 }
 
@@ -1055,5 +1171,102 @@ mod behavior_qa_tests {
 
         qa_skill.id = "other".to_string();
         assert!(behavior_qa_procedure(&qa_skill).is_none());
+    }
+
+    #[test]
+    fn behavior_qa_inline_budgets_preserves_mandatory_and_skips_when_qa_not_selected() {
+        use af_skill_bundle::auto_resolve::AutoSkillTaskKind;
+        use af_skill_bundle::registry::reviewed_releases;
+
+        let (qa_skill, _, _) = reviewed_qa_skill();
+        let mandatory_release = reviewed_releases()
+            .expect("releases")
+            .iter()
+            .rev()
+            .find(|r| r.id == "coding-and-review-principles")
+            .expect("coding-and-review-principles release");
+        let mandatory_skill = ResolvedAutoSkill {
+            id: mandatory_release.id.clone(),
+            version: mandatory_release.release.version.clone(),
+            name: mandatory_release.parsed.name.clone(),
+            description: mandatory_release.parsed.description.clone(),
+            sha256: mandatory_release.release.tree.sha256.clone(),
+            score: u32::MAX,
+            reasons: vec!["owner_pin".to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: mandatory_release.parsed.body_bytes,
+            instructions_md: mandatory_release.parsed.instructions_md.clone(),
+        };
+
+        let mandatory_only_resolution = AutoSkillResolution {
+            task_kind: AutoSkillTaskKind::Coding,
+            detected_stacks: Vec::new(),
+            skills: vec![mandatory_skill.clone()],
+            total_body_bytes: mandatory_skill.body_bytes,
+            byte_budget: 24_576,
+            truncated_by_budget: false,
+        };
+        let mandatory_section = format!(
+            "[Auto-Loaded Stack Skills]\nLoaded receipt:\n- {} (owner_pin)\n\n### Skill: {}\n{}",
+            mandatory_skill.pinned_ref(),
+            mandatory_skill.pinned_ref(),
+            mandatory_skill.instructions_md,
+        );
+        assert!(
+            behavior_qa_inline_budgets(&mandatory_only_resolution, &mandatory_section, 6, 24_576)
+                .is_empty()
+        );
+
+        let with_qa_resolution = AutoSkillResolution {
+            task_kind: AutoSkillTaskKind::Coding,
+            detected_stacks: Vec::new(),
+            skills: vec![mandatory_skill.clone(), qa_skill.clone()],
+            total_body_bytes: mandatory_skill.body_bytes + qa_skill.body_bytes,
+            byte_budget: 5_000,
+            truncated_by_budget: true,
+        };
+        assert!(
+            behavior_qa_inline_budgets(&with_qa_resolution, &mandatory_section, 6, 5_000)
+                .is_empty()
+        );
+
+        let room_section = format!(
+            "{mandatory_section}\n\n### Skill: {}\n{}",
+            qa_skill.pinned_ref(),
+            qa_skill.instructions_md,
+        );
+        assert!(
+            behavior_qa_inline_budgets(&with_qa_resolution, &room_section, 6, 24_576).is_empty()
+        );
+
+        let crowded_section = format!(
+            "{room_section}\n\n### Skill: extra@sha256:222222222222\n{}",
+            "x".repeat(13_000),
+        );
+        let budgets = behavior_qa_inline_budgets(&with_qa_resolution, &crowded_section, 6, 24_576);
+        assert!(!budgets.is_empty());
+        assert!(
+            budgets
+                .iter()
+                .all(|&b| b > mandatory_section.len() && b < 24_576)
+        );
+
+        let truncated_mandatory_section = format!(
+            "[Auto-Loaded Stack Skills]\nLoaded receipt:\n- {} (owner_pin)\n\n### Skill: {}\nshort",
+            mandatory_skill.pinned_ref(),
+            mandatory_skill.pinned_ref(),
+        );
+        assert!(inline_section_preserves_mandatory(
+            &with_qa_resolution,
+            &room_section,
+            &with_qa_resolution,
+            &mandatory_section,
+        ));
+        assert!(!inline_section_preserves_mandatory(
+            &with_qa_resolution,
+            &room_section,
+            &with_qa_resolution,
+            &truncated_mandatory_section,
+        ));
     }
 }

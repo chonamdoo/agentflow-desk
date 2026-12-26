@@ -3210,6 +3210,83 @@ fn text_mentions_code_development(text: &str) -> bool {
         || contains_ascii_token(&lower, "pr")
 }
 
+fn strip_ascii_phrase_ci(input: &str, needle_lower: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(needle_lower) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        out.push(' ');
+        cursor = start + needle_lower.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn strip_korean_qa_marker(input: &str, marker: &str) -> String {
+    let mut kept = Vec::new();
+    for word in input.split_whitespace() {
+        if let Some(pos) = word.find(marker) {
+            let prefix = &word[..pos];
+            let trimmed = if marker == "검증" {
+                prefix
+                    .strip_suffix("행동")
+                    .or_else(|| prefix.strip_suffix("동작"))
+                    .unwrap_or(prefix)
+            } else {
+                prefix
+            };
+            if !trimmed.is_empty() {
+                kept.push(trimmed);
+            }
+            if let Some((_, after_comma)) = word[pos..].split_once(',')
+                && !after_comma.is_empty()
+            {
+                kept.push(after_comma);
+            }
+        } else {
+            kept.push(word);
+        }
+    }
+    kept.join(" ")
+}
+
+fn strip_behavior_qa_intent(raw: &str) -> Option<String> {
+    let compact: String = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if matches!(compact.as_str(), "검증" | "행동검증" | "동작검증") {
+        return None;
+    }
+    let mut cleaned = strip_ascii_phrase_ci(raw, "osmani-style verification");
+    cleaned = strip_ascii_phrase_ci(&cleaned, "verify behavior");
+    cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if requests_behavior_qa(&cleaned) {
+        cleaned = strip_korean_qa_marker(&cleaned, "검증");
+    }
+    if requests_behavior_qa(&cleaned) {
+        cleaned = strip_korean_qa_marker(&cleaned, "테스트");
+    }
+    let cleaned = cleaned
+        .split_whitespace()
+        .filter(|word| {
+            !word
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .eq_ignore_ascii_case("qa")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() || requests_behavior_qa(&cleaned) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 /// Infers the automatic stack-aware skill loading policy for a Desk session turn, defaulting ON for coding/review sessions with caller opt-out and owner-pin merge support.
 pub fn infer_session_auto_skills_policy(
     session: &SessionRecord,
@@ -3308,23 +3385,28 @@ pub fn infer_session_auto_skills_policy(
     let prompt_requests_behavior_qa = turn_prompt.is_some_and(requests_behavior_qa);
     let query_hint = {
         let p = session.purpose.trim();
-        let purpose_part = (!(p.is_empty()
-            || p.eq_ignore_ascii_case("session")
-            || turn_prompt.is_some() && !prompt_requests_behavior_qa && requests_behavior_qa(p)))
-        .then_some(p);
+        let purpose_part = if p.is_empty() || p.eq_ignore_ascii_case("session") {
+            None
+        } else if turn_prompt.is_some() && !prompt_requests_behavior_qa && requests_behavior_qa(p) {
+            strip_behavior_qa_intent(p)
+        } else {
+            Some(p.to_string())
+        };
         let hint = if has_db_intent {
             let prompt_part = turn_prompt.map(str::trim).filter(|s| !s.is_empty());
             match (purpose_part, prompt_part) {
                 (Some(a), Some(b)) => Some(format!("{a} {b}")),
-                (Some(a), None) => Some(a.to_string()),
+                (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b.to_string()),
                 (None, None) => None,
             }
         } else {
-            purpose_part.map(ToString::to_string)
+            purpose_part
         };
         if prompt_requests_behavior_qa {
             Some(hint.map_or_else(|| "qa".to_owned(), |value| format!("{value} qa")))
+        } else if turn_prompt.is_some() && hint.as_deref().is_some_and(requests_behavior_qa) {
+            hint.as_deref().and_then(strip_behavior_qa_intent)
         } else {
             hint
         }
@@ -3745,6 +3827,92 @@ async fn prepare_session_turn_context_inner(
     .await
 }
 
+fn resolve_turn_auto_skills_injection(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    policy: &AutoSkillsPolicy,
+    delivery_mode: &SkillDeliveryMode,
+    reserve_behavior_qa_inline: bool,
+) -> Option<crate::agent_instructions::AutoSkillsInjection> {
+    let initial = resolve_workspace_auto_skills_injection_with_mode(
+        data_dir,
+        workspace_dir,
+        policy,
+        false,
+        delivery_mode,
+    )?;
+    if !matches!(delivery_mode, SkillDeliveryMode::InlineBody) || !reserve_behavior_qa_inline {
+        return Some(initial);
+    }
+    let candidate_budgets = crate::skill_mcp::behavior_qa_inline_budgets(
+        &initial.resolution,
+        &initial.prompt_section,
+        policy.max_skills,
+        policy.byte_budget,
+    );
+    for reduced_budget in candidate_budgets {
+        let mut reserved_policy = policy.clone();
+        reserved_policy.byte_budget = reduced_budget;
+        let Some(mut reserved) = resolve_workspace_auto_skills_injection_with_mode(
+            data_dir,
+            workspace_dir,
+            &reserved_policy,
+            false,
+            delivery_mode,
+        ) else {
+            continue;
+        };
+        if !crate::skill_mcp::inline_section_preserves_mandatory(
+            &initial.resolution,
+            &initial.prompt_section,
+            &reserved.resolution,
+            &reserved.prompt_section,
+        ) {
+            continue;
+        }
+        let Some(qa_skill) = reserved
+            .resolution
+            .skills
+            .iter()
+            .find(|skill| skill.id == "qa")
+        else {
+            continue;
+        };
+        let mut preview = reserved.prompt_section.clone();
+        if crate::skill_mcp::attach_behavior_qa_procedure(
+            &mut preview,
+            qa_skill,
+            policy.byte_budget,
+        ) {
+            reserved.resolution.byte_budget = policy.byte_budget;
+            return Some(reserved);
+        }
+    }
+    Some(initial)
+}
+
+fn attach_behavior_qa_to_injection(
+    injection: &mut crate::agent_instructions::AutoSkillsInjection,
+    prompt: &str,
+    policy_byte_budget: usize,
+) -> Option<af_skill_bundle::auto_resolve::ResolvedAutoSkill> {
+    if !requests_behavior_qa(prompt) {
+        return None;
+    }
+    let qa_skill = injection
+        .resolution
+        .skills
+        .iter()
+        .find(|skill| skill.id == "qa")?
+        .clone();
+    crate::skill_mcp::attach_behavior_qa_procedure(
+        &mut injection.prompt_section,
+        &qa_skill,
+        policy_byte_budget,
+    )
+    .then_some(qa_skill)
+}
+
 async fn prepare_session_turn_context_with_options(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3823,49 +3991,46 @@ async fn prepare_session_turn_context_with_options(
             perm.profile() != ToolProfile::NoTools
                 && perm.policy() != TurnPermissionPolicy::UnattendedReject
         });
-    let (auto_injection, mut staged_skills_dir) = if options.auto_skills_class_b_off {
-        (None, None)
-    } else if let Some(dir) = skill_scan_dir {
-        let data_dir_owned = data_dir.to_path_buf();
-        let settings = read_settings_json(data_dir);
-        let mut turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
-        let reserve_behavior_qa_inline =
-            !options.skill_mcp_class_b_off && requests_behavior_qa(prompt);
-        tokio::task::spawn_blocking(move || {
-            let (delivery_mode, staged_dir) = if allows_staged_skills_index {
-                match ensure_readonly_staged_skills_dir(&data_dir_owned) {
-                    Ok(skills_root) => (
-                        SkillDeliveryMode::StagedIndex {
-                            skills_root: skills_root.clone(),
-                        },
-                        Some(skills_root),
-                    ),
-                    Err(_) => (SkillDeliveryMode::InlineBody, None),
-                }
-            } else {
-                (SkillDeliveryMode::InlineBody, None)
-            };
-            if matches!(delivery_mode, SkillDeliveryMode::InlineBody)
-                && reserve_behavior_qa_inline
-                && turn_policy.byte_budget > crate::skill_mcp::BEHAVIOR_QA_INLINE_RESERVE_BYTES
-            {
-                turn_policy.byte_budget -= crate::skill_mcp::BEHAVIOR_QA_INLINE_RESERVE_BYTES;
-            }
-            let injection = resolve_workspace_auto_skills_injection_with_mode(
-                &data_dir_owned,
-                &dir,
-                &turn_policy,
-                false,
-                &delivery_mode,
-            );
-            let active_staged_dir = injection.is_some().then_some(staged_dir).flatten();
-            (injection, active_staged_dir)
-        })
-        .await
-        .unwrap_or((None, None))
-    } else {
-        (None, None)
-    };
+    let (auto_injection, mut staged_skills_dir, policy_byte_budget) =
+        if options.auto_skills_class_b_off {
+            (None, None, MAX_AUTO_SKILLS_PROMPT_BYTES)
+        } else if let Some(dir) = skill_scan_dir {
+            let data_dir_owned = data_dir.to_path_buf();
+            let settings = read_settings_json(data_dir);
+            let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+            let policy_byte_budget = turn_policy.byte_budget;
+            let reserve_behavior_qa_inline =
+                !options.skill_mcp_class_b_off && requests_behavior_qa(prompt);
+            let (injection, active_staged_dir) = tokio::task::spawn_blocking(move || {
+                let (delivery_mode, staged_dir) = if allows_staged_skills_index {
+                    match ensure_readonly_staged_skills_dir(&data_dir_owned) {
+                        Ok(skills_root) => (
+                            SkillDeliveryMode::StagedIndex {
+                                skills_root: skills_root.clone(),
+                            },
+                            Some(skills_root),
+                        ),
+                        Err(_) => (SkillDeliveryMode::InlineBody, None),
+                    }
+                } else {
+                    (SkillDeliveryMode::InlineBody, None)
+                };
+                let injection = resolve_turn_auto_skills_injection(
+                    &data_dir_owned,
+                    &dir,
+                    &turn_policy,
+                    &delivery_mode,
+                    reserve_behavior_qa_inline,
+                );
+                let active_staged_dir = injection.is_some().then_some(staged_dir).flatten();
+                (injection, active_staged_dir)
+            })
+            .await
+            .unwrap_or((None, None));
+            (injection, active_staged_dir, policy_byte_budget)
+        } else {
+            (None, None, MAX_AUTO_SKILLS_PROMPT_BYTES)
+        };
 
     let orchestrator_projects: Vec<String> = if role_lower == "orchestrator" {
         run_db(db, |d| d.list_projects(false))
@@ -4172,7 +4337,7 @@ async fn prepare_session_turn_context_with_options(
                 crate::agent_instructions::format_auto_skills_mcp_compact_section(
                     &injection.resolution,
                     &injection.loaded_receipt,
-                    MAX_AUTO_SKILLS_PROMPT_BYTES,
+                    policy_byte_budget,
                 );
             if !compact_section.is_empty() {
                 if requests_behavior_qa(prompt)
@@ -4183,7 +4348,7 @@ async fn prepare_session_turn_context_with_options(
                     && crate::skill_mcp::attach_behavior_qa_procedure(
                         &mut compact_section,
                         qa_skill,
-                        MAX_AUTO_SKILLS_PROMPT_BYTES,
+                        policy_byte_budget,
                     )
                 {
                     behavior_qa_skill = Some(qa_skill.clone());
@@ -4201,23 +4366,9 @@ async fn prepare_session_turn_context_with_options(
         None
     };
 
-    if skill_mcp.is_none()
-        && !options.auto_skills_class_b_off
-        && !options.skill_mcp_class_b_off
-        && requests_behavior_qa(prompt)
-        && let Some(qa_skill) = injection
-            .resolution
-            .skills
-            .iter()
-            .find(|skill| skill.id == "qa")
-            .cloned()
-        && crate::skill_mcp::attach_behavior_qa_procedure(
-            &mut injection.prompt_section,
-            &qa_skill,
-            MAX_AUTO_SKILLS_PROMPT_BYTES,
-        )
-    {
-        behavior_qa_skill = Some(qa_skill);
+    if skill_mcp.is_none() && !options.auto_skills_class_b_off && !options.skill_mcp_class_b_off {
+        behavior_qa_skill =
+            attach_behavior_qa_to_injection(&mut injection, prompt, policy_byte_budget);
     }
 
     let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
@@ -4234,7 +4385,7 @@ async fn prepare_session_turn_context_with_options(
                 && !crate::skill_mcp::attach_behavior_qa_procedure(
                     &mut reminder,
                     qa_skill,
-                    MAX_AUTO_SKILLS_PROMPT_BYTES,
+                    policy_byte_budget,
                 )
             {
                 return injection.prompt_section.clone();
@@ -21783,5 +21934,239 @@ sys.stdout.flush()
             assert!(t4.skill_mcp.is_some(), "{provider} turn4 mcp");
             fx.assert_qa(&t4_text, 0, &format!("{provider} turn4"));
         }
+    }
+
+    #[tokio::test]
+    async fn behavior_qa_followup_keeps_non_qa_purpose_terms_and_suppresses_qa() {
+        let fx = BehaviorQaTestFixture::new("purpose-terms");
+        let empty_workspace = fx.root.join("empty-workspace");
+        std::fs::create_dir_all(&empty_workspace).expect("empty workspace");
+        let (empty_project, _) = fx
+            .db
+            .create_project(&json!({
+                "name": "EmptyQaFixture",
+                "path": empty_workspace.display().to_string(),
+            }))
+            .expect("empty project");
+        let (session, _) = fx
+            .db
+            .create_session(
+                &json!({
+                    "projectId": empty_project.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": empty_workspace.display().to_string(),
+                    "purpose": "Rust axum 로그인 서버 검증해줘",
+                    "startMeta": { "pinnedSkills": ["coding-and-review-principles"] },
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let settings = json!({});
+
+        let followup_policy =
+            super::infer_session_auto_skills_policy(&session, &settings, Some("문구를 다듬어줘"));
+        let hint = followup_policy
+            .query_hint
+            .as_deref()
+            .expect("non-QA purpose terms must survive");
+        assert!(hint.contains("Rust"), "hint must keep Rust: {hint}");
+        assert!(hint.contains("axum"), "hint must keep axum: {hint}");
+        assert!(
+            !af_skill_bundle::auto_resolve::requests_behavior_qa(hint),
+            "followup hint must not trigger QA: {hint}"
+        );
+
+        let initial_policy = super::infer_session_auto_skills_policy(&session, &settings, None);
+        assert_eq!(
+            initial_policy.query_hint.as_deref(),
+            Some("Rust axum 로그인 서버 검증해줘")
+        );
+
+        let opts = super::TurnContextResolveOptions {
+            auto_skills_class_b_off: false,
+            skill_mcp_permission: None,
+            skill_mcp_af_bin_override: None,
+            skill_mcp_class_b_off: false,
+            host_counter: None,
+        };
+        let (followup, followup_text) = fx.turn(&session, "문구를 다듬어줘", opts.clone()).await;
+        assert!(
+            BehaviorQaTestFixture::has_slug(&followup, "coding-and-review-principles"),
+            "mandatory skill must remain on followup"
+        );
+        assert!(
+            BehaviorQaTestFixture::has_slug(&followup, "codebase-design"),
+            "preserved Rust purpose term must still select matching skill"
+        );
+        assert!(
+            !BehaviorQaTestFixture::has_slug(&followup, "qa"),
+            "unrelated followup must suppress qa selection"
+        );
+        fx.assert_qa(&followup_text, 0, "unrelated followup");
+
+        let (active_qa, active_qa_text) = fx.turn(&session, "이거 검증해줘", opts).await;
+        assert!(BehaviorQaTestFixture::has_slug(&active_qa, "qa"));
+        fx.assert_qa(&active_qa_text, 1, "active qa followup");
+
+        for (purpose, expected_term) in [
+            ("verify behavior for Rust axum login server", "axum"),
+            ("Rust axum osmani-style verification", "axum"),
+            ("Rust axum QA 검증해줘", "axum"),
+        ] {
+            let mut other = session.clone();
+            other.purpose = purpose.to_string();
+            let policy =
+                super::infer_session_auto_skills_policy(&other, &settings, Some("문구를 다듬어줘"));
+            let retained = policy
+                .query_hint
+                .as_deref()
+                .expect("remaining terms must be retained");
+            assert!(retained.contains("Rust"), "{purpose} -> {retained}");
+            assert!(retained.contains(expected_term), "{purpose} -> {retained}");
+            assert!(
+                !af_skill_bundle::auto_resolve::requests_behavior_qa(retained),
+                "{purpose} -> {retained}"
+            );
+            assert!(
+                !retained
+                    .split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case("qa")),
+                "{purpose} -> {retained}"
+            );
+        }
+
+        let mut pure_qa = session.clone();
+        pure_qa.purpose = "행동검증".to_string();
+        let pure_policy =
+            super::infer_session_auto_skills_policy(&pure_qa, &settings, Some("문구를 다듬어줘"));
+        assert_eq!(pure_policy.query_hint, None);
+    }
+
+    #[test]
+    fn behavior_qa_inline_budget_protects_mandatory_skill_and_respects_policy_budget() {
+        let fx = BehaviorQaTestFixture::new("inline-budget");
+        let tight_policy = crate::agent_instructions::AutoSkillsPolicy {
+            enabled: true,
+            task_kind: af_skill_bundle::auto_resolve::AutoSkillTaskKind::Coding,
+            max_skills: 6,
+            byte_budget: 5_000,
+            pinned_skill_ids: vec!["coding-and-review-principles".to_string()],
+            query_hint: Some("qa".to_string()),
+        };
+        let baseline =
+            crate::agent_instructions::resolve_workspace_auto_skills_injection_with_mode(
+                &fx.data_dir,
+                &fx.workspace,
+                &tight_policy,
+                false,
+                &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            )
+            .expect("baseline tight injection");
+        let mut tight = super::resolve_turn_auto_skills_injection(
+            &fx.data_dir,
+            &fx.workspace,
+            &tight_policy,
+            &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            true,
+        )
+        .expect("tight turn injection");
+        assert!(
+            crate::skill_mcp::inline_section_preserves_mandatory(
+                &baseline.resolution,
+                &baseline.prompt_section,
+                &tight.resolution,
+                &tight.prompt_section,
+            ),
+            "tight inline policy must not starve mandatory skill"
+        );
+        assert!(tight.prompt_section.len() <= tight_policy.byte_budget);
+        let attached_tight = super::attach_behavior_qa_to_injection(
+            &mut tight,
+            "이거 검증해줘",
+            tight_policy.byte_budget,
+        );
+        assert!(
+            attached_tight.is_none(),
+            "QA attachment must not exceed 5,000-byte policy budget"
+        );
+        assert!(tight.prompt_section.len() <= tight_policy.byte_budget);
+
+        let no_qa_policy = crate::agent_instructions::AutoSkillsPolicy {
+            enabled: false,
+            task_kind: af_skill_bundle::auto_resolve::AutoSkillTaskKind::Coding,
+            max_skills: 6,
+            byte_budget: 6_000,
+            pinned_skill_ids: vec!["coding-and-review-principles".to_string()],
+            query_hint: Some("qa".to_string()),
+        };
+        let no_qa_baseline =
+            crate::agent_instructions::resolve_workspace_auto_skills_injection_with_mode(
+                &fx.data_dir,
+                &fx.workspace,
+                &no_qa_policy,
+                false,
+                &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            )
+            .expect("no-qa baseline");
+        let no_qa = super::resolve_turn_auto_skills_injection(
+            &fx.data_dir,
+            &fx.workspace,
+            &no_qa_policy,
+            &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            true,
+        )
+        .expect("no-qa turn injection");
+        assert_eq!(no_qa.prompt_section, no_qa_baseline.prompt_section);
+
+        let room_policy = crate::agent_instructions::AutoSkillsPolicy {
+            enabled: true,
+            task_kind: af_skill_bundle::auto_resolve::AutoSkillTaskKind::Coding,
+            max_skills: 6,
+            byte_budget: 16_000,
+            pinned_skill_ids: vec!["coding-and-review-principles".to_string()],
+            query_hint: Some("qa".to_string()),
+        };
+        let room_baseline =
+            crate::agent_instructions::resolve_workspace_auto_skills_injection_with_mode(
+                &fx.data_dir,
+                &fx.workspace,
+                &room_policy,
+                false,
+                &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            )
+            .expect("room baseline");
+        let mut with_room = super::resolve_turn_auto_skills_injection(
+            &fx.data_dir,
+            &fx.workspace,
+            &room_policy,
+            &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            true,
+        )
+        .expect("room turn injection");
+        assert!(crate::skill_mcp::inline_section_preserves_mandatory(
+            &room_baseline.resolution,
+            &room_baseline.prompt_section,
+            &with_room.resolution,
+            &with_room.prompt_section,
+        ));
+        let attached = super::attach_behavior_qa_to_injection(
+            &mut with_room,
+            "이거 검증해줘",
+            room_policy.byte_budget,
+        );
+        assert!(
+            attached.is_some(),
+            "QA attachment must succeed when room remains after mandatory skill"
+        );
+        assert!(with_room.prompt_section.len() <= room_policy.byte_budget);
+        assert_eq!(with_room.prompt_section.matches(fx.guide).count(), 1);
+        assert_eq!(
+            with_room
+                .prompt_section
+                .matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE)
+                .count(),
+            1
+        );
     }
 }

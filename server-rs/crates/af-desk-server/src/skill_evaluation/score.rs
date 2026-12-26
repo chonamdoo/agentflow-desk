@@ -1,6 +1,6 @@
 use super::{Config, Provider, digest};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -278,7 +278,7 @@ pub(super) fn valid_key(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-:/ ".contains(&c))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Metrics {
     passed: usize,
@@ -300,7 +300,7 @@ struct Metrics {
     redirects: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Summary {
     provider: Provider,
@@ -317,6 +317,49 @@ pub(super) struct Summary {
     mcp: Option<McpObservation>,
 }
 
+impl Summary {
+    pub(super) fn without_recommendation(&self) -> Self {
+        let mut out = self.clone();
+        if out.decision == "recommend" {
+            out.decision = "insufficient".into();
+        }
+        out.reduced_tasks.clear();
+        out
+    }
+
+    pub(super) fn projected(
+        &self,
+        providers: &[Provider],
+        models: &BTreeMap<Provider, Vec<String>>,
+        active: Bindings<'_>,
+        recorded: Option<Bindings<'_>>,
+    ) -> Self {
+        if self.decision != "recommend" && self.reduced_tasks.is_empty() {
+            return self.clone();
+        }
+        let still_valid = recorded.is_some_and(|recorded| {
+            providers.contains(&self.provider)
+                && models
+                    .get(&self.provider)
+                    .is_some_and(|names| names.contains(&self.model))
+                && match self.axis {
+                    None => self.mcp.is_none() && recorded.skill == active.skill,
+                    Some(Axis::Cli) => {
+                        recorded.cli == active.cli
+                            && recorded.qa.is_some_and(valid_hash)
+                            && recorded.qa == active.qa
+                    }
+                }
+        });
+        if still_valid {
+            self.clone()
+        } else {
+            self.without_recommendation()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Bindings<'a> {
     pub skill: &'a str,
     pub cli: &'a str,
@@ -326,6 +369,11 @@ pub(super) struct Bindings<'a> {
 struct Pair<'a> {
     pre: &'a Row,
     post: &'a Row,
+}
+
+struct CliModelGroup<'a> {
+    env: ProfileEnv,
+    pairs: Vec<Pair<'a>>,
 }
 
 fn cli_success(row: &Row) -> bool {
@@ -390,7 +438,8 @@ impl Pair<'_> {
         let (Some(pre_tokens), Some(post_tokens)) = (self.pre.tokens, self.post.tokens) else {
             return false;
         };
-        cli_success(self.post)
+        cli_success(self.pre)
+            && cli_success(self.post)
             && !self.cli_regression()
             && post_tokens < pre_tokens
             && self.post.elapsed_ms <= self.pre.elapsed_ms
@@ -598,16 +647,23 @@ pub(super) fn evaluate(
             results.push(summary);
         }
 
-        let mut cli_groups = BTreeMap::<(String, ProfileEnv), Vec<Pair<'_>>>::new();
-        for batch in batches
-            .iter()
-            .filter(|b| b.is_cli() && b.binding == bindings.cli)
-        {
+        let mut cli_groups = BTreeMap::<String, CliModelGroup<'_>>::new();
+        let mut closed_models = BTreeSet::<String>::new();
+        for batch in batches.iter().filter(|b| b.is_cli()) {
+            if batch.binding != bindings.cli {
+                for row in batch.rows.iter().filter(|r| r.provider == provider) {
+                    closed_models.insert(row.model.clone());
+                }
+                continue;
+            }
             for pre in batch
                 .rows
                 .iter()
                 .filter(|r| r.provider == provider && r.arm == Arm::Pre)
             {
+                if closed_models.contains(&pre.model) {
+                    continue;
+                }
                 let Some(pre_p) = &pre.profile else {
                     continue;
                 };
@@ -628,10 +684,23 @@ pub(super) fn evaluate(
                             .as_ref()
                             .is_some_and(|post_p| post_p.valid() && post_p.env() == pre_p.env())
                 }) {
-                    cli_groups
-                        .entry((post.model.clone(), pre_p.env()))
-                        .or_default()
-                        .push(Pair { pre, post });
+                    let env = pre_p.env();
+                    match cli_groups.entry(post.model.clone()) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(CliModelGroup {
+                                env,
+                                pairs: vec![Pair { pre, post }],
+                            });
+                        }
+                        Entry::Occupied(mut slot) => {
+                            let group = slot.get_mut();
+                            if group.env == env {
+                                group.pairs.push(Pair { pre, post });
+                            } else {
+                                closed_models.insert(post.model.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -665,23 +734,23 @@ pub(super) fn evaluate(
                 }
             }
         } else {
-            for ((model, _), pairs) in cli_groups {
+            for (model, group) in cli_groups {
                 let mut summary = Summary {
                     provider,
                     model,
                     axis: Some(Axis::Cli),
                     mcp: None,
                     decision: "unmeasured".into(),
-                    pairs: pairs.len(),
+                    pairs: group.pairs.len(),
                     rounds: 0,
-                    before: cli_totals(pairs.iter().map(|p| p.pre)),
-                    after: cli_totals(pairs.iter().map(|p| p.post)),
+                    before: cli_totals(group.pairs.iter().map(|p| p.pre)),
+                    after: cli_totals(group.pairs.iter().map(|p| p.post)),
                     reduced_tasks: vec![],
                 };
                 let identified = models
                     .get(&provider)
                     .is_some_and(|names| names.contains(&summary.model));
-                climb(&mut summary, &pairs, identified);
+                climb(&mut summary, &group.pairs, identified);
                 results.push(summary);
             }
         }

@@ -89,10 +89,21 @@ pub(super) fn repeated(db: &DeskDb, pid: &str, provider: Provider) -> Outcome<Op
     }).map_err(|_|"storage_error")
 }
 
-fn signals(db: &DeskDb, pid: &str, state: &State, discovered: &Signals) -> Outcome<Signals> {
+pub(super) struct Bundles {
+    pub skill: Outcome<String>,
+    pub qa: Outcome<String>,
+}
+
+fn signals_with(
+    db: &DeskDb,
+    pid: &str,
+    state: &State,
+    discovered: &Signals,
+    bundles: Bundles,
+) -> Outcome<Signals> {
     let mut signals = Signals {
-        skill: skill_hash()?,
-        qa: Some(qa_hash()?),
+        skill: bundles.skill?,
+        qa: bundles.qa.ok(),
         ..Default::default()
     };
     for &p in &state.config.providers {
@@ -115,6 +126,27 @@ fn signals(db: &DeskDb, pid: &str, state: &State, discovered: &Signals) -> Outco
     Ok(signals)
 }
 
+fn view_signals(state: &State, discovered: &Signals, bundles: Bundles) -> Option<Signals> {
+    let mut current = Signals {
+        skill: bundles.skill.ok()?,
+        qa: bundles.qa.ok(),
+        ..Default::default()
+    };
+    for &p in &state.config.providers {
+        if let Some(cli) = discovered.cli.get(&p).or_else(|| state.signals.cli.get(&p)) {
+            current.cli.insert(p, cli.clone());
+        }
+        if let Some(names) = discovered
+            .models
+            .get(&p)
+            .or_else(|| state.signals.models.get(&p))
+        {
+            current.models.insert(p, names.clone());
+        }
+    }
+    Some(current)
+}
+
 pub(super) fn access(
     dir: &Path,
     db: &DeskDb,
@@ -122,6 +154,21 @@ pub(super) fn access(
     discovered: Signals,
     request: Option<Request>,
     automatic: bool,
+) -> Outcome<Value> {
+    access_with(dir, db, pid, discovered, request, automatic, || Bundles {
+        skill: skill_hash(),
+        qa: qa_hash(),
+    })
+}
+
+pub(super) fn access_with(
+    dir: &Path,
+    db: &DeskDb,
+    pid: &str,
+    discovered: Signals,
+    request: Option<Request>,
+    automatic: bool,
+    bundles: impl FnOnce() -> Bundles,
 ) -> Outcome<Value> {
     let root = dir.join(ROOT);
     let project = db.get_project(pid).map_err(|_| "project_missing")?;
@@ -138,25 +185,52 @@ pub(super) fn access(
     let mut state = load(&root, pid)?;
     let now = Utc::now();
     state.refresh(now);
+    let mut has_current = false;
     if let Some(req) = request {
         if state.revision != req.revision {
             return Err("stale_revision");
         }
         let change = matches!(req.action, Action::Save { .. } | Action::Restore {});
-        if !change {
-            state.observe(signals(db, pid, &state, &discovered)?);
-        }
-        state.apply(pid, req.action, now)?;
-        if change && state.config.enabled {
-            state.signals = signals(db, pid, &state, &discovered)?;
+        if change {
+            state.apply(pid, req.action, now)?;
+            if state.config.enabled {
+                state.signals = signals_with(db, pid, &state, &discovered, bundles())?;
+                has_current = true;
+            } else if let Some(observed) = view_signals(&state, &discovered, bundles()) {
+                state.signals = observed;
+                has_current = true;
+            }
+        } else {
+            let next = signals_with(db, pid, &state, &discovered, bundles())?;
+            if state.config.enabled
+                && matches!(
+                    &req.action,
+                    Action::Import { plan_id, .. }
+                        if state.plan.as_ref().is_some_and(|p| {
+                            p.axis == Some(Axis::Cli)
+                                && p.id == *plan_id
+                                && p.project_id == pid
+                                && p.expires_at > now
+                                && p.providers == state.config.providers
+                        })
+                )
+                && !next.qa.as_deref().is_some_and(score::valid_hash)
+            {
+                return Err("qa_missing");
+            }
+            state.observe(next);
+            state.apply(pid, req.action, now)?;
+            has_current = true;
         }
     } else if automatic {
         if !state.config.enabled {
             return Ok(Value::Null);
         }
-        let next = signals(db, pid, &state, &discovered)?;
+        let next = signals_with(db, pid, &state, &discovered, bundles())?;
         let changed = state.signals != next;
+        let had_plan = state.plan.is_some();
         state.observe(next);
+        let changed = changed || (had_plan && state.plan.is_none());
         if let Some(reason) = state.pending
             && state.has_capacity()
             && idle(db, pid, state.config.idle_minutes, now)?
@@ -166,13 +240,14 @@ pub(super) fn access(
             return Ok(Value::Null);
         }
     } else {
-        return Ok(state.response());
+        let current = view_signals(&state, &discovered, bundles());
+        return Ok(state.response_for(current.as_ref(), now));
     }
     state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
     let result = if automatic {
         Value::Null
     } else {
-        state.response()
+        state.response_for(has_current.then_some(&state.signals), now)
     };
     save(&root, pid, state)?;
     Ok(result)

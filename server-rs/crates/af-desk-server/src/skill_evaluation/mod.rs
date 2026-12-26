@@ -157,10 +157,21 @@ enum Reason {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunBindings {
+    skill: String,
+    cli: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Run {
     at: DateTime<Utc>,
     reason: Reason,
     results: Vec<Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bindings: Option<RunBindings>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -229,10 +240,70 @@ impl State {
         }
     }
 
+    fn plan_matches_signals(&self, plan: &Plan, signals: &Signals) -> bool {
+        plan.providers == self.config.providers
+            && plan.binding == signals.binding_for(plan.axis)
+            && (plan.axis != Some(Axis::Cli)
+                || (plan.qa_hash.as_deref().is_some_and(score::valid_hash)
+                    && plan.qa_hash == signals.qa))
+    }
+
+    #[cfg(test)]
     fn response(&self) -> Value {
-        json!({"revision":self.revision,"config":self.config,"canRestore":self.previous.is_some(),"used":self.used,
-            "pending":self.pending.is_some(),"disabled":is_class_b_disabled(),"planId":self.plan.as_ref().map(|p| &p.id),
-            "plan":self.plan,"history":self.history})
+        self.response_for(Some(&self.signals), Utc::now())
+    }
+
+    fn response_for(&self, current: Option<&Signals>, now: DateTime<Utc>) -> Value {
+        let plan = current.and_then(|signals| {
+            self.plan
+                .as_ref()
+                .filter(|plan| plan.expires_at > now && self.plan_matches_signals(plan, signals))
+        });
+        let active = current.map(|signals| (signals.binding(), signals.cli_binding()));
+        let history: Vec<Value> = self
+            .history
+            .iter()
+            .map(|run| {
+                let recorded = run.bindings.as_ref().map(|b| Bindings {
+                    skill: &b.skill,
+                    cli: &b.cli,
+                    qa: b.qa.as_deref(),
+                });
+                let results: Vec<Summary> = run
+                    .results
+                    .iter()
+                    .map(|summary| match (current, &active) {
+                        (Some(signals), Some((skill, cli))) => summary.projected(
+                            &self.config.providers,
+                            &signals.models,
+                            Bindings {
+                                skill,
+                                cli,
+                                qa: signals.qa.as_deref(),
+                            },
+                            recorded,
+                        ),
+                        _ => summary.without_recommendation(),
+                    })
+                    .collect();
+                json!({
+                    "at": run.at,
+                    "reason": run.reason,
+                    "results": results,
+                })
+            })
+            .collect();
+        json!({
+            "revision": self.revision,
+            "config": self.config,
+            "canRestore": self.previous.is_some(),
+            "used": self.used,
+            "pending": self.pending.is_some(),
+            "disabled": is_class_b_disabled(),
+            "planId": plan.map(|p| &p.id),
+            "plan": plan,
+            "history": history,
+        })
     }
 
     fn has_capacity(&self) -> bool {
@@ -261,6 +332,11 @@ impl State {
                 at: now,
                 reason,
                 results,
+                bindings: Some(RunBindings {
+                    skill: skill_binding,
+                    cli: cli_binding,
+                    qa: self.signals.qa.clone(),
+                }),
             },
         );
         self.history.truncate(12);
@@ -273,10 +349,11 @@ impl State {
         if let Some(reason) = signals.changed(&self.signals, &self.config) {
             self.pending = Some(reason);
         }
-        if self.plan.as_ref().is_some_and(|plan| {
-            signals.binding_for(plan.axis) != self.signals.binding_for(plan.axis)
-                || (plan.axis == Some(Axis::Cli) && plan.qa_hash != signals.qa)
-        }) {
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| !self.plan_matches_signals(plan, &signals))
+        {
             self.plan = None;
         }
         self.signals = signals;
@@ -329,7 +406,7 @@ impl State {
                     .qa
                     .clone()
                     .filter(|hash| score::valid_hash(hash))
-                    .ok_or("skill_missing")?;
+                    .ok_or("qa_missing")?;
                 self.plan = Some(Plan {
                     id: uuid::Uuid::new_v4().to_string(),
                     project_id: pid.into(),
@@ -348,25 +425,56 @@ impl State {
                     || plan.expires_at <= now
                     || plan.project_id != pid
                     || plan.providers != self.config.providers
-                    || plan.binding != self.signals.binding_for(plan.axis)
-                    || (plan.axis == Some(Axis::Cli)
-                        && (plan.qa_hash.is_none() || plan.qa_hash != self.signals.qa))
                 {
+                    return Err("stale_plan");
+                }
+                if plan.axis == Some(Axis::Cli)
+                    && !self.signals.qa.as_deref().is_some_and(score::valid_hash)
+                {
+                    return Err("qa_missing");
+                }
+                if !self.plan_matches_signals(plan, &self.signals) {
                     return Err("stale_plan");
                 }
                 let batch = Batch::new_for_axis(plan.binding.clone(), plan.axis, rows);
                 if !batch.valid(&self.config, &self.batches, plan.qa_hash.as_deref()) {
                     return Err("invalid_evidence");
                 }
+                let is_cli = batch.is_cli();
                 self.batches.insert(0, batch);
                 retain_batches(&mut self.batches);
                 self.plan = None;
-                return self.run(Reason::Records, now);
+                self.run(Reason::Records, now)?;
+                if is_cli && let Some((_, prior)) = self.history.split_first_mut() {
+                    retire_cli_history(prior, &self.config.providers);
+                }
+                return Ok(());
             }
         }
         self.pending = self.config.enabled.then_some(Reason::Enabled);
         self.plan = None;
         Ok(())
+    }
+}
+
+fn is_cli_summary_for_providers(summary: &Summary, providers: &[Provider]) -> bool {
+    let Ok(value) = serde_json::to_value(summary) else {
+        return false;
+    };
+    value.get("axis").and_then(Value::as_str) == Some("cli")
+        && value
+            .get("provider")
+            .and_then(Value::as_str)
+            .is_some_and(|id| providers.iter().any(|p| p.id() == id))
+}
+
+fn retire_cli_history(history: &mut [Run], providers: &[Provider]) {
+    for run in history {
+        for summary in &mut run.results {
+            if is_cli_summary_for_providers(summary, providers) {
+                *summary = summary.without_recommendation();
+            }
+        }
     }
 }
 
@@ -399,7 +507,7 @@ fn skill_hash() -> Outcome<String> {
 }
 
 fn qa_hash() -> Outcome<String> {
-    bundled_tree_hash("qa")
+    bundled_tree_hash("qa").map_err(|_| "qa_missing")
 }
 
 fn discovery(cache: &ModelDiscoveryCache) -> Signals {
@@ -429,6 +537,15 @@ fn discovery(cache: &ModelDiscoveryCache) -> Signals {
         }
     }
     out
+}
+
+fn error_status(code: &str) -> StatusCode {
+    match code {
+        "project_missing" => StatusCode::NOT_FOUND,
+        "storage_error" | "skill_missing" | "qa_missing" => StatusCode::SERVICE_UNAVAILABLE,
+        "invalid_config" | "invalid_evidence" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::CONFLICT,
+    }
 }
 
 pub(super) async fn handle(
@@ -490,15 +607,7 @@ pub(super) async fn handle(
     .unwrap_or(Err("storage_error"));
     match result {
         Ok(value) => json_response_opts(StatusCode::OK, &value, ctx.csp_host, ctx.skip_csp),
-        Err(code) => {
-            let status = match code {
-                "project_missing" => StatusCode::NOT_FOUND,
-                "storage_error" | "skill_missing" => StatusCode::SERVICE_UNAVAILABLE,
-                "invalid_config" | "invalid_evidence" => StatusCode::BAD_REQUEST,
-                _ => StatusCode::CONFLICT,
-            };
-            ctx.err(status, code, code)
-        }
+        Err(code) => ctx.err(error_status(code), code, code),
     }
 }
 
