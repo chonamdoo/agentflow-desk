@@ -8,6 +8,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const ts = "2026-11-08T10:00:00.000Z";
@@ -101,6 +102,75 @@ describe("QueuedMessages", () => {
     fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
     await waitFor(() => expect(error).toHaveBeenCalledWith("This message was already sent"));
     await waitFor(() => expect(screen.queryByTestId("queued-message")).toBeNull());
+  });
+
+  it("warns on lost attachments, notifies on attachment-only cancel, and locks on viewOnly", async () => {
+    const infoSpy = vi.spyOn(toast, "info").mockImplementation(() => 0);
+    const items: QueuedMessage[] = [
+      {
+        id: "att-text",
+        sessionId: "s-q",
+        input: {
+          text: "with file",
+          attachments: [{ type: "file", path: "a.txt", name: "a.txt" }],
+        },
+        from: "user",
+        createdAt: ts,
+      },
+      {
+        id: "att-only",
+        sessionId: "s-q",
+        input: {
+          text: "",
+          attachments: [{ type: "file", path: "b.txt", name: "b.txt" }],
+        },
+        from: "user",
+        createdAt: ts,
+      },
+    ];
+    let current = [...items];
+    const remove = vi.fn(async (_s: string, id: string) => {
+      current = current.filter((m) => m.id !== id);
+    });
+    const view = renderWithClient(
+      <QueuedMessages session={session()} running />,
+      withQueue({ list: async () => current, remove }),
+    );
+    fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("s-q", "att-only"));
+    await waitFor(() =>
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringMatching(/Canceled|취소/)),
+    );
+    view.unmount();
+
+    const view2 = renderWithClient(
+      <QueuedMessages session={session()} running />,
+      withQueue({ list: async () => current, remove }),
+    );
+    fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("s-q", "att-text"));
+    expect(getDraft(useComposerStore.getState(), "s-q").text).toContain("with file");
+    await waitFor(() =>
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringMatching(/Attachments were not kept|첨부/)),
+    );
+    view2.unmount();
+
+    useConnectionStore.setState({ viewOnly: true });
+    try {
+      renderWithClient(
+        <QueuedMessages session={session()} running />,
+        withQueue({ list: async () => [queued("lock-1", "locked")], remove }),
+      );
+      const sendNowBtn = (await screen.findByTestId("queued-send-now-btn")) as HTMLButtonElement;
+      const afterTurnBtn = screen.getByTestId("queued-after-turn-btn") as HTMLButtonElement;
+      const cancelBtn = screen.getByTestId("queued-cancel-btn") as HTMLButtonElement;
+      expect(sendNowBtn.disabled).toBe(true);
+      expect(afterTurnBtn.disabled).toBe(true);
+      expect(cancelBtn.disabled).toBe(true);
+    } finally {
+      useConnectionStore.setState({ viewOnly: false });
+      infoSpy.mockRestore();
+    }
   });
 });
 

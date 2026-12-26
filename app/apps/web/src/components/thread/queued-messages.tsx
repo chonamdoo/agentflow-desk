@@ -5,6 +5,7 @@ import { useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
+import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
@@ -21,6 +22,7 @@ import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/q
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 
 function attachmentName(attachment: Attachment): string {
   if (attachment.type === "file") return attachment.name ?? attachment.path;
@@ -125,9 +127,19 @@ function QueuedRow({
       return client.queue.remove(session.id, message.id);
     },
     onSuccess: () => {
-      if (message.from === "user" && message.input.text.trim()) {
+      const hasText = Boolean(message.input.text.trim());
+      const hasAttachments = message.input.attachments.length > 0;
+      if (message.from === "user" && hasText) {
         restoreToComposer(session.id, message.input.text);
-        toast(t("thread.queue.restoredToComposer"));
+        toast.info(
+          t(
+            hasAttachments
+              ? "thread.queue.restoredWithLostAttachments"
+              : "thread.queue.restoredToComposer",
+          ),
+        );
+      } else {
+        toast.info(t("thread.queue.canceled"));
       }
       void refresh();
     },
@@ -212,7 +224,7 @@ function QueuedRow({
           )}
           {draft === null ? (
             message.input.text && (
-              <p className="ml-auto max-w-full rounded-[var(--r-lg)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] leading-relaxed whitespace-pre-wrap text-[var(--fg2)] opacity-80">
+              <p className="ml-auto line-clamp-3 max-w-full rounded-[var(--r-lg)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] leading-relaxed whitespace-pre-wrap text-[var(--fg2)] opacity-80">
                 {message.input.text}
               </p>
             )
@@ -388,7 +400,7 @@ function QueuedMessagesTray({
             />
           </button>
           {earlierOpen && (
-            <ul className="space-y-1.5">
+            <ul className="max-h-64 space-y-1.5 overflow-y-auto scroll-thin">
               {earlier.map((m, i) => (
                 <QueuedRow
                   key={m.id}
@@ -426,6 +438,9 @@ export function QueuedMessages({ session, running }: { session: Session; running
   const { data: messages = [] } = useQueuedMessages(session.id);
   const projectArchived = useProjectArchived(session.projectId);
   const offline = useClientDisconnected();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const botsStatus = useBotsStatus(undefined, 15_000);
+  const estopActive = botsStatus.data?.estop ?? false;
   const readOnly = projectArchived || Boolean(session.archivedAt);
   if (messages.length === 0) return null;
   return (
@@ -434,7 +449,7 @@ export function QueuedMessages({ session, running }: { session: Session; running
       messages={messages}
       running={running}
       canSendNow={running || !readOnly}
-      offline={offline}
+      offline={offline || viewOnly || estopActive}
     />
   );
 }

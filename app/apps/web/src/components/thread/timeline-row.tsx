@@ -69,6 +69,25 @@ function pathBasename(path: string): string {
   return sep === -1 ? trimmed : trimmed.slice(sep + 1);
 }
 
+function normalizeRootPath(path: string): string {
+  const slashes = path.replaceAll("\\", "/").replace(/\/+$/, "");
+  return slashes.startsWith("/private/") ? slashes.slice("/private".length) : slashes;
+}
+
+function toRelativeFilePath(filePath: string, root: string | undefined): string {
+  const normalized = filePath.replaceAll("\\", "/");
+  if (!root) return normalized;
+  const normFile = normalized.startsWith("/private/")
+    ? normalized.slice("/private".length)
+    : normalized;
+  const normRoot = normalizeRootPath(root);
+  if (normFile === normRoot) return "";
+  if (normRoot && normFile.startsWith(`${normRoot}/`)) {
+    return normFile.slice(normRoot.length + 1);
+  }
+  return normalized.replace(/^\.\//, "");
+}
+
 function TurnFooter({
   row,
   sessionId,
@@ -82,19 +101,20 @@ function TurnFooter({
   const session = useSession(sessionId);
   const cost = useTurnCostText(sessionId, turn.id);
   const [expanded, setExpanded] = useState(false);
-  const [guardFile, setGuardFile] = useState<string | null>(null);
+  const [guardTarget, setGuardTarget] = useState<{ name: string; relPath: string } | null>(null);
   const changedPaths = row.changedFilePaths ?? [];
   const fileList = useQuery({
-    queryKey: ["session-files", sessionId],
+    queryKey: ["files", sessionId],
     queryFn: () => client.listFiles(sessionId),
     enabled: changedPaths.length > 0,
     staleTime: 30_000,
   });
+  const fileRoot = fileList.data?.root;
   const serverExecByPath = useMemo(() => {
     const map = new Map<string, boolean>();
     for (const entry of fileList.data?.entries ?? []) {
       if (typeof entry.isExecutable === "boolean") {
-        map.set(entry.path, entry.isExecutable);
+        map.set(entry.path.replaceAll("\\", "/").replace(/^\.\//, ""), entry.isExecutable);
       }
     }
     return map;
@@ -121,9 +141,19 @@ function TurnFooter({
     !(row.cardErrorCode && row.cardErrorCode === turn.error?.code) &&
     turn.status !== "failed" &&
     turn.status !== "interrupted";
-  const hasExecutableFile = changedPaths.some((p) => isExecutableFile(p, serverExecByPath.get(p)));
-  const openFilesPanel = () => {
-    useLayoutStore.getState().openRightTab("files");
+  const resolvedFiles = changedPaths.map((rawPath) => {
+    const relPath = toRelativeFilePath(rawPath, fileRoot);
+    const serverExec = serverExecByPath.get(relPath) ?? serverExecByPath.get(rawPath);
+    return {
+      rawPath,
+      relPath,
+      name: pathBasename(relPath || rawPath),
+      exec: isExecutableFile(relPath || rawPath, serverExec),
+    };
+  });
+  const hasExecutableFile = resolvedFiles.some((f) => f.exec);
+  const openFile = (relPath: string) => {
+    useLayoutStore.getState().openFileInPanel(sessionId, relPath);
   };
 
   if (isCompleted && (toolCount > 0 || changedPaths.length > 0)) {
@@ -143,6 +173,7 @@ function TurnFooter({
     }
     if (session?.provider) rightParts.push(session.provider);
     if (cost) rightParts.push(cost);
+    if (unknownKind) rightParts.push(unknownKind);
     const summaryLabel =
       toolCount > 0
         ? t("thread.turn.doneSummary", { count: toolCount })
@@ -197,7 +228,7 @@ function TurnFooter({
             ))}
           </div>
         )}
-        {changedPaths.length > 0 && (
+        {resolvedFiles.length > 0 && (
           <div
             data-part="out"
             data-testid="turn-file-bundle"
@@ -206,47 +237,45 @@ function TurnFooter({
             <div className="mb-1 flex items-center gap-1.5 px-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
               <Folder className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
               <span className="tabular-nums">
-                {t("thread.files.bundleTitle", { count: changedPaths.length })}
+                {t(
+                  resolvedFiles.length === 1
+                    ? "thread.turn.fileChanged"
+                    : "thread.turn.filesChanged",
+                  { count: resolvedFiles.length },
+                )}
               </span>
             </div>
             <div className="flex flex-col gap-0.5">
-              {changedPaths.map((filePath) => {
-                const exec = isExecutableFile(filePath, serverExecByPath.get(filePath));
-                const name = pathBasename(filePath);
-                return (
-                  <button
-                    key={filePath}
-                    type="button"
-                    data-testid="turn-bundle-file"
-                    data-executable={exec ? "true" : "false"}
-                    onClick={() => {
-                      if (exec) setGuardFile(name);
-                      else openFilesPanel();
-                    }}
-                    className="nara-row flex min-h-9 w-full items-center gap-2 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-ui)] text-[var(--fg)] max-md:min-h-[var(--sz-control-lg)]"
-                  >
-                    {exec ? (
-                      <ShieldAlert
-                        className="size-4 shrink-0 text-[var(--fg3)]"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <FileText className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-                    )}
-                    <span className="min-w-0 flex-1">
-                      <b className="block truncate font-medium">{name}</b>
-                      <small className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                        {filePath}
-                      </small>
+              {resolvedFiles.map(({ rawPath, relPath, name, exec }) => (
+                <button
+                  key={rawPath}
+                  type="button"
+                  data-testid="turn-bundle-file"
+                  data-executable={exec ? "true" : "false"}
+                  onClick={() => {
+                    if (exec) setGuardTarget({ name, relPath });
+                    else openFile(relPath);
+                  }}
+                  className="nara-row flex min-h-9 w-full items-center gap-2 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-ui)] text-[var(--fg)] max-md:min-h-[var(--sz-control-lg)]"
+                >
+                  {exec ? (
+                    <ShieldAlert className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+                  ) : (
+                    <FileText className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <b className="block truncate font-medium">{name}</b>
+                    <small className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                      {relPath}
+                    </small>
+                  </span>
+                  {exec && (
+                    <span className="shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                      {t("thread.files.execBadge")}
                     </span>
-                    {exec && (
-                      <span className="shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                        {t("thread.files.execBadge")}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+                  )}
+                </button>
+              ))}
             </div>
             {hasExecutableFile && (
               <p
@@ -259,10 +288,10 @@ function TurnFooter({
           </div>
         )}
         <ExecutableFileAlert
-          open={guardFile !== null}
-          fileName={guardFile}
-          onClose={() => setGuardFile(null)}
-          onViewContent={openFilesPanel}
+          open={guardTarget !== null}
+          fileName={guardTarget?.name ?? null}
+          onClose={() => setGuardTarget(null)}
+          onViewContent={guardTarget ? () => openFile(guardTarget.relPath) : undefined}
         />
       </div>
     );

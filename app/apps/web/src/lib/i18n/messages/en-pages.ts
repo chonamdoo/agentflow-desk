@@ -2729,6 +2729,9 @@ export const enPages = {
   "thread.queue.statusWaiting": "Waiting",
   "thread.queue.statusAfterTurn": "Sends when done",
   "thread.queue.restoredToComposer": "Moved the canceled message back to the composer",
+  "thread.queue.restoredWithLostAttachments":
+    "Moved the canceled message back to the composer. Attachments were not kept.",
+  "thread.queue.canceled": "Canceled the queued message.",
   "thread.turn.doneSummary": "Done · {count} tools",
   "thread.turn.stepCount": "{count} steps",
   "thread.files.bundleTitle": "{count} files created",
@@ -2737,12 +2740,10 @@ export const enPages = {
   "thread.files.execAlertTitleDesktop": "This file won't run directly",
   "thread.files.execAlertTitleMobile": "This file won't run here",
   "thread.files.execAlertBodyDesktop":
-    "{name} can run commands on this computer. Check its location and contents first.",
+    "{name} can run commands on this computer. Review its contents before using it.",
   "thread.files.execAlertBodyMobile":
     "{name} can run commands on the computer. You can only view its contents here.",
-  "thread.files.showInFinder": "Show in Finder",
   "thread.files.viewContent": "View content",
-  "thread.files.finderToast": "Finder preview is only on desktop. Check the contents first.",
   "thread.files.close": "Close",
   "nara.sift.empty": "Nothing to decide.",
   "nara.sift.remaining": "Remaining {remaining} / {total}",

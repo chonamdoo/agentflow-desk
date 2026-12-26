@@ -613,7 +613,8 @@ export const ProjectGroup = memo(function ProjectGroup({
   const agents = sessions.filter(
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
-  const childTasks = buildChildTasks(project.id, agents, runs, afCards);
+  const pmSessions = forceExpand ? sessions.filter((s) => s.role === "pm" && !s.archivedAt) : [];
+  const childTasks = buildChildTasks(project.id, [...agents, ...pmSessions], runs, afCards);
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;

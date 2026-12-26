@@ -2709,6 +2709,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.queue.statusWaiting": "대기 중",
   "thread.queue.statusAfterTurn": "답이 끝나면 보내요",
   "thread.queue.restoredToComposer": "취소한 말을 입력창으로 돌려놓았어요",
+  "thread.queue.restoredWithLostAttachments":
+    "취소한 말을 입력창으로 돌려놓았어요. 첨부 파일은 남지 않아요.",
+  "thread.queue.canceled": "기다리던 말을 취소했어요.",
   "thread.turn.doneSummary": "완료 · 도구 {count}회",
   "thread.turn.stepCount": "{count}단계",
   "thread.files.bundleTitle": "파일 {count}개 만듦",
@@ -2717,13 +2720,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.files.execAlertTitleDesktop": "이 파일은 바로 실행하지 않아요",
   "thread.files.execAlertTitleMobile": "이 파일은 여기서 실행하지 않아요",
   "thread.files.execAlertBodyDesktop":
-    "{name} 파일은 이 컴퓨터에서 명령을 실행할 수 있어요. 위치를 연 다음 내용을 먼저 확인해 주세요.",
+    "{name} 파일은 이 컴퓨터에서 명령을 실행할 수 있어요. 먼저 내용을 확인해 주세요.",
   "thread.files.execAlertBodyMobile":
     "{name} 파일은 컴퓨터에서 명령을 실행할 수 있어요. 여기서는 내용만 볼 수 있어요.",
-  "thread.files.showInFinder": "Finder에서 보기",
   "thread.files.viewContent": "내용 보기",
-  "thread.files.finderToast":
-    "Finder 안내는 데스크톱에서만 열 수 있어요. 먼저 내용을 확인해 주세요.",
   "thread.files.close": "닫기",
   "nara.sift.empty": "정할 것이 없어요.",
   "nara.sift.remaining": "남은 수 {remaining} / {total}",

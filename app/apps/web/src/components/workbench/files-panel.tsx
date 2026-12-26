@@ -374,11 +374,17 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   activeAttachTargetRef.current.sessionId = sessionId;
   activeAttachTargetRef.current.selected = selected;
 
+  const openFileRequest = useLayoutStore((s) =>
+    s.selectedFile?.sessionId === sessionId ? s.selectedFile : null,
+  );
+  const lastHandledFileSeqRef = useRef<number>(0);
+
   useEffect(() => {
     if (prevSessionRef.current !== sessionId) {
       prevSessionRef.current = sessionId;
       seenChangedRef.current = null;
       attachAttemptRef.current += 1;
+      lastHandledFileSeqRef.current = 0;
       setSelected(null);
       setRevealedDir(null);
       setSearchQuery("");
@@ -387,10 +393,16 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       setMdMode("preview");
       setFocus(null);
     }
+    if (openFileRequest && openFileRequest.seq !== lastHandledFileSeqRef.current) {
+      lastHandledFileSeqRef.current = openFileRequest.seq;
+      setSelected(openFileRequest.path);
+      setMdMode("preview");
+      setFocus(null);
+    }
     return () => {
       attachAttemptRef.current += 1;
     };
-  }, [sessionId]);
+  }, [sessionId, openFileRequest]);
 
   const pathEncoding = git.data?.pathEncoding;
 

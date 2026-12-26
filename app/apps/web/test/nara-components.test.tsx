@@ -254,13 +254,23 @@ describe("nara common components", () => {
     expect(screen.getByTestId("nara-pip-strip").textContent).not.toContain("브라우저 · 브라우저");
   });
 
-  it("checks server isExecutable priority over extension fallback", () => {
+  it("checks server isExecutable priority, extended extensions, and app bundle inner paths", () => {
     expect(isExecutableFile("notes.txt", true)).toBe(true);
     expect(isExecutableFile("run.sh", false)).toBe(false);
     expect(isExecutableFile("deploy.sh")).toBe(true);
     expect(isExecutableFile("Tool.app/")).toBe(true);
+    expect(isExecutableFile("Tool.app/Contents/MacOS/tool")).toBe(true);
     expect(isExecutableFile("launch.command")).toBe(true);
     expect(isExecutableFile("setup.ps1")).toBe(true);
+    expect(isExecutableFile("install.mpkg")).toBe(true);
+    expect(isExecutableFile("app.jar")).toBe(true);
+    expect(isExecutableFile("pkg.deb")).toBe(true);
+    expect(isExecutableFile("pkg.rpm")).toBe(true);
+    expect(isExecutableFile("script.scpt")).toBe(true);
+    expect(isExecutableFile("run.action")).toBe(true);
+    expect(isExecutableFile("flow.workflow")).toBe(true);
+    expect(isExecutableFile("open.terminal")).toBe(true);
+    expect(isExecutableFile("legacy.com")).toBe(true);
     expect(isExecutableFile("README.md")).toBe(false);
   });
 

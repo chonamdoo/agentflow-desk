@@ -73,6 +73,9 @@ export function SharedArtifactCard({
           open={guardOpen}
           fileName={artifact.name}
           onClose={() => setGuardOpen(false)}
+          onViewContent={() => {
+            window.open(url, "_blank", "noopener,noreferrer");
+          }}
         />
       </>
     );

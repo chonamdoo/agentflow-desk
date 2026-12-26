@@ -160,7 +160,6 @@ export function Sidebar({
   const [listFades, setListFades] = useState({ up: false, down: false });
   const baselineMs = useSessionReadStore((s) => s.baselineMs);
   const seenUpdatedAt = useSessionReadStore((s) => s.seenUpdatedAt);
-  const syncSnapshot = useSessionReadStore((s) => s.syncSnapshot);
   const toolApprovals = usePendingToolApprovals().data ?? [];
   const [botCtxMenu, setBotCtxMenu] = useState<{
     bot: BotApiSummaryRow;
@@ -191,8 +190,6 @@ export function Sidebar({
   }, []);
 
   useEffect(() => {
-    const sessions = data?.sessions;
-    if (sessions) syncSnapshot(sessions, sessionId);
     if (data?.runner.state !== "connected") return;
     const ensurePm = client.orchestration?.ensure;
     if (!ensurePm) return;
@@ -214,7 +211,7 @@ export function Sidebar({
         console.warn("Failed to ensure PM for project", project.id, error);
       });
     }
-  }, [client, data, sessionId, syncSnapshot]);
+  }, [client, data]);
 
   const patchSidebarBot = async (botId: string, body: Record<string, unknown>) => {
     try {
@@ -244,29 +241,27 @@ export function Sidebar({
       waitingSessionIds.add(item.sessionId);
     }
   }
-  const activeAgentSessions = allSessions.filter(
-    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
+  const activeConversations = allSessions.filter(
+    (s) => (s.role === "agent" || s.role === "pm") && !s.archivedAt && !isSideChatSession(s),
   );
   const matchesStatus = (s: Session, mode: SidebarStatusFilter): boolean => {
     if (mode === "all") return true;
     if (mode === "running") return s.status === "running" || s.status === "starting";
     if (mode === "waiting") {
-      return s.status === "waiting" || s.status === "interrupted" || waitingSessionIds.has(s.id);
+      return s.status === "waiting" || waitingSessionIds.has(s.id);
     }
     return isSessionUnread(s, sessionId, readState);
   };
   const statusCounts = {
-    all: activeAgentSessions.length,
-    running: activeAgentSessions.filter((s) => matchesStatus(s, "running")).length,
-    waiting: activeAgentSessions.filter((s) => matchesStatus(s, "waiting")).length,
-    unread: activeAgentSessions.filter((s) => matchesStatus(s, "unread")).length,
+    all: activeConversations.length,
+    running: activeConversations.filter((s) => matchesStatus(s, "running")).length,
+    waiting: activeConversations.filter((s) => matchesStatus(s, "waiting")).length,
+    unread: activeConversations.filter((s) => matchesStatus(s, "unread")).length,
   };
   const visibleSessions =
     statusFilter === "all"
       ? allSessions
-      : allSessions.filter(
-          (s) => !s.archivedAt && s.role === "agent" && matchesStatus(s, statusFilter),
-        );
+      : activeConversations.filter((s) => matchesStatus(s, statusFilter));
   const projectsWithMatches =
     statusFilter === "all"
       ? null
