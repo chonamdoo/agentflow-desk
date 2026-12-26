@@ -847,6 +847,9 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
                 )));
             }
             if let Some(steps) = w.get("steps") {
+                if allow_map_null_deletes && steps.is_null() {
+                    continue;
+                }
                 for (step_key, step_val) in
                     require_object(steps, &format!("af.workflowDefaults.{key}.steps"))?
                 {
@@ -859,7 +862,9 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
                         && !provider.is_null()
                         && !provider.as_str().is_some_and(is_valid_workflow_provider)
                     {
-                        return Err(invalid_patch(format!("Invalid {step_path}.provider")));
+                        return Err(invalid_patch(format!(
+                            "{step_path}.provider has unknown provider {provider}"
+                        )));
                     }
                     if let Some(model) = step.get("model")
                         && !model.is_null()

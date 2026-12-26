@@ -866,7 +866,14 @@ fn workflow_defaults_provider_and_steps_follow_provider_registry() {
         }
     }
 
-    for invalid in ["never-registered", "cursor", "gemini", "", "   ", "../evil"] {
+    for invalid in [
+        "never-registered",
+        "unknown-cli",
+        "gemini",
+        "",
+        "   ",
+        "../evil",
+    ] {
         let err = db
             .patch_settings_json(
                 &dir,
@@ -956,6 +963,24 @@ fn workflow_defaults_provider_and_steps_follow_provider_registry() {
     assert_eq!(
         view["af"]["workflowDefaults"]["wf-unknown"]["steps"]["build"]["provider"],
         Value::Null
+    );
+
+    let cleared = db
+        .patch_settings_json(
+            &dir,
+            &json!({
+                "af": {
+                    "workflowDefaults": {
+                        "wf-claude": { "steps": null }
+                    }
+                }
+            }),
+        )
+        .expect("steps: null must clear steps map on PATCH");
+    assert!(
+        cleared["af"]["workflowDefaults"]["wf-claude"]
+            .get("steps")
+            .is_none()
     );
 
     let _ = fs::remove_dir_all(&dir);

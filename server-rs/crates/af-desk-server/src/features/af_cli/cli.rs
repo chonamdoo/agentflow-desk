@@ -507,7 +507,7 @@ pub async fn handle(
                         return Some(json_error_opts(
                             StatusCode::CONFLICT,
                             super::start_model::MANAGED_COST_UNOBSERVED,
-                            "관리 모드 워커 비용을 관측하지 않는 프로바이더는 단계별 모델 `af start`를 부르지 않았습니다.",
+                            "비용을 관측하지 않는 관리 모드 프로바이더는 단계별 모델 `af start`를 부르지 않았습니다.",
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
@@ -2906,7 +2906,7 @@ pub(crate) async fn apply_factory_stage_overrides(
     {
         return Err((
             super::start_model::MANAGED_COST_UNOBSERVED,
-            "관리 모드 워커 비용을 관측하지 않는 프로바이더는 단계별 모델 factory start를 부르지 않았습니다.".to_string(),
+            "비용을 관측하지 않는 관리 모드 프로바이더는 단계별 모델 factory start를 부르지 않았습니다.".to_string(),
         ));
     }
     for entry in overrides.values() {

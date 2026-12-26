@@ -37,7 +37,7 @@ CREATE TABLE `__new_pm_swarm_slices` (
 	CONSTRAINT `pm_swarm_slices_state_chk` CHECK(`state` IN ('draft', 'scoped', 'approved', 'submitting', 'submitted', 'withdrawn', 'unknown')),
 	CONSTRAINT `pm_swarm_slices_provenance_chk` CHECK(`provenance` IN ('user', 'transition_notice', 'relay')),
 	CONSTRAINT `pm_swarm_slices_start_attempted_chk` CHECK(`start_attempted` IN (0, 1)),
-	CONSTRAINT `pm_swarm_slices_provider_chk` CHECK(length(`pinned_provider`) BETWEEN 1 AND 63 AND substr(`pinned_provider`, 1, 1) GLOB '[a-z0-9]' AND `pinned_provider` NOT GLOB '*[^a-z0-9-]*'),
+	CONSTRAINT `pm_swarm_slices_provider_chk` CHECK(length(`pinned_provider`) BETWEEN 1 AND 63 AND substr(`pinned_provider`, 1, 1) GLOB '[a-z0-9]' AND `pinned_provider` NOT GLOB '*[^a-z0-9-]*' AND instr(`pinned_provider`, char(0)) = 0),
 	CONSTRAINT `pm_swarm_slices_observation_chk` CHECK(`model_observation_status` IN ('none', 'match', 'mismatch', 'flagged')),
 	CONSTRAINT `pm_swarm_slices_paths_json_chk` CHECK(json_valid(`declared_owned_paths_json`))
 );

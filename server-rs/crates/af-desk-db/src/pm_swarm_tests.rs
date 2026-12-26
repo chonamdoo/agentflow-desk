@@ -240,6 +240,7 @@ fn pm_swarm_pinned_provider_accepts_valid_slugs_and_rejects_malformed_ids() {
         "bad_id",
         "-leading",
         "has space",
+        "bad\0id",
         too_long.as_str(),
     ] {
         let mut input = make_plan_slice("slice-bad", "plan-bad", "sha-bad", "req-bad", 0);
