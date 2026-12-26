@@ -447,7 +447,9 @@ class PersonalAssistantViewModelAndUiTest {
     @Test
     fun webHandoffRefreshNeverMarksAuthVerifiedLocally() = runTest {
         val repo = FakePersonalAssistRepository()
-        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader())
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
         vm.refreshAll()
         advanceUntilIdle()
 
