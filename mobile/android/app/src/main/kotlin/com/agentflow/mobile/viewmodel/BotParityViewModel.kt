@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 
 @Immutable
 data class BotParityUiState(
@@ -178,67 +179,79 @@ class BotParityViewModel private constructor(
         }
         loadJob = viewModelScope.launch {
             try {
-                val toneRes = repository.loadTone(host, botId)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                toneRes.onSuccess { tone ->
-                    _state.update { it.copy(tone = tone, toneError = null) }
-                }.onFailure { err ->
-                    _state.update { it.copy(toneError = err.message) }
-                }
-
-                val pagesRes = repository.loadPages(host, botId)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                pagesRes.onSuccess { pages ->
-                    _state.update { it.copy(pages = pages.toImmutableList(), pagesError = null) }
-                }.onFailure { err ->
-                    _state.update { it.copy(pagesError = err.message) }
-                }
-
-                val dashRes = repository.loadDashboard(host, botId)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                if (dashboardEdits == editsBefore) dashRes.onSuccess { dash ->
-                    _state.update {
-                        it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
+                supervisorScope {
+                    launch {
+                        val toneRes = repository.loadTone(host, botId)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        toneRes.onSuccess { tone ->
+                            _state.update { it.copy(tone = tone, toneError = null) }
+                        }.onFailure { err ->
+                            _state.update { it.copy(toneError = err.message) }
+                        }
                     }
-                }.onFailure { err ->
-                    val gone = (err as? ParityFailureException)?.isGone == true
-                    _state.update {
-                        it.copy(
-                            dashboard = if (gone) null else it.dashboard,
-                            dashboardRevoked = gone,
-                            dashboardError = err.message,
-                        )
+
+                    launch {
+                        val pagesRes = repository.loadPages(host, botId)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        pagesRes.onSuccess { pages ->
+                            _state.update { it.copy(pages = pages.toImmutableList(), pagesError = null) }
+                        }.onFailure { err ->
+                            _state.update { it.copy(pagesError = err.message) }
+                        }
                     }
-                }
 
-                val memRes = repository.loadMemory(host, botId, includeInactive = true)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                memRes.onSuccess { notes ->
-                    _state.update { it.copy(memoryNotes = notes.toImmutableList(), memoryError = null) }
-                }.onFailure { err ->
-                    _state.update { it.copy(memoryError = err.message) }
-                }
-
-                if (checklistBlockId != null) {
-                    val checklistRes = repository.loadChecklist(host, botId, checklistBlockId)
-                    if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                    if (_state.value.checklistBlockId == checklistBlockId) {
-                        checklistRes.onSuccess { snap ->
+                    launch {
+                        val dashRes = repository.loadDashboard(host, botId)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        if (dashboardEdits == editsBefore) dashRes.onSuccess { dash ->
                             _state.update {
-                                it.copy(
-                                    checklist = snap,
-                                    checklistUnavailable = false,
-                                    checklistError = null,
-                                )
+                                it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
                             }
                         }.onFailure { err ->
-                            val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
+                            val gone = (err as? ParityFailureException)?.isGone == true
                             _state.update {
                                 it.copy(
-                                    checklist = if (capUnavailable) null else it.checklist,
-                                    checklistUnavailable = capUnavailable,
-                                    checklistError = err.message,
+                                    dashboard = if (gone) null else it.dashboard,
+                                    dashboardRevoked = gone,
+                                    dashboardError = err.message,
                                 )
+                            }
+                        }
+                    }
+
+                    launch {
+                        val memRes = repository.loadMemory(host, botId, includeInactive = true)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        memRes.onSuccess { notes ->
+                            _state.update { it.copy(memoryNotes = notes.toImmutableList(), memoryError = null) }
+                        }.onFailure { err ->
+                            _state.update { it.copy(memoryError = err.message) }
+                        }
+                    }
+
+                    if (checklistBlockId != null) {
+                        launch {
+                            val checklistRes = repository.loadChecklist(host, botId, checklistBlockId)
+                            if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                            if (_state.value.checklistBlockId == checklistBlockId) {
+                                checklistRes.onSuccess { snap ->
+                                    _state.update {
+                                        it.copy(
+                                            checklist = snap,
+                                            checklistUnavailable = false,
+                                            checklistError = null,
+                                        )
+                                    }
+                                }.onFailure { err ->
+                                    val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
+                                    _state.update {
+                                        it.copy(
+                                            checklist = if (capUnavailable) null else it.checklist,
+                                            checklistUnavailable = capUnavailable,
+                                            checklistError = err.message,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

@@ -47,6 +47,8 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.SerializationException
 import retrofit2.Response
 
@@ -403,57 +405,73 @@ class UpdatesRepositoryImpl @Inject constructor(
         var snapshotSucceeded = false
         var sawIoError = false
 
-        try {
-            val snapRes = api.getSnapshot()
-            if (snapRes.code() == 401) throw UnauthorizedSessionException()
-            val body = snapRes.body()
-            if (snapRes.isSuccessful && body != null) {
-                snapshotSucceeded = true
-                providers = mapProviderDirectory(body.providers).also { lastProviders[host.id] = it }
-                hostMode = body.hostMode?.trim()?.takeIf { it.isNotEmpty() }
-                appSelfUpdateCap = UpdatesMapper.parseCapability(
-                    body.capabilities,
-                    UpdatesMapper.CAPABILITY_APP_SELF_UPDATE,
-                )
-                providersCliUpdateCap = UpdatesMapper.parseCapability(
-                    body.capabilities,
-                    UpdatesMapper.CAPABILITY_PROVIDERS_CLI_UPDATE,
-                )
-            } else {
-                val err = parseApiError(snapRes.errorBody()?.string())
-                if (err?.code.equals("unauthorized", ignoreCase = true)) {
-                    throw UnauthorizedSessionException()
-                }
-                capabilitiesError = UpdatesMapper.translateHttpError(
-                    httpStatus = snapRes.code(),
-                    detail = err,
-                    fallbackMessage = "서버 기능 표지를 불러오지 못했습니다",
-                ).message
+        val (snapOutcome, botsStatusOutcome, updatesOutcome, setupOutcome) = coroutineScope {
+            val snapDeferred = async {
+                runOverviewRead { api.getSnapshot() }
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (unauth: UnauthorizedSessionException) {
-            throw unauth
-        } catch (_: IOException) {
-            sawIoError = true
-            capabilitiesError = "호스트에 연결하지 못해 기능 표지를 확인하지 못했습니다."
-        } catch (_: SerializationException) {
-            capabilitiesError = "서버 기능 표지 응답 형식이 올바르지 않습니다."
+            val botsStatusDeferred = async {
+                runOverviewRead { api.getBotsStatus() }
+            }
+            val updatesDeferred = async {
+                runOverviewRead { api.getServerUpdates(refresh = updatesRefreshParam) }
+            }
+            val setupDeferred = async {
+                runOverviewRead { api.getSetupStatus(refresh = setupRefreshParam) }
+            }
+            OverviewReads(
+                snapshot = snapDeferred.await(),
+                botsStatus = botsStatusDeferred.await(),
+                updates = updatesDeferred.await(),
+                setup = setupDeferred.await(),
+            )
         }
 
-        try {
-            val botsStatusRes = api.getBotsStatus()
-            if (botsStatusRes.code() == 401) throw UnauthorizedSessionException()
-            if (botsStatusRes.isSuccessful) {
-                estopActive = botsStatusRes.body()?.estop
+        when (snapOutcome) {
+            is OverviewReadOutcome.Success -> {
+                val snapRes = snapOutcome.response
+                val body = snapRes.body()
+                if (snapRes.isSuccessful && body != null) {
+                    snapshotSucceeded = true
+                    providers = mapProviderDirectory(body.providers).also { lastProviders[host.id] = it }
+                    hostMode = body.hostMode?.trim()?.takeIf { it.isNotEmpty() }
+                    appSelfUpdateCap = UpdatesMapper.parseCapability(
+                        body.capabilities,
+                        UpdatesMapper.CAPABILITY_APP_SELF_UPDATE,
+                    )
+                    providersCliUpdateCap = UpdatesMapper.parseCapability(
+                        body.capabilities,
+                        UpdatesMapper.CAPABILITY_PROVIDERS_CLI_UPDATE,
+                    )
+                } else {
+                    val err = parseApiError(snapRes.errorBody()?.string())
+                    if (err?.code.equals("unauthorized", ignoreCase = true)) {
+                        throw UnauthorizedSessionException()
+                    }
+                    capabilitiesError = UpdatesMapper.translateHttpError(
+                        httpStatus = snapRes.code(),
+                        detail = err,
+                        fallbackMessage = "서버 기능 표지를 불러오지 못했습니다",
+                    ).message
+                }
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (unauth: UnauthorizedSessionException) {
-            throw unauth
-        } catch (_: IOException) {
-            sawIoError = true
-        } catch (_: SerializationException) {
+            OverviewReadOutcome.IoError -> {
+                sawIoError = true
+                capabilitiesError = "호스트에 연결하지 못해 기능 표지를 확인하지 못했습니다."
+            }
+            OverviewReadOutcome.SerializationError -> {
+                capabilitiesError = "서버 기능 표지 응답 형식이 올바르지 않습니다."
+            }
+        }
+
+        when (botsStatusOutcome) {
+            is OverviewReadOutcome.Success -> {
+                val botsStatusRes = botsStatusOutcome.response
+                if (botsStatusRes.isSuccessful) {
+                    estopActive = botsStatusRes.body()?.estop
+                }
+            }
+            OverviewReadOutcome.IoError -> sawIoError = true
+            OverviewReadOutcome.SerializationError -> Unit
         }
 
         var serverUpdate: ServerDeskUpdateStatus? = null
@@ -461,41 +479,40 @@ class UpdatesRepositoryImpl @Inject constructor(
         var serverUpdateError: String? = null
         var serverUpdateErrorStatus: Int? = null
         var updatesSucceeded = false
-        try {
-            val updatesResponse = api.getServerUpdates(refresh = updatesRefreshParam)
-            if (updatesResponse.code() == 401) throw UnauthorizedSessionException()
-            val body = updatesResponse.body()
-            if (updatesResponse.isSuccessful && body != null) {
-                updatesSucceeded = true
-                serverCliSummary = body.cliUpdateSummary
-                serverUpdate = UpdatesMapper.mapServerUpdateStatus(
-                    dto = body,
-                    scope = scope,
-                    appSelfUpdateCapability = appSelfUpdateCap,
-                    hostMode = hostMode,
-                    estopActive = estopActive,
-                )
-            } else {
-                val err = parseApiError(updatesResponse.errorBody()?.string())
-                if (err?.code.equals("unauthorized", ignoreCase = true)) {
-                    throw UnauthorizedSessionException()
+        when (updatesOutcome) {
+            is OverviewReadOutcome.Success -> {
+                val updatesResponse = updatesOutcome.response
+                val body = updatesResponse.body()
+                if (updatesResponse.isSuccessful && body != null) {
+                    updatesSucceeded = true
+                    serverCliSummary = body.cliUpdateSummary
+                    serverUpdate = UpdatesMapper.mapServerUpdateStatus(
+                        dto = body,
+                        scope = scope,
+                        appSelfUpdateCapability = appSelfUpdateCap,
+                        hostMode = hostMode,
+                        estopActive = estopActive,
+                    )
+                } else {
+                    val err = parseApiError(updatesResponse.errorBody()?.string())
+                    if (err?.code.equals("unauthorized", ignoreCase = true)) {
+                        throw UnauthorizedSessionException()
+                    }
+                    serverUpdateErrorStatus = updatesResponse.code()
+                    serverUpdateError = UpdatesMapper.translateHttpError(
+                        httpStatus = updatesResponse.code(),
+                        detail = err,
+                        fallbackMessage = "서버 업데이트 상태를 불러오지 못했습니다",
+                    ).message
                 }
-                serverUpdateErrorStatus = updatesResponse.code()
-                serverUpdateError = UpdatesMapper.translateHttpError(
-                    httpStatus = updatesResponse.code(),
-                    detail = err,
-                    fallbackMessage = "서버 업데이트 상태를 불러오지 못했습니다",
-                ).message
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (unauth: UnauthorizedSessionException) {
-            throw unauth
-        } catch (_: IOException) {
-            sawIoError = true
-            serverUpdateError = "호스트에 연결하지 못했습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
-        } catch (_: SerializationException) {
-            serverUpdateError = "서버 업데이트 응답 형식이 올바르지 않습니다."
+            OverviewReadOutcome.IoError -> {
+                sawIoError = true
+                serverUpdateError = "호스트에 연결하지 못했습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
+            }
+            OverviewReadOutcome.SerializationError -> {
+                serverUpdateError = "서버 업데이트 응답 형식이 올바르지 않습니다."
+            }
         }
 
         val knownProviders = (
@@ -510,46 +527,45 @@ class UpdatesRepositoryImpl @Inject constructor(
         val systemTools = mutableListOf<SystemCliToolStatus>()
         val setupWarnings = mutableListOf<String>()
 
-        try {
-            val setupResponse = api.getSetupStatus(refresh = setupRefreshParam)
-            if (setupResponse.code() == 401) throw UnauthorizedSessionException()
-            val body = setupResponse.body()
-            if (setupResponse.isSuccessful && body != null) {
-                setupSucceeded = true
-                setupCheckedAt = body.checkedAt.trim().takeIf { it.isNotEmpty() }
-                setupReady = body.ready
-                body.checks.forEach { check ->
-                    val provider = knownProviders.firstOrNull { it == providers.idOf(check.id) }
-                    if (provider != null) {
-                        setupByProvider[provider] = check
-                    } else if (check.id.isNotBlank()) {
-                        systemTools += UpdatesMapper.mapSystemCliTool(check)
+        when (setupOutcome) {
+            is OverviewReadOutcome.Success -> {
+                val setupResponse = setupOutcome.response
+                val body = setupResponse.body()
+                if (setupResponse.isSuccessful && body != null) {
+                    setupSucceeded = true
+                    setupCheckedAt = body.checkedAt.trim().takeIf { it.isNotEmpty() }
+                    setupReady = body.ready
+                    body.checks.forEach { check ->
+                        val provider = knownProviders.firstOrNull { it == providers.idOf(check.id) }
+                        if (provider != null) {
+                            setupByProvider[provider] = check
+                        } else if (check.id.isNotBlank()) {
+                            systemTools += UpdatesMapper.mapSystemCliTool(check)
+                        }
                     }
+                    body.warnings.forEach { warning ->
+                        val text = warning.message.trim()
+                        if (text.isNotEmpty()) setupWarnings += text
+                    }
+                } else {
+                    val err = parseApiError(setupResponse.errorBody()?.string())
+                    if (err?.code.equals("unauthorized", ignoreCase = true)) {
+                        throw UnauthorizedSessionException()
+                    }
+                    setupError = UpdatesMapper.translateHttpError(
+                        httpStatus = setupResponse.code(),
+                        detail = err,
+                        fallbackMessage = "CLI 설치 진단을 불러오지 못했습니다",
+                    ).message
                 }
-                body.warnings.forEach { warning ->
-                    val text = warning.message.trim()
-                    if (text.isNotEmpty()) setupWarnings += text
-                }
-            } else {
-                val err = parseApiError(setupResponse.errorBody()?.string())
-                if (err?.code.equals("unauthorized", ignoreCase = true)) {
-                    throw UnauthorizedSessionException()
-                }
-                setupError = UpdatesMapper.translateHttpError(
-                    httpStatus = setupResponse.code(),
-                    detail = err,
-                    fallbackMessage = "CLI 설치 진단을 불러오지 못했습니다",
-                ).message
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (unauth: UnauthorizedSessionException) {
-            throw unauth
-        } catch (_: IOException) {
-            sawIoError = true
-            setupError = "CLI 설치 진단 응답을 받지 못했습니다. 연결 상태를 확인하세요."
-        } catch (_: SerializationException) {
-            setupError = "CLI 설치 진단 응답 형식이 올바르지 않습니다."
+            OverviewReadOutcome.IoError -> {
+                sawIoError = true
+                setupError = "CLI 설치 진단 응답을 받지 못했습니다. 연결 상태를 확인하세요."
+            }
+            OverviewReadOutcome.SerializationError -> {
+                setupError = "CLI 설치 진단 응답 형식이 올바르지 않습니다."
+            }
         }
 
         if (!updatesSucceeded && !setupSucceeded && !snapshotSucceeded) {
@@ -710,6 +726,33 @@ class UpdatesRepositoryImpl @Inject constructor(
             httpStatus = 403,
             message = "모바일에서는 제공자 CLI 업데이트를 실행할 수 없습니다. 데스크톱에서 진행하세요.",
         )
+    }
+
+    private sealed interface OverviewReadOutcome<out T> {
+        data class Success<T>(val response: Response<T>) : OverviewReadOutcome<T>
+        data object IoError : OverviewReadOutcome<Nothing>
+        data object SerializationError : OverviewReadOutcome<Nothing>
+    }
+
+    private data class OverviewReads(
+        val snapshot: OverviewReadOutcome<com.agentflow.mobile.core.network.dto.SnapshotResponseDto>,
+        val botsStatus: OverviewReadOutcome<com.agentflow.mobile.core.network.dto.BotsStatusDto>,
+        val updates: OverviewReadOutcome<ServerUpdateStatusDto>,
+        val setup: OverviewReadOutcome<com.agentflow.mobile.core.network.dto.SetupStatusResponseDto>,
+    )
+
+    private suspend fun <T> runOverviewRead(block: suspend () -> Response<T>): OverviewReadOutcome<T> = try {
+        val response = block()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        OverviewReadOutcome.Success(response)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (unauth: UnauthorizedSessionException) {
+        throw unauth
+    } catch (_: IOException) {
+        OverviewReadOutcome.IoError
+    } catch (_: SerializationException) {
+        OverviewReadOutcome.SerializationError
     }
 
     private companion object {

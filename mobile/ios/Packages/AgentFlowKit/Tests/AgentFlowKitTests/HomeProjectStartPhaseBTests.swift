@@ -524,9 +524,10 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         sState = sessionReducer.reduce(state: sState, intent: .attachMaterial(material)).state
 
         let sSend = sessionReducer.reduce(state: sState, intent: .sendMessage)
-        guard case .postMessageWithMaterial(_, let sentSessionText, let sToken, _, let sentAtts, let sentRef)? = sSend.effects.first else {
+        guard case .postMessageWithMaterial(_, let sentSessionText, let sToken, _, let sentAtts, let sentRef, let sClientId1)? = sSend.effects.first else {
             return XCTFail("Expected postMessageWithMaterial effect")
         }
+        XCTAssertFalse(sClientId1.isEmpty)
         XCTAssertEqual(sentSessionText, exactDraft)
         XCTAssertEqual(sentAtts, [attachment])
         XCTAssertEqual(sentRef, material.ref)
@@ -546,9 +547,10 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         XCTAssertEqual(sFailed.materialSendRefusal, .requestMismatch)
 
         let sRetry = sessionReducer.reduce(state: sFailed, intent: .sendMessage)
-        guard case .postMessageWithMaterial(_, _, let sToken2, _, _, _)? = sRetry.effects.first else {
+        guard case .postMessageWithMaterial(_, _, let sToken2, _, _, _, let sClientId2)? = sRetry.effects.first else {
             return XCTFail("Expected retry postMessageWithMaterial effect")
         }
+        XCTAssertEqual(sClientId2, sClientId1)
         let sSucceeded = sessionReducer.reduce(
             state: sRetry.state,
             intent: .messageSent(sessionId: "s-1", sentText: exactDraft, sendToken: sToken2)
