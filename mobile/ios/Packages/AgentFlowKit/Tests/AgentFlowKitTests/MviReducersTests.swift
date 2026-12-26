@@ -320,7 +320,7 @@ final class MviReducersTests: XCTestCase {
         let selected = botsReducer.reduce(state: botsLoaded.state, intent: .selectBot("bot-1"))
         XCTAssertEqual(
             selected.effects,
-            [.fetchBotDetail(botId: "bot-1"), .fetchWorkflowRuns(botId: "bot-1"), .fetchRunDiff(runId: "run-99")]
+            [.fetchBotDetail(botId: "bot-1"), .fetchWorkflowRuns(botId: "bot-1")]
         )
 
         let projectsReducer = ProjectsReducer()
