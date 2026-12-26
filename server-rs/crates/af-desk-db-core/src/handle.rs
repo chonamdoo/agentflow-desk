@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use af_protocol::providers::{KNOWN_PROVIDER_IDS, canonical_provider_id};
 use af_redact::{SecretVerdict, inspect_text_for_persistence};
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use crate::models::{ProjectExecution, ProjectRecord};
 
 pub const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
 pub const SKILL_SCRIPT_ACTION_PREFIX: &str = "skill_script:";
+pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
 pub const MAINTENANCE_BATCH_ROWS: usize = 50;
 pub const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
 pub const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
@@ -123,6 +124,26 @@ pub fn now_iso() -> String {
 
 pub fn now_millis() -> i64 {
     Utc::now().timestamp_millis()
+}
+
+pub fn millis_to_iso_utc(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .unwrap_or_default()
+}
+
+pub fn set_policy_flag_on_tx(
+    tx: &Connection,
+    key: &str,
+    value: &str,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now_ms],
+    )?;
+    Ok(())
 }
 
 pub fn new_uuid() -> String {

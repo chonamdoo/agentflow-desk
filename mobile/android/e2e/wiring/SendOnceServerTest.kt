@@ -6,15 +6,20 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ApproveRecallMemoryInput
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.network.recall.ConversationRecallApiService
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.ConversationRecallRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -41,11 +46,13 @@ class SendOnceServerTest : WiringServerCase() {
         private val listener = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         private val sockets = CopyOnWriteArrayList<Socket>()
         private val sendRequest = Regex("POST /api/sessions/[^ /]+/messages ")
+        private val clientMessageIdPattern = Regex("\"clientMessageId\"\\s*:\\s*\"([^\"]+)\"")
         val url = "http://127.0.0.1:${listener.localPort}"
         private val ownHost = "Host: 127.0.0.1:${listener.localPort}\r\n"
         private val serverHost = "Host: 127.0.0.1:$upstreamPort\r\n"
         val posts = AtomicInteger()
         val responsesToLose = AtomicInteger()
+        val clientMessageIds = CopyOnWriteArrayList<String>()
 
         init {
             thread(isDaemon = true) {
@@ -60,12 +67,24 @@ class SendOnceServerTest : WiringServerCase() {
             sockets += client
             sockets += server
             val losing = AtomicBoolean(false)
+            val requestBuffer = StringBuilder()
+            var awaitingClientMessageId = false
             thread(isDaemon = true) {
                 pump(client, server) { chunk ->
                     val request = String(chunk, Charsets.ISO_8859_1)
                     if (sendRequest.containsMatchIn(request)) {
                         posts.incrementAndGet()
+                        requestBuffer.setLength(0)
+                        awaitingClientMessageId = true
                         if (responsesToLose.getAndUpdate { maxOf(it - 1, 0) } > 0) losing.set(true)
+                    }
+                    if (awaitingClientMessageId) {
+                        requestBuffer.append(request)
+                        clientMessageIdPattern.find(requestBuffer)?.let { match ->
+                            clientMessageIds += match.groupValues[1]
+                            awaitingClientMessageId = false
+                            requestBuffer.setLength(0)
+                        }
                     }
                     request.replace(ownHost, serverHost).toByteArray(Charsets.ISO_8859_1)
                 }
@@ -121,17 +140,29 @@ class SendOnceServerTest : WiringServerCase() {
         ).joinToString("\n", postfix = "\n"),
     )
 
-    private inner class Phone(title: String) {
-        val sessionId = createSession(title)
+    private inner class Phone(title: String, existingSessionId: String? = null) {
+        val sessionId = existingSessionId ?: createSession(title)
         private val token = pairedToken(MobileScope.MOBILE_STANDARD)
         private val direct = Device(token, MobileScope.MOBILE_STANDARD.wire).host
         val link = ResponseLosingForwarder(URI(direct.baseUrl).port).also { forwarder = it }
         private val host = direct.copy(baseUrl = link.url)
+        private val hosts = InMemoryHostRepository(listOf(host), token)
+        private val expiry = SessionExpiry()
         private val registry = ActiveHostRegistry().apply { update(host.baseUrl, token, host.id, host.pairedAtEpochMs) }
         private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
-        private val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(http, json))
+        private val retrofit = NetworkModule.provideRetrofit(http, json)
+        private val api = NetworkModule.provideApiService(retrofit)
+        val recall = ConversationRecallRepositoryImpl(
+            hosts,
+            retrofit.create(ConversationRecallApiService::class.java),
+            registry,
+            expiry,
+        )
         val conversation = ProjectSessionViewModel(
-            ProjectSessionRepositoryImpl(InMemoryHostRepository(listOf(host), token), api),
+            repository = ProjectSessionRepositoryImpl(hosts, api),
+            hostRepository = hosts,
+            sessionExpiry = expiry,
+            recallRepository = recall,
         )
 
         fun open() {
@@ -259,5 +290,141 @@ class SendOnceServerTest : WiringServerCase() {
         assertEquals(3, phone.turns())
         File(root, "release").writeText("")
         await { sqlite("SELECT COUNT(*) FROM turns WHERE session_id='${phone.sessionId}' AND status IN ('running','starting','queued');") == "0" }
+    }
+
+    @Test
+    fun returningFromAnotherConversationResendsWithTheSameClientMessageId() {
+        answerEveryTurn()
+        val phone = Phone("대화 A")
+        val otherSessionId = createSession("대화 B")
+        phone.open()
+        phone.link.responsesToLose.set(Int.MAX_VALUE)
+
+        phone.type("안녕")
+        phone.tapSend()
+        assertTrue(phone.conversation.state.value.errorMessage != null)
+        assertEquals("안녕", phone.conversation.state.value.inputText)
+        val firstPosts = phone.link.posts.get()
+        assertTrue("posts=$firstPosts", firstPosts >= 1)
+        assertEquals(firstPosts, phone.link.clientMessageIds.size)
+
+        phone.link.responsesToLose.set(0)
+        compose.runOnIdle { phone.conversation.openSession(otherSessionId) }
+        await {
+            phone.conversation.state.value.session?.sessionId == otherSessionId &&
+                !phone.conversation.state.value.isLoading
+        }
+        assertEquals("", phone.conversation.state.value.inputText)
+
+        compose.runOnIdle { phone.conversation.openSession(phone.sessionId) }
+        await {
+            phone.conversation.state.value.session?.sessionId == phone.sessionId &&
+                !phone.conversation.state.value.isLoading
+        }
+        assertEquals("안녕", phone.conversation.state.value.inputText)
+        phone.tapSend()
+
+        val totalPosts = phone.link.posts.get()
+        assertTrue("posts=$totalPosts", totalPosts > firstPosts)
+        assertEquals(totalPosts, phone.link.clientMessageIds.size)
+        assertEquals(1, phone.link.clientMessageIds.distinct().size)
+        assertEquals(1, phone.turns())
+        assertEquals(
+            1,
+            sqlite("SELECT COUNT(*) FROM items WHERE session_id='${phone.sessionId}' AND kind='user_message';").toInt(),
+        )
+        assertEquals(
+            phone.link.clientMessageIds.first(),
+            sqlite("SELECT json_extract(data, '$.clientMessageId') FROM items WHERE session_id='${phone.sessionId}' AND kind='user_message';"),
+        )
+        assertEquals(null, phone.conversation.state.value.errorMessage)
+        assertEquals("", phone.conversation.state.value.inputText)
+    }
+
+    @Test
+    fun quoteAndExcludedMemoryRetryAfterLostResponseMakesOneTurn() {
+        answerEveryTurn()
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"sessions":{"conversationQuote":true,"approvedRecall":true}}""",
+        )
+        val workDir = File(root, "work").absolutePath
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"인용재전송","source":{"type":"local","path":"$workDir"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val sourceSessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","projectId":"$projectId","cwd":"$workDir","title":"원본 대화"}""",
+        ).text("sessionId")
+        call("POST", "/api/sessions/$sourceSessionId/messages", """{"input":{"text":"기억할 핵심 사실"}}""")
+        await { sqlite("SELECT COUNT(*) FROM items WHERE session_id='$sourceSessionId' AND kind='user_message';").toInt() >= 1 }
+        val targetSessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","projectId":"$projectId","cwd":"$workDir","title":"대상 대화"}""",
+        ).text("sessionId")
+
+        val phone = Phone("대상 대화", targetSessionId)
+        val search = runBlocking { phone.recall.searchOwnerTranscripts("기억할 핵심 사실", projectId = projectId) }.getOrThrow()
+        val hit = search.hits.first { it.sessionId == sourceSessionId }
+        val source = runBlocking { phone.recall.fetchItemSource(hit.sessionId, hit.itemId) }.getOrThrow()
+        val approved = runBlocking {
+            phone.recall.approveMemory(
+                ApproveRecallMemoryInput(
+                    sessionId = source.sessionId,
+                    itemId = source.itemId,
+                    contentRevision = source.contentRevision,
+                    contentSha256 = source.contentSha256,
+                ),
+            )
+        }.getOrThrow()
+        val memoryId = approved.memory.memoryId
+
+        phone.open()
+        await {
+            phone.conversation.state.value.recall.nextSessionPlan?.memoryIds?.contains(memoryId) == true
+        }
+        compose.runOnIdle {
+            phone.conversation.attachQuoteFromSource(source)
+            phone.conversation.toggleExcludeMemoryForSend(memoryId)
+        }
+        assertEquals(1, phone.conversation.state.value.recall.attachedQuotes.size)
+        assertTrue(memoryId in phone.conversation.state.value.recall.excludedMemoryIds)
+
+        phone.link.responsesToLose.set(Int.MAX_VALUE)
+        phone.type("인용과 제외 포함 질문")
+        compose.onNodeWithContentDescription("보내기").performClick()
+        await {
+            val s = phone.conversation.state.value
+            !s.recall.isVerifyingForSend && !s.isSending && (s.errorMessage != null || s.recall.sendBlockReason != null || s.inputText.isEmpty())
+        }
+        assertTrue(
+            "err=${phone.conversation.state.value.errorMessage} block=${phone.conversation.state.value.recall.sendBlockReason}",
+            phone.conversation.state.value.errorMessage != null,
+        )
+        assertEquals("인용과 제외 포함 질문", phone.conversation.state.value.inputText)
+        assertEquals(1, phone.conversation.state.value.recall.attachedQuotes.size)
+        assertTrue(memoryId in phone.conversation.state.value.recall.excludedMemoryIds)
+        val firstPosts = phone.link.posts.get()
+        assertTrue("posts=$firstPosts", firstPosts >= 1)
+
+        phone.link.responsesToLose.set(0)
+        phone.reconnect()
+        compose.onNodeWithContentDescription("보내기").performClick()
+        await {
+            val s = phone.conversation.state.value
+            !s.recall.isVerifyingForSend && !s.isSending && (s.inputText.isEmpty() || s.recall.sendBlockReason != null)
+        }
+
+        val totalPosts = phone.link.posts.get()
+        assertTrue("posts=$totalPosts", totalPosts > firstPosts)
+        assertEquals(1, phone.link.clientMessageIds.distinct().size)
+        assertEquals(1, phone.turns())
+        assertEquals(null, phone.conversation.state.value.errorMessage)
+        assertEquals("", phone.conversation.state.value.inputText)
     }
 }

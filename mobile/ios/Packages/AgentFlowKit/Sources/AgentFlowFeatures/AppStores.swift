@@ -84,7 +84,7 @@ final class RoomReadOrder {
 }
 
 @MainActor
-private final class ApprovalAccess {
+final class ApprovalAccess {
     private(set) var gate = ApprovalAccessGate()
     var onRevoke: (DomainError) -> Void = { _ in }
     var approvalsBlocked: () -> Bool = { false }
@@ -335,6 +335,31 @@ public final class AppStores {
         }
     }
 
+    static func startSend(
+        _ approval: ApprovalRequest,
+        connection: Int,
+        attempt: Int,
+        access: ApprovalAccess,
+        host: @escaping @MainActor () -> RemoteHostProfile?,
+        repository: any OutboundSendRepository,
+        dispatch: @escaping @MainActor (InboxIntent) -> Void
+    ) {
+        let token = access.begin()
+        let id = UUID()
+        let task = Task {
+            defer { access.finishDecision(id) }
+            guard access.isCurrent(token) else { return }
+            do {
+                let result = try await OutboundSendEffect.run(approval, host: host(), repository: repository)
+                guard access.isCurrent(token) else { return }
+                dispatch(.sendSettled(approvalId: approval.id, result: result, connection: connection, attempt: attempt))
+            } catch {
+                access.revoke(token, .unauthorized)
+            }
+        }
+        access.trackDecision(id, task: task, approves: false, token: token)
+    }
+
     public convenience init() {
         self.init(receivesSystemNotifications: true)
     }
@@ -344,6 +369,7 @@ public final class AppStores {
         let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
         let inboxRepo = container.inboxRepository()
+        let sendRepo = container.outboundSendRepository()
         let botRepo = container.botRepository()
         let connectionRepo = container.connectionRepository()
         let estopRepo = container.estopRepository()
@@ -411,6 +437,12 @@ public final class AppStores {
 
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            if case .executeSend(let approval, let generation, let attempt) = effect {
+                return Self.startSend(
+                    approval, connection: generation, attempt: attempt, access: access,
+                    host: { connection.state.activeProfile }, repository: sendRepo, dispatch: dispatch
+                )
+            }
             let token = access.begin()
             let decisionId = UUID()
             let task = Task {
@@ -455,6 +487,8 @@ public final class AppStores {
                         let message = interrupted ? Self.approvalUnconfirmedMessage : Self.errorMessage(error)
                         dispatch(.decisionFailed(key: key, message: message, connection: connection, attempt: attempt))
                     }
+                case .executeSend:
+                    break
                 }
             }
             if case .executeDecision(_, let decision, _, _, _) = effect {
@@ -1324,6 +1358,21 @@ public final class AppStores {
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
+                case .dismissNotification(let id):
+                    guard access.isCurrent(token) else { return }
+                    do {
+                        let result = try await notificationRepo.dismissNotifications(ids: [id])
+                        guard access.isCurrent(token) else { return }
+                        dispatch(.dismissed(id: id, result: result))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard access.isCurrent(token) else { return }
+                        access.revoke(token, error)
+                        dispatch(.dismissFailed(id: id, message: Self.errorMessage(error)))
+                    } catch {
+                        guard access.isCurrent(token) else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.dismissFailed(id: id, message: Self.errorMessage(error)))
+                    }
                 }
             }
         }
@@ -1985,11 +2034,20 @@ public final class AppStores {
                         return
                     } catch {
                         guard !Task.isCancelled else { return }
+                        if let denied = error as? SessionAccessDeniedError {
+                            dispatch(.loadUnavailable(statusCode: denied.statusCode, code: denied.code, message: denied.message, generation: generation))
+                            return
+                        }
                         if case DomainError.unauthorized = error {
                             dispatch(.clearSubagentControls)
-                        } else if case DomainError.serverRefused(let code, _) = error,
-                                  ["mobile_readonly", "readonly_forbidden", "forbidden_origin", "token_revoked", "unauthorized", "sign_in_required"].contains(code) {
-                            dispatch(.clearSubagentControls)
+                        } else if case DomainError.serverRefused(let code, let message) = error {
+                            if ["mobile_readonly", "readonly_forbidden", "forbidden_origin", "token_revoked", "unauthorized", "sign_in_required"].contains(code) {
+                                dispatch(.clearSubagentControls)
+                            } else if let unavailable = SessionAccessDeniedError.classify(statusCode: nil, code: code),
+                                      case .unavailable(let statusCode, let normalizedCode) = unavailable {
+                                dispatch(.loadUnavailable(statusCode: statusCode, code: normalizedCode, message: message, generation: generation))
+                                return
+                            }
                         }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
@@ -2094,6 +2152,60 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.interruptFailed(sessionId: sessionId, message: Self.errorMessage(error)))
+                    }
+                }
+            case .postSendQueuedNow(let sessionId, let messageId):
+                Task {
+                    do {
+                        let remaining = try await projectRepo.sendQueuedMessageNow(sessionId: sessionId, messageId: messageId)
+                        dispatch(.queuedMessageSentNow(sessionId: sessionId, messageId: messageId, remaining: remaining))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String?
+                        if case DomainError.serverRefused(let refusedCode, _) = error {
+                            code = refusedCode
+                        } else {
+                            code = nil
+                        }
+                        dispatch(
+                            .queuedMessageActionFailed(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                code: code,
+                                message: Self.errorMessage(error)
+                            )
+                        )
+                    }
+                }
+            case .deleteQueuedMessage(let sessionId, let messageId, let restoredText, let attachmentCount):
+                Task {
+                    do {
+                        let remaining = try await projectRepo.deleteQueuedMessage(sessionId: sessionId, messageId: messageId)
+                        dispatch(
+                            .queuedMessageCancelled(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                restoredText: restoredText,
+                                attachmentCount: attachmentCount,
+                                remaining: remaining
+                            )
+                        )
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String?
+                        if case DomainError.serverRefused(let refusedCode, _) = error {
+                            code = refusedCode
+                        } else {
+                            code = nil
+                        }
+                        dispatch(
+                            .queuedMessageActionFailed(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                code: code,
+                                message: Self.errorMessage(error)
+                            )
+                        )
                     }
                 }
             case .postQuestionResponse(let sessionId, let requestId, let response):

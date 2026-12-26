@@ -31,7 +31,10 @@ import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.ExternalConnectorKind
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OutboundSendPreview
+import com.agentflow.mobile.core.model.SkillScriptApproval
+import com.agentflow.mobile.core.model.SkillScriptFile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.mvi.HomeUiState
@@ -376,5 +379,92 @@ class ApprovalScreenRenderAndMeasurementTest {
         composeRule.onNodeWithText("승인").performScrollTo().assertIsNotEnabled()
         composeRule.onNodeWithText("거절").performScrollTo().assertIsNotEnabled()
         composeRule.onNodeWithText("이어갈 작업이 있으면", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun skillScriptApprovalCardMatchesCopyGuardsDoubleTapAndHidesButtonsWhenReadOnly() {
+        val item = sampleApproval().copy(
+            approvalId = "apr-script-1",
+            botId = "bot-a",
+            botDisplayName = "Script Bot",
+            actionId = "skill_script:sk-script",
+            descriptor = ActionDescriptor(
+                toolName = "skill_script",
+                actionClass = ActionClass.WRITE_LOCAL,
+                target = "Script Skill",
+                payloadSha256 = "d".repeat(64),
+                policyEpoch = 2,
+                reversible = false,
+                tainted = true,
+            ),
+            botProseNote = "",
+            sendPreview = null,
+            skillScript = SkillScriptApproval(
+                skillId = "sk-script",
+                skillName = "Script Skill",
+                treeSha256 = "e".repeat(64),
+                files = persistentListOf(
+                    SkillScriptFile(
+                        relPath = "scripts/run.sh",
+                        sha256 = "f".repeat(64),
+                        bytes = 7L,
+                    ),
+                ),
+                keptUntil = "content_or_policy_change",
+            ),
+        )
+        var scope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        var inbox by mutableStateOf(InboxUiState(readState = ApprovalScreenReadState.Authoritative))
+        val intents = mutableListOf<InboxUiIntent>()
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = item,
+                        inbox = inbox,
+                        nowMs = nowMs,
+                        dispatch = { intents += it },
+                        onBack = {},
+                        scope = scope,
+                    )
+                }
+            }
+        }
+
+        composeRule.onAllNodesWithText("스크립트가 든 스킬을 쓸까요?").assertCountEquals(1)
+        composeRule.onNodeWithText("scripts/run.sh").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("7 B").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("내용이 바뀌면 다시 물어봐요").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("할 수 있는 일", substring = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("거절 이유", substring = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("재작업 지시", substring = true).assertCountEquals(0)
+
+        val approveBounds = composeRule.onNodeWithText("승인하고 쓰기").performScrollTo().getUnclippedBoundsInRoot()
+        val denyBounds = composeRule.onNodeWithText("쓰지 않기").performScrollTo().getUnclippedBoundsInRoot()
+        assertTrue(approveBounds.bottom.value - approveBounds.top.value >= 44f)
+        assertTrue(denyBounds.bottom.value - denyBounds.top.value >= 44f)
+
+        composeRule.onNodeWithText("승인하고 쓰기").performScrollTo().performClick()
+        composeRule.onNodeWithText("쓰지 않기").performScrollTo().performClick()
+        assertEquals(
+            listOf(
+                InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.ONCE),
+                InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT),
+            ),
+            intents,
+        )
+
+        inbox = inbox.copy(pendingApprovalIds = setOf(item.approvalId))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("보내는 중").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithText("쓰지 않기").performScrollTo().assertIsNotEnabled()
+
+        inbox = inbox.copy(pendingApprovalIds = emptySet())
+        scope = MobileScope.MOBILE_READONLY.wire
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("보기만 권한에서는 승인·거절할 수 없습니다.").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인하고 쓰기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("쓰지 않기").assertCountEquals(0)
     }
 }

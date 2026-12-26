@@ -66,6 +66,16 @@ export type MergePath = z.infer<typeof MergePath>;
  * Limits and policy of the software and dark factory, enforced by the server (never left to
  * agent judgement).
  */
+export const PostMergeWatch = z
+  .object({
+    enabled: z.boolean().default(false),
+    environments: z.array(z.string()).default([]),
+    healthUrl: z.string().nullable().default(null),
+    migrationPaths: z.array(z.string()).nullable().default(null),
+  })
+  .strict();
+export type PostMergeWatch = z.infer<typeof PostMergeWatch>;
+
 export const FactoryLimits = z.object({
   /** Agents working at once (the swarm): builders, reviewers, the scout and area reviewers. */
   maxConcurrentSessions: z.int().positive().default(2),
@@ -131,6 +141,7 @@ export const FactoryLimits = z.object({
   intakeBatchLimit: z.int().nonnegative().optional().catch(undefined),
   ciGraceSeconds: z.int().nonnegative().optional().catch(undefined),
   mainCiWatchSeconds: z.int().nonnegative().optional().catch(undefined),
+  postMergeWatch: PostMergeWatch.optional().catch(undefined),
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
 

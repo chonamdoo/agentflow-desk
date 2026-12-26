@@ -1,0 +1,439 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "name": "native_available_snapshot",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "native_structured_plan_tool",
+        "reason": "native_structured_available",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "native_available_delta",
+      "providerId": "provider-beta",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "delta",
+        "canDisableNative": true,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "native_structured_plan_tool",
+        "reason": "native_structured_available",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "native_available_unobservable_cannot_disable",
+      "providerId": "provider-beta",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "none",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "unobservable_native_tool",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "native_available_unobservable_not_confirmed_disabled",
+      "providerId": "provider-beta",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "none",
+        "canDisableNative": true,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "unobservable_native_tool",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "native_disabled_confirmed_selects_fallback_mcp",
+      "providerId": "provider-gamma",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "none",
+        "canDisableNative": true,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": true,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "fallback_mcp_todo_tool",
+        "reason": "fallback_mcp_selected",
+        "exposeFallbackMcp": true,
+        "rejectDirectFallbackCall": false,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "native_unavailable_selects_fallback_mcp",
+      "providerId": "provider-gamma",
+      "capability": {
+        "nativeAvailability": "unavailable",
+        "captureKind": "none",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "fallback_mcp_todo_tool",
+        "reason": "fallback_mcp_selected",
+        "exposeFallbackMcp": true,
+        "rejectDirectFallbackCall": false,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "native_unavailable_host_harness_disabled",
+      "providerId": "provider-gamma",
+      "capability": {
+        "nativeAvailability": "unavailable",
+        "captureKind": "none",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": true,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "host_harness_disabled",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "native_unavailable_mcp_unavailable",
+      "providerId": "provider-delta",
+      "capability": {
+        "nativeAvailability": "unavailable",
+        "captureKind": "none",
+        "canDisableNative": false,
+        "scopedMcp": false
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "mcp_unavailable",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "unknown_capability_fail_closed",
+      "providerId": "provider-delta",
+      "capability": {
+        "nativeAvailability": "unknown",
+        "captureKind": "none",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "unknown_capability_fail_closed",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "permission_denied_observe_only",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": false,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "standard"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "permission_denied",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "work_task_scope_closed_preserves_three_tools",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "work_task_closed"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "work_task_scope_closed",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "work_task_scope_explicitly_opened",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": true,
+        "sessionScope": "work_task_closed"
+      },
+      "expected": {
+        "mode": "native_structured_plan_tool",
+        "reason": "native_structured_available",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "read_only_explorer_observe_only",
+      "providerId": "provider-beta",
+      "capability": {
+        "nativeAvailability": "unavailable",
+        "captureKind": "none",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "read_only_explorer"
+      },
+      "expected": {
+        "mode": "observe_only",
+        "reason": "permission_denied",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": true,
+        "allowsReadUpdates": true
+      }
+    },
+    {
+      "name": "no_tools_disabled",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": false,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "no_tools"
+      },
+      "expected": {
+        "mode": "disabled",
+        "reason": "permission_denied",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": false,
+        "allowsReadUpdates": false
+      }
+    },
+    {
+      "name": "unattended_reject_disabled",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": false,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "unattended_reject"
+      },
+      "expected": {
+        "mode": "disabled",
+        "reason": "permission_denied",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": false,
+        "allowsReadUpdates": false
+      }
+    },
+    {
+      "name": "archived_or_deleted_disabled",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": true,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "archived_or_deleted"
+      },
+      "expected": {
+        "mode": "disabled",
+        "reason": "permission_denied",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": false,
+        "allowsReadUpdates": false
+      }
+    },
+    {
+      "name": "mobile_readonly_disabled_with_read_updates",
+      "providerId": "provider-alpha",
+      "capability": {
+        "nativeAvailability": "available",
+        "captureKind": "snapshot",
+        "canDisableNative": false,
+        "scopedMcp": true
+      },
+      "context": {
+        "permissionAllowsMutation": false,
+        "hostHarnessDisabled": false,
+        "nativeConfirmedDisabled": false,
+        "workTaskTodoExplicitlyOpened": false,
+        "sessionScope": "mobile_readonly"
+      },
+      "expected": {
+        "mode": "disabled",
+        "reason": "permission_denied",
+        "exposeFallbackMcp": false,
+        "rejectDirectFallbackCall": true,
+        "preservesExistingScopeTools": false,
+        "allowsReadUpdates": true
+      }
+    }
+  ],
+  "missingAndFutureFallback": {
+    "emptyObject": {},
+    "futureUnknown": {
+      "nativeAvailability": "future_availability_v2",
+      "captureKind": "future_capture_v2",
+      "canDisableNative": true,
+      "scopedMcp": true
+    }
+  }
+}

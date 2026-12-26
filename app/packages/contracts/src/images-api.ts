@@ -47,7 +47,7 @@ export type ImageEnginesResponse = z.infer<typeof ImageEnginesResponse>;
  * the daily cap.
  */
 export const ImageTestRequest = z.object({
-  engine: z.enum(["auto", "codex", "gemini", "openai"]).optional(),
+  engine: ImageEngineId.optional(),
   projectId: Id.optional(),
   generate: z.boolean().optional(),
   prompt: z.string().min(1).max(2_000).optional(),
