@@ -139,7 +139,7 @@ fn is_direct_request(tail: &str) -> bool {
             .find_map(|ending| tail.strip_prefix(ending))
             .is_some_and(|rest| {
                 !rest.starts_with([
-                    '"', '\'', '”', '」', '야', '라', '서', '도', '주', '있', '싶',
+                    '"', '\'', '”', '」', '』', '`', '야', '라', '서', '도', '주', '있', '싶',
                 ])
             })
 }
@@ -167,8 +167,26 @@ fn korean_request(sentence: &str) -> bool {
     if sentence.split_whitespace().any(|word| word == "왜") {
         return false;
     }
-    if compact.contains("번역해줘:") || compact.contains("번역해주세요:") {
-        return false;
+    if let Some((lead, _)) = sentence.split_once(':') {
+        let lead_compact = lead.split_whitespace().collect::<String>();
+        if [
+            "번역해줘",
+            "번역해주세요",
+            "번역해",
+            "고쳐줘",
+            "고쳐주세요",
+            "수정해줘",
+            "수정해주세요",
+            "바꿔줘",
+            "바꿔주세요",
+            "다듬어줘",
+            "다듬어주세요",
+        ]
+        .iter()
+        .any(|prefix| lead_compact.ends_with(prefix))
+        {
+            return false;
+        }
     }
     let after = |phrases: &[&str]| {
         phrases
@@ -192,7 +210,7 @@ fn korean_request(sentence: &str) -> bool {
         return !rest.starts_with(['하', '한', '해']) && shows_or_asks(rest);
     }
     after(AS_CHOICES).is_some_and(|(before, rest)| {
-        !before.ends_with(['번', '째', '이', '그'])
+        !before.ends_with(['번', '째', '이', '그', '저'])
             && ["보여", "물어", "질문해", "제시해"]
                 .iter()
                 .find_map(|verb| rest.strip_prefix(verb))
@@ -307,7 +325,23 @@ fn english_request(sentence: &str) -> bool {
     let quotes_text = sentence.split_once(':').is_some_and(|(lead, _)| {
         lead.split_whitespace()
             .find(|word| !is_filler(word))
-            .is_some_and(|word| word == "translate" || ENGLISH_BUILD.contains(&word))
+            .is_some_and(|word| {
+                matches!(
+                    word,
+                    "translate"
+                        | "label"
+                        | "copy"
+                        | "error"
+                        | "log"
+                        | "message"
+                        | "string"
+                        | "text"
+                        | "quote"
+                        | "example"
+                        | "sample"
+                        | "literal"
+                ) || ENGLISH_BUILD.contains(&word)
+            })
     });
     if quotes_text || sentence.trim_start().starts_with("translate") {
         return false;
@@ -338,9 +372,13 @@ fn english_request(sentence: &str) -> bool {
         if ENGLISH_BUILD.contains(&clause[0]) {
             asked = false;
         } else if ENGLISH_ASK.contains(&clause[0]) {
-            asked = matches!(clause[0], "list" | "compare" | "summarize" | "outline")
-                || says(&["me", "want", "need", "are"])
-                || says(SEVERAL);
+            asked = if matches!(clause[0], "explain" | "tell") && says(&["how"]) {
+                false
+            } else {
+                matches!(clause[0], "list" | "compare" | "summarize" | "outline")
+                    || says(&["me", "want", "need", "are"])
+                    || says(SEVERAL)
+            };
         } else if clause[0] == "let" && says(&["options", "choices", "answers"]) {
             asked = true;
         }
@@ -358,10 +396,87 @@ fn english_request(sentence: &str) -> bool {
     false
 }
 
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    let ch = chars.next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = 1 + chars.take_while(|c| *c == ch).count();
+    (count >= 3).then_some((ch, count))
+}
+
+fn strip_inline_quotes(line: &str) -> String {
+    let chars = line.chars().collect::<Vec<_>>();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let prev = i.checked_sub(1).and_then(|idx| chars.get(idx).copied());
+        let close = match ch {
+            '`' => Some('`'),
+            '"' => Some('"'),
+            '“' => Some('”'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '\'' if !prev.is_some_and(|c| c.is_ascii_alphanumeric()) => Some('\''),
+            _ => None,
+        };
+        if let Some(end_ch) = close {
+            let mut j = i + 1;
+            let mut found = None;
+            while j < chars.len() {
+                if chars[j] == end_ch {
+                    let is_apostrophe = end_ch == '\''
+                        && chars[j - 1].is_ascii_alphanumeric()
+                        && chars.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric());
+                    if !is_apostrophe {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = found {
+                out.push(' ');
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn strip_code_and_quotes(prompt: &str) -> String {
+    let mut out = String::with_capacity(prompt.len());
+    let mut fence: Option<(char, usize)> = None;
+    for line in prompt.lines() {
+        let trimmed = line.trim_start();
+        if let Some((ch, count)) = fence_marker(trimmed) {
+            if let Some((fc, fcount)) = fence {
+                if ch == fc && count >= fcount && trimmed[count..].trim().is_empty() {
+                    fence = None;
+                }
+            } else {
+                fence = Some((ch, count));
+            }
+            continue;
+        }
+        if fence.is_some() || trimmed.starts_with('>') {
+            continue;
+        }
+        out.push_str(&strip_inline_quotes(line));
+        out.push('\n');
+    }
+    out
+}
+
 pub fn requests_choice_card(prompt: &str) -> bool {
-    prompt
-        .to_lowercase()
-        .replace(['’', '‘'], "'")
+    let normalized = prompt.to_lowercase().replace(['’', '‘'], "'");
+    strip_code_and_quotes(&normalized)
         .split(['.', '!', '?', '\n'])
         .any(|sentence| korean_request(sentence) || english_request(sentence))
 }
@@ -430,6 +545,11 @@ mod tests {
             "What are my options? List them so I can pick",
             "Suggest some titles and let me choose",
             "Compare the libraries so that I can pick one",
+            "이 화면에 쓸 \"저장\" 버튼 문구를 골라서 답할 수 있게 보여 줘",
+            "Show me button labels like \"Continue\" so I can pick one",
+            "I'd like 'Save' or 'Cancel', show me the options so I can pick one",
+            "```rust\nlet x = 1;\n```\n어떻게 고칠지 골라서 답할 수 있게 보여 줘",
+            "> 이전 제안은 길었어\n골라서 답할 수 있게 보여 줘",
         ] {
             assert!(requests_choice_card(prompt), "{prompt}");
         }
@@ -516,6 +636,25 @@ mod tests {
             "Update the page so that I can select a date",
             "Explain how the dropdown works",
             "Give me the code for a menu so I can pick a color",
+            "```\n골라서 답할 수 있게 보여 줘\n```",
+            "```text\nShow me the options so I can pick one\n```",
+            "~~~\n골라서 답할 수 있게 보여 줘\n~~~",
+            "> 골라서 답할 수 있게 보여 줘\n이 문구의 띄어쓰기를 고쳐 줘",
+            "> Show me the options so I can pick one\nPlease shorten this copy",
+            "`골라서 답할 수 있게 보여 줘`라는 문구를 고쳐 줘",
+            "`Show me the options so I can pick one` is truncated on mobile",
+            "\"Show me the options so I can pick one\" is the button text, fix its typo",
+            "Rename the label. \"Show me the options so I can pick one\" should be shorter.",
+            "『골라서 답할 수 있게 보여 줘』라는 문구를 고쳐 줘",
+            "‘골라서 답할 수 있게 보여 줘’라는 문구를 고쳐 줘",
+            "저 선택지로 보여 줘",
+            "번역해: 골라서 답할 수 있게 보여 줘",
+            "고쳐 줘: 골라서 답할 수 있게 보여 줘",
+            "Label: show me the options so I can pick one",
+            "Error: let me pick from the options",
+            "Example: show me the options so I can pick one",
+            "Explain how to let me pick from options",
+            "Tell me how to let me pick from the options",
         ] {
             assert!(!requests_choice_card(prompt), "{prompt}");
         }
