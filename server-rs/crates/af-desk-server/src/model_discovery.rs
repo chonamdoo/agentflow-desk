@@ -82,6 +82,8 @@ pub struct SubscriptionModel {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    pub supports_boxing: bool,
+    pub supports_horizontal: bool,
 }
 
 /// Result returned by `POST /api/providers/:id/refresh-models`.
@@ -912,6 +914,9 @@ impl ModelDiscoveryCache {
                     .filter(|s| !s.is_empty() && *s != model)
                     .map(ToOwned::to_owned);
                 let is_default = m["isDefault"].as_bool() == Some(true);
+                let supports_visual = provider.supports_visual_decision(model);
+                let supports_boxing = supports_visual && provider.stream_dialect().is_none();
+                let supports_horizontal = supports_visual && provider.stream_dialect().is_some();
                 Some(SubscriptionModel {
                     host_default: account.is_none(),
                     model_alias: alias,
@@ -923,6 +928,8 @@ impl ModelDiscoveryCache {
                     label: format!("{account_label} · {name}"),
                     efforts,
                     default_effort,
+                    supports_boxing,
+                    supports_horizontal,
                 })
             })
             .collect()
@@ -1997,7 +2004,7 @@ mod tests {
         );
         write_exec(
             &bin_dir.join("agy"),
-            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-neon\\tGemini 4 Neon\\n'\n",
         );
 
         let cache = ModelDiscoveryCache::new_with_env(
@@ -2014,6 +2021,8 @@ mod tests {
         assert_eq!(claude.provider_label, "Claude");
         assert_eq!(claude.efforts, vec!["low", "medium", "high", "max"]);
         assert_eq!(claude.default_effort.as_deref(), Some("medium"));
+        assert!(!claude.supports_boxing);
+        assert!(claude.supports_horizontal);
 
         let codex = models
             .iter()
@@ -2023,6 +2032,8 @@ mod tests {
         assert_eq!(codex.provider_label, "Codex");
         assert_eq!(codex.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(codex.default_effort.as_deref(), Some("high"));
+        assert!(!codex.supports_boxing);
+        assert!(codex.supports_horizontal);
 
         let agy = models
             .iter()
@@ -2032,6 +2043,15 @@ mod tests {
         assert_eq!(agy.provider_label, "Antigravity");
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
+        assert!(!agy.supports_boxing);
+        assert!(!agy.supports_horizontal);
+
+        let agy_neon = models
+            .iter()
+            .find(|m| m.provider == "agy" && m.model == "gemini-4-neon")
+            .expect("agy neon model");
+        assert!(agy_neon.supports_boxing);
+        assert!(!agy_neon.supports_horizontal);
 
         let _ = fs::remove_dir_all(&root);
     }
