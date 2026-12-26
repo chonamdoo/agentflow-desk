@@ -78,6 +78,7 @@ function Frame({ children }: { children: ReactNode }) {
  * WebSocket, as on the factory panel.
  */
 export function FactoryViewPage({ projectId }: { projectId: string }) {
+  const { t } = useI18n();
   const { data: snapshot } = useSnapshot();
   const project = useProject(projectId);
   const factory = project ? isFactoryMode(project.autonomyMode) : false;
@@ -178,7 +179,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       <Frame>
         <EmptyState icon={<Factory />} title="Project not found" className="flex-1">
           <Link to="/" className="text-primary hover:underline">
-            Back to AgentFlow
+            {t("nav.lastConversation")}
           </Link>
         </EmptyState>
       </Frame>

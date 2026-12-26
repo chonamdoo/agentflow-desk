@@ -9,23 +9,37 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ApiRequestError, useClient } from "@/lib/api";
-import type { BrowserChannel, BrowserConnection } from "@/lib/api/feature-apis";
+import type { BrowserChannel, BrowserConnection, BrowserFatalError } from "@/lib/api/feature-apis";
+import { t } from "@/lib/i18n";
+
+export type { BrowserFatalError };
 
 export type FrameMessage = Extract<BrowserServerMessage, { type: "frame" }>;
 export type AppliedViewport = Omit<Extract<BrowserServerMessage, { type: "viewport" }>, "type">;
 
 /** Tell the user about a dialog that closed without them: the agent or the timeout answered. */
 function noteClosed(closed: BrowserDialogClosed): void {
-  const what = closed.type === "beforeunload" ? '"Leave this page?"' : `a ${closed.type}`;
+  const what =
+    closed.type === "beforeunload"
+      ? t("browser.dialog.whatLeave")
+      : t("browser.dialog.whatKind", { type: closed.type });
   if (closed.by === "timeout") {
     const minutes = Math.round(DIALOG_TIMEOUT_MS / 60_000);
-    toast(`Dismissed ${what} nobody answered`, {
-      description: `${closed.message || "The page"} waited ${minutes} minutes.`,
+    toast(t("browser.dialog.timeoutTitle", { what }), {
+      description: t("browser.dialog.timeoutDesc", {
+        message: closed.message || t("browser.dialog.thisPage"),
+        minutes,
+      }),
     });
   } else if (closed.by === "agent") {
-    toast(`The agent ${closed.accepted ? "accepted" : "dismissed"} ${what}`, {
-      description: closed.message || undefined,
-    });
+    toast(
+      t(closed.accepted ? "browser.dialog.agentAccepted" : "browser.dialog.agentDismissed", {
+        what,
+      }),
+      {
+        description: closed.message || undefined,
+      },
+    );
   }
 }
 
@@ -38,11 +52,6 @@ const PERMANENT_BROWSER_ERROR_CODES = new Set([
   "invalid_session_id",
   "connection_refused",
 ]);
-
-export interface BrowserFatalError {
-  code: string;
-  message: string;
-}
 
 export interface SessionBrowser {
   connection: BrowserConnection;
@@ -117,9 +126,14 @@ export function useSessionBrowser(sessionId: string): SessionBrowser {
     lastFrame.current = null;
     let activePage: string | undefined;
     let refresh: ReturnType<typeof setTimeout> | undefined;
+    let fatalSeen = false;
     const offConn = ch.onConnection((state) => {
       if (state !== "open") clearTimeout(refresh);
       setConnection(state);
+    });
+    const offFatal = ch.onFatalError?.((err) => {
+      fatalSeen = true;
+      setFatalError(err);
     });
     const offMsg = ch.onMessage((msg) => {
       if (msg.type === "state" || msg.type === "tabs") {
@@ -167,14 +181,15 @@ export function useSessionBrowser(sessionId: string): SessionBrowser {
       } else if (msg.type === "error" && msg.code === "browser_not_open") {
         setOpen(false);
       } else if (msg.type === "error" && PERMANENT_BROWSER_ERROR_CODES.has(msg.code)) {
-        setFatalError({ code: msg.code, message: msg.message });
+        setFatalError((prev) => prev ?? { code: msg.code, message: msg.message });
       } else if (msg.type === "error") {
-        toast.error("Browser", { description: msg.message });
+        if (!fatalSeen) toast.error(t("browser.errorTitle"), { description: msg.message });
       }
     });
     return () => {
       clearTimeout(refresh);
       offConn();
+      offFatal?.();
       offMsg();
       ch.close();
       setChannel(null);
@@ -211,13 +226,11 @@ export function useSessionBrowser(sessionId: string): SessionBrowser {
       async openBrowser(url) {
         // Over the viewer socket, so opening and watching happen together server-side.
         if (channel) return channel.open(url);
-        const res = await run("Couldn't open the browser", () =>
-          client.browser.open(sessionId, url),
-        );
+        const res = await run(t("browser.openError"), () => client.browser.open(sessionId, url));
         if (res) setTabs(res.tabs);
       },
       async closeBrowser() {
-        const closed = await run("Couldn't close the browser", async () => {
+        const closed = await run(t("browser.closeError"), async () => {
           await client.browser.close(sessionId);
           return true;
         });

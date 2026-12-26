@@ -3,6 +3,7 @@ import { type DraftScope, useConnectionStore } from "./connection";
 
 export function subscribeBotConversationAuthAndScope(handlers: {
   readonly purgeAll: () => void;
+  readonly keepAcrossServerRestart?: boolean;
 }): () => void {
   let lastVerifiedDraftScope: DraftScope | null = useConnectionStore.getState().draftScope;
   const unsubscribeEpoch = useComposerDraftAuthEpoch.subscribe(() => {
@@ -20,7 +21,8 @@ export function subscribeBotConversationAuthAndScope(handlers: {
       handlers.purgeAll();
       return;
     }
-    const hostChanged = prev.hostInstanceId !== next.hostInstanceId;
+    const hostChanged =
+      !handlers.keepAcrossServerRestart && prev.hostInstanceId !== next.hostInstanceId;
     const accountChanged = prev.accountScope !== next.accountScope;
     let draftScopeChanged = false;
     if (next.draftScope !== null) {

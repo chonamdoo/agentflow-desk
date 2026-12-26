@@ -1,17 +1,20 @@
 import { type BrowserServerMessage, CAPABILITIES_SCHEMA, type Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, renderHook, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useSessionBrowser } from "@/components/workbench/browser/use-session-browser";
 import { BrowserPanel } from "@/components/workbench/browser-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { openBrowserSocket } from "@/lib/api/browser-channel";
 import type { BrowserChannel, BrowserConnection } from "@/lib/api/feature-apis";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 
 function createFakeChannel() {
   const messageListeners = new Set<(m: BrowserServerMessage) => void>();
@@ -129,20 +132,26 @@ describe("BrowserPanel and useSessionBrowser guards", () => {
     view.unmount();
 
     const closedFake = createFakeChannel();
+    const initialLanguage = useLocaleStore.getState().language;
+    useLocaleStore.setState({ language: "en" });
     useConnectionStore.setState({ disconnected: true });
-    mountWithSnapshot(
-      <BrowserPanel sessionId="s-off" />,
-      makeBrowserClient(() => closedFake.channel),
-    );
-    act(() => {
-      closedFake.emit({ type: "state", viewerId: "v1", watching: false, open: false, tabs: [] });
-    });
-    expect(
-      (screen.getByRole("button", { name: /Open browser/ }) as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByRole("button", { name: /Dev servers/ }) as HTMLButtonElement).disabled,
-    ).toBe(true);
+    try {
+      mountWithSnapshot(
+        <BrowserPanel sessionId="s-off" />,
+        makeBrowserClient(() => closedFake.channel),
+      );
+      act(() => {
+        closedFake.emit({ type: "state", viewerId: "v1", watching: false, open: false, tabs: [] });
+      });
+      expect(
+        (screen.getByRole("button", { name: /Open browser/ }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByRole("button", { name: /Dev servers/ }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    } finally {
+      useLocaleStore.setState({ language: initialLanguage });
+    }
   });
 
   it("does not reconnect inside closeBrowser until the server broadcasts tabs: []", async () => {
@@ -188,5 +197,111 @@ describe("BrowserPanel and useSessionBrowser guards", () => {
       fakes[0]?.emit({ type: "tabs", tabs: [] });
     });
     expect(openChannel).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a fatal error with reconnect for any stopped error code, keeps 401 sign-in title, and leaves transient errors as toasts", async () => {
+    class FakeSocket {
+      static instances: FakeSocket[] = [];
+      static OPEN = 1;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(readonly url: string) {
+        FakeSocket.instances.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+        this.onclose?.();
+      }
+    }
+
+    const initialLanguage = useLocaleStore.getState().language;
+    useLocaleStore.setState({ language: "ko" });
+    FakeSocket.instances = [];
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "sign_in_required", message: "Desktop attach session required" },
+          }),
+          { status: 401 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "browser_disabled", message: "Disabled by host" },
+          }),
+          { status: 503 },
+        ),
+      );
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const flush = async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+
+    const available: Snapshot["capabilities"] = {
+      schema: CAPABILITIES_SCHEMA,
+      items: { "workbench.browser": { state: "available" } },
+    };
+    const client = makeBrowserClient((sessionId, opts) =>
+      openBrowserSocket("ws://127.0.0.1:1", sessionId, opts),
+    );
+
+    try {
+      const authView = mountWithSnapshot(<BrowserPanel sessionId="s-401" />, client, available);
+      act(() => {
+        FakeSocket.instances[0]?.close();
+      });
+      await flush();
+      const authBox = screen.getByTestId("browser-unavailable");
+      expect(authBox.textContent).toContain("다시 로그인한 뒤 브라우저 화면을 열어 주세요");
+      expect(authBox.textContent).toContain("Desktop attach session required");
+      expect(toastError).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "다시 연결" }));
+      expect(FakeSocket.instances).toHaveLength(2);
+      authView.unmount();
+
+      const disabledView = mountWithSnapshot(<BrowserPanel sessionId="s-503" />, client, available);
+      act(() => {
+        FakeSocket.instances[2]?.close();
+      });
+      await flush();
+      const disabledBox = screen.getByTestId("browser-unavailable");
+      expect(disabledBox.textContent).toContain("브라우저 화면을 열 수 없어요");
+      expect(disabledBox.textContent).toContain("Disabled by host");
+      expect(screen.getByRole("button", { name: "다시 연결" })).toBeTruthy();
+      expect(toastError).not.toHaveBeenCalled();
+      disabledView.unmount();
+
+      const transientView = mountWithSnapshot(
+        <BrowserPanel sessionId="s-transient" />,
+        client,
+        available,
+      );
+      const liveSocket = FakeSocket.instances[3];
+      act(() => {
+        if (!liveSocket) throw new Error("missing socket");
+        liveSocket.readyState = FakeSocket.OPEN;
+        liveSocket.onopen?.();
+        liveSocket.onmessage?.({
+          data: JSON.stringify({ type: "error", code: "rate_limited", message: "Try again" }),
+        });
+      });
+      expect(screen.queryByTestId("browser-unavailable")).toBeNull();
+      expect(toastError).toHaveBeenCalledWith("브라우저", { description: "Try again" });
+      transientView.unmount();
+    } finally {
+      useLocaleStore.setState({ language: initialLanguage });
+      vi.unstubAllGlobals();
+    }
   });
 });

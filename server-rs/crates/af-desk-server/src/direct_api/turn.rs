@@ -3,17 +3,17 @@ use serde_json::Value;
 
 use super::types::{DirectApiResponse, DirectApiStopReason};
 
-pub(crate) enum DirectApiNextStep {
+pub enum DirectApiNextStep {
     Answer,
     RunTools,
 }
 
-pub(crate) struct DirectApiUnfinishedResponse {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
+pub struct DirectApiUnfinishedResponse {
+    pub code: &'static str,
+    pub message: String,
 }
 
-pub(crate) fn next_step(
+pub fn next_step(
     response: &DirectApiResponse,
 ) -> Result<DirectApiNextStep, DirectApiUnfinishedResponse> {
     let (code, what) = match response.stop_reason {
@@ -43,18 +43,18 @@ fn is_effort_value(value: &Value) -> bool {
     !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty())
 }
 
-pub(crate) fn body_requests_effort(body: &Value) -> bool {
+pub fn body_requests_effort(body: &Value) -> bool {
     ["/effort", "/input/effort", "/modelSelection/effort"]
         .iter()
         .filter_map(|pointer| body.pointer(pointer))
         .any(is_effort_value)
 }
 
-pub(crate) fn requests_effort(effort: Option<&str>) -> bool {
+pub fn requests_effort(effort: Option<&str>) -> bool {
     effort.is_some_and(|text| !text.trim().is_empty())
 }
 
-pub(crate) fn effort_unsupported_error() -> DbError {
+pub fn effort_unsupported_error() -> DbError {
     DbError::InvalidInput {
         code: "direct_api_effort_unsupported",
         message: "Direct API runtimes do not support reasoning effort; send the message without it"

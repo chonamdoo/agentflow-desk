@@ -9,19 +9,19 @@ use crate::policy_shadow::TurnProvenance;
 
 const NOTICE: &str = "The server stopped before the previous turn finished. Some of the work may already be done. Check the files and current state first, then continue without repeating completed work.";
 
-pub(crate) type ResumeInput = (String, Vec<SavedChatAttachment>, TurnProvenance);
+pub type ResumeInput = (String, Vec<SavedChatAttachment>, TurnProvenance);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RecoverySource {
+pub enum RecoverySource {
     Unchanged,
     Turn(Option<String>),
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     !crate::mcp_schema_compat::is_class_b_off()
 }
 
-pub(crate) fn input_after_restart(
+pub fn input_after_restart(
     db: &DeskDb,
     session_id: &str,
     data_dir: &Path,

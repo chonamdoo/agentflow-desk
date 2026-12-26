@@ -274,8 +274,8 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
     case "session.deleted": {
       const deletedId = env.payload.sessionId;
       const prev = snap.sessions.find((s) => s.id === deletedId);
-      next.sessions = snap.sessions.filter((s) => s.id !== deletedId);
       if (prev) {
+        next.sessions = snap.sessions.filter((s) => s.id !== deletedId);
         if (prev.archivedAt && prev.role !== "orchestrator") {
           next.archivedSessionCounts = shiftArchivedCount(
             snap.archivedSessionCounts,

@@ -12,7 +12,6 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use super::projects::{list_folder_tree, read_slash_commands_for_context};
-use crate::orchestration::pm_work::READ_BOARD_MAX_AGE;
 #[cfg(windows)]
 use crate::routes_batch1::resolve_contained_path;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -28,7 +27,8 @@ fn with_limit_resume(
     session: &SessionRecord,
 ) -> Result<Value, DbError> {
     let mut detail = serde_json::to_value(session)?;
-    detail["limitResume"] = crate::limit_resume::view(db, data_dir, &session.id)?;
+    detail["limitResume"] =
+        crate::session_extensions::limit_resume_view(db, data_dir, &session.id)?;
     Ok(detail)
 }
 
@@ -42,22 +42,20 @@ async fn work_tasks_view(
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
         return Ok(None);
     }
-    let Some(snapshot) = work_tasks
-        .load(
+    let Some((project_id, view)) = work_tasks
+        .load_session_view(
             ctx.db,
             ctx.data_dir,
             session_id,
             ctx.host_mode != HostMode::Normal,
-            READ_BOARD_MAX_AGE,
         )
         .await?
     else {
         return Ok(None);
     };
-    let project_id = snapshot.project_id.clone();
     let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
-    Ok(allowed.then(|| snapshot.to_json(chrono::Utc::now())))
+    Ok(allowed.then_some(view))
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {

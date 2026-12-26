@@ -151,6 +151,7 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
       "p-storefront",
       { text: "offline draft must survive", attachments: [] },
       "queue",
+      { clientMessageId: expect.any(String) },
     );
     await waitFor(() => expect(getDraft(useComposerStore.getState(), session.id).text).toBe(""));
   });

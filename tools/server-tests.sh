@@ -61,6 +61,9 @@ case "$TARGET_DIR" in
 esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
+WARM_JOBS="$FALLBACK_CPUS"
+SCCACHE_MANAGED=0
+unset CARGO_BUILD_BUILD_DIR
 JOBS=(prepare plain server_build server_warm other_build other_warm feature_build server other nested)
 for job in "${JOBS[@]}"; do
   printf -v "STATE_$job" '%s' pending
@@ -548,7 +551,7 @@ cargo_names() {
     | @tsv' > "$map" || die "cargo 의 JSON 출력을 읽지 못했습니다 ($pkg)."
   [ -s "$map" ] || die "cargo 가 만든 시험 실행 파일이 0개입니다 ($pkg)."
 
-  awk -F '\t' -v pkg="$pkg" '
+  awk -F '\t' -v pkg="$pkg" -v suites="$SUITE_PKGS" -v suite="$MERGED_BIN" '
     NR == FNR { label[$1] = $2; next }
     /^ +Running .*\)$/ {
       file = $0
@@ -563,14 +566,42 @@ cargo_names() {
     /: test$/ {
       if (current == "") { print "FAIL: 실행 파일을 알 수 없는 시험: " $0 > "/dev/stderr"; exit 1 }
       sub(/: test$/, "")
-      print pkg, current, $0
+      target = current
+      name = $0
+      if (target == suite && index(suites, " " pkg " ")) {
+        at = index(name, "::")
+        if (!at) { print "FAIL: 파일 이름이 없는 합친 시험: " name > "/dev/stderr"; exit 1 }
+        target = substr(name, 1, at - 1)
+        name = substr(name, at + 2)
+      }
+      print pkg, target, name
     }
   ' "$map" "$raw" || die "cargo 시험 목록을 읽지 못했습니다 ($pkg)."
+}
+
+use_sccache() {
+  if [ "${AF_SCCACHE_OFF:-0}" = 1 ] || [ "${AFDESK_B_OFF:-0}" = 1 ] || [ "${AF_B_OFF:-0}" = 1 ]; then
+    [ -n "${RUSTC_WRAPPER+x}" ] || export RUSTC_WRAPPER=""
+    return 0
+  fi
+  [ -z "${RUSTC_WRAPPER+x}" ] || return 0
+  [ -z "${CARGO_BUILD_RUSTC_WRAPPER+x}" ] || return 0
+  command -v sccache >/dev/null 2>&1 || return 0
+  export RUSTC_WRAPPER="sccache"
+  unset CARGO_INCREMENTAL
+  unset CARGO_BUILD_INCREMENTAL
+  export CARGO_PROFILE_DEV_INCREMENTAL="${CARGO_PROFILE_DEV_INCREMENTAL:-false}"
+  export CARGO_PROFILE_TEST_INCREMENTAL="${CARGO_PROFILE_TEST_INCREMENTAL:-false}"
+  export CARGO_PROFILE_DEV_CODEGEN_UNITS="${CARGO_PROFILE_DEV_CODEGEN_UNITS:-256}"
+  export CARGO_PROFILE_TEST_CODEGEN_UNITS="${CARGO_PROFILE_TEST_CODEGEN_UNITS:-256}"
+  export SCCACHE_IGNORE_SERVER_IO_ERROR="${SCCACHE_IGNORE_SERVER_IO_ERROR:-1}"
+  SCCACHE_MANAGED=1
 }
 
 list_feature_line() {
   local index="$1" raw="$WORK_DIR/feature.list"
   local -x CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
+  local -x CARGO_BUILD_BUILD_DIR="$TARGET_DIR"
   cargo_names "${FEATURE_PKGS[$index]}" "${FEATURE_FLAGS[$index]}" "${FEATURE_FILTERS[$index]}" > "$raw"
   [ -s "$raw" ] \
     || die "기능 줄이 고른 시험이 0건입니다: -p ${FEATURE_PKGS[$index]} ${FEATURE_FLAGS[$index]}"
@@ -688,10 +719,14 @@ build_group() {
 }
 
 warm_group() {
-  cargo nextest list --cargo-metadata "$WORK_DIR/cargo.json" \
-    --binaries-metadata "$WORK_DIR/$1.binaries.json" -E "$2" \
-    --message-format oneline --color never > /dev/null \
-    || { echo "FAIL: nextest 묶음 $1 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2; return 1; }
+  local group="$1" built="$WORK_DIR/$1.binaries.json" paths="$WORK_DIR/$1.warm.paths"
+  if ! jq -ej '[."rust-binaries"[]? | ."binary-path" | select(type == "string")] | unique | map(. + "\u0000") | add' \
+      "$built" > "$paths" \
+    || [ ! -s "$paths" ] \
+    || ! xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
+    echo "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2
+    return 1
+  fi
 }
 
 run_once() {
@@ -701,9 +736,12 @@ run_once() {
 test_group() {
   local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
   [ -z "$TEST_TMP_DIR" ] || local -x TMPDIR="$TEST_TMP_DIR"
-  cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
-    --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
-    --profile "$group" --retries 0 --no-tests fail --test-threads "$threads" || rc=$?
+  (
+    [ "$SCCACHE_MANAGED" != 1 ] || unset RUSTC_WRAPPER
+    cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
+      --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
+      --profile "$group" --retries 0 --no-tests fail --test-threads "$threads"
+  ) || rc=$?
   if [ -f "$report/$group/junit.xml" ]; then
     mkdir -p "$report/default"
     cp "$report/$group/junit.xml" "$report/default/junit-$group.xml"
@@ -730,7 +768,7 @@ job_server_build() {
 job_server_warm() {
   local rc=0
   run_once "$TARGET_DIR/debug/$SERVER_PKG" &
-  warm_group server "$(group_expr server)" || rc=$?
+  warm_group server || rc=$?
   wait
   return "$rc"
 }
@@ -744,7 +782,7 @@ job_other_build() {
 }
 
 job_other_warm() {
-  warm_group other "($OTHER_EXPR)"
+  warm_group other
 }
 
 job_feature_build() {
@@ -752,7 +790,8 @@ job_feature_build() {
   local -a args=()
   while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
     read -r -a args <<< "${FEATURE_FLAGS[$index]}"
-    CARGO_TARGET_DIR="$NESTED_TARGET_DIR" cargo test --locked --manifest-path "$MANIFEST" \
+    CARGO_TARGET_DIR="$NESTED_TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
+      cargo test --locked --manifest-path "$MANIFEST" \
       -p "${FEATURE_PKGS[$index]}" "${args[@]}" -- --list > /dev/null
     index=$((index + 1))
   done
@@ -772,7 +811,8 @@ run_feature_line() {
     args+=(-- "${filters[@]}")
   fi
   echo "==> 기능 줄: cargo test -p $pkg ${args[*]}"
-  CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false CARGO_TARGET_DIR="$NESTED_TARGET_DIR" \
+  CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false \
+    CARGO_TARGET_DIR="$NESTED_TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
     cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
     > "$out" 2>&1 || rc=$?
   cat "$out"
@@ -906,6 +946,7 @@ resolve_threads() {
     cpus="$FALLBACK_CPUS"
     echo "CPU 수를 알 수 없어 $cpus 로 계산합니다: $reason" >&2
   fi
+  WARM_JOBS="$cpus"
   SERVER_THREADS=$((cpus * 2 / 3))
   OTHER_THREADS=$((cpus / 3))
   NESTED_THREADS=1
@@ -1035,6 +1076,7 @@ run_all() {
   return "$status"
 }
 
+use_sccache
 load_merged
 load_ssot
 load_nested

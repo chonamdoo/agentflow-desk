@@ -155,6 +155,9 @@ test("an answer in progress and a running factory are named, then the answer sto
     await page.getByTestId("ambient-estop-btn").click();
     const dialog = page.getByRole("dialog", { name: "전체 봇 멈춤" });
     await expect(dialog.getByRole("button", { name: "취소" })).toBeFocused();
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect(actions).toBeFocused();

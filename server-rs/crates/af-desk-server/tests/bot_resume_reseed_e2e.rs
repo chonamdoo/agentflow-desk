@@ -93,11 +93,15 @@ impl DirectHarness {
         let cli = root.join("fake-provider.sh");
         write_executable(&cli, script);
         let state = Arc::new(Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock provider bin") = Some(cli);
+        *state
+            .env
+            .test_provider_bin
+            .lock()
+            .expect("lock provider bin") = Some(cli);
         let realtime = Arc::new(Batch4State::default());
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state.bot),
             realtime,
             data_dir,
         };

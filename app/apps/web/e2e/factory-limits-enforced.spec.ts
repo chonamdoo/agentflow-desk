@@ -245,6 +245,56 @@ test("limits saved in the settings change what the factory lets through", async 
     await page.getByTestId("autonomy-mode-button").click();
     await page.getByRole("dialog").getByRole("button", { name: "About Revise rounds" }).click();
     await expect(page.getByRole("tooltip")).toContainText("so this number has no effect now");
+
+    seed(77, {
+      stage: "held",
+      reason: "needs_human",
+      previous: {
+        stage: "building",
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000077",
+        run: "run-77",
+        run_confirmed_absent: false,
+      },
+    });
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-77`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-71`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    const retryResponse = page.waitForResponse(
+      (res) =>
+        res.url().endsWith("/factory/items/item-71/retry") && res.request().method() === "POST",
+    );
+    await page.getByTestId("factory-retry").click();
+    const retried = await retryResponse;
+    expect(retried.status()).toBe(200);
+    expect((await retried.json()).stage).toBe("verifying");
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Verifying");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+
+    seed(78, {
+      stage: "held",
+      reason: "needs_human",
+      previous: {
+        stage: "building",
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000078",
+        run: null,
+        run_confirmed_absent: true,
+      },
+    });
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-78`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    await expect(page.getByTestId("factory-retry")).toBeVisible();
+    const rebuildResponse = page.waitForResponse(
+      (res) =>
+        res.url().endsWith("/factory/items/item-78/retry") && res.request().method() === "POST",
+    );
+    await page.getByTestId("factory-retry").click();
+    const rebuilt = await rebuildResponse;
+    expect(rebuilt.status()).toBe(200);
+    expect((await rebuilt.json()).stage).toBe("queued");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
   } finally {
     await server.stop();
   }

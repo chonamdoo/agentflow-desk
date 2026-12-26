@@ -1,4 +1,10 @@
-import type { FactoryStatus, FactoryWorkItem, PipelineStep, WorkType } from "@codeden/contracts";
+import type {
+  FactoryStatus,
+  FactoryWorkItem,
+  PipelineStep,
+  Session,
+  WorkType,
+} from "@codeden/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, ArrowRight, RotateCcw, ShieldAlert } from "lucide-react";
 import type { ReactNode } from "react";
@@ -6,7 +12,7 @@ import { InfoHint } from "@/components/common/info-hint";
 import { StatusDot } from "@/components/common/status-dot";
 import { statusTone, type Tone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
   issueHelp,
@@ -264,12 +270,14 @@ function Revise({ count }: { count: number }) {
   );
 }
 
+const EMPTY_SESSIONS: Session[] = [];
+
 /** The live pipeline diagram of a software or dark factory. */
 export function PipelineDiagram({ f }: { f: FactoryStatus }) {
-  const { data } = useSnapshot();
+  const sessions = useSnapshotData((s) => s.sessions, EMPTY_SESSIONS);
   useI18n();
   const projectId = f.projectId;
-  const sessionStatus = new Map(data?.sessions.map((s) => [s.id, s.status]) ?? []);
+  const sessionStatus = new Map(sessions.map((s) => [s.id, s.status]));
   const toneOf = (w: FactoryWorkItem): Tone => {
     const status = w.activeSessionId ? sessionStatus.get(w.activeSessionId) : undefined;
     if (w.step === "merge") return w.stage === "watching" ? "running" : "waiting";

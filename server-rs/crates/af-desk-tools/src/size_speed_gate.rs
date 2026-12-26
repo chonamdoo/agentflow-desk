@@ -66,6 +66,7 @@ pub struct GateArgs {
     pub repo_root: Option<PathBuf>,
     pub budget_file: Option<PathBuf>,
     pub server_target_dir: Option<PathBuf>,
+    pub server_profile: Option<String>,
     pub gpui_target_dir: Option<PathBuf>,
     pub include_gpui: bool,
     pub size_only: bool,
@@ -110,6 +111,18 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
             "--repo-root" => p.repo_root = Some(next_path(&mut i)?),
             "--budget-file" => p.budget_file = Some(next_path(&mut i)?),
             "--server-target-dir" => p.server_target_dir = Some(next_path(&mut i)?),
+            "--server-profile" => {
+                let raw = next_arg_value(args, &mut i, f)?;
+                if raw.is_empty()
+                    || raw.starts_with('-')
+                    || !raw
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(format!("invalid profile name for {f}: {raw}"));
+                }
+                p.server_profile = Some(raw);
+            }
             "--gpui-target-dir" => p.gpui_target_dir = Some(next_path(&mut i)?),
             "--include-gpui" => p.include_gpui = true,
             "--size-only" => p.size_only = true,
@@ -293,10 +306,14 @@ fn resolve_target_dir(explicit: Option<&Path>, fallback: PathBuf) -> PathBuf {
     })
 }
 
-fn release_bin_path(target_dir: &Path, name: &str) -> PathBuf {
+fn profile_bin_path(target_dir: &Path, profile: &str, name: &str) -> PathBuf {
     target_dir
-        .join("release")
+        .join(profile)
         .join(format!("{name}{}", env::consts::EXE_SUFFIX))
+}
+
+fn release_bin_path(target_dir: &Path, name: &str) -> PathBuf {
+    profile_bin_path(target_dir, "release", name)
 }
 
 fn measure_server_via_runner(
@@ -727,7 +744,8 @@ fn check_sizes(
         args.gpui_target_dir.as_deref(),
         repo_root.join("experiments/desk-gpui/target"),
     );
-    let server_path = release_bin_path(&srv_dir, "af-desk-server");
+    let server_profile = args.server_profile.as_deref().unwrap_or("release");
+    let server_path = profile_bin_path(&srv_dir, server_profile, "af-desk-server");
     let server_len = fs::metadata(&server_path)
         .map_err(|e| format!("size-gate FAIL: missing {} ({e})", server_path.display()))?
         .len();
@@ -780,7 +798,8 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
             parsed.server_target_dir.as_deref(),
             repo_root.join("server-rs/target"),
         );
-        let server_bin = release_bin_path(&server_target, "af-desk-server");
+        let server_profile = parsed.server_profile.as_deref().unwrap_or("release");
+        let server_bin = profile_bin_path(&server_target, server_profile, "af-desk-server");
         let migrations_dir = repo_root.join("server-rs/crates/af-desk-db/migrations");
 
         let sb = &budgets.server;
@@ -807,7 +826,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         let _ = writeln!(
             stdout,
-            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--hotpath-iterations <N>] [--max-af-desk-server-bytes <N>] [--max-desk-gpui-bytes <N>]"
+            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--server-target-dir <dir>] [--server-profile <name>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--hotpath-iterations <N>] [--max-af-desk-server-bytes <N>] [--max-desk-gpui-bytes <N>]"
         );
         return 0;
     }
@@ -964,6 +983,52 @@ mod tests {
         let (mut out2, mut err2) = (Vec::new(), Vec::new());
         assert_eq!(run_cli(&fail_args, &mut out2, &mut err2), 1);
         assert!(String::from_utf8_lossy(&err2).contains("violates ceiling <= 127 B"));
+
+        let dist_dir = root.join("server-rs/target/dist");
+        fs::create_dir_all(&dist_dir).expect("mkdir dist");
+        fs::write(
+            dist_dir.join(format!("af-desk-server{suffix}")),
+            vec![0u8; 64],
+        )
+        .expect("write dist bin");
+        let dist_args = vec![
+            "--repo-root".to_string(),
+            root.display().to_string(),
+            "--budget-file".to_string(),
+            budget_file.display().to_string(),
+            "--server-target-dir".to_string(),
+            root.join("server-rs/target").display().to_string(),
+            "--server-profile".to_string(),
+            "dist".to_string(),
+            "--gpui-target-dir".to_string(),
+            root.join("gpui-target").display().to_string(),
+            "--size-only".to_string(),
+        ];
+        let (mut out3, mut err3) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_cli(&dist_args, &mut out3, &mut err3),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err3)
+        );
+        assert!(String::from_utf8_lossy(&out3).contains("64 B"));
+
+        for bad in ["", "../dist", "--size-only"] {
+            let bad_args = vec![
+                "--repo-root".to_string(),
+                root.display().to_string(),
+                "--server-profile".to_string(),
+                bad.to_string(),
+                "--size-only".to_string(),
+            ];
+            let (mut bo, mut be) = (Vec::new(), Vec::new());
+            assert_eq!(run_cli(&bad_args, &mut bo, &mut be), 2, "bad={bad}");
+            assert!(
+                String::from_utf8_lossy(&be).contains("invalid profile name for --server-profile"),
+                "bad={bad} stderr={}",
+                String::from_utf8_lossy(&be)
+            );
+        }
     }
 
     #[test]

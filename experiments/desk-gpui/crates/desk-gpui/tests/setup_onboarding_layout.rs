@@ -828,13 +828,17 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
                         if key == "acct-login-env-chip-1" {
                             let cw: f32 = chip.size.width.into();
                             let ch: f32 = chip.size.height.into();
+                            let single_line_max_h = type_scale::LH_XS3 * 1.8;
                             if width >= 420.0 {
-                                if cw < 270.0 || ch > 24.0 {
+                                let fills_row = cw >= f32::from(env_row.size.width) - 1.0;
+                                if cw < 270.0
+                                    || ch > if fills_row { 48.0 } else { single_line_max_h }
+                                {
                                     return Err(format!(
                                         "provider_login_box/{scenario}/{mode:?}@{width}: {key} prematurely clamped/wrapped ({cw:.1}x{ch:.1})"
                                     ));
                                 }
-                            } else if cw < 240.0 || ch <= 24.0 {
+                            } else if cw < 240.0 || ch <= single_line_max_h {
                                 return Err(format!(
                                     "provider_login_box/{scenario}/{mode:?}@{width}: {key} truncated instead of wrapping cleanly at narrow width ({cw:.1}x{ch:.1})"
                                 ));

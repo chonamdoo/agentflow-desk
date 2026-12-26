@@ -71,7 +71,7 @@ pub struct SshAttachError {
 }
 
 impl SshAttachError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -525,7 +525,7 @@ impl SshAttachManager {
         matched
     }
 
-    pub(crate) fn session_subscription(
+    pub fn session_subscription(
         &self,
         session_id: &str,
     ) -> Option<crate::auth::SessionSubscription> {

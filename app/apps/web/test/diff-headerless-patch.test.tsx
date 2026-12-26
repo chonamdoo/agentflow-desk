@@ -35,6 +35,10 @@ it("헤더 없는 패치가 있어도 대화가 열린다", async () => {
         file("src/total.ts", "modify", hunk),
         file("src/empty.ts", "add", ""),
         file("src/bare.ts", "add", "+export const bare = true;"),
+        file("src/new.ts", "add", "diff --git a/n b/n\n--- /dev/null\n+++ b/n"),
+        file("src/moved.ts", "rename", "diff --git a/m b/m\n--- a/m\n+++ b/m"),
+        file("src/logo.png", "modify", "diff --git a/l b/l\nBinary files a/l and b/l differ\n"),
+        file("src/run.sh", "modify", "diff --git a/r b/r\nold mode 100644\nnew mode 100755\n"),
         file("src/two.ts", "modify", oneFile("a.ts") + oneFile("b.ts")),
         file("src/blank.ts", "modify", `--- \n+++ \n${hunk}`),
         file("src/query.sql", "modify", "--- old comment\n+++ new value"),
@@ -67,6 +71,10 @@ it("헤더 없는 패치가 있어도 대화가 열린다", async () => {
   expect(screen.getByText(/the checkout e2e test fails about 1 in 5 runs/)).toBeTruthy();
   expect(card("src/empty.ts")?.textContent).toContain("src/empty.ts");
   expect(card("src/bare.ts")?.textContent).toContain("+export const bare = true;");
+  expect(card("src/new.ts")?.textContent).toContain("No changed lines to show");
+  expect(card("src/moved.ts")?.textContent).not.toContain("No changed lines to show");
+  expect(card("src/logo.png")?.textContent).not.toContain("No changed lines to show");
+  expect(card("src/run.sh")?.textContent).not.toContain("No changed lines to show");
   expect(card("src/two.ts")?.textContent).toContain("+const total = 1;");
   expect(card("src/two.ts")?.textContent).not.toContain("+++ b/a.ts");
   expect(card("src/query.sql")?.textContent).toContain("--- old comment");

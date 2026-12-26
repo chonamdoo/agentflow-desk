@@ -190,10 +190,6 @@ impl AccountFailureClass {
     pub const fn is_transient_recheckable(self) -> bool {
         matches!(self, Self::AuthCheckDelayed | Self::NetworkError)
     }
-
-    pub const fn preserves_login(self) -> bool {
-        !matches!(self, Self::CliAuthExpired)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
