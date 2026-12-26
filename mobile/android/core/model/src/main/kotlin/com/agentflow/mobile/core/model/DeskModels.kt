@@ -33,6 +33,7 @@ data class BotSummary(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
     @kotlinx.serialization.Transient val hasServerSlug: Boolean = false,
 ) {
     val isPaused: Boolean
@@ -884,12 +885,13 @@ data class ProjectSessionSummary(
     val updatedAtEpochMs: Long = 0L,
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
+    val archivedAt: String? = null,
 ) {
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
 
     val isArchived: Boolean
-        get() = status.trim().equals("archived", ignoreCase = true)
+        get() = !archivedAt.isNullOrBlank() || status.trim().equals("archived", ignoreCase = true)
 
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")

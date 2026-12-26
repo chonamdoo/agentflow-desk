@@ -191,6 +191,7 @@ object DeskMappers {
             provider = dto.provider?.takeIf { it.isNotBlank() },
             model = dto.model?.takeIf { it.isNotBlank() },
             writeMode = dto.writeMode?.trim()?.takeIf { it.isNotEmpty() },
+            projectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -1028,6 +1029,7 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
+            archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
         )
     }
 

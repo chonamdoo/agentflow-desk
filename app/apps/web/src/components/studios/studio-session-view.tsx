@@ -36,7 +36,13 @@ export type StudioPaletteKey =
   | "violet"
   | "stone";
 
-export type StudioSessionStatus = "idle" | "running" | "needs_review" | "stopped" | "failed";
+export type StudioSessionStatus =
+  | "idle"
+  | "not_executed"
+  | "running"
+  | "needs_review"
+  | "stopped"
+  | "failed";
 
 export type StudioEffortLevel = "low" | "medium" | "high";
 
@@ -99,7 +105,7 @@ export interface StudioSessionItem {
   model: string;
   provider: string;
   effort: StudioEffortLevel;
-  contextUsedPct: number;
+  contextUsedPct?: number | null;
   activeCount: number;
   updatedAt: string;
 }
@@ -156,6 +162,7 @@ const EFFORT_LABELS: Record<StudioEffortLevel, string> = {
 
 const SESSION_STATUS_LABELS: Record<StudioSessionStatus, string> = {
   idle: "대기",
+  not_executed: "실행되지 않음",
   running: "진행 중",
   needs_review: "검수 필요",
   stopped: "중지됨",
@@ -212,11 +219,17 @@ export function StudioSessionView({
     deliverables.find((item) => item.id === selectedArtifactId) ?? deliverables[0] ?? null;
   const selectedEvidence = evidence.find((item) => item.id === selectedEvidenceId) ?? null;
 
-  const clampedContextPct = Math.max(0, Math.min(100, Math.round(session.contextUsedPct)));
+  const isNotExecuted = session.status === "not_executed";
+  const clampedContextPct =
+    !isNotExecuted &&
+    typeof session.contextUsedPct === "number" &&
+    Number.isFinite(session.contextUsedPct)
+      ? Math.max(0, Math.min(100, Math.round(session.contextUsedPct)))
+      : null;
   const contextToneClass =
-    clampedContextPct >= 90
+    clampedContextPct !== null && clampedContextPct >= 90
       ? "border-[color-mix(in_oklch,var(--status-failed)_40%,transparent)] bg-status-failed/12 text-status-failed"
-      : clampedContextPct >= 75
+      : clampedContextPct !== null && clampedContextPct >= 75
         ? "border-[color-mix(in_oklch,var(--status-waiting)_40%,transparent)] bg-status-waiting/12 text-status-waiting"
         : "border-border bg-[var(--s2,var(--muted))] text-muted-foreground";
 
@@ -282,9 +295,15 @@ export function StudioSessionView({
     }
   };
 
-  const modelChoices = availableModels.some((item) => item.id === selectedModel)
-    ? availableModels
-    : [{ id: selectedModel, label: selectedModel, provider: session.provider }, ...availableModels];
+  const hasSelectedModel = !isNotExecuted && selectedModel.trim().length > 0;
+  const modelChoices = isNotExecuted
+    ? []
+    : !hasSelectedModel || availableModels.some((item) => item.id === selectedModel)
+      ? availableModels
+      : [
+          { id: selectedModel, label: selectedModel, provider: session.provider },
+          ...availableModels,
+        ];
 
   return (
     <section
@@ -695,47 +714,53 @@ export function StudioSessionView({
               disabled={!canAttach}
               onClick={() => fileInputRef.current?.click()}
             />
-            <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-              <select
-                aria-label="모델 선택"
-                value={selectedModel}
-                disabled={!canSend}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-              >
-                {modelChoices.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="추론 강도"
-                value={selectedEffort}
-                disabled={!canSend}
-                onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
-                className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-              >
-                {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
-                  <option key={level} value={level}>
-                    {EFFORT_LABELS[level]}
-                  </option>
-                ))}
-              </select>
-
-              <span
-                data-testid="context-window-pill"
-                className={cn(
-                  "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                  contextToneClass,
+            {!isNotExecuted && (
+              <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+                {modelChoices.length > 0 && (
+                  <select
+                    aria-label="모델 선택"
+                    value={selectedModel}
+                    disabled={!canSend}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+                  >
+                    {modelChoices.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
                 )}
-              >
-                문맥 {clampedContextPct}%
-              </span>
-            </div>
 
-            <div className="flex items-center gap-2">
+                <select
+                  aria-label="추론 강도"
+                  value={selectedEffort}
+                  disabled={!canSend}
+                  onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
+                  className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+                >
+                  {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
+                    <option key={level} value={level}>
+                      {EFFORT_LABELS[level]}
+                    </option>
+                  ))}
+                </select>
+
+                {clampedContextPct !== null && (
+                  <span
+                    data-testid="context-window-pill"
+                    className={cn(
+                      "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                      contextToneClass,
+                    )}
+                  >
+                    문맥 {clampedContextPct}%
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className={cn("flex items-center gap-2", isNotExecuted && "ml-auto")}>
               {session.status === "running" && (
                 <Button
                   type="button"

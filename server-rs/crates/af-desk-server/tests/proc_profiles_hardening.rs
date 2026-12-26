@@ -306,27 +306,44 @@ async fn estop_epoch_increments_monotonically_within_same_ms_and_interrupts_acti
     assert_eq!(db.get_estop_epoch().expect("initial epoch"), 0);
 
     let mut prev_epoch = 0i64;
-    let mut saw_same_ms_collision = false;
-    let mut prev_ts = -1i64;
     for step in 0..20 {
         let enabled = step % 2 == 0;
         let res = db.set_estop(enabled).expect("toggle estop");
         let epoch = res["estopEpoch"].as_i64().expect("estopEpoch");
         let updated_at = res["updatedAt"].as_i64().expect("updatedAt");
         assert_eq!(epoch, prev_epoch + 1, "estop_epoch must strictly increment");
-        if updated_at == prev_ts {
-            saw_same_ms_collision = true;
-        }
         let (flag, ts, stored_epoch) = db.get_estop_state().expect("get_estop_state");
         assert_eq!(flag, enabled);
         assert_eq!(ts, updated_at);
         assert_eq!(stored_epoch, epoch);
         prev_epoch = epoch;
-        prev_ts = updated_at;
+    }
+    let pinned_ms = 1_700_000_000_000i64;
+    let mut saw_same_ms_collision = false;
+    let mut prev_ts = -1i64;
+    for step in 0..20 {
+        let enabled = step % 2 == 0;
+        let res = db
+            .set_estop_at_for_test(enabled, pinned_ms)
+            .expect("toggle pinned estop");
+        let epoch = res["estopEpoch"].as_i64().expect("pinned epoch");
+        let updated_at = res["updatedAt"].as_i64().expect("pinned updatedAt");
+        assert_eq!(epoch, prev_epoch + 1, "step {step}");
+        assert_eq!(updated_at, pinned_ms, "step {step}");
+        let (flag, ts, stored_epoch) = db.get_estop_state().expect("pinned state");
+        assert_eq!(flag, enabled);
+        assert_eq!(ts, pinned_ms);
+        assert_eq!(ts, updated_at);
+        assert_eq!(stored_epoch, epoch);
+        if ts == prev_ts {
+            saw_same_ms_collision = true;
+        }
+        prev_epoch = epoch;
+        prev_ts = ts;
     }
     assert!(
         saw_same_ms_collision,
-        "20 tight toggles should exercise at least one same-millisecond timestamp collision"
+        "pinned toggles must share one stored millisecond timestamp"
     );
     drop(db);
     let _ = fs::remove_dir_all(&dir);

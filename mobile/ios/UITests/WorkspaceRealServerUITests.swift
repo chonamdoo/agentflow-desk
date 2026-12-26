@@ -53,7 +53,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
             XCTAssertEqual(editor.value as? String ?? "", expected)
             XCTAssertTrue(save.isEnabled)
             save.tap()
-            let saved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == false"), object: save)
+            let saved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == '저장' AND isEnabled == false"), object: save)
             XCTAssertEqual(XCTWaiter.wait(for: [saved], timeout: 10), .completed)
             let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: editor)
             XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)

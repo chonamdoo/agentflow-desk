@@ -166,14 +166,17 @@ internal fun ChatModelPicker(
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
-    var open by remember(threadId) { mutableStateOf(false) }
-    var effortSheetOpen by remember(threadId) { mutableStateOf(false) }
-    var reloadNonce by remember(threadId) { mutableIntStateOf(0) }
+    val host = LocalComposerUsage.current
+    val cacheKey = listOf(host?.hostId, host?.baseUrl, host?.pairedAt, threadId)
+    var open by remember(cacheKey) { mutableStateOf(false) }
+    var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
+    var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
+    var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
     val latestSelected by rememberUpdatedState(selected)
     val latestOnSelect by rememberUpdatedState(onSelect)
     val latestOnLoad by rememberUpdatedState(onLoad)
     val latestOnRefreshModels by rememberUpdatedState(onRefreshModels)
-    val snackbar = remember(threadId) { SnackbarHostState() }
+    val snackbar = remember(cacheKey) { SnackbarHostState() }
     val chipEnabled = enabled && threadId.isNotBlank()
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
@@ -229,12 +232,13 @@ internal fun ChatModelPicker(
     }
 
     if (open) {
-        var result by remember(threadId) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
-        var refreshing by remember(threadId) { mutableStateOf(false) }
-        var refreshNonce by remember(threadId) { mutableIntStateOf(0) }
-        var refreshRequest by remember(threadId) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
-        LaunchedEffect(threadId, reloadNonce) {
-            result = null
+        var refreshing by remember(cacheKey) { mutableStateOf(false) }
+        var refreshNonce by remember(cacheKey) { mutableIntStateOf(0) }
+        var refreshRequest by remember(cacheKey) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
+        LaunchedEffect(cacheKey, reloadNonce) {
+            if (result?.isFailure == true) {
+                result = null
+            }
             val loaded = latestOnLoad(threadId)
             ensureActive()
             result = loaded
@@ -243,7 +247,7 @@ internal fun ChatModelPicker(
                 reconcileSelectedModelWithCatalog(latestSelected, choices)?.let(latestOnSelect)
             }
         }
-        LaunchedEffect(threadId, refreshNonce) {
+        LaunchedEffect(cacheKey, refreshNonce) {
             val request = refreshRequest ?: return@LaunchedEffect
             val refreshFn = latestOnRefreshModels ?: run {
                 refreshing = false

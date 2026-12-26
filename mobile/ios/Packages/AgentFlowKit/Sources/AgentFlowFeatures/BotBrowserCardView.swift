@@ -60,7 +60,7 @@ public struct BotBrowserCardView: View {
                 if let url = activity.currentUrl, !url.isEmpty {
                     HStack(spacing: AgentFlowSpace.u1_5) {
                         Image(systemName: "lock.fill")
-                            .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                             .foregroundStyle(palette.fg3)
                         Text(url)
                             .font(AgentFlowFont.monoSmall)
@@ -68,8 +68,8 @@ public struct BotBrowserCardView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
-                    .padding(.horizontal, AgentFlowLegacySpace.v9)
-                    .padding(.vertical, AgentFlowLegacySpace.v5)
+                    .padding(.horizontal, AgentFlowSpace.u2_5)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(urlShape.fill(palette.sunk))
                     .overlay(urlShape.strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
@@ -91,7 +91,7 @@ public struct BotBrowserCardView: View {
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     Circle()
                                         .fill(palette.color(for: step.status.tone))
-                                        .frame(width: 7, height: 7)
+                                        .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
                                     Text(step.kind.labelKo)
                                         .font(AgentFlowFont.xxs.weight(.semibold))
                                         .foregroundStyle(palette.fg)
@@ -181,9 +181,9 @@ public struct BotBrowserCardView: View {
             .font(AgentFlowFont.xxxs.weight(.semibold))
             .foregroundStyle(textColor)
             .padding(.horizontal, AgentFlowSpace.u2)
-            .padding(.vertical, AgentFlowLegacySpace.v3)
-            .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: AgentFlowBorder.hairline))
+            .padding(.vertical, AgentFlowSpace.u1)
+            .background(Capsule(style: .continuous).fill(tint.opacity(AgentFlowOpacity.tintBg)))
+            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(AgentFlowOpacity.tintBorder), lineWidth: AgentFlowBorder.hairline))
             .accessibilityIdentifier("bot-browser-capability-pill")
     }
 
@@ -198,7 +198,7 @@ public struct BotBrowserCardView: View {
                     image
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: 190)
+                        .frame(maxWidth: .infinity, maxHeight: AgentFlowComponentSize.composerMinHeight * 2)
                         .clipShape(thumbShape)
                     Text("확대 보기")
                         .font(AgentFlowFont.xxxs.weight(.semibold))
@@ -232,97 +232,81 @@ public struct BotBrowserCardView: View {
 
     private func wallBanner(_ wall: BotBrowserWallAlert, palette: AgentFlowPalette) -> some View {
         let wallShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-        return HStack(spacing: 0) {
-            Rectangle()
-                .fill(palette.ember)
-                .frame(width: 4)
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                HStack(spacing: AgentFlowSpace.u1_5) {
-                    Text(UserFacingCopy.needsConfirmationLabel)
-                        .font(AgentFlowFont.xxxs.weight(.bold))
-                        .foregroundStyle(palette.emberInk)
-                        .padding(.horizontal, AgentFlowSpace.u2)
-                        .padding(.vertical, AgentFlowSpace.u0_5)
-                        .background(Capsule(style: .continuous).fill(palette.ember))
-                    Text(wall.wallKind.labelKo)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg2)
-                    Spacer(minLength: 0)
-                }
-                Text(BotBrowserWallAlert.canonicalTitleKo)
-                    .font(AgentFlowFont.ui.weight(.semibold))
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                Text(UserFacingCopy.needsConfirmationLabel)
+                    .font(AgentFlowFont.xxxs.weight(.bold))
                     .foregroundStyle(palette.fg)
-                Text(wall.url)
-                    .font(AgentFlowFont.monoXxs)
-                    .foregroundStyle(palette.fg3)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                Text(wall.message)
-                    .font(AgentFlowFont.xxs)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u0_5)
+                    .background(Capsule(style: .continuous).fill(palette.sel))
+                Text(wall.wallKind.labelKo)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Button {
-                        onResolveWall?("finish", wall.runId)
-                    } label: {
-                        Text("작업 끝내기").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(!canResolveWall || onResolveWall == nil)
-                    .accessibilityIdentifier("bot-browser-wall-finish")
-
-                    Button {
-                        wallDismissedLater = true
-                    } label: {
-                        Text("나중에").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .accessibilityIdentifier("bot-browser-wall-later")
-                }
+                Spacer(minLength: 0)
             }
-            .padding(AgentFlowSpace.u3)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(BotBrowserWallAlert.canonicalTitleKo)
+                .font(AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+            Text(wall.url)
+                .font(AgentFlowFont.monoXxs)
+                .foregroundStyle(palette.fg3)
+                .lineLimit(2)
+                .truncationMode(.middle)
+            Text(wall.message)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: AgentFlowSpace.u2) {
+                Button {
+                    wallDismissedLater = true
+                } label: {
+                    Text("나중에").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .accessibilityIdentifier("bot-browser-wall-later")
+
+                Button {
+                    onResolveWall?("finish", wall.runId)
+                } label: {
+                    Text("작업 끝내기").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(!canResolveWall || onResolveWall == nil)
+                .accessibilityIdentifier("bot-browser-wall-finish")
+            }
         }
-        .background(wallShape.fill(palette.ember.opacity(0.10)))
-        .clipShape(wallShape)
-        .overlay(wallShape.strokeBorder(palette.ember.opacity(0.45), lineWidth: AgentFlowBorder.hairline))
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(wallShape.fill(palette.hov))
+        .overlay(wallShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .accessibilityIdentifier("bot-browser-wall-banner")
     }
 
     private func screenshotPreviewSheet(palette: AgentFlowPalette) -> some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: AgentFlowSpace.u3) {
-                    if let url = activity.currentUrl {
-                        Text(url)
-                            .font(AgentFlowFont.monoSmall)
-                            .foregroundStyle(palette.fg2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if let data = screenshotData, let image = platformImage(from: data) {
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
-                    }
+        NaraSheet(
+            title: "브라우저 화면",
+            onClose: { isPreviewSheetPresented = false },
+            footerTitle: NaraCopy.closeAction,
+            onFooterAction: { isPreviewSheetPresented = false }
+        ) {
+            VStack(spacing: AgentFlowSpace.u3) {
+                if let url = activity.currentUrl {
+                    Text(url)
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u4)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
-            }
-            .background(palette.bg.ignoresSafeArea())
-            .navigationTitle("브라우저 화면")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("닫기") { isPreviewSheetPresented = false }
+                if let data = screenshotData, let image = platformImage(from: data) {
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
                 }
             }
+            .padding(.bottom, AgentFlowSpace.u2)
         }
-        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 
     private func platformImage(from data: Data) -> Image? {
