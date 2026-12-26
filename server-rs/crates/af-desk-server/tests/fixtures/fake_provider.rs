@@ -70,7 +70,7 @@ async fn fetch_skill(server: &Value) -> Result<String> {
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skills_get","arguments":{"name":"tdd"}}});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skills_get","arguments":{"name":"codebase-design"}}});
     let out = tokio::time::timeout(Duration::from_secs(10), async {
         child
             .stdin

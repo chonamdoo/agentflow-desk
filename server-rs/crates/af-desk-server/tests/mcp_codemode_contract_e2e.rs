@@ -67,8 +67,11 @@ fn published_skills_discovery_and_verified_read_satisfy_codemode_contract() {
     assert_eq!(page.get("nextCursor"), Some(&Value::Null));
     let unfiltered = call("search_skills", json!({"stacks":["rust"],"limit":1}));
     assert_eq!(unfiltered.get("query"), Some(&Value::Null));
-    let search = call("search_skills", json!({"query":"tdd","limit":1}));
-    assert_eq!(search["query"], "tdd");
+    let search = call(
+        "search_skills",
+        json!({"query":"codebase-design","limit":1}),
+    );
+    assert_eq!(search["query"], "codebase-design");
     let hit = &search["skills"][0];
     let result = call(
         "skills_get",
@@ -868,13 +871,13 @@ async fn delegated_read_only_bot_fetches_its_pinned_skill() {
         "subagentConfig":{"mode":"manual","subAgents":[{"harness":"claude","model":"claude-sonnet-5-5","role":"reviewer"}]}
     })).await.unwrap();
     assert_eq!(status, StatusCode::CREATED, "{bot}");
-    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.0.0")
+    let release = af_skill_bundle::registry::find_reviewed_release("codebase-design", "1.0.0")
         .unwrap()
         .unwrap();
     let (status, installed) = request(
         Method::POST,
         "/api/bots/review/skills/install-release",
-        json!({"id":"tdd","version":"1.0.0","expectedTreeSha256":release.release.tree.sha256}),
+        json!({"id":"codebase-design","version":"1.0.0","expectedTreeSha256":release.release.tree.sha256}),
     )
     .await
     .unwrap();
@@ -890,7 +893,7 @@ async fn delegated_read_only_bot_fetches_its_pinned_skill() {
     let record = wait_for_record_file(&record_path).await;
     let payload = record.to_string();
     assert!(payload.contains("Inspect the pinned release") && payload.contains("max_depth=1"));
-    assert!(payload.contains("<<<skill-mcp tdd "));
+    assert!(payload.contains("<<<skill-mcp codebase-design "));
     assert!(
         !payload.contains(
             release
@@ -1169,7 +1172,7 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
     use af_desk_server::agent_instructions::{
         AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER,
     };
-    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.1.0")
+    let release = af_skill_bundle::registry::find_reviewed_release("codebase-design", "1.0.0")
         .unwrap()
         .unwrap();
     let digest = sha256_lower_hex(release.raw_skill_md);
@@ -1195,12 +1198,15 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
                 ("AFDESK_B_OFF", off.then_some("1")),
             ];
             let srv = spawn_server_subprocess(&root, Some(&fake_provider), &env).await;
-            let task = "Implement a Rust parser with tdd unit tests";
+            let task = "Implement a Rust parser with codebase-design";
             send_provider_task(&root, &srv, provider, task).await;
             let record = wait_for_record_file(&record_path).await;
             let payload = record.to_string();
             assert!(payload.contains(task), "{provider}");
-            assert!(!payload.contains(body_heading), "{provider} eager tdd body");
+            assert!(
+                !payload.contains(body_heading),
+                "{provider} eager codebase-design body"
+            );
             if off {
                 assert_eq!(record.get("skillServer"), Some(&Value::Null), "{provider}");
                 assert!(record.get("fetchedDigest").is_none());
@@ -1214,7 +1220,7 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
                 }
             } else {
                 assert!(
-                    payload.contains("<<<skill-mcp tdd "),
+                    payload.contains("<<<skill-mcp codebase-design "),
                     "{provider} lazy index"
                 );
                 assert!(
