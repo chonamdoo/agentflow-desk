@@ -4994,7 +4994,8 @@ mod verified_cli_process {
     use super::*;
     use af_qa_node::process_identity::{
         RestartReapOutcome, VerifiedCliProcessIdentity, capture_verified_cli_process_identity,
-        probe_verified_cli_process_state,
+        is_process_group_alive, probe_verified_cli_process_state,
+        reap_verified_cli_process_group_async,
     };
     use std::io::Read;
 
@@ -5095,16 +5096,113 @@ mod verified_cli_process {
         if self_pgid <= 1 {
             return;
         }
-        let ident = capture_verified_cli_process_identity(self_pgid).expect("capture self pgid");
+        let (start_time, boot_id) = if self_pgid == self_pid {
+            assert!(
+                capture_verified_cli_process_identity(self_pgid).is_none(),
+                "capture must refuse self pid when self is its own pgid leader"
+            );
+            (None, None)
+        } else {
+            let ident =
+                capture_verified_cli_process_identity(self_pgid).expect("capture self pgid");
+            (ident.start_time, ident.boot_id)
+        };
         let expected = VerifiedCliProcessIdentity {
             pid: self_pgid,
             pgid: self_pgid,
-            start_time: ident.start_time,
-            boot_id: ident.boot_id,
+            start_time,
+            boot_id,
         };
         assert_eq!(
             probe_verified_cli_process_state(&expected),
             RestartReapOutcome::ClearMismatch
         );
+    }
+
+    struct GroupKillGuard(u32);
+
+    impl Drop for GroupKillGuard {
+        fn drop(&mut self) {
+            let _ = StdCommand::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{}", self.0)])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    #[tokio::test]
+    async fn reap_verified_cli_waits_and_sigkills_term_ignoring_child_after_leader_exit() {
+        let dir =
+            std::env::temp_dir().join(format!("af-qa-node-reap-child-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp_file = dir.join("child.tmp");
+        let ready_file = dir.join("child.pid");
+        let script = format!(
+            "/bin/sh -c 'trap \"\" TERM; printf \"%s\" \"$$\" > \"$1\" && mv \"$1\" \"$2\"; sleep 30' _ \"{tmp}\" \"{ready}\" >/dev/null 2>&1 </dev/null & exec sleep 30",
+            tmp = tmp_file.display(),
+            ready = ready_file.display(),
+        );
+        let mut leader = StdCommand::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn shell leader");
+        let leader_pid = leader.id();
+        let _kill_guard = GroupKillGuard(leader_pid);
+
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&ready_file)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "timed out waiting for TERM-ignoring child pid"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let ident = capture_verified_cli_process_identity(leader_pid)
+            .expect("capture shell leader identity");
+        let reaper = std::thread::spawn(move || {
+            let _ = leader.wait();
+        });
+
+        let grace = Duration::from_millis(250);
+        let started = std::time::Instant::now();
+        let outcome = reap_verified_cli_process_group_async(&ident, grace).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(outcome, RestartReapOutcome::Reaped);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "must wait through grace period before SIGKILL even if leader exits first (elapsed={elapsed:?})"
+        );
+        let _ = reaper.join();
+
+        let gone_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while is_process_group_alive(ident.pgid) {
+            let stat = process_stat(grandchild_pid);
+            if stat.is_empty() || stat.starts_with('Z') || stat.starts_with('z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < gone_deadline,
+                "TERM-ignoring grandchild pid={grandchild_pid} stat={stat} survived reap"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let final_stat = process_stat(grandchild_pid);
+        assert!(
+            final_stat.is_empty() || final_stat.starts_with('Z') || final_stat.starts_with('z'),
+            "TERM-ignoring grandchild must be dead after reap (stat={final_stat})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

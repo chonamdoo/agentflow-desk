@@ -4891,11 +4891,24 @@ where
             "agy acp 표준 입출력을 열 수 없습니다",
         ));
     };
-    let tracked_process = crate::providers::drivers::record_spawned_cli_process(
+    let tracked_process = match crate::providers::drivers::record_spawned_cli_process(
         request.cli_process_tracker.as_ref(),
         child_pgid,
     )
-    .await;
+    .await
+    {
+        Ok(tracked) => tracked,
+        Err(err) => {
+            drop(stdin);
+            drop(stdout);
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
+            pgid_guard.disarm();
+            return Err(err);
+        }
+    };
     let stderr_task = child
         .stderr
         .take()

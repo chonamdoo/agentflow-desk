@@ -3823,18 +3823,21 @@ async fn restart_never_signals_unowned_or_reused_pid_and_blocks_turns_when_cli_u
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
-    for (pgid, label) in [
-        (reused_pid, "reused pid"),
-        (wrong_boot_pid, "different boot_id process"),
-        (wrong_pgid_pid, "mismatched pgid process"),
-        (leftover_pgid, "leftover grandchild group after CLI exit"),
-        (unprov_pid, "unprovable living CLI"),
+    for (child, label) in [
+        (&mut reused_child, "reused pid"),
+        (&mut wrong_boot_child, "different boot_id process"),
+        (&mut wrong_pgid_child, "mismatched pgid process"),
+        (&mut unprov_child, "unprovable living CLI"),
     ] {
         assert!(
-            is_process_group_alive(pgid),
-            "{label} must not receive any signal"
+            child.try_wait().expect("poll owned child status").is_none(),
+            "{label} must remain alive and must not receive any signal"
         );
     }
+    assert!(
+        is_process_group_alive(leftover_pgid),
+        "leftover grandchild group after CLI exit must not receive any signal"
+    );
 
     let (st, leftover_msg) = http_req(
         port,

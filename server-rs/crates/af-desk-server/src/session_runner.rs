@@ -1925,7 +1925,7 @@ fn spawn_cli_clear_drain_waiter(
             }
             let drain_host_mode = state.current_host_mode();
             let sid_db = sid.clone();
-            let Ok((stop_blocked, has_queued, has_unverified)) = run_db(&db, move |d| {
+            let (stop_blocked, has_queued, has_unverified) = match run_db(&db, move |d| {
                 let stop_blocked =
                     crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false)
                         .is_err();
@@ -1945,8 +1945,12 @@ fn spawn_cli_clear_drain_waiter(
                 Ok((false, has_queued, has_unverified))
             })
             .await
-            else {
-                return;
+            {
+                Ok(state) => state,
+                Err(err) => {
+                    eprintln!("cli clear drain waiter db warning for session {sid}: {err}");
+                    continue;
+                }
             };
             if stop_blocked || !has_queued {
                 return;
@@ -1957,7 +1961,12 @@ fn spawn_cli_clear_drain_waiter(
                 {
                     Ok(true) => {}
                     Ok(false) => continue,
-                    Err(_) => return,
+                    Err(err) => {
+                        eprintln!(
+                            "cli clear drain waiter refresh warning for session {sid}: {err}"
+                        );
+                        continue;
+                    }
                 }
             }
             if state.subscribe_shutdown().is_some_and(|rx| *rx.borrow()) {
@@ -6732,6 +6741,18 @@ async fn run_gated_session_turn_attempt(
     evidence_sink: &TurnExecutionEvidenceSink,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> GatedSessionAttemptOutcome {
+    if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
+        ctx.db,
+        ctx.session_id,
+        ctx.turn_id,
+    )
+    .await
+    {
+        return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
+            af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
+            af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+        ))));
+    }
     let host_mode = ctx.state.current_host_mode();
     let gate_data_dir = ctx.data_dir.to_path_buf();
     let gate_provider = ctx.provider_label.to_string();
@@ -11329,6 +11350,21 @@ async fn execute_session_failover_attempt(
     is_account_failover: bool,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> FailoverAttemptOutcome {
+    if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
+        ctx.db,
+        &session.id,
+        ctx.turn_id,
+    )
+    .await
+    {
+        return FailoverAttemptOutcome::OtherError {
+            err: CliTurnError::new(
+                af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
+                af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+            ),
+            files: None,
+        };
+    }
     let (account_env, account_env_remove, next_resolved_id, next_auth_generation) =
         match resolve_session_account_isolation_for_state_with_generation(
             &ctx.state.env,

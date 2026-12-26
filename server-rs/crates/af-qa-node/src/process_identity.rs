@@ -813,6 +813,59 @@ pub fn probe_verified_cli_process_state(
 }
 
 #[cfg(unix)]
+fn check_cli_group_reap_progress(
+    expected: &VerifiedCliProcessIdentity,
+    current_boot: Option<&str>,
+) -> Option<RestartReapOutcome> {
+    if matches!(probe_process_group(expected.pgid), ProcessGroupProbe::Gone) {
+        return Some(RestartReapOutcome::Reaped);
+    }
+    match check_cli_process_identity_state(expected, current_boot) {
+        Some(RestartReapOutcome::AlreadyGone) => {
+            if is_process_group_all_zombies_or_gone(expected.pgid) {
+                Some(RestartReapOutcome::Reaped)
+            } else {
+                None
+            }
+        }
+        Some(RestartReapOutcome::UnprovableAlive) => None,
+        Some(outcome @ (RestartReapOutcome::Reaped | RestartReapOutcome::ClearMismatch)) => {
+            Some(outcome)
+        }
+        None => None,
+    }
+}
+
+#[cfg(unix)]
+fn check_cli_group_pre_kill_state(
+    expected: &VerifiedCliProcessIdentity,
+    current_boot: Option<&str>,
+) -> Option<RestartReapOutcome> {
+    if matches!(probe_process_group(expected.pgid), ProcessGroupProbe::Gone) {
+        return Some(RestartReapOutcome::Reaped);
+    }
+    match check_cli_process_identity_state(expected, current_boot) {
+        Some(RestartReapOutcome::AlreadyGone) => {
+            if is_process_group_all_zombies_or_gone(expected.pgid) {
+                return Some(RestartReapOutcome::Reaped);
+            }
+            if !is_safe_child_pgid(expected.pgid) {
+                return Some(RestartReapOutcome::ClearMismatch);
+            }
+            match current_self_pgid() {
+                Some(self_pgid) if expected.pgid == self_pgid => {
+                    Some(RestartReapOutcome::ClearMismatch)
+                }
+                None => Some(RestartReapOutcome::UnprovableAlive),
+                Some(_) => None,
+            }
+        }
+        Some(outcome) => Some(outcome),
+        None => None,
+    }
+}
+
+#[cfg(unix)]
 pub async fn reap_verified_cli_process_group_async(
     expected: &VerifiedCliProcessIdentity,
     grace: Duration,
@@ -832,32 +885,16 @@ pub async fn reap_verified_cli_process_group_async(
     let _ = tokio::task::spawn_blocking(move || signal_process_group(pgid, "TERM")).await;
     let deadline = tokio::time::Instant::now() + grace;
     loop {
-        let (group_probe, state) = {
+        let progress = {
             let exp = expected.clone();
             tokio::task::spawn_blocking(move || {
-                let probe = probe_process_group(pgid);
-                let state = if matches!(probe, ProcessGroupProbe::Gone) {
-                    None
-                } else {
-                    check_cli_process_identity_state(&exp, cached_boot_id())
-                };
-                (probe, state)
+                check_cli_group_reap_progress(&exp, cached_boot_id())
             })
             .await
-            .unwrap_or((
-                ProcessGroupProbe::Unknown,
-                Some(RestartReapOutcome::UnprovableAlive),
-            ))
+            .unwrap_or(None)
         };
-        if matches!(group_probe, ProcessGroupProbe::Gone) {
-            return RestartReapOutcome::Reaped;
-        }
-        if let Some(outcome) = state {
-            match outcome {
-                RestartReapOutcome::AlreadyGone => return RestartReapOutcome::Reaped,
-                RestartReapOutcome::UnprovableAlive => {}
-                RestartReapOutcome::Reaped | RestartReapOutcome::ClearMismatch => return outcome,
-            }
+        if let Some(outcome) = progress {
+            return outcome;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -867,48 +904,26 @@ pub async fn reap_verified_cli_process_group_async(
     }
     let pre_kill = {
         let exp = expected.clone();
-        tokio::task::spawn_blocking(move || {
-            check_cli_process_identity_state(&exp, cached_boot_id())
-        })
-        .await
-        .unwrap_or(Some(RestartReapOutcome::UnprovableAlive))
+        tokio::task::spawn_blocking(move || check_cli_group_pre_kill_state(&exp, cached_boot_id()))
+            .await
+            .unwrap_or(Some(RestartReapOutcome::UnprovableAlive))
     };
     if let Some(outcome) = pre_kill {
-        return if outcome == RestartReapOutcome::AlreadyGone {
-            RestartReapOutcome::Reaped
-        } else {
-            outcome
-        };
+        return outcome;
     }
     let _ = tokio::task::spawn_blocking(move || signal_process_group(pgid, "KILL")).await;
     let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     loop {
-        let (group_probe, state) = {
+        let progress = {
             let exp = expected.clone();
             tokio::task::spawn_blocking(move || {
-                let probe = probe_process_group(pgid);
-                let state = if matches!(probe, ProcessGroupProbe::Gone) {
-                    None
-                } else {
-                    check_cli_process_identity_state(&exp, cached_boot_id())
-                };
-                (probe, state)
+                check_cli_group_reap_progress(&exp, cached_boot_id())
             })
             .await
-            .unwrap_or((
-                ProcessGroupProbe::Unknown,
-                Some(RestartReapOutcome::UnprovableAlive),
-            ))
+            .unwrap_or(None)
         };
-        if matches!(group_probe, ProcessGroupProbe::Gone) {
-            return RestartReapOutcome::Reaped;
-        }
-        if let Some(outcome) = state {
-            match outcome {
-                RestartReapOutcome::AlreadyGone => return RestartReapOutcome::Reaped,
-                RestartReapOutcome::UnprovableAlive => {}
-                RestartReapOutcome::Reaped | RestartReapOutcome::ClearMismatch => return outcome,
-            }
+        if let Some(outcome) = progress {
+            return outcome;
         }
         let now = tokio::time::Instant::now();
         if now >= kill_deadline {

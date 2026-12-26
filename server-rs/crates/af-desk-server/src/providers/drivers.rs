@@ -540,7 +540,7 @@ pub trait CliProcessRecorder: Send + Sync {
     fn record_spawned(
         &self,
         child_pid: u32,
-    ) -> CliProcessTrackFuture<Option<Box<dyn TrackedCliProcessGuard>>>;
+    ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>>;
 }
 
 #[derive(Clone)]
@@ -564,16 +564,32 @@ impl CliProcessTracker {
         }
     }
 
-    pub async fn record_spawned(&self, child_pid: Option<u32>) -> Option<TrackedCliProcess> {
-        let pid = child_pid?;
+    pub async fn record_spawned(
+        &self,
+        child_pid: Option<u32>,
+    ) -> Result<TrackedCliProcess, CliTurnError> {
+        let Some(pid) = child_pid else {
+            if let Some(flag) = &self.clear_flag {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+            return Err(CliTurnError::new(
+                "cli_tracking_failed",
+                "Spawned CLI process has no PID.",
+            ));
+        };
         let flag = self.clear_flag.clone();
-        self.recorder
-            .record_spawned(pid)
-            .await
-            .map(|guard| TrackedCliProcess {
+        match self.recorder.record_spawned(pid).await {
+            Ok(guard) => Ok(TrackedCliProcess {
                 guard,
                 clear_flag: flag,
-            })
+            }),
+            Err(err) => {
+                if let Some(flag) = &flag {
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -595,9 +611,11 @@ impl TrackedCliProcess {
 pub(crate) async fn record_spawned_cli_process(
     tracker: Option<&CliProcessTracker>,
     child_pid: Option<u32>,
-) -> Option<TrackedCliProcess> {
-    let tracker = tracker?;
-    tracker.record_spawned(child_pid).await
+) -> Result<Option<TrackedCliProcess>, CliTurnError> {
+    let Some(tracker) = tracker else {
+        return Ok(None);
+    };
+    tracker.record_spawned(child_pid).await.map(Some)
 }
 
 pub(crate) async fn clear_spawned_cli_process_if_gone(tracked: Option<TrackedCliProcess>) -> bool {
@@ -965,7 +983,19 @@ where
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
     let tracked_process =
-        record_spawned_cli_process(cli_process_tracker.as_ref(), child_pgid).await;
+        match record_spawned_cli_process(cli_process_tracker.as_ref(), child_pgid).await {
+            Ok(tracked) => tracked,
+            Err(err) => {
+                let wait_limit = reap_grace + Duration::from_secs(1);
+                tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                    #[cfg(not(unix))]
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+                });
+                pgid_guard.disarm();
+                return Err(err);
+            }
+        };
     let timeout = turn_timeout_duration();
     let inactivity_timeout = inactivity_timeout_duration().min(timeout);
     let startup_timeout = match startup_timeout_policy {

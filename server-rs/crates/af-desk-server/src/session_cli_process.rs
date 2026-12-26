@@ -8,6 +8,7 @@ use af_qa_node::process_identity::{
     probe_verified_cli_process_state, reap_verified_cli_process_group_async,
 };
 
+use crate::cli_turn_types::CliTurnError;
 use crate::http_primitives::run_db;
 use crate::providers::drivers::{
     CliProcessRecorder, CliProcessTrackFuture, TrackedCliProcessGuard,
@@ -42,7 +43,7 @@ impl CliProcessRecorder for SessionCliProcessRecorder {
     fn record_spawned(
         &self,
         child_pid: u32,
-    ) -> CliProcessTrackFuture<Option<Box<dyn TrackedCliProcessGuard>>> {
+    ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>> {
         let recorder = self.clone();
         Box::pin(async move {
             record_spawned_cli_process_inner(recorder, child_pid)
@@ -66,16 +67,26 @@ impl TrackedCliProcessGuard for RecordedCliProcess {
 async fn record_spawned_cli_process_inner(
     tracker: SessionCliProcessRecorder,
     pid: u32,
-) -> Option<RecordedCliProcess> {
+) -> Result<RecordedCliProcess, CliTurnError> {
     let ident = tokio::task::spawn_blocking(move || capture_verified_cli_process_identity(pid))
         .await
-        .ok()
-        .flatten()?;
+        .map_err(|err| {
+            CliTurnError::new(
+                "cli_tracking_failed",
+                format!("Failed to capture CLI process identity: {err}"),
+            )
+        })?
+        .ok_or_else(|| {
+            CliTurnError::new(
+                "cli_tracking_failed",
+                "Failed to capture CLI process identity.",
+            )
+        })?;
     let db = Arc::clone(&tracker.db);
     let sid = tracker.session_id.clone();
     let tid = tracker.turn_id.clone();
     let ident_for_db = ident.clone();
-    if let Err(err) = run_db(&db, move |d| {
+    run_db(&db, move |d| {
         d.record_session_cli_process(&RecordSessionCliProcessInput {
             session_id: &sid,
             turn_id: &tid,
@@ -86,11 +97,17 @@ async fn record_spawned_cli_process_inner(
         })
     })
     .await
-    {
-        eprintln!("session_cli_process record warning: {err}");
-        return None;
-    }
-    Some(RecordedCliProcess { tracker, ident })
+    .map_err(|err| {
+        eprintln!("session_cli_process record error: {err}");
+        match err {
+            DbError::Conflict { code, message } => CliTurnError::new(code, message),
+            other => CliTurnError::new(
+                "cli_tracking_failed",
+                format!("Failed to record CLI process: {other}"),
+            ),
+        }
+    })?;
+    Ok(RecordedCliProcess { tracker, ident })
 }
 
 async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> bool {
