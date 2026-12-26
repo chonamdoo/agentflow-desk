@@ -415,12 +415,19 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         .as_str()
         .expect("event run id")
         .to_string();
+    let ev_turn_id = db
+        .list_turns(&ev_sid)
+        .expect("ev turns")
+        .last()
+        .expect("ev turn")
+        .id
+        .clone();
     state.batch4_state.publish_event(
         999_001,
         "agent.turn.completed",
         None,
         Some(ev_sid.clone()),
-        json!({ "sessionId": ev_sid }),
+        json!({ "sessionId": ev_sid, "turnId": ev_turn_id }),
     );
     let mut completed = false;
     for _ in 0..40 {
@@ -455,12 +462,19 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         .as_str()
         .expect("fail sid")
         .to_string();
+    let fail_turn_id = db
+        .list_turns(&fail_sid)
+        .expect("fail turns")
+        .last()
+        .expect("fail turn")
+        .id
+        .clone();
     state.batch4_state.publish_event(
         999_002,
         "agent.turn.failed",
         None,
         Some(fail_sid.clone()),
-        json!({ "sessionId": fail_sid, "error": { "message": "boom" } }),
+        json!({ "sessionId": fail_sid, "turnId": fail_turn_id, "error": { "message": "boom" } }),
     );
     let mut failed = false;
     for _ in 0..40 {

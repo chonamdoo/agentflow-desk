@@ -1050,6 +1050,9 @@ object DeskMappers {
         return byRun
     }
 
+    fun mapKnownSessionIds(sessions: List<SessionDto>): Set<String> =
+        sessions.mapNotNullTo(mutableSetOf()) { it.id.trim().takeIf(String::isNotEmpty) }
+
     fun mapRegisteredProjects(
         projects: List<ProjectDto>,
         sessions: List<SessionDto>,
@@ -1058,7 +1061,7 @@ object DeskMappers {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter {
-            it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
+            it.id.isNotBlank() && it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
         }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->

@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -18,7 +20,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
@@ -34,6 +39,12 @@ import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
+
+internal fun canResolveInboxEntry(entry: NotificationEntry): Boolean {
+    if (!entry.isOpen) return false
+    if (entry.id.trim().startsWith("af:", ignoreCase = true)) return false
+    return !NaraInboxSiftPolicy.isProtectedKind(entry.rawKind)
+}
 
 @Composable
 fun NotificationsScreen(
@@ -52,6 +63,10 @@ fun NotificationsScreen(
     dismissNotice: String? = null,
     canDismiss: Boolean = false,
     onDismissEntry: ((String) -> Unit)? = null,
+    writable: Boolean = false,
+    busyIds: Set<String> = emptySet(),
+    actionError: String? = null,
+    onResolve: ((String, String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val visibleEntries = entries.filterNot { it.id in dismissedIds }
@@ -94,6 +109,21 @@ fun NotificationsScreen(
                 )
             }
             return@ScreenList
+        }
+        if (onResolve != null && !writable) {
+            item {
+                NoticeBox(
+                    "보기만 권한",
+                    "보기만 권한에서는 알림을 숨기거나 해결할 수 없어요.",
+                    tone = NoticeTone.INFO,
+                    emphasized = false,
+                )
+            }
+        }
+        actionError?.let { err ->
+            item {
+                NoticeBox("알림 처리 실패", err, tone = NoticeTone.DANGER)
+            }
         }
         item {
             Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
@@ -157,6 +187,24 @@ fun NotificationsScreen(
                 },
                 onClick = route?.let { { onOpenRoute(it) } },
             )
+            if (canResolveInboxEntry(entry) && onResolve != null) {
+                val busy = entry.id in busyIds
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
+                ) {
+                    TextButton(
+                        onClick = { onResolve(entry.id, "dismissed") },
+                        enabled = writable && connected && !busy,
+                        modifier = Modifier.testTag("inbox-dismiss-${entry.id}"),
+                    ) { Text("숨기기") }
+                    TextButton(
+                        onClick = { onResolve(entry.id, "resolved") },
+                        enabled = writable && connected && !busy,
+                        modifier = Modifier.testTag("inbox-resolve-${entry.id}"),
+                    ) { Text(if (busy) "처리 중" else "해결") }
+                }
+            }
             if (index < view.entries.lastIndex) {
                 HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
             }

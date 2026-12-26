@@ -25,6 +25,7 @@ import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
+import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -249,6 +250,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     orchestratorSessionId = snapBody.roleSessions?.orchestrator,
                     hostMode = HostMode.fromWire(snapBody.hostMode),
                     projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                    knownSessionIds = DeskMappers.mapKnownSessionIds(snapBody.sessions),
                     followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
                     followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     approvalFeedState = approvalFeedState,
@@ -256,6 +258,9 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     sideChatAvailable = sideChatAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    liveSurfaceAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                        ?.items?.get(com.agentflow.mobile.core.model.LiveSurfaceConstants.CAPABILITY_SURFACE)
+                        ?.state == "available",
                     providers = mapProviderDirectory(snapBody.providers),
                 ),
             )
@@ -266,6 +271,26 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 approvalFeedStore.recordFetchFailure(sessionKey, generation, fetchFailureFeedState(t))
             }
             Result.failure(t)
+        }
+    }
+
+    override suspend fun resolveInboxItem(id: String, status: String): Result<Unit> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("보기만 권한에서는 알림을 처리할 수 없어요.")
+        }
+        val cleanId = id.trim()
+        require(cleanId.isNotEmpty()) { "알림 식별자가 비어 있어요." }
+        val cleanStatus = status.trim().lowercase()
+        require(cleanStatus == "resolved" || cleanStatus == "dismissed") { "지원하지 않는 알림 상태예요." }
+        val response = apiService.resolveInboxItem(cleanId, ResolveInboxRequestDto(status = cleanStatus))
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) {
+            val detail = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                detail?.message?.takeIf { it.isNotBlank() }
+                    ?: "알림을 처리하지 못했어요. (HTTP ${response.code()})",
+            )
         }
     }
 

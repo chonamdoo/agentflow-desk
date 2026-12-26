@@ -1063,10 +1063,6 @@ pub fn is_ci_env_blocking(val: Option<&OsStr>) -> bool {
     !(trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
 }
 
-pub fn is_ci_env_truthy(val: Option<&str>) -> bool {
-    is_ci_env_blocking(val.map(OsStr::new))
-}
-
 pub fn validate_live_run_request(
     req: &LiveRunRequest,
     guards: &EvalGuards,

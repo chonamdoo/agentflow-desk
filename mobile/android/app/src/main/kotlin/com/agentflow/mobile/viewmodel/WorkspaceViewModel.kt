@@ -86,6 +86,10 @@ class WorkspaceViewModel @Inject constructor(
         return updated
     }
 
+    fun prunePins(host: HostProfile, validSessionIds: Set<String>) {
+        prefs.prunePinnedSessions(host.id, validSessionIds)
+    }
+
     suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = repository.record(host, project, query)
 
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) =
