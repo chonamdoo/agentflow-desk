@@ -348,6 +348,7 @@ fn bind_admitted_run_session(
             AutomationRunStateUpdate {
                 status,
                 session_id,
+                clear_session_id: false,
                 error: error_json,
                 finished: release_admission,
                 release_admission,
@@ -1630,6 +1631,9 @@ fn should_stop_untouched_waiting_session(
             Ok(count > 0)
         })
         .unwrap_or(true);
+    if realtime.is_some_and(|rt| rt.pty_sessions.has_live_terminal(session_id)) {
+        return false;
+    }
     untouched_queued && !has_turns
 }
 
@@ -1692,6 +1696,7 @@ async fn fail_admitted_run(
                 AutomationRunStateUpdate {
                     status: "failed",
                     session_id: None,
+                    clear_session_id: false,
                     error: Some(&err_clone),
                     finished: true,
                     release_admission: true,
@@ -1706,9 +1711,6 @@ async fn fail_admitted_run(
                     Some(&rt_for_check),
                     waiting_session_id,
                 )
-                && !rt_for_check
-                    .pty_sessions
-                    .has_live_terminal(waiting_session_id)
             {
                 db.append_session_turn_with_model(
                     waiting_session_id,
@@ -2615,6 +2617,19 @@ async fn execute_automation_run_inner(
             let current_run = match db_for_turn.get_automation_run(&prepared_run.run.id) {
                 Ok(run) => run,
                 Err(err) => {
+                    let _ = db_for_turn.update_automation_run_state_checked(
+                        &prepared_run.run.id,
+                        AutomationRunStateUpdate {
+                            status: "failed",
+                            session_id: None,
+                            clear_session_id: false,
+                            error: Some(&json!({ "message": err.to_string() })),
+                            finished: true,
+                            release_admission: true,
+                            expected_status: Some("queued"),
+                            active_only: true,
+                        },
+                    );
                     cleanup_unused_new_session(
                         &db_for_turn,
                         prepared_run.created_new_session,
@@ -2643,6 +2658,7 @@ async fn execute_automation_run_inner(
                     AutomationRunStateUpdate {
                         status: "failed",
                         session_id: None,
+                        clear_session_id: false,
                         error: Some(&busy_err),
                         finished: true,
                         release_admission: true,
@@ -2657,6 +2673,7 @@ async fn execute_automation_run_inner(
                 AutomationRunStateUpdate {
                     status: "running",
                     session_id: Some(&prepared_run.session.id),
+                    clear_session_id: false,
                     error: None,
                     finished: false,
                     release_admission: false,
@@ -2706,13 +2723,25 @@ async fn execute_automation_run_inner(
             ) {
                 Ok(val) => val,
                 Err(err) => {
-                    let _ = bind_admitted_run_session(
-                        &db_for_turn,
+                    let err_json = json!({ "message": err.to_string() });
+                    let _ = db_for_turn.update_automation_run_state_checked(
                         &bound_run.id,
-                        Some(&prepared_run.session.id),
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
+                        AutomationRunStateUpdate {
+                            status: "failed",
+                            session_id: (!prepared_run.created_new_session)
+                                .then_some(prepared_run.session.id.as_str()),
+                            clear_session_id: prepared_run.created_new_session,
+                            error: Some(&err_json),
+                            finished: true,
+                            release_admission: true,
+                            expected_status: None,
+                            active_only: true,
+                        },
+                    );
+                    cleanup_unused_new_session(
+                        &db_for_turn,
+                        prepared_run.created_new_session,
+                        &prepared_run.session.id,
                     );
                     return Err(err.into());
                 }
@@ -2925,6 +2954,7 @@ pub async fn cancel_automation_run_with_turn(
                 AutomationRunStateUpdate {
                     status: "cancelled",
                     session_id: None,
+                    clear_session_id: false,
                     error: None,
                     finished: true,
                     release_admission: true,
@@ -7128,6 +7158,223 @@ mod tests {
         );
 
         runtime.realtime.pty_sessions.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_failures_release_slot_clear_session_and_read_updated_run_in_tx() {
+        let default_provider = af_protocol::providers::ProviderId::ALL[0].id();
+        let (root, runtime, pid) = test_db_runtime("start-failures-cleanup");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Start Failure Cleanup",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "hi", "provider": default_provider },
+                "guards": { "overlapPolicy": "run-anyway", "maxConcurrent": 1 },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        let session_inserted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deny_next_run_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sess_flag = Arc::clone(&session_inserted);
+        let deny_flag = Arc::clone(&deny_next_run_read);
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    match ctx.action {
+                        AuthAction::Insert { table_name } if table_name == "sessions" => {
+                            sess_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        AuthAction::Read { table_name, .. }
+                            if table_name == "automation_runs"
+                                && sess_flag.load(std::sync::atomic::Ordering::SeqCst)
+                                && deny_flag.swap(false, std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            return Authorization::Deny;
+                        }
+                        _ => {}
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .expect("install read failure authorizer");
+        let read_err =
+            execute_automation_run(&runtime, &auto.id, Some(&pid), "manual", None, None).await;
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthContext, Authorization};
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                Ok(())
+            })
+            .expect("clear read failure authorizer");
+        assert!(read_err.is_err());
+        assert!(!deny_next_run_read.load(std::sync::atomic::Ordering::SeqCst));
+        let runs_after_read_err = runtime
+            .db
+            .list_scheduled_runs_filtered(None, Some(&auto.id), None, None, 10)
+            .expect("list runs after read err");
+        assert_eq!(runs_after_read_err.len(), 1);
+        assert_eq!(runs_after_read_err[0].status, "failed");
+        assert!(runs_after_read_err[0].session_id.is_none());
+        let adm_after_read_err: String = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admission_state FROM automation_runs WHERE id = ?1",
+                    [runs_after_read_err[0].id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read admission state");
+        assert_eq!(
+            adm_after_read_err,
+            af_desk_db::AUTOMATION_ADMISSION_RELEASED
+        );
+        let live_after_read_err: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count live sessions after read err");
+        assert_eq!(live_after_read_err, 0);
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER fail_first_turn BEFORE INSERT ON turns
+                     BEGIN
+                       SELECT RAISE(ABORT, 'turn_insert_failed');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .expect("install turn failure trigger");
+        let turn_err =
+            execute_automation_run(&runtime, &auto.id, Some(&pid), "manual", None, None).await;
+        assert!(turn_err.is_err());
+        let runs_after_turn_err = runtime
+            .db
+            .list_scheduled_runs_filtered(None, Some(&auto.id), None, None, 10)
+            .expect("list runs after turn err");
+        assert_eq!(runs_after_turn_err.len(), 2);
+        let latest_failed = runs_after_turn_err
+            .iter()
+            .find(|r| r.id != runs_after_read_err[0].id)
+            .expect("second run");
+        assert_eq!(latest_failed.status, "failed");
+        assert!(latest_failed.session_id.is_none());
+        let adm_after_turn_err: String = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admission_state FROM automation_runs WHERE id = ?1",
+                    [latest_failed.id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read admission state after turn err");
+        assert_eq!(
+            adm_after_turn_err,
+            af_desk_db::AUTOMATION_ADMISSION_RELEASED
+        );
+        let live_after_turn_err: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count live sessions after turn err");
+        assert_eq!(live_after_turn_err, 0);
+
+        let tx_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reads_outside_tx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tx_flag = Arc::clone(&tx_active);
+        let outside_reads = Arc::clone(&reads_outside_tx);
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{
+                    AuthAction, AuthContext, Authorization, TransactionOperation,
+                };
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    match ctx.action {
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Begin,
+                        } => {
+                            tx_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        AuthAction::Transaction {
+                            operation:
+                                TransactionOperation::Release
+                                | TransactionOperation::Rollback
+                                | TransactionOperation::Unknown,
+                        } => {
+                            tx_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        AuthAction::Read { table_name, .. }
+                            if table_name == "automation_runs"
+                                && !tx_flag.load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            outside_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .expect("install tx read authorizer");
+        let (checked_rec, changed) = runtime
+            .db
+            .update_automation_run_state_checked(
+                &latest_failed.id,
+                AutomationRunStateUpdate {
+                    status: "failed",
+                    session_id: None,
+                    clear_session_id: false,
+                    error: None,
+                    finished: true,
+                    release_admission: true,
+                    expected_status: Some("queued"),
+                    active_only: true,
+                },
+            )
+            .expect("checked update");
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthContext, Authorization};
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                Ok(())
+            })
+            .expect("clear tx read authorizer");
+        assert!(!changed);
+        assert_eq!(checked_rec.status, "failed");
+        assert_eq!(
+            reads_outside_tx.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
