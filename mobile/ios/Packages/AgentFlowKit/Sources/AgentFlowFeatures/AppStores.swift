@@ -84,7 +84,7 @@ final class RoomReadOrder {
 }
 
 @MainActor
-private final class ApprovalAccess {
+final class ApprovalAccess {
     private(set) var gate = ApprovalAccessGate()
     var onRevoke: (DomainError) -> Void = { _ in }
     var approvalsBlocked: () -> Bool = { false }
@@ -335,6 +335,31 @@ public final class AppStores {
         }
     }
 
+    static func startSend(
+        _ approval: ApprovalRequest,
+        connection: Int,
+        attempt: Int,
+        access: ApprovalAccess,
+        host: @escaping @MainActor () -> RemoteHostProfile?,
+        repository: any OutboundSendRepository,
+        dispatch: @escaping @MainActor (InboxIntent) -> Void
+    ) {
+        let token = access.begin()
+        let id = UUID()
+        let task = Task {
+            defer { access.finishDecision(id) }
+            guard access.isCurrent(token) else { return }
+            do {
+                let result = try await OutboundSendEffect.run(approval, host: host(), repository: repository)
+                guard access.isCurrent(token) else { return }
+                dispatch(.sendSettled(approvalId: approval.id, result: result, connection: connection, attempt: attempt))
+            } catch {
+                access.revoke(token, .unauthorized)
+            }
+        }
+        access.trackDecision(id, task: task, approves: false, token: token)
+    }
+
     public convenience init() {
         self.init(receivesSystemNotifications: true)
     }
@@ -344,6 +369,7 @@ public final class AppStores {
         let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
         let inboxRepo = container.inboxRepository()
+        let sendRepo = container.outboundSendRepository()
         let botRepo = container.botRepository()
         let connectionRepo = container.connectionRepository()
         let estopRepo = container.estopRepository()
@@ -411,6 +437,12 @@ public final class AppStores {
 
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            if case .executeSend(let approval, let generation, let attempt) = effect {
+                return Self.startSend(
+                    approval, connection: generation, attempt: attempt, access: access,
+                    host: { connection.state.activeProfile }, repository: sendRepo, dispatch: dispatch
+                )
+            }
             let token = access.begin()
             let decisionId = UUID()
             let task = Task {
@@ -455,6 +487,8 @@ public final class AppStores {
                         let message = interrupted ? Self.approvalUnconfirmedMessage : Self.errorMessage(error)
                         dispatch(.decisionFailed(key: key, message: message, connection: connection, attempt: attempt))
                     }
+                case .executeSend:
+                    break
                 }
             }
             if case .executeDecision(_, let decision, _, _, _) = effect {

@@ -139,6 +139,24 @@ data class ApprovalSummary(
 
 @Immutable
 @Serializable
+data class SkillScriptFile(
+    val relPath: String,
+    val sha256: String,
+    val bytes: Long,
+)
+
+@Immutable
+@Serializable
+data class SkillScriptApproval(
+    val skillId: String,
+    val skillName: String,
+    val treeSha256: String,
+    val files: ImmutableList<SkillScriptFile> = persistentListOf(),
+    val keptUntil: String = "",
+)
+
+@Immutable
+@Serializable
 data class BotApprovalItem(
     val approvalId: String,
     val botId: String,
@@ -153,6 +171,7 @@ data class BotApprovalItem(
     val cardId: String = "",
     val summary: ApprovalSummary? = null,
     val sendPreview: OutboundSendPreview? = null,
+    val skillScript: SkillScriptApproval? = null,
     val stoppedRun: Boolean = false,
     val awaitingSend: Boolean = false,
 )
@@ -561,6 +580,8 @@ data class DeskSnapshot(
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
+    val followupsEnabled: Boolean = true,
+    val followupsSendOnClick: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -1090,7 +1111,10 @@ data class ProjectSessionDetail(
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
+    val activeTodoPlan: ActiveTodoPlan? = null,
+    val activeTodoPlanOuterTurnState: TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),
+    val followups: FollowupList? = null,
 )
 
 @Immutable

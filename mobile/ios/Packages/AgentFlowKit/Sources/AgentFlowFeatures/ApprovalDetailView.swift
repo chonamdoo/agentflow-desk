@@ -3,20 +3,22 @@ import AgentFlowDomain
 import SwiftUI
 
 extension ApprovalRequest {
-    var requesterName: String {
-        source == .sessionTool ? ComposerModelFormatters.providerDisplayName(botName) : botName
+    func requesterName(providers: ProviderDirectory) -> String {
+        source == .sessionTool ? ComposerModelFormatters.providerDisplayName(botName, providers: providers) : botName
     }
 }
 
 public struct ApprovalDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
+    @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let linkedApprovalId: String
     private let inbox: InboxStore
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
+    private let onOpenApproval: (String) -> Void
     @State private var confirmation: ApprovalRequest?
     @State private var activeConfirmationSheetId: String?
     @State private var requestedId: String?
@@ -71,13 +73,15 @@ public struct ApprovalDetailView: View {
         inbox: InboxStore,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
-        hostMode: HostMode? = nil
+        hostMode: HostMode? = nil,
+        onOpenApproval: @escaping (String) -> Void = { _ in }
     ) {
         self.linkedApprovalId = approvalId
         self.inbox = inbox
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
+        self.onOpenApproval = onOpenApproval
     }
 
     private var approvalId: String { inbox.state.canonicalApprovalId(linkedApprovalId) }
@@ -85,7 +89,7 @@ public struct ApprovalDetailView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = inbox.state
-        let current = state.approvals.first(where: { $0.id == approvalId })
+        let current = OutboundSendStatus.approval(approvalId, in: state)
         let actionable = state.acceptedMessages[approvalId] == nil ? current : nil
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -155,19 +159,20 @@ public struct ApprovalDetailView: View {
     }
 
     @ViewBuilder
-    private func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
+    func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
+        let send = OutboundSendStatus(approval: approval, card: state.outboundSends[approval.id])
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(alignment: .top) {
                 Text(approval.title)
                     .font(AgentFlowFont.h2)
                     .foregroundStyle(palette.fg)
                 Spacer(minLength: AgentFlowSpace.u2)
-                CardStateBadge(state: .needsYou)
+                if !send.isFinished { CardStateBadge(state: .needsYou) }
             }
             HStack(spacing: AgentFlowSpace.u3) {
                 BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text(approval.requesterName)
+                    Text(approval.requesterName(providers: providers))
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Text("\(approval.sessionTool == nil ? approval.actionClass.localizedLabelKo : approval.authorityTool) · \(Self.waitLabel(since: approval.createdAt))")
@@ -175,7 +180,7 @@ public struct ApprovalDetailView: View {
                         .foregroundStyle(palette.fg3)
                 }
                 Spacer(minLength: 0)
-                if approval.source != .decisionInbox {
+                if approval.source != .decisionInbox, !send.isFinished {
                     let ttlTone = approval.requiresBiometric ? palette.failed : palette.needs
                     let ttlTextColor = palette.badgeTextColor(
                         for: approval.requiresBiometric ? .failed : .needs,
@@ -246,10 +251,10 @@ public struct ApprovalDetailView: View {
                     InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
             } else {
-                BotProseCard(agentName: approval.requesterName, text: approval.botExplanation)
+                BotProseCard(agentName: approval.requesterName(providers: providers), text: approval.botExplanation)
             }
 
-            if approval.requiresBiometric {
+            if approval.requiresBiometric, !send.replacesDecision {
                 InlineNotice(
                     tone: .needs,
                     icon: "faceid",
@@ -258,7 +263,7 @@ public struct ApprovalDetailView: View {
                 )
             }
 
-            if approval.sendPreview != nil && !MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode) {
+            if send.showsSendGate(scope: sessionScope, estopActive: estopActive, hostMode: hostMode) {
                 InlineNotice(
                     tone: estopActive ? .failed : .needs,
                     icon: "lock.fill",
@@ -269,7 +274,16 @@ public struct ApprovalDetailView: View {
             }
 
             let phase = Self.phase(for: approval, state: state)
-            if case .accepted = phase {
+            if send.replacesDecision {
+                OutboundSendStatusView(
+                    status: send,
+                    canAct: MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode),
+                    canCheck: OutboundSendStatus.canCheck(scope: sessionScope),
+                    onSend: { inbox.send(.decide(approvalId: approval.id, decision: .approve)) },
+                    onCheck: { inbox.send(.checkSend(approvalId: approval.id)) },
+                    onOpenApproval: onOpenApproval
+                )
+            } else if case .accepted = phase {
                 let denied = state.settledDecision(for: approval.id) == .deny
                 InlineNotice(
                     tone: denied ? .idle : .done,

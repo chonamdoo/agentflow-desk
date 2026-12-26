@@ -1,0 +1,197 @@
+{
+  "schema": 1,
+  "capabilityId": "sessions.pm_auto_delegation",
+  "defaultCapabilityState": "disabled",
+  "profiles": [
+    {
+      "name": "native_swarm_verified",
+      "providerId": "provider-alpha",
+      "modelId": "model-swarm-1",
+      "capability": {
+        "mode": "native_swarm",
+        "evidence": "live_model",
+        "nativeControl": {
+          "canBlockNativeSpawn": true,
+          "inheritsParentPermissions": true,
+          "enforcesBudgetCap": true,
+          "observableProgress": true,
+          "cancelsWithParent": true,
+          "supportsIndividualCancel": true
+        },
+        "hostChannelAvailable": false,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedAllowsNativeExclusive": true,
+      "expectedAllowsHostExclusive": false,
+      "expectedCancelScope": "individual_and_turn"
+    },
+    {
+      "name": "native_swarm_no_individual_cancel",
+      "providerId": "provider-alpha",
+      "modelId": "model-swarm-2",
+      "capability": {
+        "mode": "native_swarm",
+        "evidence": "verified_descriptor",
+        "nativeControl": {
+          "canBlockNativeSpawn": true,
+          "inheritsParentPermissions": true,
+          "enforcesBudgetCap": true,
+          "observableProgress": true,
+          "cancelsWithParent": true,
+          "supportsIndividualCancel": false
+        },
+        "hostChannelAvailable": false,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedAllowsNativeExclusive": true,
+      "expectedAllowsHostExclusive": false,
+      "expectedCancelScope": "turn_only"
+    },
+    {
+      "name": "native_swarm_uncontrolled",
+      "providerId": "provider-alpha",
+      "modelId": "model-swarm-uncontrolled",
+      "capability": {
+        "mode": "native_swarm",
+        "evidence": "live_model",
+        "nativeControl": {
+          "canBlockNativeSpawn": true,
+          "inheritsParentPermissions": true,
+          "enforcesBudgetCap": true,
+          "observableProgress": true,
+          "cancelsWithParent": false,
+          "supportsIndividualCancel": false
+        },
+        "hostChannelAvailable": true,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedAllowsNativeExclusive": false,
+      "expectedAllowsHostExclusive": false,
+      "expectedCancelScope": "none"
+    },
+    {
+      "name": "native_swarm_candidate_only",
+      "providerId": "provider-beta",
+      "modelId": "model-candidate",
+      "capability": {
+        "mode": "native_swarm",
+        "evidence": "candidate",
+        "nativeControl": {
+          "canBlockNativeSpawn": true,
+          "inheritsParentPermissions": true,
+          "enforcesBudgetCap": true,
+          "observableProgress": true,
+          "cancelsWithParent": true,
+          "supportsIndividualCancel": true
+        },
+        "hostChannelAvailable": true,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedAllowsNativeExclusive": false,
+      "expectedAllowsHostExclusive": false
+    },
+    {
+      "name": "native_subagents_host_eligible",
+      "providerId": "provider-beta",
+      "modelId": "model-sub-1",
+      "capability": {
+        "mode": "native_subagents",
+        "evidence": "verified_descriptor",
+        "nativeControl": {
+          "canBlockNativeSpawn": true,
+          "inheritsParentPermissions": false,
+          "enforcesBudgetCap": false,
+          "observableProgress": false,
+          "cancelsWithParent": false,
+          "supportsIndividualCancel": false
+        },
+        "hostChannelAvailable": true,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedAllowsNativeExclusive": false,
+      "expectedAllowsHostExclusive": true
+    },
+    {
+      "name": "native_subagents_cannot_block",
+      "providerId": "provider-beta",
+      "modelId": "model-sub-unblocked",
+      "capability": {
+        "mode": "native_subagents",
+        "evidence": "live_model",
+        "nativeControl": {
+          "canBlockNativeSpawn": false,
+          "inheritsParentPermissions": true,
+          "enforcesBudgetCap": true,
+          "observableProgress": true,
+          "cancelsWithParent": true,
+          "supportsIndividualCancel": true
+        },
+        "hostChannelAvailable": true,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedAllowsNativeExclusive": false,
+      "expectedAllowsHostExclusive": false
+    },
+    {
+      "name": "single_agent_harness_eligible",
+      "providerId": "provider-gamma",
+      "modelId": "model-single-1",
+      "capability": {
+        "mode": "single_agent_harness_eligible",
+        "evidence": "live_model",
+        "nativeControl": {
+          "canBlockNativeSpawn": false,
+          "inheritsParentPermissions": false,
+          "enforcesBudgetCap": false,
+          "observableProgress": false,
+          "cancelsWithParent": false,
+          "supportsIndividualCancel": false
+        },
+        "hostChannelAvailable": true,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedAllowsNativeExclusive": false,
+      "expectedAllowsHostExclusive": true
+    },
+    {
+      "name": "unknown_explicit",
+      "providerId": "provider-next",
+      "modelId": "model-unknown",
+      "capability": {
+        "mode": "unknown",
+        "evidence": "unknown",
+        "nativeControl": {
+          "canBlockNativeSpawn": false,
+          "inheritsParentPermissions": false,
+          "enforcesBudgetCap": false,
+          "observableProgress": false,
+          "cancelsWithParent": false,
+          "supportsIndividualCancel": false
+        },
+        "hostChannelAvailable": false,
+        "maxChildren": 0,
+        "maxDepth": 0
+      },
+      "expectedAllowsNativeExclusive": false,
+      "expectedAllowsHostExclusive": false
+    }
+  ],
+  "missingAndFutureFallback": {
+    "emptyObject": {},
+    "futureUnknown": {
+      "mode": "future_orchestration_v2",
+      "evidence": "future_evidence_v2",
+      "nativeControl": {},
+      "hostChannelAvailable": true,
+      "maxChildren": 2,
+      "maxDepth": 1
+    }
+  }
+}

@@ -1,0 +1,140 @@
+{
+  "schema": 1,
+  "valid": [
+    {
+      "name": "direct_only_default",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "explicit_direct_only",
+        "observability": "unobservable",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "native_exclusive_full_cancel",
+      "summary": {
+        "executionMode": "native_exclusive",
+        "reason": "native_verified",
+        "observability": "observable",
+        "cancelScope": "individual_and_turn",
+        "nativeSpawnEnabled": true,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 1,
+        "activeChildren": 2
+      }
+    },
+    {
+      "name": "native_exclusive_turn_only_cancel",
+      "summary": {
+        "executionMode": "native_exclusive",
+        "reason": "native_verified",
+        "observability": "observable",
+        "cancelScope": "turn_only",
+        "nativeSpawnEnabled": true,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 2,
+        "activeChildren": 1
+      }
+    },
+    {
+      "name": "host_exclusive_consult",
+      "summary": {
+        "executionMode": "host_exclusive",
+        "reason": "host_harness_verified",
+        "observability": "observable",
+        "cancelScope": "turn_only",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": true,
+        "childAutonomyCap": 1,
+        "activeChildren": 2
+      }
+    },
+    {
+      "name": "unknown_capability_fail_closed",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "unknown_capability",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "host_harness_disabled_fail_closed",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "host_harness_disabled",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "denied_policy",
+      "summary": {
+        "executionMode": "denied",
+        "reason": "policy_denied",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "denied_budget",
+      "summary": {
+        "executionMode": "denied",
+        "reason": "budget_unavailable",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "binding_changed_fail_closed",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "binding_changed",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "native_uncontrolled_fail_closed",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "native_uncontrolled",
+        "observability": "unobservable",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    }
+  ],
+  "forwardCompat": {
+    "unknownReason": "future_reason_v2",
+    "unknownObservability": "future_observability_v2",
+    "unknownCancelScope": "future_cancel_scope_v2"
+  }
+}

@@ -108,13 +108,13 @@ export function BotMentionPopup({
     <div
       data-testid="bot-mention-popup"
       className={cn(
-        "absolute inset-x-0 bottom-full z-30 mb-2 rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--popover))] p-1.5 shadow-[var(--lift-2,0_6px_18px_-6px_oklch(0_0_0/52%))] animate-rise",
+        "absolute inset-x-0 bottom-full z-30 mb-2 rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s3)] p-1.5 shadow-[var(--lift-2)] animate-rise",
         className,
       )}
     >
       <div
         id={`${id}-title`}
-        className="border-b border-[var(--line,var(--border))] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--fg3,var(--muted-foreground))]"
+        className="border-b border-[var(--line)] px-2.5 py-1.5 text-[length:var(--t-2xs)] font-semibold text-[var(--fg3)]"
       >
         봇
       </div>
@@ -143,8 +143,8 @@ export function BotMentionPopup({
                 onPick(candidate);
               }}
               className={cn(
-                "flex cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-md,9px)] px-2.5 py-2 text-[13px] transition-colors",
-                isActive ? "bg-[var(--s2,var(--accent))]" : "hover:bg-[var(--s2,var(--accent))]",
+                "flex cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-md)] px-2.5 py-2 text-[length:var(--t-ui)] transition-colors",
+                isActive ? "bg-[var(--s2)]" : "hover:bg-[var(--s2)]",
               )}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -156,11 +156,9 @@ export function BotMentionPopup({
                   showPip={false}
                   className="shrink-0"
                 />
-                <span className="truncate font-bold text-[var(--fg,var(--foreground))]">
-                  {candidate.displayName}
-                </span>
+                <span className="truncate font-bold text-[var(--fg)]">{candidate.displayName}</span>
               </div>
-              <span className="shrink-0 text-[11px] font-medium text-[var(--fg3,var(--muted-foreground))] whitespace-nowrap">
+              <span className="shrink-0 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] whitespace-nowrap">
                 채팅 &gt;
               </span>
             </div>
