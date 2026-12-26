@@ -375,7 +375,13 @@ pub fn nara_hist_with_actions(
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
-                        .child(format!("{} · {}", hist.timestamp, hist.actor)),
+                        .child(
+                            [hist.timestamp.trim(), hist.actor.trim()]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                        ),
                 ),
         );
     match (trailing_slot, reason_label) {
@@ -448,13 +454,17 @@ pub fn nara_num_with_body(
     body_slot: Option<AnyElement>,
     palette: &ThemePalette,
 ) -> Div {
+    let label_row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .child(render_part_label(&num.label, palette));
     if num.state == PartState::Loading {
         return render_card_shell(palette, focused)
-            .child(render_part_label(&num.label, palette))
+            .child(label_row)
             .child(render_skeleton_bar(palette));
     }
-    let mut card =
-        render_card_shell(palette, focused).child(render_part_label(&num.label, palette));
+    let mut card = render_card_shell(palette, focused).child(label_row);
     if let Some(body) = body_slot {
         return card.child(body);
     }

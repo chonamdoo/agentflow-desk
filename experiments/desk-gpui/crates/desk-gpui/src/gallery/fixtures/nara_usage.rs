@@ -49,13 +49,15 @@ fn build_usage_view(
                         value: token_value,
                         unit: String::new(),
                         comparison: match state {
+                            PartState::Empty => String::new(),
                             PartState::Running => "집계 갱신 중".into(),
                             PartState::Failed => "응답 오류".into(),
                             _ => "어제보다 4% 증가".into(),
                         },
                         limit_ratio: (!matches!(state, PartState::Empty | PartState::Failed))
                             .then_some(0.64),
-                        measured_at: Some("14:00 측정".into()),
+                        measured_at: (!matches!(state, PartState::Empty | PartState::Failed))
+                            .then(|| "14:00 측정".into()),
                         state,
                         lang: NaraDisplayLang::Ko,
                     },
@@ -73,10 +75,16 @@ fn build_usage_view(
                         value: (!matches!(state, PartState::Empty | PartState::Failed))
                             .then(|| "64".to_string()),
                         unit: "%".into(),
-                        comparison: "사용 중".into(),
+                        comparison: match state {
+                            PartState::Empty => String::new(),
+                            PartState::Failed => "응답 오류".into(),
+                            PartState::Running => "한도 조회 중".into(),
+                            _ => "사용 중".into(),
+                        },
                         limit_ratio: (!matches!(state, PartState::Empty | PartState::Failed))
                             .then_some(0.64),
-                        measured_at: Some("14:00 측정".into()),
+                        measured_at: (!matches!(state, PartState::Empty | PartState::Failed))
+                            .then(|| "14:00 측정".into()),
                         state,
                         lang: NaraDisplayLang::Ko,
                     },
@@ -97,11 +105,23 @@ fn build_usage_view(
                 .gap(px(space::S2U))
                 .child(nara_hist_with_actions(
                     NaraHistRow {
-                        timestamp: "14:00".into(),
+                        timestamp: if state == PartState::Empty {
+                            String::new()
+                        } else {
+                            "14:00".into()
+                        },
                         summary: title.into(),
-                        actor: "14턴".into(),
+                        actor: if state == PartState::Empty {
+                            String::new()
+                        } else {
+                            "14턴".into()
+                        },
                         revertable: false,
-                        non_revert_reason: Some("감시 기록".into()),
+                        non_revert_reason: Some(if state == PartState::Empty {
+                            "기록 없음".into()
+                        } else {
+                            "감시 기록".into()
+                        }),
                         state,
                         lang: NaraDisplayLang::Ko,
                     },

@@ -634,11 +634,14 @@ pub(crate) fn render_skeleton_bar(palette: &ThemePalette) -> Div {
 
 pub(crate) fn render_part_label(label: &str, palette: &ThemePalette) -> Div {
     div()
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
+        .truncate()
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(palette.fg3))
-        .whitespace_nowrap()
         .child(label.to_string())
 }
 
