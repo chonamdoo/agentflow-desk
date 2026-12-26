@@ -1579,6 +1579,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             ("historyHide", desc.capabilities.history_hide),
             ("hooks", desc.capabilities.hooks),
             ("skillSwitches", desc.capabilities.skill_switches),
+            ("mcpSse", desc.capabilities.mcp_sse),
         ] {
             assert_eq!(
                 dto["capabilities"][field],
@@ -1587,6 +1588,14 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
                 provider.id()
             );
         }
+        assert_eq!(
+            dto["botBindingHarness"],
+            provider.provider_id().registration().bot_binding_harness
+        );
+        assert_eq!(dto["skillsDir"], json!(desc.skills.user_dir));
+        assert_eq!(dto["projectSkillsDir"], json!(desc.skills.project_dir));
+        assert_eq!(dto["subagentDir"], json!(desc.skills.subagent_dir));
+        assert_eq!(dto["subagentFormat"], json!(desc.skills.subagent_format));
         assert_eq!(
             dto["capabilities"]["visualDecision"],
             json!(desc.models.visual_decision)
@@ -1646,6 +1655,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
                 LoginVerification::DeferredToSession => true,
             }
         );
+        assert_eq!(check["sdkRequired"], desc.setup.sdk_required);
     }
 
     let (af_agy_st, af_agy_body) = http_req(

@@ -10432,7 +10432,7 @@ impl BotsPane {
             let upgrading_templates = !self.upgrading_template_bot_ids.is_empty();
             return div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(crate::theme::nara_layout::ZERO_PX))
                 .h_full()
                 .flex()
                 .flex_col()
@@ -10444,14 +10444,16 @@ impl BotsPane {
                 .child(
                     div()
                         .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg2))
+                        .text_color(rgb(palette.fg))
                         .child("대화할 봇을 선택하세요"),
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::legacy::T12))
-                        .text_color(rgb(palette.fg4))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
                         .child("좌측 사이드바의 봇 목록에서 봇을 누르면 바로 대화가 열립니다."),
                 )
                 .child(
@@ -10464,14 +10466,19 @@ impl BotsPane {
                         .child(
                             div()
                                 .id("bots-empty-refresh-btn")
-                                .px(px(space::S2_5U))
-                                .py(px(space::legacy::PX5))
-                                .rounded(px(radius::legacy::R8))
+                                .tab_index(0)
+                                .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                                .px(px(space::S3U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::MD))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(type_scale::legacy::T12))
+                                .border(px(crate::theme::border::FOCUS))
+                                .border_color(crate::theme::transparent())
+                                .focus(|s| s.border_color(rgb(palette.ring)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| on_refresh())
@@ -10480,15 +10487,20 @@ impl BotsPane {
                         .child(
                             div()
                                 .id("bots-empty-open-web-btn")
-                                .px(px(space::S2_5U))
-                                .py(px(space::legacy::PX5))
-                                .rounded(px(radius::legacy::R8))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(type_scale::legacy::T12))
-                                .text_color(rgb(palette.fg))
+                                .tab_index(0)
+                                .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                                .px(px(space::S3U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.action_bg))
+                                .border(px(crate::theme::border::FOCUS))
+                                .border_color(crate::theme::transparent())
+                                .focus(|s| s.border_color(rgb(palette.ring)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.action_fg))
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| on_open_web())
                                 .child("새 봇 추가"),
@@ -10497,16 +10509,25 @@ impl BotsPane {
                             row.child(
                                 div()
                                     .id("bots-empty-upgrade-template-instructions-btn")
-                                    .px(px(space::S2_5U))
-                                    .py(px(space::legacy::PX5))
-                                    .rounded(px(radius::legacy::R8))
-                                    .bg(palette.tint_bg(palette.ember))
+                                    .tab_index(0)
+                                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(palette.tint_border(palette.ember))
-                                    .text_size(px(type_scale::legacy::T12))
+                                    .border(px(crate::theme::border::FOCUS))
+                                    .border_color(crate::theme::transparent())
+                                    .focus(|s| s.border_color(rgb(palette.ring)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.ember))
+                                    .text_color(if upgrading_templates {
+                                        rgb(palette.fg4)
+                                    } else {
+                                        rgb(palette.fg)
+                                    })
                                     .whitespace_nowrap()
                                     .when(!upgrading_templates, |btn| {
                                         btn.cursor_pointer().on_click(cx.listener(
@@ -10608,32 +10629,38 @@ impl BotsPane {
         let avatar_picker_trigger =
             div()
                 .id("bots-edit-avatar-btn")
+                .tab_index(0)
                 .relative()
                 .flex_shrink_0()
-                .rounded_full()
+                .rounded(px(radius::PILL))
+                .border(px(crate::theme::border::FOCUS))
+                .border_color(crate::theme::transparent())
+                .focus(|s| s.border_color(rgb(palette.ring)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.edit_profile(&avatar_target, window, cx)
                 }))
                 .child(render_bot_avatar(
-                    bot, state_tone, 36.0, palette.s1, palette,
+                    bot,
+                    state_tone,
+                    crate::theme::component_size::CONTROL_MD,
+                    palette.s1,
+                    palette,
                 ))
                 .child(
                     div()
                         .absolute()
-                        .left(px(-space::legacy::PX3))
-                        .bottom(px(-space::legacy::PX3))
-                        .size(px(space::legacy::PX15))
-                        .rounded_full()
+                        .left(px(crate::theme::nara_layout::ZERO_PX))
+                        .bottom(px(crate::theme::nara_layout::ZERO_PX))
+                        .size(px(space::S4U))
+                        .rounded(px(radius::PILL))
                         .bg(rgb(palette.s2))
-                        .border_1()
-                        .border_color(rgba(palette.line2))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(icon_svg(
                             IconName::Pencil,
-                            8.5,
+                            space::S2U,
                             Hsla::from(rgb(palette.fg2)),
                         )),
                 );
@@ -10661,22 +10688,23 @@ impl BotsPane {
                     .flex()
                     .flex_col()
                     .gap(px(space::S0_5U))
-                    .min_w_0()
+                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
                     .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(space::S2U))
-                            .min_w_0()
+                            .min_w(px(crate::theme::nara_layout::ZERO_PX))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .min_w(px(space::legacy::PX60))
                                     .max_w_full()
                                     .truncate()
-                                    .text_size(px(type_scale::legacy::T15))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(type_scale::TITLE))
+                                    .line_height(px(type_scale::LH_TITLE))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(display_title),
                             )
@@ -10684,15 +10712,13 @@ impl BotsPane {
                                 d.child(
                                     div()
                                         .flex_shrink_0()
-                                        .px(px(space::legacy::PX7))
-                                        .py(px(space::legacy::PX1))
-                                        .rounded_full()
-                                        .bg(palette.tint_bg(palette.ember))
-                                        .border_1()
-                                        .border_color(palette.tint_border(palette.ember))
+                                        .px(px(space::S2U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::PILL))
+                                        .bg(rgb(palette.s2))
                                         .text_size(px(type_scale::XS3))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.ember))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg2))
                                         .whitespace_nowrap()
                                         .child("기본"),
                                 )
@@ -10701,9 +10727,10 @@ impl BotsPane {
                     .child(
                         div()
                             .w_full()
-                            .min_w_0()
+                            .min_w(px(crate::theme::nara_layout::ZERO_PX))
                             .truncate()
-                            .text_size(px(type_scale::legacy::T11_5))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
                             .child(subtitle),
                     ),
@@ -10727,7 +10754,7 @@ impl BotsPane {
             .flex()
             .items_center()
             .flex_wrap()
-            .min_w_0()
+            .min_w(px(crate::theme::nara_layout::ZERO_PX))
             .max_w_full()
             .gap(px(space::S2U))
             .flex_shrink_0()
@@ -10745,19 +10772,24 @@ impl BotsPane {
                 bar.child(
                     div()
                         .id("bots-upgrade-template-instructions-btn")
+                        .tab_index(0)
+                        .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                         .px(px(space::S2_5U))
-                        .py(px(space::legacy::PX5))
-                        .rounded(px(radius::legacy::R8))
-                        .bg(palette.tint_bg(palette.ember))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
-                        .border_color(palette.tint_border(palette.ember))
-                        .text_size(px(type_scale::legacy::T11_5))
+                        .border(px(crate::theme::border::FOCUS))
+                        .border_color(crate::theme::transparent())
+                        .focus(|s| s.border_color(rgb(palette.ring)))
+                        .flex()
+                        .items_center()
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if busy || upgrading_templates {
                             rgb(palette.fg4)
                         } else {
-                            rgb(palette.ember)
+                            rgb(palette.fg)
                         })
                         .whitespace_nowrap()
                         .when(!busy && !upgrading_templates, |btn| {
@@ -10777,6 +10809,11 @@ impl BotsPane {
                 bar.child(
                     div()
                         .id("bots-hero-subagent-badge")
+                        .tab_index(0)
+                        .rounded(px(radius::PILL))
+                        .border(px(crate::theme::border::FOCUS))
+                        .border_color(crate::theme::transparent())
+                        .focus(|s| s.border_color(rgb(palette.ring)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_subagent_config_inspector(&bid, cx);
@@ -10793,14 +10830,19 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-toggle-state-btn")
+                    .tab_index(0)
+                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                     .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX5))
-                    .rounded(px(radius::legacy::R8))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(type_scale::legacy::T11_5))
+                    .border(px(crate::theme::border::FOCUS))
+                    .border_color(crate::theme::transparent())
+                    .focus(|s| s.border_color(rgb(palette.ring)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if busy {
                         rgb(palette.fg4)
@@ -10837,12 +10879,17 @@ impl BotsPane {
                 d.child(
                     div()
                         .id("bots-estop-btn")
+                        .tab_index(0)
+                        .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                         .px(px(space::S2_5U))
-                        .py(px(space::legacy::PX5))
-                        .rounded_full()
+                        .py(px(space::S1U))
+                        .rounded(px(radius::PILL))
                         .bg(rgb(palette.failed))
-                        .border_1()
-                        .border_color(rgb(palette.failed))
+                        .border(px(crate::theme::border::FOCUS))
+                        .border_color(crate::theme::transparent())
+                        .focus(|s| s.border_color(rgb(palette.ring)))
+                        .flex()
+                        .items_center()
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.bg))
@@ -10857,18 +10904,23 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-inspector-toggle-btn")
+                    .tab_index(0)
+                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                     .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX5))
-                    .rounded(px(radius::legacy::R8))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
                     .bg(if inspector_open {
                         rgb(palette.s3)
                     } else {
                         rgb(palette.s2)
                     })
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(type_scale::legacy::T11_5))
+                    .border(px(crate::theme::border::FOCUS))
+                    .border_color(crate::theme::transparent())
+                    .focus(|s| s.border_color(rgb(palette.ring)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
                     .whitespace_nowrap()
@@ -13481,6 +13533,27 @@ impl BotsPane {
             Some(palette.tone_hex(room_status_tone))
         };
 
+        let room_member_has_custom = room_member_avatars
+            .iter()
+            .any(|av| matches!(av, ResolvedBotAvatar::Custom(_)));
+        let room_member_seed_strings: Vec<String> = member_ids
+            .iter()
+            .take(3)
+            .map(|bot_id| {
+                self.bots
+                    .iter()
+                    .find(|b| &b.bot_id == bot_id)
+                    .and_then(|b| b.avatar_seed.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(bot_id.as_str())
+                    .to_string()
+            })
+            .collect();
+        let room_member_seed_refs: Vec<&str> = room_member_seed_strings
+            .iter()
+            .map(String::as_str)
+            .collect();
         let mut header_badges = div()
             .min_w(px(dim::legacy::D180))
             .max_w_full()
@@ -13489,22 +13562,33 @@ impl BotsPane {
             .items_center()
             .flex_wrap()
             .gap(px(space::S2U))
-            .child(render_composite_group_avatar(
-                &room_member_avatars,
-                palette,
-                header_pip_hex,
-                26.0,
-                palette.s1,
-            ))
+            .child(if room_member_has_custom {
+                render_composite_group_avatar(
+                    &room_member_avatars,
+                    palette,
+                    header_pip_hex,
+                    crate::theme::component_size::AVATAR_SM,
+                    palette.s1,
+                )
+            } else {
+                crate::ui_components::nara::nara_group_faces_with_status(
+                    &room_member_seed_refs,
+                    crate::theme::component_size::AVATAR_SM,
+                    header_pip_hex,
+                    palette.s1,
+                    palette,
+                )
+            })
             .child(
                 div()
                     .min_w(px(dim::legacy::D120))
                     .max_w_full()
                     .truncate()
-                    .text_size(px(type_scale::legacy::T15))
+                    .text_size(px(type_scale::TITLE))
+                    .line_height(px(type_scale::LH_TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child(format!("그룹 대화 · {}", room.name)),
+                    .child(room.name.clone()),
             )
             .child(status_pill(palette, "⇄", mode_label, StatusTone::Idle))
             .child(status_pill(palette, "•", progress_label, room_status_tone));
@@ -13613,14 +13697,21 @@ impl BotsPane {
             controls = controls.child(
                 div()
                     .id("room-advance-btn")
+                    .tab_index(0)
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(space::legacy::PX11))
-                    .py(px(space::legacy::PX5_5))
+                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                    .px(px(space::S3U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::MD))
                     .bg(adv_bg)
+                    .border(px(crate::theme::border::FOCUS))
+                    .border_color(crate::theme::transparent())
+                    .focus(|s| s.border_color(rgb(palette.ring)))
+                    .flex()
+                    .items_center()
                     .text_color(adv_fg)
-                    .text_size(px(type_scale::legacy::T12))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
@@ -13641,16 +13732,21 @@ impl BotsPane {
             controls = controls.child(
                 div()
                     .id("room-summarize-chain-btn")
+                    .tab_index(0)
                     .flex_shrink_0()
                     .whitespace_nowrap()
+                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                     .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX5))
+                    .py(px(space::S1U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(type_scale::legacy::T11_5))
+                    .border(px(crate::theme::border::FOCUS))
+                    .border_color(crate::theme::transparent())
+                    .focus(|s| s.border_color(rgb(palette.ring)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
@@ -13667,10 +13763,12 @@ impl BotsPane {
             controls = controls.child(
                 div()
                     .id("room-edit-members-btn")
+                    .tab_index(0)
                     .flex_shrink_0()
                     .whitespace_nowrap()
+                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                     .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX5_5))
+                    .py(px(space::S1U))
                     .rounded(px(radius::MD))
                     .bg(if editor_open {
                         rgb(palette.s3)
@@ -13678,14 +13776,13 @@ impl BotsPane {
                         rgb(palette.s2)
                     })
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(if editor_open {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
+                    .border(px(crate::theme::border::FOCUS))
+                    .border_color(crate::theme::transparent())
+                    .focus(|s| s.border_color(rgb(palette.ring)))
+                    .flex()
+                    .items_center()
                     .text_color(rgb(palette.fg2))
-                    .text_size(px(type_scale::legacy::T12))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -13700,17 +13797,22 @@ impl BotsPane {
         controls = controls.child(
             div()
                 .id("room-archive-btn")
+                .tab_index(0)
                 .flex_shrink_0()
                 .whitespace_nowrap()
+                .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
                 .px(px(space::S2_5U))
-                .py(px(space::legacy::PX5_5))
+                .py(px(space::S1U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
-                .border_1()
-                .border_color(rgba(palette.line2))
+                .border(px(crate::theme::border::FOCUS))
+                .border_color(crate::theme::transparent())
+                .focus(|s| s.border_color(rgb(palette.ring)))
+                .flex()
+                .items_center()
                 .text_color(rgb(palette.fg2))
-                .text_size(px(type_scale::legacy::T12))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .on_click(move |_, _, _| {
@@ -13738,39 +13840,52 @@ impl BotsPane {
             );
             let model_badge = self.bot_model_badge(bot_id);
             let pill_ground = palette.s1;
+            let member_seed = bot_view
+                .and_then(|b| b.avatar_seed.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(bot_id.as_str());
+            let member_has_custom = matches!(avatar, ResolvedBotAvatar::Custom(_));
+            let member_pip = if is_speaking {
+                palette.running
+            } else if bot_view.is_some_and(is_bot_paused) {
+                palette.failed
+            } else {
+                palette.done
+            };
             let mut pill = div()
                 .flex_shrink_0()
                 .max_w_full()
                 .flex()
                 .items_center()
-                .gap(px(space::legacy::PX5))
-                .px(px(space::legacy::PX9))
+                .gap(px(space::S1_5U))
+                .px(px(space::S2_5U))
                 .py(px(space::S1U))
                 .rounded(px(radius::PILL))
                 .bg(if is_turn_owner {
-                    palette.tint_bg(palette.ember)
+                    rgb(palette.s2)
                 } else {
                     rgb(palette.s1)
                 })
-                .border_1()
-                .border_color(if is_turn_owner {
-                    palette.active_border()
+                .border(px(crate::theme::border::FOCUS))
+                .border_color(crate::theme::transparent())
+                .child(if member_has_custom {
+                    render_resolved_bot_avatar(
+                        &avatar,
+                        palette,
+                        Some(member_pip),
+                        crate::theme::component_size::ICON_MD,
+                        pill_ground,
+                    )
                 } else {
-                    rgba(palette.line2)
+                    crate::ui_components::nara::nara_bot_face_with_status(
+                        member_seed,
+                        crate::theme::component_size::ICON_MD,
+                        Some(member_pip),
+                        pill_ground,
+                        palette,
+                    )
                 })
-                .child(render_resolved_bot_avatar(
-                    &avatar,
-                    palette,
-                    Some(if is_speaking {
-                        palette.running
-                    } else if bot_view.is_some_and(is_bot_paused) {
-                        palette.failed
-                    } else {
-                        palette.done
-                    }),
-                    16.0,
-                    pill_ground,
-                ))
                 .child(
                     div()
                         .min_w(px(space::S8U))
@@ -15976,22 +16091,20 @@ impl BotsPane {
                 .child(
                     div()
                         .id("bots-insp-subagent-failover")
+                        .tab_index(0)
                         .flex_shrink_0()
                         .px(px(space::S2U))
-                        .py(px(space::legacy::PX3))
+                        .py(px(space::S1U))
                         .rounded(px(radius::SM))
                         .bg(if failover_on {
                             rgb(palette.s2)
                         } else {
                             crate::theme::transparent()
                         })
-                        .border_1()
-                        .border_color(if failover_on {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .text_size(px(type_scale::legacy::T10_5))
+                        .border(px(crate::theme::border::FOCUS))
+                        .border_color(crate::theme::transparent())
+                        .focus(|s| s.border_color(rgb(palette.ring)))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if failover_on {
                             rgb(palette.fg)
                         } else {
@@ -16017,7 +16130,7 @@ impl BotsPane {
                         .gap(px(space::S1_5U))
                         .child(
                             div()
-                                .text_size(px(type_scale::legacy::T10_5))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .whitespace_nowrap()
                                 .child("동시 실행"),
@@ -16025,6 +16138,11 @@ impl BotsPane {
                         .child(conc_row),
                 ),
         );
+        if !failover_on {
+            card = card.child(crate::ui_components::nara::nara_limit_switch_reason(
+                palette,
+            ));
+        }
 
         for (slot_ix, spec) in config.sub_agents.iter().enumerate() {
             let spec_norm = self
@@ -18557,7 +18675,22 @@ fn render_bot_avatar(
         palette.agents.len(),
     );
     let pip_hex = palette.tone_hex(state_tone);
-    render_resolved_bot_avatar(&resolved, palette, Some(pip_hex), size_px, ground_hex)
+    if matches!(resolved, ResolvedBotAvatar::Custom(_)) {
+        return render_resolved_bot_avatar(&resolved, palette, Some(pip_hex), size_px, ground_hex);
+    }
+    let seed = bot
+        .avatar_seed
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_key.as_str());
+    crate::ui_components::nara::nara_bot_face_with_status(
+        seed,
+        size_px,
+        Some(pip_hex),
+        ground_hex,
+        palette,
+    )
 }
 
 struct RoomAssistantMarkdownParams<'a> {
