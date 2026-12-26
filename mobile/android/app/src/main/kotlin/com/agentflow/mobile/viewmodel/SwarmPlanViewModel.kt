@@ -168,9 +168,16 @@ class SwarmPlanViewModel @Inject constructor(
         }
         val liveBatch = _state.value.batches.firstOrNull { it.batchId == batch.batchId }
         if (batch.state != SwarmBatchState.PROPOSED ||
-            (liveBatch != null && (liveBatch.state != SwarmBatchState.PROPOSED || liveBatch.planSha != batch.planSha))
+            liveBatch == null ||
+            liveBatch.state != SwarmBatchState.PROPOSED ||
+            liveBatch.planSha != batch.planSha
         ) {
-            setBatchError(batch.batchId, "계획 상태가 바뀌어 승인할 수 없습니다. 최신 계획을 확인해 주세요.")
+            val reason = when {
+                liveBatch == null -> "계획을 찾을 수 없습니다. 최신 계획을 다시 불러와 주세요."
+                liveBatch.state != SwarmBatchState.PROPOSED -> "승인 대기 상태의 계획만 승인할 수 있습니다."
+                else -> "다른 기기에서 계획이 수정되어 버전이 다릅니다. 최신 계획을 다시 확인해 주세요."
+            }
+            setBatchError(batch.batchId, reason)
             return
         }
         if (!beginBatchAction(batch.batchId)) return
@@ -212,9 +219,16 @@ class SwarmPlanViewModel @Inject constructor(
         }
         val liveBatch = _state.value.batches.firstOrNull { it.batchId == batch.batchId }
         if (batch.state != SwarmBatchState.PROPOSED ||
-            (liveBatch != null && (liveBatch.state != SwarmBatchState.PROPOSED || liveBatch.planSha != batch.planSha))
+            liveBatch == null ||
+            liveBatch.state != SwarmBatchState.PROPOSED ||
+            liveBatch.planSha != batch.planSha
         ) {
-            setBatchError(batch.batchId, "계획 상태가 바뀌어 거절할 수 없습니다. 최신 계획을 확인해 주세요.")
+            val reason = when {
+                liveBatch == null -> "계획을 찾을 수 없습니다. 최신 계획을 다시 불러와 주세요."
+                liveBatch.state != SwarmBatchState.PROPOSED -> "승인 대기 상태의 계획만 거절할 수 있습니다."
+                else -> "다른 기기에서 계획이 수정되어 버전이 다릅니다. 최신 계획을 다시 확인해 주세요."
+            }
+            setBatchError(batch.batchId, reason)
             return
         }
         if (!beginBatchAction(batch.batchId)) return
@@ -305,17 +319,20 @@ class SwarmPlanViewModel @Inject constructor(
             return
         }
         val liveBatch = _state.value.batches.firstOrNull { it.batchId == batch.batchId }
-        if (liveBatch != null && liveBatch.planSha != batch.planSha) {
+        if (liveBatch == null) {
+            setBatchError(batch.batchId, "계획을 찾을 수 없습니다. 최신 계획을 다시 불러와 주세요.")
+            return
+        }
+        if (liveBatch.planSha != batch.planSha) {
             setBatchError(batch.batchId, "계획 버전이 바뀌어 재시도할 수 없습니다. 최신 상태를 확인해 주세요.")
             return
         }
-        val targetBatch = liveBatch ?: batch
-        val retryableRefs = targetBatch.retryableSliceRefs.toSet()
+        val retryableRefs = liveBatch.retryableSliceRefs.toSet()
         val resolvedRefs = sliceRefs
             ?.map { it.trim() }
             ?.filter { it.isNotEmpty() }
-            ?: targetBatch.retryableSliceRefs
-        if (!targetBatch.canRetry || resolvedRefs.isEmpty() || resolvedRefs.any { it !in retryableRefs }) {
+            ?: liveBatch.retryableSliceRefs
+        if (!liveBatch.canRetry || resolvedRefs.isEmpty() || resolvedRefs.any { it !in retryableRefs }) {
             setBatchError(batch.batchId, "다시 시도할 수 있는 상태의 작업만 재시도할 수 있습니다.")
             return
         }
@@ -326,7 +343,7 @@ class SwarmPlanViewModel @Inject constructor(
                 repository.retryBatch(
                     projectId = projectId,
                     batchId = batch.batchId,
-                    planSha = targetBatch.planSha,
+                    planSha = liveBatch.planSha,
                     sliceRefs = resolvedRefs,
                 ).onSuccess { outcome ->
                     if (!isCurrent(expectedGen, host, projectId)) return@onSuccess

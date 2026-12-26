@@ -1,13 +1,23 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
@@ -516,31 +526,43 @@ class WorkApprovalServerTest : WiringServerCase() {
             val state by vm.state.collectAsState()
             AgentFlowTheme(darkTheme = false) {
                 ProvideNaraSheetHost {
-                    SwarmPlanSection(
-                        state = state,
-                        canEdit = true,
-                        authExpired = false,
-                        isOffline = false,
-                        estopActive = false,
-                        hostMode = HostMode.NORMAL,
-                        actions = SwarmPlanActions(
-                            onRefresh = vm::refresh,
-                            onApprove = vm::approve,
-                            onReject = vm::reject,
-                            onRevise = vm::revise,
-                            onRetry = vm::retry,
-                        ),
-                    )
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        SwarmPlanSection(
+                            state = state,
+                            canEdit = true,
+                            authExpired = false,
+                            isOffline = false,
+                            estopActive = false,
+                            hostMode = HostMode.NORMAL,
+                            actions = SwarmPlanActions(
+                                onRefresh = vm::refresh,
+                                onApprove = vm::approve,
+                                onReject = vm::reject,
+                                onRevise = vm::revise,
+                                onRetry = vm::retry,
+                            ),
+                        )
+                    }
                 }
             }
         }
         await { vm.state.value.batches.any { it.batchId == planId && it.planSha == revised.planSha } }
+        compose.waitForIdle()
         compose.onNodeWithText("작업 흐름: Demo Flow").assertExists()
 
-        val rejectOutcome = runBlocking { ownerRepo.rejectBatch(projectId, planId, revised.planSha).getOrThrow() }
-        assertNull(rejectOutcome.dispatchError)
-        vm.refresh()
-        await { vm.state.value.batches.firstOrNull { it.batchId == planId }?.state == SwarmBatchState.REJECTED }
+        compose.onNodeWithTag("swarm-plan-reject-$planId").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-part-alert").assertExists()
+        compose.onNode(
+            hasAnyAncestor(hasTestTag("nara-part-alert")) and hasText("거절"),
+        ).performSemanticsAction(SemanticsActions.OnClick)
+        await {
+            planId !in vm.state.value.inFlightBatchIds &&
+                vm.state.value.batches.firstOrNull { it.batchId == planId }?.state == SwarmBatchState.REJECTED
+        }
+        assertNull(vm.state.value.batchErrors[planId])
+        val rejectedPersisted = runBlocking { ownerRepo.inspectBatch(projectId, planId).getOrThrow() }
+        assertEquals(SwarmBatchState.REJECTED, rejectedPersisted.state)
 
         val retryRejectedErr = runBlocking {
             ownerRepo.retryBatch(projectId, planId, revised.planSha, listOf("s1"))
@@ -563,11 +585,21 @@ class WorkApprovalServerTest : WiringServerCase() {
         assertTrue(compositionChangedErr.needsRefresh)
 
         workflowFile.writeText(originalWorkflowYaml)
-        val approvedFlow = runBlocking {
-            ownerRepo.approveBatch(projectId, flowPlanId, flowSha, compositionsShown = true).getOrThrow()
+        vm.refresh()
+        await { vm.state.value.batches.any { it.batchId == flowPlanId && it.state == SwarmBatchState.PROPOSED } }
+        compose.waitForIdle()
+        compose.onNodeWithTag("swarm-plan-approve-$flowPlanId").performScrollTo().performClick()
+        await {
+            flowPlanId !in vm.state.value.inFlightBatchIds &&
+                vm.state.value.batches.firstOrNull { it.batchId == flowPlanId }?.state.let {
+                    it != null && it != SwarmBatchState.PROPOSED
+                }
         }
-        assertEquals(2, approvedFlow.slices.size)
-        assertNull(approvedFlow.dispatchError)
+        assertNull(vm.state.value.batchErrors[flowPlanId])
+        val approvedFlowPersisted = runBlocking { ownerRepo.inspectBatch(projectId, flowPlanId).getOrThrow() }
+        assertTrue(approvedFlowPersisted.approvedAt != null)
+        assertTrue(approvedFlowPersisted.state != SwarmBatchState.PROPOSED && approvedFlowPersisted.state != SwarmBatchState.REJECTED)
+        assertEquals(2, approvedFlowPersisted.slices.size)
         val flowRun1 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$flowPlanId:s1:1';")
         val flowRun2 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$flowPlanId:s2:1';")
         assertTrue(flowRun1.isNotBlank())

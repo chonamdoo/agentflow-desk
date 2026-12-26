@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
@@ -27,11 +28,18 @@ import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHo
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AccountFailoverSnapshot
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostPreview
+import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OptionalFieldPatch
+import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PlanCompositionInfo
+import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.SwarmBatch
 import com.agentflow.mobile.core.model.SwarmBatchDecisionOutcome
 import com.agentflow.mobile.core.model.SwarmBatchScope
@@ -44,19 +52,39 @@ import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSlicePatch
 import com.agentflow.mobile.core.model.SwarmSliceStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.domain.repository.AccountFailoverRepository
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.PushQuietHours
+import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SwarmBatchRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.notification.OngoingStatusNotifier
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.push.PushRegistrar
+import com.agentflow.mobile.push.PushTokenSource
+import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
 import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
 import java.io.File
 import java.io.FileOutputStream
+import java.time.ZoneId
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -71,6 +99,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -159,6 +188,7 @@ class SwarmPlanApprovalTest {
     ) : SwarmBatchRepository {
         var listCalls = 0
         var approveCalls = 0
+        var rejectCalls = 0
         var reviseCalls = 0
         var retryCalls = 0
         val approveShownArgs = mutableListOf<Boolean>()
@@ -187,7 +217,10 @@ class SwarmPlanApprovalTest {
             projectId: String,
             batchId: String,
             planSha: String,
-        ): Result<SwarmBatchDecisionOutcome> = onReject(batchId, planSha)
+        ): Result<SwarmBatchDecisionOutcome> {
+            rejectCalls++
+            return onReject(batchId, planSha)
+        }
 
         override suspend fun reviseBatch(
             projectId: String,
@@ -628,6 +661,253 @@ class SwarmPlanApprovalTest {
         composeRule.onNodeWithTag("swarm-plan-load-error").assertIsDisplayed()
         composeRule.onNodeWithTag("swarm-plan-blocked-note").assertIsDisplayed()
         composeRule.onNodeWithTag("swarm-plan-retry-batch-1").assertIsNotEnabled()
+    }
+
+    @Test
+    fun settingsViewModelEmitsBothResyncAndSwarmRefreshOnReconnectAndPreservesMultiProjectUpdates() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val context = RuntimeEnvironment.getApplication()
+        val profile = host("h-sync")
+        val devicePrefs = DevicePrefs(context)
+        val hostRepo = object : HostConnectionRepository {
+            override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(profile))
+            override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(profile)
+            override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = null
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> = error("unused")
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult = error("unused")
+            override suspend fun activeBearerToken(): String = "tok"
+            override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String): HostPreview = error("unused")
+        }
+        val vm = SettingsViewModel(
+            devicePrefs = devicePrefs,
+            hostRepository = hostRepo,
+            notifier = OngoingStatusNotifier(context),
+            accountFailoverRepository = object : AccountFailoverRepository {
+                override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
+                override suspend fun patchPolicy(
+                    provider: ProviderId,
+                    autoSwitchOnLimit: Boolean?,
+                    backupAccountIds: List<String>?,
+                ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
+            },
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+                override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+                override fun observeSessionEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+            },
+            pushRegistrar = PushRegistrar(
+                repository = object : PushRegistrationRepository {
+                    override suspend fun registerFcmToken(token: String, quietHours: PushQuietHours?): Result<Boolean> = Result.success(false)
+                    override suspend fun remove(): Result<Unit> = Result.success(Unit)
+                },
+                tokenSource = object : PushTokenSource {
+                    override suspend fun currentToken(): String? = null
+                },
+                devicePrefs = devicePrefs,
+                hostRepository = hostRepo,
+                isEnabled = { false },
+                currentZoneId = ZoneId::systemDefault,
+            ),
+        )
+        vm.syncRealtime(true)
+        advanceUntilIdle()
+
+        events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 1L))
+        events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-a", timestampEpochMs = 2L))
+        events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 3L))
+        events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 4L))
+        advanceUntilIdle()
+
+        var resyncCount = 0
+        val swarmSignals = mutableListOf<String>()
+        val resyncJob = backgroundScope.launch(dispatcher) { vm.reconnectResyncs.collect { resyncCount += 1 } }
+        val swarmJob = backgroundScope.launch(dispatcher) { vm.swarmBatchRefreshSignals.collect { swarmSignals.add(it) } }
+        advanceUntilIdle()
+
+        assertEquals(1, resyncCount)
+        assertEquals(listOf("proj-b", "proj-a", "proj-b", ""), swarmSignals)
+
+        resyncJob.cancel()
+        swarmJob.cancel()
+        vm.syncRealtime(false)
+    }
+
+    @Test
+    fun viewModelBlocksApproveRejectAndRetryWhenBatchMissingOrStale() = runTest(testDispatcher) {
+        Dispatchers.setMain(testDispatcher)
+        val liveProposed = sampleBatch(planSha = "sha-live", state = SwarmBatchState.PROPOSED)
+        val missingProposed = sampleBatch(planSha = "sha-missing", state = SwarmBatchState.PROPOSED)
+            .copy(batchId = "batch-missing")
+        val missingRetryable = sampleBatch(planSha = "sha-retry-missing", state = SwarmBatchState.PARTIAL_FAILURE, retryable = true)
+            .copy(batchId = "batch-retry-missing")
+        val liveRetryable = sampleBatch(planSha = "sha-retry-live", state = SwarmBatchState.PARTIAL_FAILURE, retryable = true)
+            .copy(batchId = "batch-retry-live")
+
+        val repo = FakeRepo(onList = { Result.success(listOf(liveProposed, liveRetryable)) })
+        val vm = SwarmPlanViewModel(repo)
+        vm.bind(host("h1"), "proj-1")
+        advanceUntilIdle()
+
+        vm.approve(missingProposed, compositionsShown = true)
+        vm.reject(missingProposed)
+        vm.retry(missingRetryable, listOf("s1"))
+        advanceUntilIdle()
+        assertEquals(0, repo.approveCalls)
+        assertEquals(0, repo.rejectCalls)
+        assertEquals(0, repo.retryCalls)
+        assertNotNull(vm.state.value.batchErrors[missingProposed.batchId])
+        assertNotNull(vm.state.value.batchErrors[missingRetryable.batchId])
+
+        vm.approve(liveProposed.copy(planSha = "sha-old"), compositionsShown = true)
+        vm.reject(liveProposed.copy(planSha = "sha-old"))
+        vm.retry(liveRetryable.copy(planSha = "sha-old"), listOf("s1"))
+        advanceUntilIdle()
+        assertEquals(0, repo.approveCalls)
+        assertEquals(0, repo.rejectCalls)
+        assertEquals(0, repo.retryCalls)
+    }
+
+    @Test
+    fun uiDismissesSharedRejectAlertWhenBatchDisappearsOrChanges() {
+        val batch1 = sampleBatch(state = SwarmBatchState.PROPOSED)
+        val batch2 = sampleBatch(state = SwarmBatchState.PROPOSED).copy(batchId = "batch-2")
+        var currentState by mutableStateOf(
+            SwarmPlanUiState(
+                hostId = "h1",
+                projectId = "proj-1",
+                canEdit = true,
+                batches = persistentListOf(batch1, batch2),
+            ),
+        )
+        var rejectCount = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    SwarmPlanSection(
+                        state = currentState,
+                        canEdit = true,
+                        authExpired = false,
+                        isOffline = false,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        actions = SwarmPlanActions(
+                            onReject = { rejectCount++ },
+                        ),
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("swarm-plan-reject-batch-1").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nara-part-alert").assertIsDisplayed()
+
+        composeRule.runOnIdle {
+            currentState = currentState.copy(batches = persistentListOf(batch2))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nara-part-alert").assertDoesNotExist()
+        assertEquals(0, rejectCount)
+
+        composeRule.onNodeWithTag("swarm-plan-reject-batch-2").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nara-part-alert").assertIsDisplayed()
+
+        composeRule.runOnIdle {
+            currentState = currentState.copy(batches = persistentListOf())
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nara-part-alert").assertDoesNotExist()
+        assertEquals(0, rejectCount)
+    }
+
+    @Test
+    fun uiDisplaysPlaceholderWhenProviderModelOrCompositionIsBlank() {
+        val blankBatch = SwarmBatch(
+            batchId = "batch-blank",
+            planSha = "sha-blank-0001",
+            state = SwarmBatchState.PROPOSED,
+            slices = persistentListOf(
+                SwarmSlice(
+                    ref = "s1",
+                    status = SwarmSliceStatus.PROPOSED,
+                    task = "Task without explicit model",
+                    provider = "",
+                    model = "",
+                    composition = null,
+                ),
+            ),
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    SwarmPlanSection(
+                        state = SwarmPlanUiState(
+                            hostId = "h1",
+                            projectId = "proj-1",
+                            canEdit = true,
+                            batches = persistentListOf(blankBatch),
+                        ),
+                        canEdit = true,
+                        authExpired = false,
+                        isOffline = false,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        actions = SwarmPlanActions(),
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("프로바이더: 지정 안 함").assertIsDisplayed()
+        composeRule.onNodeWithText("모델: 지정 안 함").assertIsDisplayed()
+        composeRule.onNodeWithText("작업 흐름: 지정 안 함").assertIsDisplayed()
+    }
+
+    @Test
+    fun uiKeepsRejectEnabledDuringEstopAndShowsBlockedNoteInBootHold() {
+        val proposed = sampleBatch(state = SwarmBatchState.PROPOSED, withComposition = false)
+        var estopActive by mutableStateOf(true)
+        var hostMode by mutableStateOf(HostMode.NORMAL)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    SwarmPlanSection(
+                        state = SwarmPlanUiState(
+                            hostId = "h1",
+                            projectId = "proj-1",
+                            canEdit = true,
+                            batches = persistentListOf(proposed),
+                        ),
+                        canEdit = true,
+                        authExpired = false,
+                        isOffline = false,
+                        estopActive = estopActive,
+                        hostMode = hostMode,
+                        actions = SwarmPlanActions(),
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("swarm-plan-blocked-note").assertIsDisplayed()
+        composeRule.onNodeWithTag("swarm-plan-approve-batch-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("swarm-plan-edit-batch-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("swarm-plan-reject-batch-1").assertIsEnabled()
+
+        composeRule.runOnIdle {
+            estopActive = false
+            hostMode = HostMode.BOOT_HOLD
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("swarm-plan-blocked-note").assertIsDisplayed()
+        composeRule.onNodeWithTag("swarm-plan-approve-batch-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("swarm-plan-edit-batch-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("swarm-plan-reject-batch-1").assertIsEnabled()
     }
 
     @Test

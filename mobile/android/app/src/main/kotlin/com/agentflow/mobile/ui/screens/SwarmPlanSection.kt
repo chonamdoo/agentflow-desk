@@ -18,11 +18,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,10 +68,12 @@ internal fun swarmPlanBlockedReason(
 ): String? = when {
     authExpired -> "기기 인증이 만료되어 계획을 변경할 수 없습니다."
     isOffline -> "오프라인 상태에서는 계획을 변경할 수 없습니다."
-    estopActive -> "전체 정지 중에는 계획을 승인·수정·재시도할 수 없습니다."
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
         "호스트 점검 중에는 계획을 변경할 수 없습니다."
     !canEdit -> "보기만 권한(mobile:readonly)에서는 계획 조회만 가능합니다."
+    estopActive -> "전체 정지 중에는 계획을 승인·수정·재시도할 수 없습니다."
+    hostMode == HostMode.BOOT_HOLD ->
+        "컴퓨터가 재개 대기 상태라 지금은 승인·수정·재시도할 수 없습니다."
     else -> null
 }
 
@@ -166,23 +170,66 @@ internal fun SwarmPlanSection(
     val displayedCompositionKeys = remember(state.hostId, state.projectId) { mutableStateMapOf<String, Boolean>() }
     var editingBatch by remember(state.hostId, state.projectId) { mutableStateOf<SwarmBatch?>(null) }
     var rejectingBatch by remember(state.hostId, state.projectId) { mutableStateOf<SwarmBatch?>(null) }
+    var activeRejectAlertSpec by remember { mutableStateOf<NaraAlertSpec?>(null) }
 
-    LaunchedEffect(authExpired, state.hostId, state.projectId) {
-        if (authExpired) {
-            editingBatch = null
-            rejectingBatch = null
-        }
-    }
-
+    val effectiveCanEdit = canEdit && state.canEdit
     val blockedReason = swarmPlanBlockedReason(
-        canEdit = canEdit && state.canEdit,
+        canEdit = effectiveCanEdit,
         authExpired = authExpired,
         isOffline = isOffline,
         estopActive = estopActive,
         hostMode = hostMode,
     )
     val canMutateNormal = blockedReason == null && hostMode == HostMode.NORMAL
-    val canReject = blockedReason == null
+    val canReject = effectiveCanEdit &&
+        !authExpired &&
+        !isOffline &&
+        (hostMode == HostMode.NORMAL || hostMode == HostMode.BOOT_HOLD)
+
+    val latestBatches by rememberUpdatedState(state.batches)
+    val latestCanReject by rememberUpdatedState(canReject)
+    val latestAuthExpired by rememberUpdatedState(authExpired)
+
+    fun dismissSharedRejectAlert() {
+        val openedSpec = activeRejectAlertSpec
+        activeRejectAlertSpec = null
+        if (openedSpec != null && sheetController != null && sheetController.activeAlert === openedSpec) {
+            sheetController.dismissAlert()
+        }
+    }
+
+    LaunchedEffect(authExpired, state.hostId, state.projectId, state.batches, canReject, rejectingBatch, sheetController) {
+        if (authExpired) {
+            editingBatch = null
+            rejectingBatch = null
+            dismissSharedRejectAlert()
+            return@LaunchedEffect
+        }
+        val opened = rejectingBatch
+        if (opened == null) {
+            dismissSharedRejectAlert()
+            return@LaunchedEffect
+        }
+        val liveBatch = state.batches.firstOrNull { it.batchId == opened.batchId }
+        val rejectStillValid = canReject &&
+            liveBatch != null &&
+            liveBatch.state == SwarmBatchState.PROPOSED &&
+            liveBatch.planSha == opened.planSha
+        if (!rejectStillValid) {
+            rejectingBatch = null
+            dismissSharedRejectAlert()
+        }
+    }
+
+    DisposableEffect(sheetController) {
+        onDispose {
+            val openedSpec = activeRejectAlertSpec
+            activeRejectAlertSpec = null
+            if (openedSpec != null && sheetController != null && sheetController.activeAlert === openedSpec) {
+                sheetController.dismissAlert()
+            }
+        }
+    }
 
     val liveEditingBatch = editingBatch?.let { opened ->
         state.batches.firstOrNull { it.batchId == opened.batchId }
@@ -199,6 +246,20 @@ internal fun SwarmPlanSection(
         }
     }
 
+    val confirmRejectIfLive: (SwarmBatch) -> Unit = { batch ->
+        activeRejectAlertSpec = null
+        rejectingBatch = null
+        val current = latestBatches.firstOrNull { it.batchId == batch.batchId }
+        if (!latestAuthExpired &&
+            latestCanReject &&
+            current != null &&
+            current.state == SwarmBatchState.PROPOSED &&
+            current.planSha == batch.planSha
+        ) {
+            actions.onReject(batch)
+        }
+    }
+
     val openRejectConfirm: (SwarmBatch) -> Unit = { batch ->
         val spec = NaraAlertSpec(
             title = "계획을 거절할까요?",
@@ -206,37 +267,39 @@ internal fun SwarmPlanSection(
             confirmLabel = "거절",
             cancelLabel = "취소",
             destructive = true,
-            onConfirm = { actions.onReject(batch) },
-            onDismiss = { rejectingBatch = null },
+            onConfirm = { confirmRejectIfLive(batch) },
+            onDismiss = {
+                activeRejectAlertSpec = null
+                rejectingBatch = null
+            },
         )
         if (sheetController != null) {
-            sheetController.openAlert(spec)
+            if (sheetController.openAlert(spec)) {
+                activeRejectAlertSpec = spec
+                rejectingBatch = batch
+            }
         } else {
             rejectingBatch = batch
         }
     }
 
-    rejectingBatch?.let { batch ->
-        val spec = NaraAlertSpec(
-            title = "계획을 거절할까요?",
-            body = "계획 ${batch.batchId} (${batch.slices.size}개 작업)을 거절하면 실행되지 않습니다.",
-            confirmLabel = "거절",
-            cancelLabel = "취소",
-            destructive = true,
-            onConfirm = {
-                rejectingBatch = null
-                actions.onReject(batch)
-            },
-            onDismiss = { rejectingBatch = null },
-        )
-        NaraAlert(
-            spec = spec,
-            onConfirm = {
-                rejectingBatch = null
-                actions.onReject(batch)
-            },
-            onDismiss = { rejectingBatch = null },
-        )
+    if (sheetController == null) {
+        rejectingBatch?.let { batch ->
+            val spec = NaraAlertSpec(
+                title = "계획을 거절할까요?",
+                body = "계획 ${batch.batchId} (${batch.slices.size}개 작업)을 거절하면 실행되지 않습니다.",
+                confirmLabel = "거절",
+                cancelLabel = "취소",
+                destructive = true,
+                onConfirm = { confirmRejectIfLive(batch) },
+                onDismiss = { rejectingBatch = null },
+            )
+            NaraAlert(
+                spec = spec,
+                onConfirm = { confirmRejectIfLive(batch) },
+                onDismiss = { rejectingBatch = null },
+            )
+        }
     }
 
     editingBatch?.let { batch ->
@@ -299,7 +362,7 @@ internal fun SwarmPlanSection(
 
         if (blockedReason != null) {
             NaraNote(
-                title = "읽기 전용 안내",
+                title = if (canReject) "실행 제한 안내" else "읽기 전용 안내",
                 reason = blockedReason,
                 isError = false,
                 modifier = Modifier.testTag("swarm-plan-blocked-note"),
@@ -547,8 +610,8 @@ private fun SwarmSliceRow(slice: SwarmSlice) {
         ) {
             MonoTag(slice.ref)
             if (!slice.usesChecks) MonoTag(slice.effectiveCompletion)
-            if (slice.provider.isNotBlank()) MonoTag(slice.provider)
-            if (slice.model.isNotBlank()) MonoTag(slice.model)
+            MonoTag(slice.provider.trim().ifEmpty { "프로바이더: 지정 안 함" })
+            MonoTag(slice.model.trim().ifEmpty { "모델: 지정 안 함" })
             slice.effort?.takeIf { it.isNotBlank() }?.let { MonoTag("effort:$it") }
         }
         if (slice.usesChecks && slice.ownedPaths.isNotEmpty()) {
@@ -566,8 +629,16 @@ private fun SwarmSliceRow(slice: SwarmSlice) {
             )
         }
         if (slice.usesChecks) {
-            slice.composition?.let { composition ->
+            val composition = slice.composition
+            if (composition != null) {
                 SwarmCompositionCard(sliceRef = slice.ref, composition = composition)
+            } else {
+                Text(
+                    text = "작업 흐름: 지정 안 함",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.fg3,
+                    modifier = Modifier.testTag("swarm-plan-composition-empty-${slice.ref}"),
+                )
             }
         }
     }
@@ -592,7 +663,7 @@ private fun SwarmCompositionCard(
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
         Text(
-            text = "작업 흐름: ${composition.label.ifBlank { composition.selector }}",
+            text = "작업 흐름: ${composition.label.trim().ifEmpty { composition.selector.trim() }.ifEmpty { "지정 안 함" }}",
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = tokens.fg,
         )
