@@ -353,7 +353,7 @@ struct ProjectWorkspace: View {
         KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
         ProjectWorkspaceTools(project: project, connection: connection)
             .id(project.id)
-            .id(DirectoryScope(connection.state))
+            .id(HostDraftScope(connection.state))
         if store.state.serverCapabilities.supportsProjectsMaterials {
             NaraRow(
                 title: "최근 자료 보기",
@@ -568,27 +568,38 @@ private struct ProjectVision: View {
     @State private var text = ""
     @State private var revision = 0
     @State private var action = WorkspaceAction()
+    @FocusState private var editorFocused: Bool
 
     var body: some View {
+        let isInputLocked = action.busy || !connection.state.canEditWorkspace
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if let failure = action.failure { RefusalNoticeBanner(title: "비전을 확인하세요", detail: failure) }
             if let original {
                 HStack {
-                    Button("되돌리기") { text = original }.disabled(action.busy || text == original)
+                    Button("되돌리기") {
+                        editorFocused = false
+                        text = original
+                    }.disabled(action.busy || text == original)
                     Spacer()
                     Button(action.busy ? "저장 중…" : "저장") {
+                        editorFocused = false
                         let draft = text
                         let id = project.id
                         action.run(connection) { client in
                             try await client.saveVision(id, original: original, draft: draft)
                         } success: { self.original = draft }
                     }
-                    .disabled(action.busy || text == original || !connection.state.canEditWorkspace)
+                    .disabled(isInputLocked || text == original)
                     .accessibilityIdentifier("project-vision-save")
                 }
-                TextEditor(text: $text).frame(minHeight: 200).accessibilityLabel("프로젝트 비전")
+                TextEditor(text: SafeTextInput.binding($text, isLocked: isInputLocked))
+                    .frame(minHeight: 200)
+                    .focused($editorFocused)
+                    .safeTextInputLocked(isInputLocked, isFocused: editorFocused) {
+                        editorFocused = false
+                    }
+                    .accessibilityLabel("프로젝트 비전")
                     .accessibilityIdentifier("project-vision-editor")
-                    .disabled(!connection.state.canEditWorkspace)
             } else if action.failure == nil { ProgressView() }
             if action.failure != nil { Button("다시 불러오기") { revision += 1 } }
         }

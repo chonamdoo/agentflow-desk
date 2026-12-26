@@ -718,7 +718,7 @@ async fn a_message_added_to_the_queue_is_changed_only_by_those_who_may_change_a_
     }
     for text in ["from a bot", "nobody signed"] {
         let (row, _) = db
-            .enqueue_session_message(&sid, &json!({ "text": text }), None, None)
+            .enqueue_session_message(&sid, &json!({ "text": text }), None, &[], None)
             .expect("queued");
         if text == "from a bot" {
             let bot = TurnProvenance::for_actor("bot:helper");

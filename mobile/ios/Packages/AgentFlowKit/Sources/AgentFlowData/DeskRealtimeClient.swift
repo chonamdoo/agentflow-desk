@@ -261,6 +261,7 @@ public enum DeskRealtimeFrameParser {
             case explicitTerminal(DeskSessionEvent)
             case deleted(DeskSessionEvent)
             case subagentUpdated(DeskSessionEvent)
+            case followupsUpdated(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -360,14 +361,22 @@ public enum DeskRealtimeFrameParser {
                 guard let obj = envelope.payload?.objectValue,
                       obj["sessionId"]?.stringValue == sessionId,
                       cursor.accept(envelope.seq, ephemeral: false) else { continue }
-                if let itemObj = obj["item"]?.objectValue,
-                   (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subagent",
-                   let subagent = DtoMapper.mapSessionSubagent(
-                    itemObj: itemObj,
-                    turnId: obj["turnId"]?.stringValue,
-                    position: nil
-                   ) {
-                    signals.append(.subagentUpdated(.subagentUpdated(sessionId: sessionId, subagent: subagent.strippingControl())))
+                if let itemObj = obj["item"]?.objectValue {
+                    let itemKind = (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if itemKind == "subagent",
+                       let subagent = DtoMapper.mapSessionSubagent(
+                        itemObj: itemObj,
+                        turnId: obj["turnId"]?.stringValue,
+                        position: nil
+                       ) {
+                        signals.append(.subagentUpdated(.subagentUpdated(sessionId: sessionId, subagent: subagent.strippingControl())))
+                    } else if itemKind == "followups",
+                              let followups = DtoMapper.mapSessionFollowups(
+                                itemObj: itemObj,
+                                turnId: obj["turnId"]?.stringValue
+                              ) {
+                        signals.append(.followupsUpdated(.followupsUpdated(sessionId: sessionId, followups: followups)))
+                    }
                 }
                 signals.append(.resyncSignal)
             default:
@@ -380,7 +389,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {

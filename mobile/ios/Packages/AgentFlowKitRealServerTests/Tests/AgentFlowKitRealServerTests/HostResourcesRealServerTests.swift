@@ -1,6 +1,7 @@
 #if os(macOS)
 @testable import AgentFlowData
 import AgentFlowDomain
+import AgentFlowFeatures
 import Darwin
 import Foundation
 import XCTest
@@ -78,6 +79,131 @@ final class HostResourcesRealServerTests: XCTestCase {
                 matchedServer,
                 "Expected temporary project server on port \(port) for project \(projectId); lastServers=\(lastServers)"
             )
+        }
+    }
+
+    func testRevokedDeviceTriggers401WhilePreservingDraftScopeAndWorkItemEvidenceDraft() async throws {
+        try await LiveDesk.run { desk in
+            let projectDir = desk.homeDir.appendingPathComponent("expired-draft-proj", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+            let createdProject = try await desk.call("POST", "/api/projects", [
+                "name": "expired-draft-proj",
+                "path": projectDir.path
+            ])
+            let projectId = try XCTUnwrap(
+                (createdProject["project"] as? [String: Any])?["id"] as? String
+                    ?? (createdProject["registration"] as? [String: Any])?["projectId"] as? String
+                    ?? createdProject["id"] as? String
+            )
+            let createdSession = try await desk.call("POST", "/api/sessions", [
+                "projectId": projectId,
+                "provider": "claude",
+                "title": "만료 초안 실서버 시험"
+            ])
+            let sessionId = try XCTUnwrap(
+                (createdSession["session"] as? [String: Any])?["id"] as? String
+                    ?? createdSession["sessionId"] as? String
+                    ?? createdSession["id"] as? String
+            )
+
+            let phone = try await desk.pair(.standard)
+            let workItemsRepo = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile).workItemsRepository()
+            let devicesRepo = LiveSurfaceRepository(
+                apiClient: phone.api,
+                profileStore: phone.profiles,
+                approvals: phone.repository()
+            )
+            let directory = try await devicesRepo.fetchDevices()
+            let currentDevice = try XCTUnwrap(directory.devices.first(where: \.isCurrent))
+
+            let created = try await workItemsRepo.createWorkItem(
+                sessionId: sessionId,
+                input: SessionWorkItemCreateInput(
+                    title: "만료 검증 항목",
+                    assignee: "ops",
+                    verbatimConstraint: nil,
+                    idempotencyKey: "ios-expired-draft-live-1"
+                )
+            )
+            let item = created.workItem
+
+            var conn = ConnectionState(profiles: [phone.profile], activeProfileId: phone.profile.id)
+            let scopeBefore = HostDraftScope(conn)
+
+            let vm = SessionWorkItemsViewModel()
+            await vm.load(
+                sessionId: sessionId,
+                hostId: phone.profile.id,
+                authContextKey: "\(phone.profile.id):\(conn.pairedGeneration):standard:1",
+                preserveDrafts: false,
+                repository: workItemsRepo
+            )
+            XCTAssertEqual(vm.items.map(\.id), [item.id])
+            vm.setEvidenceDraft("만료 직전 작성 초안", forItemId: item.id)
+
+            _ = try await desk.call("DELETE", "/api/mobile/devices/\(currentDevice.id)")
+            do {
+                _ = try await workItemsRepo.fetchWorkItems(sessionId: sessionId)
+                XCTFail("Expected 401 unauthorized after revoking mobile device")
+            } catch DomainError.unauthorized {
+                conn = ConnectionReducer().reduce(state: conn, intent: .sessionUnauthorized).state
+            }
+
+            XCTAssertTrue(conn.requiresRepair)
+            XCTAssertEqual(HostDraftScope(conn), scopeBefore)
+            XCTAssertFalse(SessionWorkItemsSectionView.canSubmitSheetAction(canMutate: true, isExpired: conn.requiresRepair, isMutating: false, hasRequiredText: true))
+            await vm.load(
+                sessionId: sessionId,
+                hostId: phone.profile.id,
+                authContextKey: "\(phone.profile.id):\(conn.pairedGeneration):standard:0",
+                preserveDrafts: conn.requiresRepair,
+                repository: nil
+            )
+            XCTAssertEqual(vm.items.map(\.id), [item.id])
+            XCTAssertEqual(vm.evidenceDraft(for: item), "만료 직전 작성 초안")
+        }
+    }
+
+    func testPushTokenRoundTripsQuietHoursAndUnauthenticatedReturns401OnRealServer() async throws {
+        try await LiveDesk.run { desk in
+            var unauthRequest = URLRequest(url: desk.baseURL.appendingPathComponent("/api/mobile/push-token"))
+            unauthRequest.httpMethod = "POST"
+            unauthRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            unauthRequest.httpBody = Data(#"{"platform":"apns","token":"deadbeef01"}"#.utf8)
+            let (_, unauthResponse) = try await URLSession.shared.data(for: unauthRequest)
+            XCTAssertEqual((unauthResponse as? HTTPURLResponse)?.statusCode, 401)
+
+            let phone = try await desk.pair(.standard)
+            let repo = LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: phone.repository())
+            try await repo.registerApnsToken(
+                "0123456789abcdef0123456789abcdef",
+                quietHours: QuietHoursSchedule(
+                    enabled: true,
+                    start: "23:15",
+                    end: "06:45",
+                    timezone: "Asia/Seoul"
+                )
+            )
+            try await repo.registerApnsToken(
+                "0123456789abcdef0123456789abcdef",
+                quietHours: QuietHoursSchedule(
+                    enabled: false,
+                    start: "22:00",
+                    end: "07:00",
+                    timezone: "America/New_York"
+                )
+            )
+            let directory = try await repo.fetchDevices()
+            let currentDevice = try XCTUnwrap(directory.devices.first(where: \.isCurrent))
+            _ = try await desk.call("DELETE", "/api/mobile/devices/\(currentDevice.id)")
+            do {
+                try await repo.registerApnsToken(
+                    "0123456789abcdef0123456789abcdef",
+                    quietHours: QuietHoursSchedule(enabled: true, start: "22:00", end: "07:00", timezone: "Asia/Seoul")
+                )
+                XCTFail("Expected DomainError.unauthorized after revoking current device")
+            } catch DomainError.unauthorized {
+            }
         }
     }
 

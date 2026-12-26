@@ -7,23 +7,33 @@ import SwiftUI
 final class ProjectNotes {
     struct Editor: Equatable {
         let project: String
-        let scope: DirectoryScope
+        let scope: HostDraftScope
         let generation: UUID
     }
 
     private var generation = UUID()
-    private var scope: DirectoryScope?
+    private var scope: HostDraftScope?
     private var saved: [String: String] = [:]
 
-    func select(_ next: DirectoryScope) {
-        guard next != scope else { return }
+    func select(_ next: HostDraftScope) {
+        if let scope, HostDraftScope.preservesDraft(from: scope, to: next) {
+            return
+        }
         generation = UUID()
         saved.removeAll()
         scope = next
     }
 
-    func editor(for project: String, in source: DirectoryScope) -> Editor {
+    func select(_ next: DirectoryScope) {
+        select(HostDraftScope(next))
+    }
+
+    func editor(for project: String, in source: HostDraftScope) -> Editor {
         Editor(project: project, scope: source, generation: generation)
+    }
+
+    func editor(for project: String, in source: DirectoryScope) -> Editor {
+        editor(for: project, in: HostDraftScope(source))
     }
 
     func save(_ text: String, from editor: Editor) {
@@ -31,14 +41,22 @@ final class ProjectNotes {
         save(text, for: editor.project, in: editor.scope)
     }
 
-    func value(for project: String, in source: DirectoryScope) -> String {
+    func value(for project: String, in source: HostDraftScope) -> String {
         guard source == scope, source.profile != nil else { return "" }
         return saved[project] ?? ""
     }
 
-    func save(_ text: String, for project: String, in source: DirectoryScope) {
+    func value(for project: String, in source: DirectoryScope) -> String {
+        value(for: project, in: HostDraftScope(source))
+    }
+
+    func save(_ text: String, for project: String, in source: HostDraftScope) {
         guard source == scope, source.profile != nil else { return }
         saved[project] = text.isEmpty ? nil : text
+    }
+
+    func save(_ text: String, for project: String, in source: DirectoryScope) {
+        save(text, for: project, in: HostDraftScope(source))
     }
 }
 
@@ -64,7 +82,7 @@ struct ProjectWorkspaceTools: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let scope = DirectoryScope(connection.state)
+        let scope = HostDraftScope(connection.state)
         let editor = notes.editor(for: project.id, in: scope)
         let note = notes.value(for: project.id, in: scope)
         VStack(spacing: AgentFlowSpace.u1) {
@@ -126,8 +144,13 @@ struct ProjectWorkspaceTools: View {
             switch panel {
             case let .note(opened, initial):
                 if opened == editor {
-                    ProjectScratchpad(note: initial, draft: initial) { text in
-                        guard opened.scope == DirectoryScope(connection.state) else { return }
+                    ProjectScratchpad(
+                        note: initial,
+                        draft: initial,
+                        isExpired: connection.state.requiresRepair
+                    ) { text in
+                        guard !connection.state.requiresRepair,
+                              opened.scope == HostDraftScope(connection.state) else { return }
                         notes.save(text, from: opened)
                     }
                 }
@@ -141,6 +164,7 @@ struct ProjectWorkspaceTools: View {
 private struct ProjectScratchpad: View {
     let note: String
     @State var draft: String
+    let isExpired: Bool
     let save: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -151,13 +175,18 @@ private struct ProjectScratchpad: View {
             title: "생각 정리",
             onClose: { dismiss() },
             footerTitle: "저장",
-            isFooterDisabled: draft == note,
+            isFooterDisabled: isExpired || draft == note,
             onFooterAction: {
+                guard !isExpired else { return }
                 save(draft)
                 dismiss()
             }
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if isExpired {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .accessibilityIdentifier("project-scratchpad-expired-note")
+                }
                 NaraNote(
                     message: "임시 메모 안내",
                     reason: "화면을 이동해도 메모가 유지됩니다. 연결이 끊기거나 바뀌거나 앱을 종료하면 지워집니다.",

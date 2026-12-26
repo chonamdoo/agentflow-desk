@@ -34,6 +34,34 @@ struct DirectoryScope: Hashable {
     }
 }
 
+public struct HostDraftScope: Hashable {
+    public let profile: String?
+    public let host: URL?
+    public let environment: String?
+    public let generation: UInt64
+    public let attempt: UInt64
+
+    public init(_ state: ConnectionState) {
+        profile = state.activeProfile?.id
+        host = state.activeProfile?.baseURL
+        environment = state.activeProfile?.environmentId
+        generation = state.pairedGeneration
+        attempt = state.pairingAttemptId
+    }
+
+    init(_ scope: DirectoryScope) {
+        profile = scope.profile
+        host = scope.host
+        environment = scope.environment
+        generation = scope.generation
+        attempt = scope.attempt
+    }
+
+    static func preservesDraft(from previous: HostDraftScope, to next: HostDraftScope) -> Bool {
+        previous == next
+    }
+}
+
 struct DirectoryLink: View {
     let title: String
     let detail: String

@@ -715,6 +715,10 @@ struct ProjectChooser: View {
                     WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
                         if matches.count == 1 { select(matches.first) }
                     }
+                    if connection.state.requiresRepair {
+                        NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                            .accessibilityIdentifier("project-chooser-expired-note")
+                    }
                     HStack {
                         Text("\(searching ? "검색 결과" : "프로젝트") \(matches.count)개")
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -856,6 +860,12 @@ struct AddProjectForm: View {
         _name = State(initialValue: initialName)
     }
 
+    private enum AddProjectFocus: Hashable {
+        case name
+        case parentDir
+        case path
+    }
+
     @State private var name = ""
     @State private var parentDir = ""
     @State private var showingParentDir = false
@@ -866,8 +876,10 @@ struct AddProjectForm: View {
     @State private var localFailure: String?
     @State private var checkingExisting: ExistingProjectCheck?
     @State private var existingProject: ProjectSummary?
+    @FocusState private var focusedField: AddProjectFocus?
 
     private var busy: Bool { activeAction != nil }
+    private var isInputLocked: Bool { busy || created != nil }
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedParentDir: String? {
         let value = parentDir.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -891,7 +903,10 @@ struct AddProjectForm: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-            if !connection.state.canEditWorkspace {
+            if connection.state.requiresRepair {
+                NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                    .accessibilityIdentifier("add-project-expired-note")
+            } else if !connection.state.canEditWorkspace {
                 InlineNotice(
                     tone: .needs,
                     icon: "exclamationmark.triangle",
@@ -904,7 +919,7 @@ struct AddProjectForm: View {
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg3)
                     .accessibilityAddTraits(.isHeader)
-                TextField("예: 우리 동네 지도", text: $name)
+                TextField("예: 우리 동네 지도", text: SafeTextInput.binding($name, isLocked: isInputLocked))
                     .font(AgentFlowFont.body)
                     .foregroundStyle(palette.fg)
                     .autocorrectionDisabled()
@@ -912,17 +927,23 @@ struct AddProjectForm: View {
                     .textInputAutocapitalization(.never)
                     #endif
                     .submitLabel(.done)
-                    .disabled(busy || created != nil)
+                    .focused($focusedField, equals: .name)
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == .name) {
+                        focusedField = nil
+                    }
                     .frame(minHeight: AgentFlowComponentSize.controlMd)
                     .accessibilityLabel("이름")
                     .accessibilityIdentifier("empty-project-name-input")
                 DisclosureGroup("저장 위치 직접 정하기", isExpanded: $showingParentDir) {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        TextField("절대 경로 (비우면 기본 폴더)", text: $parentDir, axis: .vertical)
+                        TextField("절대 경로 (비우면 기본 폴더)", text: SafeTextInput.binding($parentDir, isLocked: isInputLocked), axis: .vertical)
                             .font(AgentFlowFont.body)
                             .foregroundStyle(palette.fg)
                             .urlInputTraits()
-                            .disabled(busy || created != nil)
+                            .focused($focusedField, equals: .parentDir)
+                            .safeTextInputLocked(isInputLocked, isFocused: focusedField == .parentDir) {
+                                focusedField = nil
+                            }
                             .frame(minHeight: AgentFlowComponentSize.controlMd)
                             .accessibilityLabel("저장 위치")
                             .accessibilityIdentifier("empty-project-parent-input")
@@ -1002,11 +1023,14 @@ struct AddProjectForm: View {
                 Text("이 컴퓨터의 폴더")
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
-                TextField("저장소 절대 경로", text: $path, axis: .vertical)
+                TextField("저장소 절대 경로", text: SafeTextInput.binding($path, isLocked: isInputLocked), axis: .vertical)
                     .font(AgentFlowFont.body)
                     .foregroundStyle(palette.fg)
                     .urlInputTraits()
-                    .disabled(busy || created != nil)
+                    .focused($focusedField, equals: .path)
+                    .safeTextInputLocked(isInputLocked, isFocused: focusedField == .path) {
+                        focusedField = nil
+                    }
                     .frame(minHeight: AgentFlowComponentSize.controlMd)
                     .accessibilityLabel("컴퓨터의 폴더 경로")
                     .accessibilityIdentifier("local-project-path-input")
@@ -1078,6 +1102,7 @@ struct AddProjectForm: View {
         guard !submittedName.isEmpty else { return }
         let submittedParent = trimmedParentDir
         let request = WorkspaceRequest(connection.state)
+        focusedField = nil
         activeAction = .empty
         emptyFailure = nil
         existingProject = nil
@@ -1109,6 +1134,7 @@ struct AddProjectForm: View {
         guard !busy, created == nil, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
         let value = trimmedPath
         let request = WorkspaceRequest(connection.state)
+        focusedField = nil
         activeAction = .localFolder
         localFailure = nil
         Task {

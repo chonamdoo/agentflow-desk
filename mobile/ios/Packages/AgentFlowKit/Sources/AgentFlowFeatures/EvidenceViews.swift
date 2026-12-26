@@ -133,7 +133,7 @@ public struct EvidenceListView: View {
                 }
             }
         }
-        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+        .onChange(of: HostDraftScope(connection.state)) { _, _ in
             choosing = false
             searching = false
             NaraSheetSlotHelper.release(id: "evidence-project-chooser", coordinator: sheetCoordinator)

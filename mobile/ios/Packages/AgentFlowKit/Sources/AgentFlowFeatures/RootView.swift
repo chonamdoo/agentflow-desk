@@ -114,8 +114,8 @@ public struct RootView: View {
             )
         )
         .providerDirectory(from: stores.connection)
-        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
-            if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
+        .onChange(of: HostDraftScope(stores.connection.state), initial: true) { previous, scope in
+            if previous != scope {
                 router.reconcileProjects([])
             }
             projectNotes.select(scope)
@@ -509,6 +509,7 @@ public struct RootView: View {
                 stores.projects.send(.load)
             }
             stores.syncConnectionBoundary()
+            stores.syncPushRegistration()
             if nextProfileId != nil, previousProfileId != nextProfileId {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
@@ -578,7 +579,15 @@ public struct RootView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, stores.shouldPoll { stores.refreshData() }
+            if phase == .active, stores.shouldPoll {
+                stores.refreshData()
+                stores.syncPushRegistration()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            if stores.shouldPoll {
+                stores.syncPushRegistration()
+            }
         }
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
@@ -741,12 +750,15 @@ public struct RootView: View {
                 hostId: stores.connection.state.activeProfile?.id,
                 projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                workItemsSheetScopeKey: "\(projectId)|\(sessionId)|\(stores.connection.state.activeProfile?.id ?? "offline")|\(stores.connection.state.pairedGeneration)",
+                workItemsIsExpired: stores.connection.state.requiresRepair,
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
                 hostResourcesStore: stores.hostResources,
+                hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
             .followingMovedSession { movedId in
@@ -1101,6 +1113,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
+                onQuietHoursChanged: { stores.syncPushRegistration() },
                 onOpenUsage: { router.push(.usage) },
                 onOpenIncidents: { router.push(.incidents) },
                 onOpenCapabilities: { router.push(.capabilities) },

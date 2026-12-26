@@ -649,6 +649,7 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case resync(sessionId: String)
     case deleted(sessionId: String)
     case subagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
+    case followupsUpdated(sessionId: String, followups: SessionFollowups?)
     case disconnected(sessionId: String)
 }
 
@@ -1011,7 +1012,13 @@ public protocol DeviceRepository: Sendable {
 
 public protocol PushRegistrationRepository: Sendable {
     /// Registers this device's APNs token with the connected Desk.
-    func registerApnsToken(_ token: String) async throws
+    func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws
+}
+
+public extension PushRegistrationRepository {
+    func registerApnsToken(_ token: String) async throws {
+        try await registerApnsToken(token, quietHours: nil)
+    }
 }
 
 public protocol HostModeRepository: Sendable {
