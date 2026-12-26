@@ -197,7 +197,7 @@ public enum ReadAloudText {
                     char: char,
                     count: count,
                     blockquoteDepth: blockquoteDepth,
-                    maxClosingIndent: max(3, openingIndent + 3)
+                    maxClosingIndent: openingIndent <= 3 ? 3 : openingIndent + 3
                 )
                 output += prefix
                 return output.trimmingCharacters(in: .whitespaces).isEmpty ? nil : output
