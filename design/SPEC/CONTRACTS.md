@@ -1203,6 +1203,13 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - `get_all_status` / `afdesk.fleet-triage/1`은 예외 우선 순위(`conflict`/`blocked` > `needs_you` > `ready_to_merge` > `stale`/`lock_stuck`)로 정렬하고, 직렬화 페이지 크기를 바이트 예산 `<= 4,096 B`(보조 행 상한 `max_rows = 20`) 안으로 제한한다.
   - 결정론적 keyset `cursor`(필터 해시 + 정렬 키 결속; 손상·필터 불일치 커서는 거절)를 반환하며, 단일 행이 예산을 넘더라도 UTF-8 안전 절단(`truncated: true`)으로 페이지당 최소 1행 전진(forward progress)을 보장한다.
 - **PM 대화 열기의 응답.** `POST /api/orchestration/projects/:id/pm`의 응답 `seq`는 PM 대화를 새로 만들었으면 0보다 크고, 이미 있던 대화를 돌려주면 0이다.
+- **턴 범위 읽기 전용 조사 도구 `consult_read_only` (D22 Option A, `ADR-0041`).**
+  - 기존 `afdesk_pm` 5개 도구(`get_project_status`, `start_session`, `message_session`, `plan_slices`, `read_worker_digest`)의 스키마와 동작은 바꾸지 않는다.
+  - 검증된 `host_exclusive` 턴이고 Class B(`AFDESK_B_OFF` 미설정)와 `sessions.pm_auto_delegation`이 모두 열린 경우에만 선택적 6번째 PM 도구 `consult_read_only`를 노출한다. `native_exclusive` 턴이나 `AFDESK_B_OFF=1`에서는 PM 자율 위임 도구를 `0`개 노출한다.
+  - 4-힌트 `annotations`는 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`로 선언한다(호스트가 일시 조사 자식을 생성하므로 읽기·멱등 힌트를 `false`로 둔다).
+  - 입력은 `questions: [{ref, question, scopeRefs}]`(`1..=2`개, 고유 ASCII `ref` `<= 64 B`, 비어 있지 않고 NUL 없는 `question` `<= 2,000 B`, 비어 있지 않은 `scopeRefs` `1..=16`개 각 `<= 256 B`)와 비어 있지 않고 NUL 없는 `expectedBenefit`(`<= 500 B`)만 허용한다(알 수 없는 필드 거절).
+  - 응답은 `outcome`(`completed` | `cancelled` | `timed_out` | `denied` | `failed` | `unknown`), `summary`, `unverifiedMarker`, `childCount`, `truncated`, `persistentCardCreated: false`, `worktreeCreated: false`, `codingRunStarted: false`를 담고 직렬화 상한은 `<= 4,096 B`다.
+  - 영속 작업 세션·카드·워크트리·코딩 run을 만들지 않는다. 초기 상한은 `maxDepth: 1`, `maxChildren: 2`이며 `child_autonomy_cap`은 `<= 2`(비활성 시 `0`)다. `provenance == user`와 쓰기 권한을 요구하며 `mobile:readonly`는 `403 forbidden`, 비사용자 출처는 `direct_only`(spawn `0`)로 닫는다. 공용 타입과 검증기는 `server-rs/crates/af-protocol/src/pm_delegation.rs`, 공용 fixture는 `design/fixtures/pm-orchestration/v1/`에 둔다.
 
 ## 19. `af-board/1`에 더하는 필드 (M1, M2)
 
@@ -2349,6 +2356,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - 실제 실행기가 연결되지 않은 스튜디오 세션은 status: "running"으로 저장·반환하지 않고 미실행 상태를 내려 주며, 화면은 서버 상태만 그대로 표시한다.
 - **인라인 시각 보고서 표지 (D17 S0, §37 제5~6항, `NotBuilt == 0` 래칫 준수).** `sessions.inline_reports`(`CapabilityId::SessionsInlineReports`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 새 HTTP 라우트가 없으므로 `routes: []`다. `afdesk_report` MCP 연결과 `render_report` 호출만 이 표지로 게이트한다. 꺼져 있어도 이미 DB에 저장된 `report.v1` 기록의 읽기 전용 표시와 재생은 막지 않는다. 같은 실제 서버로 Web·Mac GPUI·Android·iOS 4앱 통합 검증을 통과한 뒤에만 `available`로 연다. `capabilities.schema`는 `1`을 유지한다.
 - **통합 앱 내 실시간 미러링 표지 (D21 S0, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`). 기본 상태는 모두 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. `live.remote_control`은 `live.surface` 및 대상 플랫폼 표지가 함께 열린 경우에만 동작하며, 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
+- **대표 PM 자율 위임 예약 표지 (D22 Option A, `ADR-0041`).** 기능 표지 ID `"sessions.pm_auto_delegation"`을 예약한다(`routes: []`, 기본 상태 `Unavailable(Disabled)`). 기존 `sessions.pm_work_tasks`(§54.8)와는 별도 표지다. S0-Contract 단계에서는 아직 `CapabilityId`에 등록하지 않으며, 후속 `D22 S2b`에서 타입 생성과 함께 등록해 게이트 릴리스 전까지 `disabled`로 유지한다. `capabilities.schema`는 `1`을 유지한다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -2370,12 +2378,14 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | `runner.providers[].models[]` | `contextWindow` | 토큰 수(정수) | 모델의 문맥 크기. CLI가 보고한 값이 서버 표보다 우선한다 |
 | `runner.providers[].models[]` | `family` | 문자열 | 모델 계열. 프로바이더와 무관하다 |
 | `runner.providers[].models[]` | `visualDecision` | 불리언 | 이 프로바이더에서 이 모델이 화면 판단을 할 수 있는지 |
+| `runner.providers[].models[]` | `orchestration` | 객체(선택, D22 `ADR-0041`) | 모델별 자율 조사 오케스트레이션 능력. `mode`(`native_swarm` \| `native_subagents` \| `single_agent_harness_eligible` \| `unknown`), `evidence`(`live_model` \| `verified_descriptor` \| `candidate` \| `unknown`), `nativeControl`(필수 5종 + 선택 1종 불리언, 기본 `false`), `hostChannelAvailable`, `maxChildren`, `maxDepth`. 누락·미지 값은 `unknown`으로 fail-closed한다 |
 
 - **모르는 값.** 서버가 문맥 크기나 계열을 모르면 필드를 생략한다. `null`이나 추측값을 보내지 않는다. 클라이언트는 필드가 없거나 값을 모르면 그 기능이 없는 것으로 보고, 이름으로 되짚어 추측하지 않는다.
 - **예전 앱.** 예전 앱은 모르는 필드를 무시한다. 앱이 모르는 `id`의 프로바이더는 서버가 보낸 `displayName`으로 보여준다.
 - **소비처 교체 전 (`#2590`, `#2591`).** `#2587`은 이 필드들의 이름·뜻·스냅샷 송출만 고정한다. 사용량·한도 소비처 교체는 `#2590`, 실행·기록 숨김(`historyHide`)·훅·스킬 등 서버 소비처 교체와 기능 이름 거절 문구 통일은 `#2591`이 맡는다.
 - **한도 창의 모델 범위.** 모델 하나에만 걸리는 한도 창은 `modelScope`(모델 이름에 들어 있는 낱말, 예: `opus`)로 표시한다. 계정 전체 창이면 필드를 생략한다. 이 필드의 이름과 뜻만 여기서 정한다. 사용량 응답에 싣는 일은 `#2590`이 맡는다.
 - **거절.** 설명자가 없다고 한 기능을 요청받으면 서버는 그 기능의 이름을 담아 거절한다. 다른 프로바이더나 다른 모델로 조용히 바꾸지 않는다. 기존 라우트(예: `historyHide`)의 거절 문구 통일은 소비처 교체 전이며 `#2591`이 맡는다.
+- **턴별 PM 자율 위임 요약 필드 (D22 Option A, `ADR-0041`).** PM 턴 결정 요약은 모델 서술자 `orchestration`과 분리해 `executionMode`(`direct_only` \| `native_exclusive` \| `host_exclusive` \| `denied`), `reason`(`native_verified` \| `host_harness_verified` \| `unknown_capability` \| `binding_changed` \| `native_uncontrolled` \| `budget_unavailable` \| `policy_denied` \| `host_harness_disabled` \| `explicit_direct_only` \| `unknown`), `observability`(`observable` \| `unobservable` \| `unknown`), `cancelScope`(`individual_and_turn` \| `turn_only` \| `none` \| `unknown`), `nativeSpawnEnabled`, `deskSpawnEnabled`, `childAutonomyCap`, `activeChildren`을 따로 기록한다. 미지 `reason`·`observability`·`cancelScope`는 `unknown`으로 해석한다. (`host_harness_disabled`는 `AFDESK_B_OFF=1` 등 호스트 보완 비활성으로 `host_exclusive`를 닫을 때 반환한다. `af-protocol` Class A 공개 와이어에 내부 `class_b` 용어를 두지 않는다.)
 
 ---
 
@@ -2747,6 +2757,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    | `true` / `true` (`claude`·`codex`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
 
 4. **하위 호환 및 층.** Web(non-strict `z.object`), GPUI(`desk-protocol` `Option<bool>` + `#[serde(default)]`), Android·iOS(nullable 불리언·모르는 JSON 키 무시) 모두 신규 필드로 깨지지 않으며 구버전 서버에서는 `undefined`/`None`/`null`로 폴백한다. 읽기 전용 능력 표기이므로 `af` 원장·중단·게이트·`effective_policy`를 바꾸지 않는다.
+5. **자율 위임 권한 비부여 (D22 Option A, `ADR-0041`).** `liveSubagentStream`은 관찰 신호일 뿐 PM 자율 위임 권한이나 `orchestration.mode` 판정 근거로 쓰지 않는다.
 
 ### 33.1 개별 자식 멈춤 (#1747)
 
@@ -2760,6 +2771,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    | `codex` (`0.179.0`) | Desk `exec` 전송 경로의 `spawn_agent` | 없음(공식 단독 취소 API 미제공) | 생략(`false` 동등, 관찰 전용 fail-closed) | `#1747#issuecomment-7858899667`. 부모 `interrupt`·OS 프로세스 신호 우회 금지 |
    | `agy` | 관찰 전용(`liveSubagentStream: false`) | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | §33 관찰 전용 유지 |
    | 그 외·미확인 제공자 | 전체 | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | 어댑터별 실측 입증 전 개방 금지 |
+
+   `subagentStop`은 개별 자식 멈춤 제어 신호일 뿐 자율 위임 권한을 부여하지 않는다(D22 Option A, `ADR-0041`). 개별 취소를 지원하지 않거나 `cancelScope`가 `individual_and_turn`이 아니면 클라이언트는 개별 자식 정지 버튼을 숨긴다.
 
 2. **표시 조건과 대상 고정.** 서버는 현재 로그인에 쓰기 권한이 있고, 위 표의 지원 경로(`claude >= 2.1.353` 활성 `local_agent` `task_id`·제어 채널)를 확인했으며, 아직 멈춤 요청 기록이 없는 실행 중(`in_progress`) 자식에만 `subagent` 항목의 `controllable: true`와 `controlId: string`을 함께 보낸다. 지원 대상이 아니거나 조건이 하나라도 빠지면 두 필드를 생략한다(`controllable: false`와 부재 모두 클라이언트에서 관찰 전용으로 다룬다). 2026-12-20 소유자 `§8` 설계 승인(옵션 B)에 따라, 서버는 쓰기 가능한 인증 `/ws` 연결이 열릴 때 `hello` JSON 프레임에 메모리 전용 불투명 연결 식별자 `"connectionId": string`(`wsc_` 접두사, 읽기 전용·미인증 연결에서는 생략)을 함께 내려준다. HTTP 읽기 경로(`GET /api/sessions/:id`·`GET /api/sessions/:id/snapshot`·`GET /api/sessions/:id/threads/:threadId/items`)는 요청 헤더 `X-AF-Connection-Id`가 같은 인증 주체(`Local`·`Attach`·동일 `Mobile` 세션)의 살아 있는 `/ws` `connectionId`와 일치할 때만 해당 실시간 연결에 묶인 `controllable: true`와 `controlId`를 붙이며(`Cache-Control: no-store`), 헤더가 없거나 불일치·종료된 연결이면 두 필드를 생략한다(관찰 전용 fail-closed). `controlId`는 서버가 현재 인증 실시간 연결(`connectionId`)·프로젝트·부모 세션·부모 스레드·턴·항목·제공자·실제 자식 실행 세대에 연결해 발급한 불투명 식별자다. 식별자 자체는 권한을 주지 않는다. 서버는 인증한 실시간 연결에 보낼 때만 이 값을 붙이며, 이력·전체 방송·재생 데이터에는 남기지 않는다. 해당 `/ws` 연결 단절·재연결·인증 철회·서버 재시작·부모 교체·자식 ID 재사용 시 이전 `connectionId`와 그에 묶인 `controlId`를 즉시 폐기한다(같은 계정의 다른 살아 있는 `/ws` 연결 권한은 유지하며 HTTP/1.1 연결 풀링·유휴 TCP 종료에 영향받지 않는다). 전달 중이거나 요청을 접수했거나 전달 결과가 불명인 실행에는 새 권리를 발급하지 않는다. `controlSessionId`는 사용하지 않는다.
 3. **전용 동사 요청과 직렬화.** `POST /api/sessions/:sessionId/subagents/stop`은 부모 세션 아래에서 본문 `{"itemId":string,"controlId":string}`만 받으며(알 수 없는 필드 금지), 요청 헤더 `X-AF-Connection-Id`로 `controlId`를 발급받은 살아 있는 `/ws` 연결의 `connectionId`를 함께 보낸다. 서버는 대상·현재 쓰기 권한·`X-AF-Connection-Id`의 실시간 연결 일치를 접수 시점과 실행 직전에 대조한다. 철회·완료·재연결·실행기 단절 판정과 실행 확정을 자식 실행 세대 단위로 직렬화한다. 같은 자식 실행의 첫 요청만 어댑터의 `control_request(subtype: "stop_task", task_id)`로 한 번 전달한다. 부모나 형제에 대한 `interrupt`·`stop`, `af abort`, OS 프로세스 신호로 대체하지 않는다.
@@ -4543,6 +4556,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 `coding` 묶음, 선택 함수, 대체 금지, 띄우기 직전 재확인, 실측 기록은 Class A다. `dailyUnpricedRuns`와 예약표, 준비 단계, 진행 루프, `legacy_core`, `unrecorded_worker`는 Class B다. `AFDESK_B_OFF=1`이면 진행 루프는 0회이고 한도는 `0`으로 본다. 붙이기와 지금 되는 관리형 시작은 그대로다. 지우는 조건은 ADR-0039 §9다.
 
+- **대표 PM 자율 조사 좁은 예외 (D22 Option A, `ADR-0041`).** 이 절의 코딩 작업자 선택 규칙은 그대로 유지하되, 검증된 턴 범위 읽기 전용 조사(`consult_read_only` 또는 5대 제어 검증 `native_swarm`)는 단일 조정 주체 상호배제(`native_spawn_enabled + desk_spawn_enabled <= 1`) 아래 별도 경로로 허용한다. 이 예외는 영속 코딩 run·워크트리·쓰기 작업을 열지 않으며, §53.3 대체 금지와 프로바이더 이름 분기 금지(`ADR-0013 §2.8`)를 그대로 적용한다.
+
 ---
 
 ## 54. PM 작업 세션 (`#2631`)
@@ -4566,6 +4581,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 작업 세션은 사람이 승인한 외부 발송(§54.6)이 끝나도 완료다.
 - 에이전트의 말, 결과 제출, 턴 종료는 완료가 아니다.
 - 프로바이더에 들어 있는 병렬 기능에 맡기지 않는다. 호스트가 시작하고, 세고, 멈춘다. 상태 이름과 전이는 프로바이더 이름으로 갈라지지 않는다.
+  - **좁은 예외 (D22 Option A, `ADR-0041`).** 영속 작업 세션·코딩 run(`K >= 2`)의 `plan_slices -> 사람 승인 -> 호스트 시작` 경로는 그대로 유지한다. 단, 검증된 턴 범위 읽기 전용 조사에 한해 단일 조정 주체 상호배제(`native_spawn_enabled + desk_spawn_enabled <= 1`) 아래 `native_exclusive` 또는 Class B `host_exclusive`(`consult_read_only`)를 허용한다. `unknown` 능력·근거·바인딩은 `human_approved == true`라도 무조건 `direct_only`로 fail-closed한다.
 - 작업 세션의 권한은 §30.5를 그대로 따른다. PM 세션이 읽기 전용이므로 작업 세션도 읽기 전용이다. 결과는 글(Markdown, HTML, SVG)로 낸다. 저장소에 파일을 쓰는 작업 세션은 소유자가 정하기 전에는 없다.
 
 ### 54.2 계획
@@ -4733,6 +4749,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 승인, 시작 근거, 한 번 시작, 사람만 완료, 정지, 발송 한 번은 Class A다. 표지를 끄면 새 시작과 새 턴이 0이고 이미 있는 행은 남는다.
 - 모델은 `pm_work_tasks_model`이다. 모델이 보지 않는 것: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈(코어의 보류 검사가 받는다), 커넥터 상대편의 중복 처리, 자리 계산의 정확성(`swarm_board_model` 17b, `#2579`), 대화·작업 세션·프로젝트의 보관(§54.7, 실제 서버 시험이 받는다), 화면.
 - 아직 없는 것: 저장소에 파일을 쓰는 작업 세션(소유자 결정 대기), 승인한 작업의 자동 이어 가기(§53.8), `claude`·`codex` 밖의 작업자(`#2630`).
+- **D22 S0-Models 형식 검증 근거 (Option A, `#3727`, `b4aafd72c6`, `ADR-0041`).** `abort_model`(`d22_orchestration.rs`: 상태 `965`, 전이 `2,028`, 도달 `6/6`, 변이 `12/12`), `gates_model`(`d22_gates.rs`: 상태 `254`, 전이 `465`, 도달 `5/5`, 변이 `10/10`), `policy_model`(`d22_policy.rs`: 입력 `368,640`, 성질 `8/8`, 변이 `12/12`), `swarm_board_model`(`d22_board.rs`: 상태 `840`, 전이 `3,338`, 도달 `6/6`, 변이 `9/9`), `pm_work_tasks_model`(`d22_work_tasks.rs`: 상태 `1,541`, 전이 `3,711`, 도달 `6/6`, 변이 `10/10`) 5개 모델 모두 반례 `0`, 변이 검출 `53/53`(`100%`)이다.
 
 ---
 
@@ -4821,6 +4838,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-26 · D22 S0-Contract 대표 PM 자율 위임 오케스트레이션 계약 (Option A · `ADR-0041`)
+
+`§18.4`·`§28`·`§28.1`·`§33`·`§33.1`·`§53`·`§54`와 `M2.md` `C16`에 Option A 계약을 추가하고, `docs/adr/0041-representative-pm-autonomous-orchestration.md`, `server-rs/crates/af-protocol/src/pm_delegation.rs`(재내보내기 포함), 공용 fixture 5종(`design/fixtures/pm-orchestration/v1/`)을 신설했다. (1) 모델별 `orchestration` 서술자와 턴별 결정 요약(`executionMode`, `reason`, `observability`, `cancelScope`)을 분리하고 누락·미지 값은 `unknown` → `direct_only`로 fail-closed한다(`human_approved == true` 포함). (2) 단일 조정 주체 상호배제(`native_spawn_enabled + desk_spawn_enabled <= 1`) 아래 검증된 `host_exclusive` 턴 + Class B 활성 시에만 6번째 PM 도구 `consult_read_only`(일시 읽기 전용 조사, `maxDepth: 1`, `maxChildren: 2`, `<= 4,096 B`, 4-힌트 모두 `false`)를 노출하며, `native_exclusive` 또는 `AFDESK_B_OFF=1`에서는 PM 자율 위임 도구를 `0`개 노출한다. (3) `sessions.pm_auto_delegation`(`routes: []`, 기본 `disabled`)을 예약하되 `capabilities.rs` 등록은 후속 `D22 S2b`로 미룬다. (4) `liveSubagentStream`·`subagentStop`은 관찰·제어 신호로 한정하고 `K >= 2` 관리형 코딩·작업 세션의 `plan_slices -> 사람 승인 -> 호스트 시작` 경로와 `run.done` 진실은 바꾸지 않는다. 형식 검증 근거는 병합된 D22 S0-Models(`#3727`, `b4aafd72c6`, 5모델·반례 `0`·변이 `53/53`)다.
 
 ### 2026-12-26 · D21 S0 통합 앱 내 실시간 미러링 계약 (`/ws/live-surface`)
 

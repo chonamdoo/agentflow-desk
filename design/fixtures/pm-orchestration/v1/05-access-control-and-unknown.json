@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "capabilityId": "sessions.pm_auto_delegation",
+  "separateFrom": "sessions.pm_work_tasks",
+  "defaultCapabilityState": "disabled",
+  "routes": [],
+  "callerMatrix": [
+    {
+      "caller": "local_owner",
+      "provenance": "user",
+      "canSpawn": true,
+      "result": "allow_by_policy"
+    },
+    {
+      "caller": "ssh_attach",
+      "provenance": "user",
+      "canSpawn": true,
+      "result": "allow_by_policy"
+    },
+    {
+      "caller": "mobile_standard",
+      "provenance": "user",
+      "canSpawn": true,
+      "result": "allow_allowed_project_only"
+    },
+    {
+      "caller": "mobile_readonly",
+      "provenance": "user",
+      "canSpawn": false,
+      "result": "403 forbidden"
+    },
+    {
+      "caller": "bot_or_role_session",
+      "provenance": "non_user",
+      "canSpawn": false,
+      "result": "403 owner_required"
+    },
+    {
+      "caller": "ledger_wake",
+      "provenance": "ledger",
+      "canSpawn": false,
+      "result": "direct_only"
+    },
+    {
+      "caller": "schedule_or_external",
+      "provenance": "external",
+      "canSpawn": false,
+      "result": "direct_only"
+    }
+  ],
+  "classBIsolation": {
+    "envFlag": "AFDESK_B_OFF=1",
+    "cases": [
+      {
+        "name": "host_eligible_with_class_b_off",
+        "pmToolCount": 0,
+        "consultReadOnlyExposed": false,
+        "expectedSummary": {
+          "executionMode": "direct_only",
+          "reason": "host_harness_disabled",
+          "observability": "unknown",
+          "cancelScope": "none",
+          "nativeSpawnEnabled": false,
+          "deskSpawnEnabled": false,
+          "childAutonomyCap": 0,
+          "activeChildren": 0
+        }
+      },
+      {
+        "name": "native_exclusive_with_class_b_off",
+        "pmToolCount": 0,
+        "consultReadOnlyExposed": false,
+        "expectedSummary": {
+          "executionMode": "native_exclusive",
+          "reason": "native_verified",
+          "observability": "observable",
+          "cancelScope": "turn_only",
+          "nativeSpawnEnabled": true,
+          "deskSpawnEnabled": false,
+          "childAutonomyCap": 1,
+          "activeChildren": 1
+        }
+      },
+      {
+        "name": "policy_denied_with_class_b_off",
+        "pmToolCount": 0,
+        "consultReadOnlyExposed": false,
+        "expectedSummary": {
+          "executionMode": "denied",
+          "reason": "policy_denied",
+          "observability": "unknown",
+          "cancelScope": "none",
+          "nativeSpawnEnabled": false,
+          "deskSpawnEnabled": false,
+          "childAutonomyCap": 0,
+          "activeChildren": 0
+        }
+      }
+    ]
+  },
+  "observabilitySignalsNonAuthoritative": {
+    "liveSubagentStreamDoesNotGrantDelegation": true,
+    "subagentStopDoesNotGrantDelegation": true,
+    "hideIndividualStopButtonWhenUnsupported": true
+  },
+  "pmToolExposure": [
+    {
+      "scenario": "host_exclusive_enabled",
+      "toolCount": 6,
+      "consultReadOnlyExposed": true,
+      "existingToolsUnchanged": true
+    },
+    {
+      "scenario": "native_exclusive",
+      "toolCount": 0,
+      "consultReadOnlyExposed": false,
+      "existingToolsUnchanged": true
+    },
+    {
+      "scenario": "direct_only",
+      "toolCount": 0,
+      "consultReadOnlyExposed": false,
+      "existingToolsUnchanged": true
+    },
+    {
+      "scenario": "class_b_off",
+      "toolCount": 0,
+      "consultReadOnlyExposed": false,
+      "existingToolsUnchanged": true
+    }
+  ]
+}

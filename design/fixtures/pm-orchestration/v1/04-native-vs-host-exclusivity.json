@@ -1,0 +1,237 @@
+{
+  "schema": 1,
+  "invariant": "native_spawn_enabled + desk_spawn_enabled <= 1",
+  "modelVerification": {
+    "prRef": "#3727",
+    "commit": "b4aafd72c6",
+    "models": 5,
+    "totalCounterexamples": 0,
+    "totalMutationsDetected": 53,
+    "totalMutations": 53
+  },
+  "invalidSummaries": [
+    {
+      "name": "both_spawns_enabled_host_mode",
+      "expectedError": "mutual_exclusion_violated",
+      "summary": {
+        "executionMode": "host_exclusive",
+        "reason": "host_harness_verified",
+        "observability": "observable",
+        "cancelScope": "turn_only",
+        "nativeSpawnEnabled": true,
+        "deskSpawnEnabled": true,
+        "childAutonomyCap": 1,
+        "activeChildren": 2
+      }
+    },
+    {
+      "name": "both_spawns_enabled_native_mode",
+      "expectedError": "mutual_exclusion_violated",
+      "summary": {
+        "executionMode": "native_exclusive",
+        "reason": "native_verified",
+        "observability": "observable",
+        "cancelScope": "individual_and_turn",
+        "nativeSpawnEnabled": true,
+        "deskSpawnEnabled": true,
+        "childAutonomyCap": 1,
+        "activeChildren": 2
+      }
+    },
+    {
+      "name": "direct_only_with_native_spawn",
+      "expectedError": "execution_mode_mismatch",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "unknown_capability",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": true,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "direct_only_with_desk_spawn",
+      "expectedError": "execution_mode_mismatch",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "host_harness_disabled",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": true,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "denied_with_desk_spawn",
+      "expectedError": "execution_mode_mismatch",
+      "summary": {
+        "executionMode": "denied",
+        "reason": "policy_denied",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": true,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "native_mode_with_desk_spawn",
+      "expectedError": "execution_mode_mismatch",
+      "summary": {
+        "executionMode": "native_exclusive",
+        "reason": "native_verified",
+        "observability": "observable",
+        "cancelScope": "turn_only",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": true,
+        "childAutonomyCap": 1,
+        "activeChildren": 1
+      }
+    },
+    {
+      "name": "host_mode_with_native_spawn",
+      "expectedError": "execution_mode_mismatch",
+      "summary": {
+        "executionMode": "host_exclusive",
+        "reason": "host_harness_verified",
+        "observability": "observable",
+        "cancelScope": "turn_only",
+        "nativeSpawnEnabled": true,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 1,
+        "activeChildren": 1
+      }
+    },
+    {
+      "name": "autonomy_cap_above_max",
+      "expectedError": "child_autonomy_cap_exceeded",
+      "summary": {
+        "executionMode": "host_exclusive",
+        "reason": "host_harness_verified",
+        "observability": "observable",
+        "cancelScope": "turn_only",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": true,
+        "childAutonomyCap": 3,
+        "activeChildren": 1
+      }
+    },
+    {
+      "name": "nonzero_autonomy_without_spawn",
+      "expectedError": "non_zero_autonomy_without_spawn",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "explicit_direct_only",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 1,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "active_children_without_spawn",
+      "expectedError": "active_children_without_spawn",
+      "summary": {
+        "executionMode": "direct_only",
+        "reason": "explicit_direct_only",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 1
+      }
+    },
+    {
+      "name": "active_children_exceeds_cap",
+      "expectedError": "active_children_exceeded",
+      "summary": {
+        "executionMode": "native_exclusive",
+        "reason": "native_verified",
+        "observability": "observable",
+        "cancelScope": "individual_and_turn",
+        "nativeSpawnEnabled": true,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 1,
+        "activeChildren": 3
+      }
+    }
+  ],
+  "unknownFailClosedEvenWhenHumanApproved": [
+    {
+      "name": "unknown_mode_with_human_approval",
+      "humanApproved": true,
+      "classBOff": false,
+      "capability": {
+        "mode": "unknown",
+        "evidence": "live_model",
+        "nativeControl": {
+          "canBlockNativeSpawn": true,
+          "inheritsParentPermissions": true,
+          "enforcesBudgetCap": true,
+          "observableProgress": true,
+          "cancelsWithParent": true,
+          "supportsIndividualCancel": true
+        },
+        "hostChannelAvailable": true,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedPmMcpAttached": false,
+      "expectedSummary": {
+        "executionMode": "direct_only",
+        "reason": "unknown_capability",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    },
+    {
+      "name": "candidate_evidence_with_human_approval",
+      "humanApproved": true,
+      "classBOff": false,
+      "capability": {
+        "mode": "native_swarm",
+        "evidence": "candidate",
+        "nativeControl": {
+          "canBlockNativeSpawn": true,
+          "inheritsParentPermissions": true,
+          "enforcesBudgetCap": true,
+          "observableProgress": true,
+          "cancelsWithParent": true,
+          "supportsIndividualCancel": true
+        },
+        "hostChannelAvailable": true,
+        "maxChildren": 2,
+        "maxDepth": 1
+      },
+      "expectedPmMcpAttached": false,
+      "expectedSummary": {
+        "executionMode": "direct_only",
+        "reason": "unknown_capability",
+        "observability": "unknown",
+        "cancelScope": "none",
+        "nativeSpawnEnabled": false,
+        "deskSpawnEnabled": false,
+        "childAutonomyCap": 0,
+        "activeChildren": 0
+      }
+    }
+  ],
+  "managedCodingTasksUnchanged": {
+    "minSlicesForApproval": 2,
+    "flow": "plan_slices -> human_approval -> host_start",
+    "nativeDelegationAllowedForCodingWrites": false
+  }
+}
