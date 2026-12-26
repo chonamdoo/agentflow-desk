@@ -1,3 +1,4 @@
+import AgentFlowAGUI
 import AgentFlowDomain
 import Foundation
 
@@ -5,12 +6,16 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
     private let api: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
     private let boundHost: RemoteHostProfile?
+    let realtime: LiveDeskRoomRealtimeClient
+    private static let pageSignalSession = URLSessionAgUiStreamClient.makeStreamSession()
 
     public init(
         api: AgentFlowAPIClient,
         profileStore: RemoteProfileStore,
-        boundHost: RemoteHostProfile? = nil
+        boundHost: RemoteHostProfile? = nil,
+        realtime: LiveDeskRoomRealtimeClient? = nil
     ) {
+        self.realtime = realtime ?? LiveDeskRoomRealtimeClient(profileStore: profileStore, session: Self.pageSignalSession)
         self.api = api
         self.profileStore = profileStore
         self.boundHost = boundHost
@@ -252,12 +257,23 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         let encodedBot = try segment(botId, field: "botId")
         let encodedPage = try segment(pageId, field: "pageId")
         return try await execute(requireWrite: false) { context in
-            try await api.get(
+            let requestedAt = Date()
+            let requestedInstant = ContinuousClock.now
+            let reply = try await api.getData(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/pages/\(encodedPage)/bundle",
                 bearerToken: context.token,
+                accept: "application/json",
                 cachePolicy: .reloadIgnoringLocalCacheData
             )
+            var bundle = try api.decode(BotPageBundleResponse.self, from: reply.data)
+            bundle.deadline = BotPageDeadline(
+                expiresAt: bundle.page.expiresAt,
+                serverDate: reply.response.value(forHTTPHeaderField: "Date").flatMap(BotPageDeadline.serverDate),
+                requestedAt: requestedAt,
+                requestedInstant: requestedInstant
+            )
+            return bundle
         }
     }
 

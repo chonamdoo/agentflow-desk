@@ -903,6 +903,18 @@ public final class BotDashboardMemoryViewModel {
         }
     }
 
+    func refreshPageBundle(_ bundle: BotPageBundleResponse) {
+        guard selectedPageBundle?.page.pageId == bundle.page.pageId else { return }
+        selectedPageBundle = bundle
+    }
+
+    func hidePageBundle(pageId: String, reason: String) {
+        guard selectedPageBundle?.page.pageId == pageId else { return }
+        pageBundleGeneration &+= 1
+        selectedPageBundle = nil
+        pageBundleError = reason
+    }
+
     @discardableResult
     public func revokePage(
         pageId: String,
@@ -2706,6 +2718,9 @@ public struct BotPageBundleViewerSheet: View {
                 .padding(AgentFlowSpace.u4)
             }
             .screenBackground(palette)
+            .modifier(BotPageWatch(
+                pageId: pageSummary.pageId, viewModel: viewModel, client: client, onUnauthorized: onUnauthorized
+            ))
             .navigationTitle(pageSummary.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
