@@ -464,6 +464,15 @@ pub struct NaraOutputTile {
 }
 
 pub fn nara_out(out: NaraOutputTile, palette: &ThemePalette) -> Div {
+    nara_out_with_slots(out, false, None, palette)
+}
+
+pub fn nara_out_with_slots(
+    out: NaraOutputTile,
+    focused: bool,
+    trailing_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
     if out.state == PartState::Empty {
         return div();
     }
@@ -473,15 +482,40 @@ pub fn nara_out(out: NaraOutputTile, palette: &ThemePalette) -> Div {
     } else {
         IconName::File
     };
-    let meta = if executable {
-        format!("{} · 실행 주의", out.size_label)
-    } else {
-        format!("{} · {}", out.creator, out.size_label)
-    };
+    let mut meta_parts: Vec<&str> = Vec::new();
+    let creator = out.creator.trim();
+    if !executable && !creator.is_empty() {
+        meta_parts.push(creator);
+    }
+    let size_label = out.size_label.trim();
+    if !size_label.is_empty() {
+        meta_parts.push(size_label);
+    }
+    if executable {
+        meta_parts.push("실행 주의");
+    }
+    let meta = meta_parts.join(" · ");
 
-    render_card_shell(palette, false).child(
+    let trailing = trailing_slot.or_else(|| {
+        out.status_tag.map(|tag| {
+            div()
+                .flex_shrink_0()
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
+                .rounded(px(radius::PILL))
+                .bg(rgba(palette.hov))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(tag)
+                .into_any_element()
+        })
+    });
+
+    render_card_shell(palette, focused).child(
         div()
             .w_full()
+            .min_w(px(nara_layout::ZERO_PX))
             .flex()
             .items_center()
             .gap(px(space::S3U))
@@ -525,18 +559,7 @@ pub fn nara_out(out: NaraOutputTile, palette: &ThemePalette) -> Div {
                             .child(meta),
                     ),
             )
-            .children(out.status_tag.map(|tag| {
-                div()
-                    .flex_shrink_0()
-                    .px(px(space::S2U))
-                    .py(px(space::S0_5U))
-                    .rounded(px(radius::PILL))
-                    .bg(rgba(palette.hov))
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg2))
-                    .child(tag)
-            })),
+            .children(trailing),
     )
 }
 

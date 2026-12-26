@@ -27,6 +27,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, space, status_pill, type_scale,
 };
+use crate::ui_components::nara::{NaraDisplayLang, PartState, nara_view_with_slots};
 use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
 
 fn evaluate_github_response_guard(
@@ -1277,8 +1278,12 @@ impl WorkbenchGitPane {
             .px(px(space::legacy::PX9))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(panel_border(palette, focused))
+            .border(px(border::FOCUS))
+            .border_color(if focused {
+                rgb(palette.ring)
+            } else {
+                panel_border(palette, false)
+            })
             .overflow_hidden()
             .flex()
             .items_center()
@@ -1950,32 +1955,48 @@ impl WorkbenchGitPane {
                     ),
             )
             .child(
-                div()
-                    .id("wb-pty-surface")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(dim::legacy::D180))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(panel_border(palette, self.pty_direct_focus))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.active_field = None;
-                            this.pty_direct_focus = true;
-                            this.focus_handle.focus(window);
-                            cx.notify();
-                        }),
-                    )
-                    .child(render_block_scroll_viewport(
-                        "wb-pty-scroll",
-                        &self.terminal_scroll,
-                        term_lines_col,
-                    )),
+                nara_view_with_slots(
+                    "터미널 출력".to_string(),
+                    if self.pty_connected {
+                        PartState::Running
+                    } else {
+                        PartState::Idle
+                    },
+                    NaraDisplayLang::Ko,
+                    self.pty_direct_focus,
+                    None,
+                    div()
+                        .id("wb-pty-surface")
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(px(dim::legacy::D180))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.sunk))
+                        .border(px(border::HAIRLINE))
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.active_field = None;
+                                this.pty_direct_focus = true;
+                                this.focus_handle.focus(window);
+                                cx.notify();
+                            }),
+                        )
+                        .child(render_block_scroll_viewport(
+                            "wb-pty-scroll",
+                            &self.terminal_scroll,
+                            term_lines_col,
+                        ))
+                        .into_any_element(),
+                    palette,
+                )
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden(),
             )
             .child(
                 div()

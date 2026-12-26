@@ -2,7 +2,8 @@ pub(crate) mod code_analysis;
 
 use crate::theme::{code_view, component_size, dim};
 use crate::ui_components::{
-    render_fill_column_clip, render_mono_caption, render_sunk_toggle_group,
+    render_block_scroll_viewport, render_fill_column_clip, render_mono_caption,
+    render_sunk_toggle_group,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -32,6 +33,10 @@ use crate::theme::{
     panel_border, primary_action_style, radius, space, type_scale,
 };
 use crate::thread_pane::{MessageBlock, parse_message_blocks, render_inline_markdown};
+use crate::ui_components::nara::{
+    NaraDisplayLang, NaraOutputTile, PartState, nara_dock_with_header, nara_out_with_slots,
+    nara_view_with_slots,
+};
 use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane};
 
 actions!(desk_diff, [DiffFilterPaste]);
@@ -158,6 +163,7 @@ pub struct ChangedFileSummary {
     pub change: DiffChange,
     pub additions: u64,
     pub deletions: u64,
+    pub stats_measured: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +242,7 @@ pub struct DiffPane {
     tree_scroll: UniformListScrollHandle,
     viewer_lines_scroll: UniformListScrollHandle,
     viewer_md_scroll: ScrollHandle,
+    summary_scroll: ScrollHandle,
     callbacks: DiffPaneCallbacks,
     pub browser: Entity<QaBrowserPanel>,
     pub workbench_git: Entity<WorkbenchGitPane>,
@@ -325,6 +332,7 @@ impl DiffPane {
             tree_scroll: UniformListScrollHandle::new(),
             viewer_lines_scroll: UniformListScrollHandle::new(),
             viewer_md_scroll: ScrollHandle::new(),
+            summary_scroll: ScrollHandle::new(),
             callbacks,
             browser,
             workbench_git,
@@ -1552,6 +1560,7 @@ pub fn merge_changed_files(
             change: f.change,
             additions: f.additions,
             deletions: f.deletions,
+            stats_measured: true,
         });
     }
     for gf in git_files {
@@ -1564,6 +1573,7 @@ pub fn merge_changed_files(
             change: git_status_to_diff_change(&gf.status),
             additions: 0,
             deletions: 0,
+            stats_measured: false,
         });
     }
     out
@@ -2110,41 +2120,38 @@ impl Render for DiffPane {
                     .text_center()
                     .child("파일을 찾아보려면 프로젝트를 선택하세요."),
             };
-            return div()
-                .when_some(self.layout_probe.clone(), |el, probe| {
-                    el.on_children_prepainted(move |children, _, _| {
-                        if let Ok(mut map) = probe.lock() {
-                            if let Some(b) = children.first().copied() {
-                                map.insert("diff-header", b);
-                            }
-                            if let Some(b) = children.last().copied() {
-                                map.insert("diff-body", b);
-                            }
+            let dock_header = div()
+                .w_full()
+                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                .flex_shrink_0()
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .bg(rgb(palette.s1))
+                .child(self.render_primary_tabs(0, palette, cx))
+                .into_any_element();
+            return nara_dock_with_header(
+                dock_header,
+                content.into_any_element(),
+                PartState::Empty,
+                crate::theme::nara_layout::ZERO_PX,
+                is_focused,
+                palette,
+            )
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("diff-header", b);
                         }
-                    })
+                        if let Some(b) = children.last().copied() {
+                            map.insert("diff-body", b);
+                        }
+                    }
                 })
-                .id("diff-pane")
-                .track_focus(&self.focus_handle)
-                .flex()
-                .flex_col()
-                .size_full()
-                .min_h_0()
-                .min_w_0()
-                .overflow_hidden()
-                .bg(rgb(palette.sunk))
-                .border_l_1()
-                .border_color(panel_border(palette, is_focused))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::S1U))
-                        .bg(rgb(palette.s1))
-                        .child(self.render_primary_tabs(0, palette, cx)),
-                )
-                .child(content);
+            })
+            .id("diff-pane")
+            .track_focus(&self.focus_handle)
+            .bg(rgb(palette.sunk));
         }
         let changed_files = self.changed_files();
         let changed_count = changed_files.len();
@@ -2275,43 +2282,50 @@ impl Render for DiffPane {
             workspace_body = workspace_body.child(strip);
         }
 
-        div()
-            .when_some(self.layout_probe.clone(), |el, probe| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = probe.lock() {
-                        if let Some(b) = children.first().copied() {
-                            map.insert("diff-header", b);
-                        }
-                        if let Some(b) = children.last().copied() {
-                            map.insert("diff-body", b);
-                        }
+        nara_dock_with_header(
+            header.into_any_element(),
+            workspace_body.into_any_element(),
+            if self.loading || self.files_loading {
+                PartState::Running
+            } else {
+                PartState::Idle
+            },
+            crate::theme::nara_layout::ZERO_PX,
+            is_focused,
+            palette,
+        )
+        .when_some(self.layout_probe.clone(), |el, probe| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = probe.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert("diff-header", b);
                     }
-                })
+                    if let Some(b) = children.last().copied() {
+                        map.insert("diff-body", b);
+                    }
+                }
             })
-            .id("diff-pane")
-            .key_context("DiffPane")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_paste))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.filter_focused = false;
-                    this.focus_handle.focus(window);
-                    cx.notify();
-                }),
-            )
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(panel_border(palette, is_focused))
-            .child(header)
-            .child(workspace_body)
+        })
+        .id("diff-pane")
+        .key_context("DiffPane")
+        .track_focus(&self.focus_handle)
+        .on_action(cx.listener(Self::on_paste))
+        .on_key_down(cx.listener(Self::on_key_down))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.filter_focused = false;
+                this.focus_handle.focus(window);
+                cx.notify();
+            }),
+        )
+        .bg(rgb(palette.sunk))
+        .border(px(border::FOCUS))
+        .border_color(if is_focused {
+            rgb(palette.ring)
+        } else {
+            panel_border(palette, false)
+        })
     }
 }
 
@@ -2999,77 +3013,61 @@ impl DiffPane {
             let (dir, name) = split_file_path(&file.path);
             let path_for_click = file.path.clone();
             let is_highlighted = self.highlighted_changed_paths.contains(&file.path);
+            let badge_slot = div()
+                .size(px(space::legacy::PX15))
+                .flex_shrink_0()
+                .rounded(px(radius::XS))
+                .bg(palette.tint_bg(tone_hex))
+                .border_1()
+                .border_color(palette.tint_border(tone_hex))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(tone_hex))
+                .child(change_badge(file.change))
+                .into_any_element();
+            let size_label = if file.stats_measured {
+                format!("+{} -{}", file.additions, file.deletions)
+            } else {
+                String::new()
+            };
+            let tile = nara_out_with_slots(
+                NaraOutputTile {
+                    name: name.to_string(),
+                    creator: dir.unwrap_or("작업 공간").to_string(),
+                    size_label,
+                    status_tag: None,
+                    state: PartState::Done,
+                },
+                is_highlighted,
+                Some(badge_slot),
+                palette,
+            )
+            .id(("summary-changed-file", ix))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette.s2)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_file(path_for_click.clone(), cx);
+            }));
 
-            list = list.child(
-                div()
-                    .id(("summary-changed-file", ix))
-                    .w_full()
-                    .h(px(space::legacy::PX22))
-                    .px(px(space::S1_5U))
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .cursor_pointer()
-                    .bg(if is_highlighted {
-                        palette.tint_bg(palette.needs)
-                    } else {
-                        crate::theme::transparent()
-                    })
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_file(path_for_click.clone(), cx);
-                    }))
-                    .child(
-                        div()
-                            .size(px(space::legacy::PX15))
-                            .flex_shrink_0()
-                            .rounded(px(radius::XS))
-                            .bg(palette.tint_bg(tone_hex))
-                            .border_1()
-                            .border_color(palette.tint_border(tone_hex))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS3))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(tone_hex))
-                            .child(change_badge(file.change)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S1U))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .min_w(px(space::legacy::PX64))
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(px(type_scale::XS2))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.fg))
-                                    .child(name.to_string()),
-                            )
-                            .when_some(dir, |d, dir_path| {
-                                d.child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_shrink()
-                                        .truncate()
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(palette.fg4))
-                                        .child(dir_path.to_string()),
-                                )
-                            }),
-                    ),
-            );
+            list = list.child(tile);
         }
+
+        let bounded_list = div()
+            .w_full()
+            .min_w(px(crate::theme::nara_layout::ZERO_PX))
+            .max_h(px(dim::legacy::D140))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(render_block_scroll_viewport(
+                "diff-summary-scroll",
+                &self.summary_scroll,
+                list,
+            ));
 
         let mut card = div()
             .flex_shrink_0()
@@ -3118,7 +3116,7 @@ impl DiffPane {
                             .child(format_badge_count(total)),
                     ),
             )
-            .child(list);
+            .child(bounded_list);
 
         if extra > 0 {
             card = card.child(
@@ -3156,114 +3154,113 @@ impl DiffPane {
         let is_md = is_markdown_path(selected_path);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let mut bar = div()
+        let back_button = div()
+            .id("file-viewer-back")
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
-            .px(px(space::S2_5U))
-            .py(px(space::S1_5U))
-            .bg(rgb(palette.s1))
-            .border_b_1()
+            .px(px(space::S2U))
+            .py(px(space::legacy::PX3))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
             .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
-                        div()
-                            .id("file-viewer-back")
-                            .flex_shrink_0()
-                            .px(px(space::S2U))
-                            .py(px(space::legacy::PX3))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg2))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_file(cx);
-                            }))
-                            .child("← 목록"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .child(selected_path.to_string()),
-                    ),
-            );
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .text_size(px(type_scale::XS2))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg2))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_file(cx);
+            }))
+            .child("← 목록");
+
+        let mut viewer_body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
 
         if is_md {
-            bar = bar.child(
-                render_sunk_toggle_group(palette)
+            viewer_body = viewer_body.child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
                     .child(
-                        div()
-                            .id("md-toggle-preview")
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::XS))
-                            .cursor_pointer()
-                            .text_size(px(type_scale::XS3))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if self.md_preview {
-                                rgb(palette.s2)
-                            } else {
-                                crate::theme::transparent()
-                            })
-                            .text_color(if self.md_preview {
-                                rgb(palette.fg)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_md_preview(true, cx);
-                            }))
-                            .child("미리보기"),
-                    )
-                    .child(
-                        div()
-                            .id("md-toggle-code")
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::XS))
-                            .cursor_pointer()
-                            .text_size(px(type_scale::XS3))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if !self.md_preview {
-                                rgb(palette.s2)
-                            } else {
-                                crate::theme::transparent()
-                            })
-                            .text_color(if !self.md_preview {
-                                rgb(palette.fg)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_md_preview(false, cx);
-                            }))
-                            .child("코드"),
+                        render_sunk_toggle_group(palette)
+                            .child(
+                                div()
+                                    .id("md-toggle-preview")
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::XS))
+                                    .cursor_pointer()
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if self.md_preview {
+                                        rgb(palette.s2)
+                                    } else {
+                                        crate::theme::transparent()
+                                    })
+                                    .text_color(if self.md_preview {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.fg3)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_md_preview(true, cx);
+                                    }))
+                                    .child("미리보기"),
+                            )
+                            .child(
+                                div()
+                                    .id("md-toggle-code")
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::XS))
+                                    .cursor_pointer()
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if !self.md_preview {
+                                        rgb(palette.s2)
+                                    } else {
+                                        crate::theme::transparent()
+                                    })
+                                    .text_color(if !self.md_preview {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.fg3)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_md_preview(false, cx);
+                                    }))
+                                    .child("코드"),
+                            ),
                     ),
             );
         }
 
-        let mut root = render_fill_column_clip().child(bar);
+        let view_state = if self.file_error.is_some() {
+            PartState::Failed
+        } else if self.file_loading && self.loaded_file.is_none() {
+            PartState::Loading
+        } else if self.loaded_file.is_none() {
+            PartState::Empty
+        } else {
+            PartState::Idle
+        };
+
+        let header_trailing = back_button.into_any_element();
 
         if let Some(err) = &self.file_error {
-            return root.child(
+            viewer_body = viewer_body.child(
                 div()
                     .m(px(space::S3U))
                     .p(px(space::S3U))
@@ -3275,136 +3272,145 @@ impl DiffPane {
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
-        }
-
-        if self.file_loading && self.loaded_file.is_none() {
-            return root.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(rgb(palette.fg3))
-                    .child("파일 불러오는 중…"),
-            );
-        }
-
-        let Some(file) = &self.loaded_file else {
-            return root;
-        };
-
-        if file.binary {
-            return root.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::S1_5U))
-                    .px(px(space::S6U))
-                    .child(
+        } else if let Some(file) = &self.loaded_file {
+            if file.binary {
+                viewer_body = viewer_body.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(space::S1_5U))
+                        .px(px(space::S6U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("바이너리 파일"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg3))
+                                .child(format!("{} ({} bytes)", file.path, file.size_bytes)),
+                        ),
+                );
+            } else if file.content.is_empty() {
+                viewer_body = viewer_body.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(space::S6U))
+                        .text_size(px(type_scale::legacy::T12))
+                        .text_color(rgb(palette.fg3))
+                        .child("빈 파일입니다"),
+                );
+            } else {
+                if file.truncated {
+                    viewer_body = viewer_body.child(
                         div()
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("바이너리 파일"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .child(format!("{} ({} bytes)", file.path, file.size_bytes)),
-                    ),
-            );
-        }
-
-        if file.content.is_empty() {
-            return root.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(space::S6U))
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(rgb(palette.fg3))
-                    .child("빈 파일입니다"),
-            );
-        }
-
-        if file.truncated {
-            root = root.child(
-                div()
-                    .px(px(space::S3U))
-                    .py(px(space::S1U))
-                    .bg(palette.tint_bg(palette.needs))
-                    .border_b_1()
-                    .border_color(palette.tint_border(palette.needs))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.needs))
-                    .child("파일이 커서 앞부분만 표시합니다."),
-            );
-        }
-
-        if is_md && self.md_preview {
-            let preview = render_markdown_preview(&file.content, palette, &self.viewer_md_scroll);
-            return root.child(wrap_scroll_fade(preview, &self.viewer_md_scroll, palette));
-        }
-
-        let analysis_enabled = self
-            .is_capability_available(desk_protocol::CapabilityId::LspManager)
-            && self.analysis_enabled();
-        if analysis_enabled {
-            root = root.child(
-                div()
-                    .flex_shrink_0()
-                    .when_some(self.layout_probe.clone(), |el, probe| {
-                        el.on_children_prepainted(move |children, _, _| {
-                            if let Some(bounds) = children.first()
-                                && let Ok(mut map) = probe.lock()
-                            {
-                                map.insert("lsp-panel", *bounds);
-                            }
-                        })
-                    })
-                    .child(self.render_analysis(palette, window, cx)),
-            );
-        }
-        let lines: Vec<String> = file.content.lines().map(str::to_string).collect();
-        let line_count = lines.len();
-        let viewer_scroll_base = self.viewer_lines_scroll.0.borrow().base_handle.clone();
-        let lines_area = div().flex_1().min_h_0().w_full().child(
-            uniform_list(
-                "file-viewer-lines",
-                line_count,
-                cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                    let mut out = Vec::with_capacity(range.len());
-                    for ix in range {
-                        let Some(line) = lines.get(ix) else {
-                            continue;
-                        };
-                        out.push(render_code_line_row(ix, line, palette).when(
-                            analysis_enabled,
-                            |row| {
-                                row.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(palette.s2)))
-                                    .on_click(cx.listener(move |pane, _, window, cx| {
-                                        pane.select_analysis_row(ix);
-                                        pane.focus_filter(window, cx);
-                                    }))
-                            },
-                        ));
+                            .px(px(space::S3U))
+                            .py(px(space::S1U))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border_b_1()
+                            .border_color(palette.tint_border(palette.needs))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.needs))
+                            .child("파일이 커서 앞부분만 표시합니다."),
+                    );
+                }
+                if is_md && self.md_preview {
+                    let preview =
+                        render_markdown_preview(&file.content, palette, &self.viewer_md_scroll);
+                    viewer_body = viewer_body.child(wrap_scroll_fade(
+                        preview,
+                        &self.viewer_md_scroll,
+                        palette,
+                    ));
+                } else {
+                    let analysis_enabled = self
+                        .is_capability_available(desk_protocol::CapabilityId::LspManager)
+                        && self.analysis_enabled();
+                    if analysis_enabled {
+                        viewer_body = viewer_body.child(
+                            div()
+                                .flex_shrink_0()
+                                .when_some(self.layout_probe.clone(), |el, probe| {
+                                    el.on_children_prepainted(move |children, _, _| {
+                                        if let Some(bounds) = children.first()
+                                            && let Ok(mut map) = probe.lock()
+                                        {
+                                            map.insert("lsp-panel", *bounds);
+                                        }
+                                    })
+                                })
+                                .child(self.render_analysis(palette, window, cx)),
+                        );
                     }
-                    out
-                }),
+                    let lines: Vec<String> = file.content.lines().map(str::to_string).collect();
+                    let line_count = lines.len();
+                    let viewer_scroll_base =
+                        self.viewer_lines_scroll.0.borrow().base_handle.clone();
+                    let lines_area = div().flex_1().min_h_0().w_full().child(
+                        uniform_list(
+                            "file-viewer-lines",
+                            line_count,
+                            cx.processor(
+                                move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                                    let mut out = Vec::with_capacity(range.len());
+                                    for ix in range {
+                                        let Some(line) = lines.get(ix) else {
+                                            continue;
+                                        };
+                                        out.push(render_code_line_row(ix, line, palette).when(
+                                            analysis_enabled,
+                                            |row| {
+                                                row.cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                                    .on_click(cx.listener(
+                                                        move |pane, _, window, cx| {
+                                                            pane.select_analysis_row(ix);
+                                                            pane.focus_filter(window, cx);
+                                                        },
+                                                    ))
+                                            },
+                                        ));
+                                    }
+                                    out
+                                },
+                            ),
+                        )
+                        .track_scroll(self.viewer_lines_scroll.clone())
+                        .pb(px(space::legacy::PX36))
+                        .size_full(),
+                    );
+                    viewer_body = viewer_body.child(wrap_scroll_fade(
+                        lines_area,
+                        &viewer_scroll_base,
+                        palette,
+                    ));
+                }
+            }
+        }
+
+        render_fill_column_clip().child(
+            nara_view_with_slots(
+                selected_path.to_string(),
+                view_state,
+                NaraDisplayLang::Ko,
+                false,
+                Some(header_trailing),
+                viewer_body.into_any_element(),
+                palette,
             )
-            .track_scroll(self.viewer_lines_scroll.clone())
-            .pb(px(space::legacy::PX36))
-            .size_full(),
-        );
-        root.child(wrap_scroll_fade(lines_area, &viewer_scroll_base, palette))
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4974,6 +4980,7 @@ mod tests {
             change: DiffChange::Modify,
             additions: 4,
             deletions: 1,
+            stats_measured: true,
         }];
         let mut expanded = HashSet::new();
         expanded.insert("src".to_string());
@@ -5006,6 +5013,7 @@ mod tests {
             change: DiffChange::Add,
             additions: 12,
             deletions: 0,
+            stats_measured: true,
         }];
         let expanded = HashSet::new();
 

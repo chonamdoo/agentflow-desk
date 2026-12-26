@@ -39,6 +39,7 @@ use crate::theme::{
     type_scale,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::nara::{NaraFlowStep, PartState, nara_flow};
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
     render_pill_toggle_button, render_primary_button, render_secondary_button,
@@ -1629,6 +1630,56 @@ pub fn factory_loop_state_badge(state: Option<&str>) -> (&'static str, StatusTon
         Some("idle") | Some("") | None => ("대기 중", StatusTone::Idle),
         Some(_) => ("확인 필요", StatusTone::Needs),
     }
+}
+
+pub(crate) fn factory_flow_steps(
+    raw_loop_state: Option<&str>,
+    vision_filled: usize,
+    vision_total: usize,
+    vision_is_empty: bool,
+) -> [NaraFlowStep; 3] {
+    let vision_state = if vision_is_empty {
+        PartState::Waiting
+    } else if vision_filled >= vision_total && vision_total > 0 {
+        PartState::Done
+    } else {
+        PartState::Idle
+    };
+    let normalized = raw_loop_state.map(|s| s.trim().to_ascii_lowercase());
+    let (default_label, default_tone) = factory_loop_state_badge(normalized.as_deref());
+    let (loop_owner, loop_state, verify_owner, verify_state) = match normalized.as_deref() {
+        Some("verifying") => ("완료", PartState::Done, "검증 중", PartState::Running),
+        Some("verified") | Some("done") | Some("completed") => {
+            ("완료", PartState::Done, "완료", PartState::Done)
+        }
+        _ => {
+            let state = match default_tone {
+                StatusTone::Running => PartState::Running,
+                StatusTone::Failed | StatusTone::Refusal => PartState::Failed,
+                StatusTone::Needs | StatusTone::Human => PartState::Waiting,
+                StatusTone::Done | StatusTone::Merged | StatusTone::Sealed => PartState::Done,
+                StatusTone::Idle => PartState::Idle,
+            };
+            (default_label, state, "사람", PartState::Idle)
+        }
+    };
+    [
+        NaraFlowStep {
+            label: "비전 문서".to_string(),
+            owner: format!("{vision_filled}/{vision_total}"),
+            state: vision_state,
+        },
+        NaraFlowStep {
+            label: "루프".to_string(),
+            owner: loop_owner.to_string(),
+            state: loop_state,
+        },
+        NaraFlowStep {
+            label: "검증".to_string(),
+            owner: verify_owner.to_string(),
+            state: verify_state,
+        },
+    ]
 }
 
 /// Maps an incident action string to a Korean status label and [`StatusTone`].
@@ -4475,8 +4526,6 @@ impl FactoryIncidentsPane {
             .gap(px(space::S3_5U))
             .child(self.render_tab_intro(palette));
         let loop_record = self.active_loop_record();
-        let (loop_label, loop_tone) =
-            factory_loop_state_badge(loop_record.map(|l| l.state.as_str()));
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let vision_summary = analyze_vision_markdown(self.vision_text());
         let vision_is_empty =
@@ -4503,6 +4552,13 @@ impl FactoryIncidentsPane {
             ),
         };
 
+        let factory_flow_steps = factory_flow_steps(
+            loop_record.map(|l| l.state.as_str()),
+            vision_summary.filled_sections,
+            vision_summary.total_sections,
+            vision_is_empty,
+        );
+
         col = col.child(
             div()
                 .w_full()
@@ -4514,25 +4570,8 @@ impl FactoryIncidentsPane {
                 .flex()
                 .flex_col()
                 .gap(px(space::S3U))
-                .child(
-                    render_wrap_row_between()
-                        .child(Self::render_factory_title_pill_group(
-                            loop_label,
-                            loop_tone,
-                            palette,
-                        ))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child(format!(
-                                    "비전 문서 {}/{}",
-                                    vision_summary.filled_sections, vision_summary.total_sections
-                                )),
-                        ),
-                )
+                .child(render_row_title_semibold(palette).child("자동 실행 설정"))
+                .child(nara_flow(&factory_flow_steps, palette))
                 .when_some(self.factory_state().and_then(|s| s.start_throttle.as_ref()), |d, throttle| {
                     let reason = throttle.reason.as_str();
                     let detail = throttle.detail.as_deref().unwrap_or_default();
@@ -6849,6 +6888,26 @@ mod tests {
             super::factory_loop_state_badge(Some("mystery")),
             ("확인 필요", super::StatusTone::Needs)
         );
+        let verifying = super::factory_flow_steps(Some("verifying"), 5, 5, false);
+        assert_eq!(verifying[0].state, super::PartState::Done);
+        assert_eq!(verifying[1].state, super::PartState::Done);
+        assert_eq!(verifying[2].state, super::PartState::Running);
+        assert_eq!(verifying[2].owner, "검증 중");
+        let done = super::factory_flow_steps(Some("verified"), 5, 5, false);
+        assert_eq!(done[1].state, super::PartState::Done);
+        assert_eq!(done[2].state, super::PartState::Done);
+        assert_eq!(done[2].owner, "완료");
+        let running = super::factory_flow_steps(Some("building"), 2, 5, false);
+        assert_eq!(running[0].state, super::PartState::Idle);
+        assert_eq!(running[1].state, super::PartState::Running);
+        assert_eq!(running[2].state, super::PartState::Idle);
+        let paused = super::factory_flow_steps(Some("paused"), 0, 5, true);
+        assert_eq!(paused[0].state, super::PartState::Waiting);
+        assert_eq!(paused[1].state, super::PartState::Waiting);
+        assert_eq!(paused[2].state, super::PartState::Idle);
+        let stopped = super::factory_flow_steps(Some("stopped"), 5, 5, false);
+        assert_eq!(stopped[1].state, super::PartState::Failed);
+        assert_eq!(stopped[2].state, super::PartState::Idle);
         assert_eq!(
             super::incident_action_badge("approve").1,
             super::StatusTone::Done
