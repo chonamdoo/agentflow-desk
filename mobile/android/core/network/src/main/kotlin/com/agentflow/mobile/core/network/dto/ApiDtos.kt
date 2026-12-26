@@ -623,6 +623,7 @@ data class ProviderDescriptorDto(
     val displayName: String = "",
     val aliases: List<String> = emptyList(),
     val loginCommand: String? = null,
+    val capabilities: ProviderAccountCapabilitiesDto = ProviderAccountCapabilitiesDto(),
 )
 
 @Serializable
