@@ -159,8 +159,17 @@ test.describe("Studio tools real server E2E", () => {
     const runResp = await runRespPromise;
     expect(runResp.status()).toBe(201);
     const runBody = (await runResp.json()) as {
+      session?: { id: string; status: string };
       artifacts: Array<{ id: string; artifactId?: string; sha256: string }>;
     };
+    if (runBody.session?.status === "not_executed") {
+      await expect(page.getByTestId("studio-command-dialog")).toContainText(
+        "세션이 아직 실행되지 않았습니다.",
+      );
+      await expect(page.getByTestId("studio-command-dialog")).not.toContainText(
+        "세션이 시작되었습니다.",
+      );
+    }
     const firstArtifact = runBody.artifacts[0];
     expect(firstArtifact).toBeTruthy();
     const artifactId = firstArtifact?.artifactId ?? firstArtifact?.id ?? "";
