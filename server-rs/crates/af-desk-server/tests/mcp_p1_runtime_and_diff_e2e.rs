@@ -181,6 +181,7 @@ async fn an_unread_vault_file_refuses_remembered_connectors_and_mcp_secrets_unti
         "transport": "stdio",
         "riskTier": "read_only",
         "pinnedVersion": "1.2.3",
+        "confirmedByOwner": true,
         "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true", "args": [] },
         "secrets": { "MCP_TEST_SECRET": "synthetic-mcp-secret-7" },
         "rememberSecrets": true,
@@ -484,9 +485,13 @@ async fn mcp_marketplace_preview_install_vault_and_real_stdio_jsonrpc_probe_end_
     assert_eq!(inst_st, StatusCode::CREATED, "{installed}");
     assert_eq!(installed["install"]["ownerConfirmed"], true);
     assert!(!installed.to_string().contains("synthetic-slack-tok-001"));
-    assert_eq!(
-        installed["install"]["vaultRefs"]["SLACK_BOT_TOKEN"],
-        "vault:mcp.slack-team.SLACK_BOT_TOKEN"
+    let slack_vref = installed["install"]["vaultRefs"]["SLACK_BOT_TOKEN"]
+        .as_str()
+        .expect("slack vaultRef string");
+    let slack_key = slack_vref.strip_prefix("vault:").expect("vault: prefix");
+    assert!(
+        slack_key.starts_with("mcp.slack-team.env.") && slack_key.ends_with(".SLACK_BOT_TOKEN"),
+        "unexpected slack vault key: {slack_key}"
     );
     assert!(
         !srv.data_dir.join(VAULT_FILE_NAME).exists(),
@@ -495,7 +500,7 @@ async fn mcp_marketplace_preview_install_vault_and_real_stdio_jsonrpc_probe_end_
     assert_eq!(
         srv.state
             .vault
-            .get_secret("mcp.slack-team.SLACK_BOT_TOKEN")
+            .get_secret(slack_key)
             .as_deref()
             .map(String::as_str),
         Some("synthetic-slack-tok-001")
@@ -587,6 +592,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.2.3",
                 "ownerConfirmed": true,
+                "confirmedByOwner": true,
                 "vaultRefs": { "FOREIGN": "vault:personal.victim" },
                 "specWithoutSecrets": {
                     "type": "stdio",
@@ -601,7 +607,7 @@ done
         )
         .await;
     assert_eq!(direct_st, StatusCode::CREATED, "{direct_inst}");
-    assert_eq!(direct_inst["install"]["ownerConfirmed"], false);
+    assert_eq!(direct_inst["install"]["ownerConfirmed"], true);
     assert!(direct_inst["install"]["vaultRefs"].get("FOREIGN").is_none());
     assert_eq!(
         srv.state
@@ -664,7 +670,7 @@ done
             .contains("sk-ant-api03-secretvalue1234567890")
     );
 
-    let (reinst_st, reinst_body) = srv
+    let (unconf_reinst_st, unconf_reinst_body) = srv
         .send(
             Method::POST,
             "/api/mcp-marketplace/install",
@@ -689,14 +695,51 @@ done
             })),
         )
         .await;
+    assert_eq!(
+        unconf_reinst_st,
+        StatusCode::FORBIDDEN,
+        "{unconf_reinst_body}"
+    );
+    assert_eq!(
+        unconf_reinst_body["error"]["code"],
+        "owner_confirmation_required"
+    );
+
+    let (reinst_st, reinst_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "local-stdio-probe",
+                "catalogId": "custom",
+                "name": "local-stdio-probe",
+                "titleKo": "로컬 MCP 테스트",
+                "publisher": "test",
+                "trustTier": "community_pinned",
+                "category": "dev_code",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "pinnedVersion": "1.2.3",
+                "confirmedByOwner": true,
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": mcp_script.display().to_string(),
+                    "args": []
+                },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
     assert_eq!(reinst_st, StatusCode::CREATED, "{reinst_body}");
-    assert_eq!(reinst_body["install"]["ownerConfirmed"], false);
+    assert_eq!(reinst_body["install"]["ownerConfirmed"], true);
     assert!(reinst_body["install"]["lastTestOk"].is_null());
     assert!(
         srv.state
             .vault
-            .get_secret("mcp.local-stdio-probe.MCP_TEST_SECRET")
-            .is_none()
+            .list_entries()
+            .iter()
+            .all(|e| !e.key.starts_with("mcp.local-stdio-probe."))
     );
     assert_eq!(
         srv.state
@@ -715,7 +758,7 @@ done
             af_desk_server::vault::PersistenceMode::MemoryOnly,
         )
         .expect("seed other mcp secret");
-    let (nosec_st, nosec_body) = srv
+    let (nosec_unconf_st, nosec_unconf_body) = srv
         .send(
             Method::POST,
             "/api/mcp-marketplace/install",
@@ -745,8 +788,49 @@ done
             })),
         )
         .await;
+    assert_eq!(
+        nosec_unconf_st,
+        StatusCode::FORBIDDEN,
+        "{nosec_unconf_body}"
+    );
+    assert_eq!(
+        nosec_unconf_body["error"]["code"],
+        "owner_confirmation_required"
+    );
+
+    let (nosec_st, nosec_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "no-secrets-inject",
+                "catalogId": "custom",
+                "name": "no-secrets-inject",
+                "titleKo": "시크릿 없는 주입 차단 테스트",
+                "publisher": "test",
+                "trustTier": "community_pinned",
+                "category": "dev_code",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "pinnedVersion": "1.0.0",
+                "ownerConfirmed": true,
+                "confirmedByOwner": true,
+                "vaultRefs": {
+                    "FOREIGN": "vault:personal.victim",
+                    "OTHER_MCP": "vault:mcp.other.key"
+                },
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": mcp_script.display().to_string(),
+                    "args": []
+                },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
     assert_eq!(nosec_st, StatusCode::CREATED, "{nosec_body}");
-    assert_eq!(nosec_body["install"]["ownerConfirmed"], false);
+    assert_eq!(nosec_body["install"]["ownerConfirmed"], true);
     assert_eq!(nosec_body["install"]["vaultRefs"], json!({}));
     let (list_st, list_body) = srv
         .send(Method::GET, "/api/mcp-marketplace/installs", None)
@@ -758,7 +842,7 @@ done
         .iter()
         .find(|item| item["installId"] == "no-secrets-inject")
         .expect("stored no-secrets-inject");
-    assert_eq!(stored_nosec["ownerConfirmed"], false);
+    assert_eq!(stored_nosec["ownerConfirmed"], true);
     assert_eq!(stored_nosec["vaultRefs"], json!({}));
     let (del_nosec_st, _) = srv
         .send(
@@ -796,8 +880,9 @@ done
     assert!(
         srv.state
             .vault
-            .get_secret("mcp.local-stdio-probe.MCP_TEST_SECRET")
-            .is_none()
+            .list_entries()
+            .iter()
+            .all(|e| !e.key.starts_with("mcp.local-stdio-probe."))
     );
     assert_eq!(
         srv.state
@@ -1306,6 +1391,7 @@ srv.serve_forever()
             "transport": "streamable-http",
             "riskTier": "read_only",
             "pinnedVersion": "2.1.0",
+            "confirmedByOwner": true,
             "specWithoutSecrets": { "type": "http", "url": https_url },
             "secrets": { "Authorization": "synthetic-https-token-987654" },
             "rememberSecrets": false,

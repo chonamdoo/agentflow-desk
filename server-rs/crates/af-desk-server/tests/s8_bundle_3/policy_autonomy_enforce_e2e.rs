@@ -1052,6 +1052,7 @@ async fn external_mcp_follows_p6_policy_across_unattended_auto_full_and_supervis
                     "riskTier": risk_tier,
                     "pinnedVersion": "1.0.0",
                     "enabled": true,
+                    "confirmedByOwner": true,
                     "specWithoutSecrets": {
                         "type": "stdio",
                         "command": mcp_script.display().to_string(),
@@ -2391,6 +2392,7 @@ async fn issue_676_codex_interactive_supervised_enforces_readonly_never_approval
                     "riskTier": risk_tier,
                     "pinnedVersion": "1.0.0",
                     "enabled": true,
+                    "confirmedByOwner": true,
                     "specWithoutSecrets": {
                         "type": "stdio",
                         "command": mcp_script.display().to_string(),

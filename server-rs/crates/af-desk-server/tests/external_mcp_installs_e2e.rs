@@ -200,6 +200,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": good_stdio.display().to_string(),
@@ -238,6 +239,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": false,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": good_stdio.display().to_string(),
@@ -271,6 +273,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": good_stdio.display().to_string(),
@@ -298,6 +301,7 @@ done
                 "riskTier": "mutating_requires_approval",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "http",
                     "url": "https://mcp.example.com/bot-a"
@@ -309,14 +313,19 @@ done
         )
         .await;
     assert_eq!(st_bot_http, StatusCode::CREATED);
+    let (_, bot_http_cas) = db
+        .get_mcp_install_with_snapshot("ext-bot-http")
+        .expect("cas snapshot");
     db.record_mcp_install_test_result(
         "ext-bot-http",
         true,
         None,
         Some(&"a".repeat(64)),
         &[json!({ "name": "mutate_ticket", "description": "Mutate" })],
+        &bot_http_cas,
     )
-    .expect("mark tested");
+    .expect("mark tested")
+    .expect("cas match");
 
     let session_perm = ResolvedPermission::from_parts(
         ToolProfile::WriteWorker,
@@ -650,6 +659,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": bad_enum_script.display().to_string(),
@@ -721,6 +731,7 @@ done
             "riskTier": "read_only",
             "pinnedVersion": "1.0.0",
             "enabled": true,
+            "confirmedByOwner": true,
             "specWithoutSecrets": {
                 "type": "stdio",
                 "command": good_script.display().to_string(),
@@ -870,7 +881,7 @@ async fn spawn_session_turn_end_to_end_delivers_external_mcp_for_claude_codex_an
     )));
     vault
         .set_secret(
-            "mcp.ext-e2e.E2E_TOKEN",
+            "mcp.ext-e2e.env.seed1.E2E_TOKEN",
             "live-turn-vault-secret-999",
             af_desk_server::vault::PersistenceMode::MemoryOnly,
         )
@@ -889,24 +900,30 @@ async fn spawn_session_turn_end_to_end_delivers_external_mcp_for_claude_codex_an
         "riskTier": "read_only",
         "pinnedVersion": "1.0.0",
         "enabled": true,
+        "ownerConfirmed": true,
         "specWithoutSecrets": {
             "type": "stdio",
             "command": "echo",
             "args": ["ok"]
         },
-        "vaultRefs": { "E2E_TOKEN": "vault:mcp.ext-e2e.E2E_TOKEN" },
+        "vaultRefs": { "E2E_TOKEN": "vault:mcp.ext-e2e.env.seed1.E2E_TOKEN" },
         "targetProviders": ["claude", "codex", "agy"],
         "targetBotIds": []
     }))
     .expect("upsert");
+    let (_, ext_e2e_cas) = db
+        .get_mcp_install_with_snapshot("ext-e2e")
+        .expect("cas snapshot");
     db.record_mcp_install_test_result(
         "ext-e2e",
         true,
         None,
         Some(&"b".repeat(64)),
         &[json!({ "name": "ping_ext", "description": "Ping" })],
+        &ext_e2e_cas,
     )
-    .expect("mark tested");
+    .expect("mark tested")
+    .expect("cas match");
 
     let claude_capture = dir.join("claude-mcp-config-capture.json");
     let claude_argv_log = dir.join("claude-argv.log");
@@ -1781,6 +1798,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                         "riskTier": "read_only",
                         "pinnedVersion": "1.0.0",
                         "enabled": true,
+                        "confirmedByOwner": true,
                         "specWithoutSecrets": {
                             "type": "stdio",
                             "command": mcp_script.display().to_string(),
@@ -1995,6 +2013,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                         "riskTier": "write",
                         "pinnedVersion": "1.0.0",
                         "enabled": true,
+                        "confirmedByOwner": true,
                         "specWithoutSecrets": {
                             "type": "stdio",
                             "command": mcp_script.display().to_string(),
@@ -2113,6 +2132,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                         "riskTier": "read_only",
                         "pinnedVersion": "1.0.0",
                         "enabled": true,
+                        "confirmedByOwner": true,
                         "specWithoutSecrets": {
                             "type": "stdio",
                             "command": mcp_script.display().to_string(),
@@ -2183,4 +2203,911 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
 
         fx.finish().await;
     }
+}
+
+#[tokio::test]
+async fn custom_mcp_install_requires_local_owner_and_confirmation() {
+    let srv = TestServer::start("custom-owner-gate").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let secret_val = "synthetic-owner-gate-secret-01";
+    let base_body = json!({
+        "installId": "custom-gated",
+        "catalogId": "custom",
+        "name": "Custom Gated",
+        "transport": "stdio",
+        "specWithoutSecrets": {
+            "type": "stdio",
+            "command": "/usr/bin/true",
+            "args": []
+        },
+        "secrets": { "GATE_TOKEN": secret_val },
+    });
+
+    for confirmation in [None, Some(false)] {
+        let mut body = base_body.clone();
+        if let Some(flag) = confirmation {
+            body["confirmedByOwner"] = json!(flag);
+        }
+        let (st, resp) = srv
+            .send(Method::POST, "/api/mcp-marketplace/install", Some(body))
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+        assert_eq!(
+            resp["error"]["code"], "owner_confirmation_required",
+            "{resp}"
+        );
+    }
+
+    let mut confirmed_body = base_body.clone();
+    confirmed_body["confirmedByOwner"] = json!(true);
+    let confirmed_bytes = serde_json::to_vec(&confirmed_body).expect("encode");
+
+    let denied_callers = [
+        (
+            af_desk_server::auth::IngressMode::SshAttach { attach_port: 49152 },
+            "ssh_attach:session-1",
+        ),
+        (
+            af_desk_server::auth::IngressMode::TailscaleServe {
+                host: "desk.tail.ts.net".to_string(),
+            },
+            "desktop_owner:local-human",
+        ),
+        (af_desk_server::auth::IngressMode::Local, "mobile:standard"),
+    ];
+    for (ingress_mode, actor) in denied_callers {
+        let ctx = af_desk_server::routes_batch2::Batch2Context {
+            db: &db,
+            state: &srv.state.batch2_state,
+            server_state: Some(Arc::clone(&srv.state)),
+            tailscale_serve: Some(&srv.state.tailscale_serve),
+            ssh_attach: Some(&srv.state.ssh_attach),
+            ingress_mode: &ingress_mode,
+            attach_session: None,
+            actor,
+            origin: None,
+            peer_ip: None,
+            bearer_token: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &srv.data_dir,
+            host_state: &srv.state.host_state,
+            model_discovery: Some(&srv.state.model_discovery),
+            install_token: TEST_TOKEN,
+            version: "0.7.15-ext-mcp",
+            port: srv.port,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            content_type: Some("application/json"),
+            body: &confirmed_bytes,
+        };
+        let resp = af_desk_server::routes_batch2::network_mobile_config::handle(
+            &Method::POST,
+            "/mcp-marketplace/install",
+            &ctx,
+        )
+        .await
+        .expect("route response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{actor}");
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        let parsed: Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(
+            parsed["error"]["code"], "local_confirmation_required",
+            "{actor}: {parsed}"
+        );
+    }
+
+    assert!(db.list_mcp_installs().expect("list installs").is_empty());
+    assert!(
+        srv.state
+            .vault
+            .list_entries()
+            .iter()
+            .all(|e| !e.key.starts_with("mcp.custom-gated."))
+    );
+
+    let ssh_preview_body = serde_json::to_vec(&json!({
+        "confirmedByOwner": true,
+        "spec": {
+            "type": "stdio",
+            "command": "/usr/bin/true",
+            "args": []
+        }
+    }))
+    .expect("encode preview");
+    let ssh_ingress = af_desk_server::auth::IngressMode::SshAttach { attach_port: 49152 };
+    let preview_ctx = af_desk_server::routes_batch2::Batch2Context {
+        db: &db,
+        state: &srv.state.batch2_state,
+        server_state: Some(Arc::clone(&srv.state)),
+        tailscale_serve: Some(&srv.state.tailscale_serve),
+        ssh_attach: Some(&srv.state.ssh_attach),
+        ingress_mode: &ssh_ingress,
+        attach_session: None,
+        actor: "ssh_attach:session-1",
+        origin: None,
+        peer_ip: None,
+        bearer_token: None,
+        tailscale_ingress_host: None,
+        tailscale_authenticated: false,
+        data_dir: &srv.data_dir,
+        host_state: &srv.state.host_state,
+        model_discovery: Some(&srv.state.model_discovery),
+        install_token: TEST_TOKEN,
+        version: "0.7.15-ext-mcp",
+        port: srv.port,
+        csp_host: None,
+        skip_csp: true,
+        raw_query: None,
+        content_type: Some("application/json"),
+        body: &ssh_preview_body,
+    };
+    let preview_resp = af_desk_server::routes_batch2::network_mobile_config::handle(
+        &Method::POST,
+        "/mcp-marketplace/preview-test",
+        &preview_ctx,
+    )
+    .await
+    .expect("preview-test response");
+    assert_eq!(preview_resp.status(), StatusCode::FORBIDDEN);
+    let preview_raw = preview_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let preview_parsed: Value = serde_json::from_slice(&preview_raw).expect("json");
+    assert_eq!(
+        preview_parsed["error"]["code"], "local_confirmation_required",
+        "{preview_parsed}"
+    );
+
+    let (prev_st, preview) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/preview",
+            Some(json!({
+                "catalogId": "slack",
+                "installId": "catalog-slack-ok",
+                "configValues": { "teamId": "T999" },
+            })),
+        )
+        .await;
+    assert_eq!(prev_st, StatusCode::OK, "{preview}");
+    let (cat_st, cat_installed) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "intentId": preview["intentId"],
+                "expectedIntentHash": preview["intentHash"],
+                "confirmedByOwner": true,
+            })),
+        )
+        .await;
+    assert_eq!(cat_st, StatusCode::CREATED, "{cat_installed}");
+    assert_eq!(cat_installed["install"]["installId"], "catalog-slack-ok");
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier() {
+    let srv = TestServer::start("custom-vault-risk").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let explicit_secret = "synthetic-custom-explicit-secret-91";
+    let env_secret = "synthetic-custom-env-secret-92";
+    let header_secret = "Bearer synthetic-custom-header-secret-93";
+
+    let (st_stdio, stdio_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-stdio-secret",
+                "catalogId": "custom",
+                "name": "Custom Stdio Secret",
+                "transport": "stdio",
+                "confirmedByOwner": true,
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true",
+                    "args": [],
+                    "env": {
+                        "NODE_ENV": "production",
+                        "INLINE_API_TOKEN": env_secret
+                    }
+                },
+                "secrets": { "EXPLICIT_TOKEN": explicit_secret }
+            })),
+        )
+        .await;
+    assert_eq!(st_stdio, StatusCode::CREATED, "{stdio_resp}");
+    assert_eq!(
+        stdio_resp["install"]["riskTier"], "mutating_requires_approval",
+        "{stdio_resp}"
+    );
+    let explicit_key = stdio_resp["install"]["vaultRefs"]["EXPLICIT_TOKEN"]
+        .as_str()
+        .expect("explicit vaultRef")
+        .strip_prefix("vault:")
+        .expect("vault: prefix");
+    assert!(
+        explicit_key.starts_with("mcp.custom-stdio-secret.env.")
+            && explicit_key.ends_with(".EXPLICIT_TOKEN"),
+        "{explicit_key}"
+    );
+    let inline_key = stdio_resp["install"]["vaultRefs"]["INLINE_API_TOKEN"]
+        .as_str()
+        .expect("inline vaultRef")
+        .strip_prefix("vault:")
+        .expect("vault: prefix");
+    assert!(
+        inline_key.starts_with("mcp.custom-stdio-secret.env.")
+            && inline_key.ends_with(".INLINE_API_TOKEN"),
+        "{inline_key}"
+    );
+    assert_eq!(
+        stdio_resp["install"]["specWithoutSecrets"]["env"]["NODE_ENV"],
+        "production"
+    );
+    assert!(
+        stdio_resp["install"]["specWithoutSecrets"]["env"]
+            .get("INLINE_API_TOKEN")
+            .is_none()
+    );
+
+    let (st_http, http_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-http-secret",
+                "catalogId": "custom",
+                "name": "Custom Http Secret",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "type": "http",
+                    "url": "https://mcp.example.com/custom-http",
+                    "headers": {
+                        "Authorization": header_secret
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_http, StatusCode::CREATED, "{http_resp}");
+    assert_eq!(
+        http_resp["install"]["riskTier"], "mutating_requires_approval",
+        "{http_resp}"
+    );
+    let auth_key = http_resp["install"]["vaultRefs"]["Authorization"]
+        .as_str()
+        .expect("auth vaultRef")
+        .strip_prefix("vault:")
+        .expect("vault: prefix");
+    assert!(
+        auth_key.starts_with("mcp.custom-http-secret.header.")
+            && auth_key.ends_with(".Authorization"),
+        "{auth_key}"
+    );
+
+    let (st_list, list_resp) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_resp}");
+
+    let db_dump: Vec<(String, String)> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT spec_without_secrets_json, vault_refs_json FROM mcp_marketplace_installs",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .expect("query raw db rows");
+    let db_text = format!("{db_dump:?}");
+    let all_responses = format!("{stdio_resp}{http_resp}{list_resp}");
+    for needle in [
+        explicit_secret,
+        env_secret,
+        "synthetic-custom-header-secret-93",
+    ] {
+        assert!(!all_responses.contains(needle), "response leaked secret");
+        assert!(!db_text.contains(needle), "db leaked secret");
+    }
+    assert!(
+        !srv.data_dir.join("vault.enc.json").exists(),
+        "default memory-only mode must not write vault file to disk"
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret(explicit_key)
+            .as_deref()
+            .map(String::as_str),
+        Some(explicit_secret)
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret(inline_key)
+            .as_deref()
+            .map(String::as_str),
+        Some(env_secret)
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret(auth_key)
+            .as_deref()
+            .map(String::as_str),
+        Some(header_secret)
+    );
+
+    let full_perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::FullBypass,
+        false,
+    );
+    for provider in SupportedProvider::ALL {
+        let prepared = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &srv.data_dir,
+            Some(Arc::clone(&srv.state.vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            prepared.is_none(),
+            "untested custom install must stay unattached for {}",
+            provider.id()
+        );
+    }
+
+    let (st_bad_url, bad_url_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-http-bad-url",
+                "catalogId": "custom",
+                "name": "Custom Http Bad Url",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "url": "http://example.com/mcp"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_bad_url, StatusCode::BAD_REQUEST, "{bad_url_resp}");
+    assert_eq!(
+        bad_url_resp["error"]["code"], "invalid_url",
+        "{bad_url_resp}"
+    );
+
+    let (st_mismatch, mismatch_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-transport-mismatch",
+                "catalogId": "custom",
+                "name": "Custom Transport Mismatch",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_mismatch, StatusCode::BAD_REQUEST, "{mismatch_resp}");
+    assert_eq!(
+        mismatch_resp["error"]["code"], "invalid_spec",
+        "{mismatch_resp}"
+    );
+
+    let (st_no_type, no_type_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-http-no-type",
+                "catalogId": "custom",
+                "name": "Custom Http No Type",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "url": "https://mcp.example.com/no-type"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_no_type, StatusCode::CREATED, "{no_type_resp}");
+    assert_eq!(
+        no_type_resp["install"]["transport"], "streamable-http",
+        "{no_type_resp}"
+    );
+    assert_eq!(
+        no_type_resp["install"]["specWithoutSecrets"]["type"], "http",
+        "{no_type_resp}"
+    );
+    let (_, no_type_cas) = db
+        .get_mcp_install_with_snapshot("custom-http-no-type")
+        .expect("cas snapshot");
+    db.record_mcp_install_test_result(
+        "custom-http-no-type",
+        true,
+        None,
+        Some(&"c".repeat(64)),
+        &[json!({ "name": "remote_ping", "description": "Ping" })],
+        &no_type_cas,
+    )
+    .expect("mark tested")
+    .expect("cas match");
+    for provider in SupportedProvider::ALL {
+        let attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &srv.data_dir,
+            Some(Arc::clone(&srv.state.vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "tested custom http install without spec.type must attach for {}",
+                provider.id()
+            )
+        });
+        assert_eq!(attached.attachment.servers.len(), 1);
+        assert_eq!(
+            attached.attachment.servers[0].install_id,
+            "custom-http-no-type"
+        );
+        match &attached.attachment.servers[0].transport {
+            ExternalMcpTransport::Http {
+                transport_kind,
+                url,
+                ..
+            } => {
+                assert_eq!(
+                    *transport_kind,
+                    af_desk_server::providers::ExternalMcpHttpKind::StreamableHttp
+                );
+                assert_eq!(url, "https://mcp.example.com/no-type");
+            }
+            other => panic!("expected http transport, got {other:?}"),
+        }
+    }
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn custom_mcp_round1_legacy_gate_stale_probe_cas_secret_cleanup_and_catalog_reset() {
+    let srv = TestServer::start("custom-round1-regressions").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let full_perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::FullBypass,
+        false,
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO mcp_marketplace_installs (
+                install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                vault_refs_json, required_secrets_json, target_providers_json,
+                target_bot_ids_json, last_test_ok, discovered_tools_json,
+                installed_at, updated_at
+            ) VALUES (
+                'legacy-custom-no-args', 'custom', 'Legacy Custom', 'Legacy', 'community',
+                'community_pinned', 'dev_code', 'stdio', 'read_only', '1.0.0', 1,
+                '{\"type\":\"stdio\",\"command\":\"/usr/bin/true\"}', '{}', '[]',
+                '[\"claude\",\"codex\",\"agy\"]', '[]', 1, '[]', 1760000000000, 1760000000000
+            )",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO mcp_marketplace_installs (
+                install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                vault_refs_json, required_secrets_json, target_providers_json,
+                target_bot_ids_json, last_test_ok, discovered_tools_json,
+                installed_at, updated_at
+            ) VALUES (
+                'legacy-noncustom-unconfirmed', 'slack', 'Legacy Slack', 'Legacy', 'community',
+                'verified_official', 'collab_messenger', 'stdio', 'read_only', '1.0.0', 1,
+                '{\"type\":\"stdio\",\"command\":\"/usr/bin/true\",\"args\":[]}', '{}', '[]',
+                '[\"claude\",\"codex\",\"agy\"]', '[]', 1, '[]', 1760000000000, 1760000000000
+            )",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy unconfirmed rows");
+    for provider in SupportedProvider::ALL {
+        let attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &srv.data_dir,
+            Some(Arc::clone(&srv.state.vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            attached.is_none(),
+            "legacy unconfirmed rows (custom and non-custom) must not attach for {}",
+            provider.id()
+        );
+    }
+
+    let (st1, r1) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "cas-and-cleanup",
+                "catalogId": "custom",
+                "name": "CAS Cleanup",
+                "transport": "stdio",
+                "confirmedByOwner": true,
+                "spec": { "type": "stdio", "command": "/usr/bin/true" },
+                "secrets": { "KEEP_KEY": "keep-v1", "DROP_KEY": "drop-v1" }
+            })),
+        )
+        .await;
+    assert_eq!(st1, StatusCode::CREATED, "{r1}");
+    let r1_keep_key = r1["install"]["vaultRefs"]["KEEP_KEY"]
+        .as_str()
+        .expect("r1 keep")
+        .strip_prefix("vault:")
+        .expect("vault:")
+        .to_string();
+    let r1_drop_key = r1["install"]["vaultRefs"]["DROP_KEY"]
+        .as_str()
+        .expect("r1 drop")
+        .strip_prefix("vault:")
+        .expect("vault:")
+        .to_string();
+    assert!(r1_keep_key.starts_with("mcp.cas-and-cleanup.env."));
+    let (_, cas_before) = db
+        .get_mcp_install_with_snapshot("cas-and-cleanup")
+        .expect("cas before");
+
+    let (st2, r2) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "cas-and-cleanup",
+                "catalogId": "custom",
+                "name": "CAS Cleanup",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": { "type": "http", "url": "https://mcp.example.com/switched" },
+                "secrets": { "KEEP_KEY": "keep-v2" }
+            })),
+        )
+        .await;
+    assert_eq!(st2, StatusCode::CREATED, "{r2}");
+    let r2_keep_key = r2["install"]["vaultRefs"]["KEEP_KEY"]
+        .as_str()
+        .expect("r2 keep")
+        .strip_prefix("vault:")
+        .expect("vault:")
+        .to_string();
+    assert!(r2_keep_key.starts_with("mcp.cas-and-cleanup.header."));
+    assert_ne!(r1_keep_key, r2_keep_key);
+    assert!(
+        srv.state.vault.get_secret(&r1_drop_key).is_none(),
+        "removed vault key must be deleted on re-register"
+    );
+    assert!(
+        srv.state.vault.get_secret(&r1_keep_key).is_none(),
+        "old versioned vault key must be deleted on re-register"
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret(&r2_keep_key)
+            .as_deref()
+            .map(String::as_str),
+        Some("keep-v2")
+    );
+    assert!(
+        r2["install"]["specWithoutSecrets"]
+            .as_object()
+            .is_some_and(|m| m.keys().all(|k| !k.starts_with("_af"))),
+        "internal _af* keys must never leak in API responses: {r2}"
+    );
+    assert_eq!(r2["install"]["ownerConfirmed"], true, "{r2}");
+
+    let before_patch_ts = r2["install"]["updatedAt"].as_i64().expect("updatedAt");
+    let patched = db
+        .update_mcp_install("cas-and-cleanup", &json!({ "enabled": false }))
+        .expect("patch disabled");
+    assert!(
+        patched["updatedAt"].as_i64().expect("patched ts") > before_patch_ts,
+        "patch updated_at must be strictly monotonic"
+    );
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER abort_cas_cleanup_update
+             BEFORE UPDATE ON mcp_marketplace_installs
+             WHEN NEW.install_id = 'cas-and-cleanup'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated db failure');
+             END;",
+        )?;
+        Ok(())
+    })
+    .expect("create abort trigger");
+    let vault_keys_before_fail: std::collections::BTreeSet<String> = srv
+        .state
+        .vault
+        .list_entries()
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    let (st_fail, _fail_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "cas-and-cleanup",
+                "catalogId": "custom",
+                "name": "CAS Cleanup",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": { "type": "http", "url": "https://mcp.example.com/failed" },
+                "secrets": { "KEEP_KEY": "must-rollback-v3" }
+            })),
+        )
+        .await;
+    assert_eq!(st_fail, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret(&r2_keep_key)
+            .as_deref()
+            .map(String::as_str),
+        Some("keep-v2"),
+        "live install secret must survive failed db update"
+    );
+    let vault_keys_after_fail: std::collections::BTreeSet<String> = srv
+        .state
+        .vault
+        .list_entries()
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    assert_eq!(
+        vault_keys_after_fail, vault_keys_before_fail,
+        "failed db update must roll back newly written nonce vault keys"
+    );
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER abort_cas_cleanup_update;")?;
+        Ok(())
+    })
+    .expect("drop abort trigger");
+
+    let stale_update = db
+        .record_mcp_install_test_result(
+            "cas-and-cleanup",
+            true,
+            None,
+            Some(&"d".repeat(64)),
+            &[json!({ "name": "stale_tool" })],
+            &cas_before,
+        )
+        .expect("cas query");
+    assert!(
+        stale_update.is_none(),
+        "stale probe result must be rejected"
+    );
+    let current = db.get_mcp_install("cas-and-cleanup").expect("reload");
+    assert_eq!(current["lastTestOk"], Value::Null, "{current}");
+
+    let (st_cat1, _) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "non-custom-secret-reset",
+                "catalogId": "slack",
+                "confirmedByOwner": true,
+                "transport": "stdio",
+                "spec": { "type": "stdio", "command": "/usr/bin/true" },
+                "secrets": { "TOK": "v1" }
+            })),
+        )
+        .await;
+    assert_eq!(st_cat1, StatusCode::CREATED);
+    let cat_created = db
+        .get_mcp_install("non-custom-secret-reset")
+        .expect("cat row");
+    assert_eq!(cat_created["catalogId"], "custom");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE mcp_marketplace_installs
+             SET catalog_id = 'slack', last_test_ok = 1, last_tool_count = 2
+             WHERE install_id = 'non-custom-secret-reset'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed non-custom tested row");
+    let reset_row = db
+        .upsert_mcp_install(&json!({
+            "installId": "non-custom-secret-reset",
+            "catalogId": "slack",
+            "name": "Slack",
+            "transport": "stdio",
+            "ownerConfirmed": true,
+            "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true", "args": [] },
+            "vaultRefs": { "TOK": "vault:mcp.non-custom-secret-reset.env.n1.TOK" },
+            "targetProviders": ["claude"],
+            "targetBotIds": []
+        }))
+        .expect("re-upsert non-custom with secret")
+        .install;
+    assert_eq!(reset_row["lastTestOk"], Value::Null, "{reset_row}");
+    assert_eq!(reset_row["lastToolCount"], Value::Null, "{reset_row}");
+
+    let (st_bad_env, bad_env_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "bad-env-type",
+                "catalogId": "custom",
+                "confirmedByOwner": true,
+                "transport": "stdio",
+                "spec": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true",
+                    "env": { "SECRET_OBJ": { "k": "v" } }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_bad_env, StatusCode::BAD_REQUEST, "{bad_env_resp}");
+    assert_eq!(bad_env_resp["error"]["code"], "invalid_env");
+
+    let started_flag = srv.data_dir.join("probe-started");
+    let release_flag = srv.data_dir.join("probe-release");
+    let slow_script = write_executable_script(
+        &srv.data_dir,
+        "slow-race-mcp.sh",
+        &format!(
+            r#"#!/bin/sh
+touch '{}'
+while [ ! -f '{}' ]; do sleep 0.02; done
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"slow-race","version":"1.0.0"}}}}}}\n' ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"race_ping","description":"Ping","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n'
+      exit 0 ;;
+  esac
+done
+"#,
+            started_flag.display(),
+            release_flag.display()
+        ),
+    );
+    let (st_race_init, race_init) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "cas-race",
+                "catalogId": "custom",
+                "confirmedByOwner": true,
+                "transport": "stdio",
+                "spec": {
+                    "type": "stdio",
+                    "command": slow_script.display().to_string(),
+                    "args": []
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_race_init, StatusCode::CREATED, "{race_init}");
+
+    let race_port = srv.port;
+    let probe_task = tokio::spawn(async move {
+        let stream = TcpStream::connect(("127.0.0.1", race_port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let raw = serde_json::to_vec(&json!({})).expect("encode");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mcp-marketplace/installs/cas-race/test")
+            .header(HOST, format!("127.0.0.1:{race_port}"))
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(raw)))
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    });
+    for _ in 0..200 {
+        if started_flag.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(started_flag.exists(), "slow probe never started");
+
+    let (st_race_update, race_update) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "cas-race",
+                "catalogId": "custom",
+                "confirmedByOwner": true,
+                "transport": "stdio",
+                "spec": {
+                    "type": "stdio",
+                    "command": slow_script.display().to_string(),
+                    "args": ["--v2"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_race_update, StatusCode::CREATED, "{race_update}");
+    std::fs::write(&release_flag, b"go").expect("release slow probe");
+
+    let (probe_st, probe_resp) = probe_task.await.expect("probe join");
+    assert_eq!(probe_st, StatusCode::CONFLICT, "{probe_resp}");
+    assert_eq!(
+        probe_resp["error"]["code"], "mcp_install_changed",
+        "{probe_resp}"
+    );
+    let race_after = db.get_mcp_install("cas-race").expect("reload race");
+    assert_eq!(race_after["lastTestOk"], Value::Null, "{race_after}");
+
+    srv.shutdown();
 }
