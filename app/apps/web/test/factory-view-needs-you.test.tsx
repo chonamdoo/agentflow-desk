@@ -15,6 +15,7 @@ import { viewPipeline } from "@/components/factory-view/stages";
 import { createMockClient } from "@/lib/api/mock";
 import { GUIDE_ANCHOR } from "@/lib/factory-guide-anchors";
 import { useFactoryGuideStore } from "@/stores/factory-guide";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 let failGuideLoad = false;
@@ -136,6 +137,7 @@ const asking = new Map([["s4", { status: "waiting" as const, progress: null }]])
 
 describe("the Factory view's needs-you lane (#265)", () => {
   it("gives every kind of card its button, and the buttons act in place", async () => {
+    useLocaleStore.getState().setLanguage("en");
     const client = createMockClient();
     const retry = vi.spyOn(client.factory, "retry").mockResolvedValue({} as FactoryItem);
     const dismiss = vi.spyOn(client.factory, "dismiss").mockResolvedValue({} as FactoryItem);
