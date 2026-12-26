@@ -707,6 +707,84 @@ done
         Some("victim-secret-keep")
     );
 
+    srv.state
+        .vault
+        .set_secret(
+            "mcp.other.key",
+            "other-mcp-secret-keep",
+            af_desk_server::vault::PersistenceMode::MemoryOnly,
+        )
+        .expect("seed other mcp secret");
+    let (nosec_st, nosec_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "no-secrets-inject",
+                "catalogId": "custom",
+                "name": "no-secrets-inject",
+                "titleKo": "시크릿 없는 주입 차단 테스트",
+                "publisher": "test",
+                "trustTier": "community_pinned",
+                "category": "dev_code",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "pinnedVersion": "1.0.0",
+                "ownerConfirmed": true,
+                "vaultRefs": {
+                    "FOREIGN": "vault:personal.victim",
+                    "OTHER_MCP": "vault:mcp.other.key"
+                },
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": mcp_script.display().to_string(),
+                    "args": []
+                },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(nosec_st, StatusCode::CREATED, "{nosec_body}");
+    assert_eq!(nosec_body["install"]["ownerConfirmed"], false);
+    assert_eq!(nosec_body["install"]["vaultRefs"], json!({}));
+    let (list_st, list_body) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert_eq!(list_st, StatusCode::OK, "{list_body}");
+    let stored_nosec = list_body["installs"]
+        .as_array()
+        .expect("installs array")
+        .iter()
+        .find(|item| item["installId"] == "no-secrets-inject")
+        .expect("stored no-secrets-inject");
+    assert_eq!(stored_nosec["ownerConfirmed"], false);
+    assert_eq!(stored_nosec["vaultRefs"], json!({}));
+    let (del_nosec_st, _) = srv
+        .send(
+            Method::DELETE,
+            "/api/mcp-marketplace/installs/no-secrets-inject",
+            None,
+        )
+        .await;
+    assert_eq!(del_nosec_st, StatusCode::OK);
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret("personal.victim")
+            .as_deref()
+            .map(String::as_str),
+        Some("victim-secret-keep")
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret("mcp.other.key")
+            .as_deref()
+            .map(String::as_str),
+        Some("other-mcp-secret-keep")
+    );
+
     let (del_st, _) = srv
         .send(
             Method::DELETE,

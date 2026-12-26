@@ -3145,6 +3145,7 @@ async fn handle_mcp_marketplace(
                     })
                 }
                 Method::DELETE => {
+                    let _install_guard = ctx.state.mcp_install_lock.lock().await;
                     let iid_fetch = iid.clone();
                     let existing = run_db(ctx.db, move |db| db.get_mcp_install(&iid_fetch))
                         .await
