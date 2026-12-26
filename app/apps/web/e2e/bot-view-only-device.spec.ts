@@ -557,6 +557,7 @@ test("createFetcher locks viewOnly on a real-server readonly project write refus
           document.documentElement.classList.toggle("dark", mode === "dark");
           document.documentElement.dataset.theme = mode;
         }, theme);
+        await page.waitForTimeout(350);
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth - window.innerWidth,
         );
@@ -582,20 +583,26 @@ test("createFetcher does not lock viewOnly on a real-server mobile:standard deni
   test.setTimeout(60_000);
   const setupResult = await setup(request);
   try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko" } });
     const device = await openDevice(browser, request, setupResult, "mobile:standard", 1440);
     const { page, writes } = device;
-    await device.open("idle");
-    const status = await page.evaluate(async () => {
-      const res = await fetch("/api/bots/backups", { method: "POST" });
-      return res.status;
-    });
-    expect(status).toBe(403);
-    await page.goto(`${new URL(page.url()).origin}/settings?section=backups`);
-    await page.waitForLoadState("networkidle");
-    await page.goto(`${new URL(page.url()).origin}/bots/idle`);
+    await page.goto(`${device.traffic.proxy.url}/settings/backup`);
+    await expect(page.getByTestId("settings-bot-backups")).toBeVisible();
+    const createBtn = page.getByRole("button", { name: /^(지금 백업|Back up now)$/ });
+    await expect(createBtn).toBeVisible();
+    writes.length = 0;
+    await createBtn.click();
+    await expect
+      .poll(() => writes.some((entry) => entry === "POST /api/bots/backups 403"))
+      .toBe(true);
+    await expect(page.getByRole("alert").first()).toContainText(
+      "연결된 기기에서는 할 수 없는 작업입니다.",
+    );
+    await page.getByRole("link", { name: /^(봇 관리|Bots)$/ }).click();
+    await page.locator('a[href="/bots/idle"]').first().click();
+    await expect(composer(page)).toBeVisible();
     await expect(composer(page)).toBeEnabled();
     await expect(notice(page)).toHaveCount(0);
-    expect(writes.some((entry) => entry.startsWith("POST /api/bots/backups 403"))).toBe(true);
     await device.context.close();
   } finally {
     await setupResult.server.stop();
