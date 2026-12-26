@@ -204,16 +204,6 @@ pub fn find_reviewed_release(
         .find(|r| r.id == id && r.release.version == version))
 }
 
-/// Finds a reviewed release by its `desk-tree-v1` SHA-256 digest.
-pub fn find_reviewed_release_by_tree(
-    tree_sha256: &str,
-) -> Result<Option<&'static ReviewedRelease>, SkillBundleError> {
-    let releases = reviewed_releases()?;
-    Ok(releases
-        .iter()
-        .find(|r| r.release.tree.sha256 == tree_sha256))
-}
-
 pub fn embedded_bytes_for_release(skill_id: &str, version: &str) -> usize {
     embedded_files_for(skill_id, version)
         .map(|files| files.iter().map(|(_, bytes)| bytes.len()).sum())

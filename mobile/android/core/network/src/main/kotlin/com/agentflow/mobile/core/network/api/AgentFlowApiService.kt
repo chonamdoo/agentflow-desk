@@ -75,6 +75,8 @@ import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionQueueResponseDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
@@ -345,6 +347,17 @@ interface AgentFlowApiService {
         @Path("id") sessionId: String,
         @Tag binding: HostBinding,
     ): Response<SessionDetailResponseDto>
+
+    @GET("/api/sessions/{id}/snapshot?turns=20")
+    suspend fun getSessionWindow(
+        @Path("id") sessionId: String,
+        @Query("item") itemId: String,
+    ): Response<SessionWindowResponseDto>
+
+    @GET("/api/sessions/{id}/queue")
+    suspend fun getSessionQueue(
+        @Path("id") sessionId: String,
+    ): Response<SessionQueueResponseDto>
 
     @GET("/api/sessions/{id}")
     suspend fun getSessionDetail(
@@ -784,4 +797,10 @@ interface AgentFlowApiService {
         @Path("providerId") providerId: String,
         @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<ProviderCliUpdateStatusDto>
+
+    @POST("/api/sessions/{sessionId}/side-chat")
+    suspend fun createSideChat(
+        @Path("sessionId") sessionId: String,
+        @Body body: com.agentflow.mobile.core.network.dto.SideChatRequestDto,
+    ): Response<com.agentflow.mobile.core.network.dto.SideChatResponseDto>
 }

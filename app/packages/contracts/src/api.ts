@@ -876,6 +876,7 @@ export const SetupCheck = z.object({
   authMethod: z.string().nullable(),
   account: z.string().nullable(),
   loginExpiresAt: Timestamp.nullable(),
+  sdkRequired: z.boolean().optional(),
   /** Human-readable summary of the state. */
   message: z.string(),
   /**

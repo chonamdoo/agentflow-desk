@@ -78,6 +78,8 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let isSubmitted: Bool
     public let blockClaims: DecisionOptionClaims
     public let decisionEvidence: DecisionCardEvidence
+    public let presentation: String?
+    public let inlineReport: NaraInlineReport?
 
     public init(
         id: String,
@@ -94,7 +96,9 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
         plainTextFallback: String,
         isSubmitted: Bool = false,
         blockClaims: DecisionOptionClaims = DecisionOptionClaims(),
-        decisionEvidence: DecisionCardEvidence = DecisionCardEvidence()
+        decisionEvidence: DecisionCardEvidence = DecisionCardEvidence(),
+        presentation: String? = nil,
+        inlineReport: NaraInlineReport? = nil
     ) {
         self.isSubmitted = isSubmitted
         self.id = id
@@ -111,6 +115,8 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.plainTextFallback = plainTextFallback
         self.blockClaims = blockClaims
         self.decisionEvidence = decisionEvidence
+        self.presentation = presentation
+        self.inlineReport = inlineReport
     }
 }
 

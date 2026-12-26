@@ -1016,5 +1016,221 @@ final class PhoneActionsRealServerTests: XCTestCase {
             XCTAssertNil(afterDetail.activeTodoPlan)
         }
     }
+
+    func testProjectSessionStoreRetriesWithSameClientMessageIdAfterDropAndCreatesOneMessage() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", [
+                "name": "중복 전송 방지 시험",
+                "path": folder.path
+            ])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let createdSession = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId,
+                "cwd": folder.path,
+                "title": "초안 재전송 대화",
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((createdSession["session"] as? [String: Any])?["id"] as? String ?? createdSession["id"] as? String)
+
+            let token = try await SubagentStopRealServerTests.pairMobileToken(
+                baseURL: server.baseURL,
+                ownerToken: server.token,
+                scope: "mobile:standard",
+                deviceName: "iOS retry"
+            )
+            ClientMessageDropURLProtocol.reset(targetPathSuffix: "/api/sessions/\(sessionId)/messages", dropAfterServerAcceptCount: 1)
+            defer { ClientMessageDropURLProtocol.reset(targetPathSuffix: "", dropAfterServerAcceptCount: 0) }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [ClientMessageDropURLProtocol.self]
+            let interceptedSession = URLSession(configuration: config)
+            let api = AgentFlowAPIClient(session: interceptedSession, connectionIdStore: RealtimeConnectionIdStore())
+            let profiles = try await Self.storeWithoutComputers(api: api)
+            let profile = RemoteHostProfile(
+                id: "retry-\(server.baseURL.absoluteString)",
+                label: "retry",
+                baseURL: server.baseURL,
+                scope: .standard
+            )
+            try await profiles.saveProfile(profile, bearerToken: token)
+            _ = try await profiles.selectProfile(id: profile.id)
+            let repo = LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: RealServerStubSigner())
+            let store = AppStores.makeProjectSessionStore(
+                projectRepo: repo,
+                currentHost: { profile.id }
+            )
+
+            store.send(.open(sessionId: sessionId, projectName: "중복 전송 방지 시험", cachedSession: nil))
+            try await wait("initial session load") {
+                store.state.session?.id == sessionId && !store.state.isLoading
+            }
+
+            let draftText = "같은 문장 두 번 보내도 한 번만 저장"
+            store.send(.updateComposer(draftText))
+            store.send(.sendMessage)
+            try await wait("first attempt drops after server accepts") {
+                !store.state.isSending && store.state.errorMessage != nil
+            }
+
+            let firstIds = ClientMessageDropURLProtocol.capturedClientMessageIds()
+            XCTAssertEqual(firstIds.count, 1)
+            let firstClientMessageId = try XCTUnwrap(firstIds.first)
+            XCTAssertEqual(store.state.composerText, draftText)
+            XCTAssertEqual(store.state.pendingClientMessageIdsBySessionId[sessionId]?.clientMessageId, firstClientMessageId)
+
+            if let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_CLIENT_MSG_DIR"],
+               !outputDir.isEmpty {
+                let dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+                try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                for width: CGFloat in [320, 375] {
+                    for (name, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+                        let view = NavigationStack {
+                            ProjectSessionView(
+                                sessionId: sessionId,
+                                projectName: "중복 전송 방지 시험",
+                                initialTitle: "초안 재전송 대화",
+                                store: store,
+                                sessionScope: .standard,
+                                hostId: profile.id,
+                                projectId: projectId
+                            )
+                        }
+                        .frame(width: width, height: 680)
+                        .environment(\.colorScheme, scheme)
+
+                        let hosting = NSHostingView(rootView: view)
+                        hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                        hosting.frame = NSRect(x: 0, y: 0, width: width, height: 680)
+                        let window = NSWindow(
+                            contentRect: hosting.frame,
+                            styleMask: [.borderless],
+                            backing: .buffered,
+                            defer: false
+                        )
+                        window.appearance = hosting.appearance
+                        window.contentView = hosting
+                        hosting.layoutSubtreeIfNeeded()
+                        let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                        try png.write(to: dirURL.appendingPathComponent("client-msg-retry-\(Int(width))-\(name).png"))
+                    }
+                }
+            }
+
+            store.send(.sendMessage)
+            try await wait("second retry succeeds with preserved clientMessageId") {
+                !store.state.isSending && store.state.composerText.isEmpty
+            }
+
+            let allIds = ClientMessageDropURLProtocol.capturedClientMessageIds()
+            XCTAssertEqual(allIds.count, 2)
+            XCTAssertEqual(allIds[0], allIds[1])
+            XCTAssertNil(store.state.pendingClientMessageIdsBySessionId[sessionId])
+
+            let finalDetail = try await repo.fetchSessionDetail(sessionId: sessionId)
+            let matchingMessages = finalDetail.messages.filter { $0.role == .user && $0.content.contains(draftText) }
+            XCTAssertEqual(matchingMessages.count, 1)
+        }
+    }
+}
+
+private final class ClientMessageDropURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var targetPathSuffix = ""
+    nonisolated(unsafe) private static var remainingDrops = 0
+    nonisolated(unsafe) private static var seenClientMessageIds: [String] = []
+    private let forwardSession = URLSession(configuration: .ephemeral)
+    private var activeTask: URLSessionDataTask?
+
+    static func reset(targetPathSuffix: String, dropAfterServerAcceptCount: Int) {
+        lock.lock()
+        self.targetPathSuffix = targetPathSuffix
+        self.remainingDrops = dropAfterServerAcceptCount
+        self.seenClientMessageIds = []
+        lock.unlock()
+    }
+
+    static func capturedClientMessageIds() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return seenClientMessageIds
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private static func readBody(from request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    override func startLoading() {
+        var forwarded = request
+        let bodyData = Self.readBody(from: request)
+        if let bodyData {
+            forwarded.httpBody = bodyData
+        }
+        let isTargetPost: Bool
+        Self.lock.lock()
+        let matches = !Self.targetPathSuffix.isEmpty
+            && request.httpMethod == "POST"
+            && (request.url?.path.hasSuffix(Self.targetPathSuffix) == true)
+        var shouldDrop = false
+        if matches {
+            if let bodyData,
+               let object = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+               let clientMessageId = object["clientMessageId"] as? String {
+                Self.seenClientMessageIds.append(clientMessageId)
+            }
+            if Self.remainingDrops > 0 {
+                Self.remainingDrops -= 1
+                shouldDrop = true
+            }
+        }
+        isTargetPost = matches
+        let dropAfterForward = isTargetPost && shouldDrop
+        Self.lock.unlock()
+
+        let task = forwardSession.dataTask(with: forwarded) { [weak self] data, response, error in
+            guard let self else { return }
+            if dropAfterForward {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                return
+            }
+            if let error {
+                self.client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
+            if let response {
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            if let data {
+                self.client?.urlProtocol(self, didLoad: data)
+            }
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        activeTask = task
+        task.resume()
+    }
+
+    override func stopLoading() {
+        activeTask?.cancel()
+        activeTask = nil
+    }
 }
 #endif

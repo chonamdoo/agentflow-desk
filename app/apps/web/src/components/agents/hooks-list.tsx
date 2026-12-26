@@ -4,8 +4,9 @@ import { AlertTriangle, Webhook } from "lucide-react";
 import { EmptyState, ProviderMark } from "@/components/common/bits";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { hookSummary, PROVIDER_LABELS, SCOPE_LABELS } from "./agent-config-labels";
+import { hookSummary, providerName, SCOPE_LABELS } from "./agent-config-labels";
 
 const chip = "chip px-2 py-px text-3xs";
 
@@ -16,6 +17,7 @@ const hookKey = (h: HookEntry) =>
 
 export function HooksList({ projectId }: { projectId: string | null }) {
   const client = useClient();
+  const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
   const list = useQuery({
     queryKey: ["agent-config-hooks", projectId],
     queryFn: () => client.agentConfig.listHooks(projectId),
@@ -57,7 +59,7 @@ export function HooksList({ projectId }: { projectId: string | null }) {
                   {source.file}
                 </span>
                 <span className="hidden text-2xs text-fg3 lg:inline">
-                  {PROVIDER_LABELS[source.provider]}
+                  {providerName(providers, source.provider)}
                 </span>
               </header>
               {source.error && (

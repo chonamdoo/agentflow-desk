@@ -74,6 +74,9 @@ pub struct CoalescedWake {
     pub event_count: usize,
     /// Retained individual transition events (bounded by `max_retained_events`).
     pub events: Vec<TransitionEvent>,
+    pub latest_events: Vec<TransitionEvent>,
+    pub overflow_runs: Vec<String>,
+    pub run_event_counts: BTreeMap<String, usize>,
     /// Deterministic bounded UTF-8 summary of merged transitions.
     pub summary: String,
     /// Monotonic timestamp of the earliest event in this wake.
@@ -159,8 +162,9 @@ struct ProjectWakeBucket {
     flush_at: Instant,
     total_events: usize,
     events: Vec<TransitionEvent>,
-    latest_by_run: BTreeMap<String, (Option<String>, String)>,
+    latest_by_run: BTreeMap<String, TransitionEvent>,
     overflow_runs: BTreeSet<String>,
+    run_event_counts: BTreeMap<String, usize>,
     overflow_runs_capped: bool,
 }
 
@@ -292,13 +296,27 @@ impl WakeCoalescer {
                 if existing.latest_by_run.contains_key(&event.run_id)
                     || existing.latest_by_run.len() < max_retained
                 {
-                    existing.latest_by_run.insert(
-                        event.run_id.clone(),
-                        (event.from_state.clone(), event.to_state.clone()),
-                    );
+                    existing
+                        .latest_by_run
+                        .insert(event.run_id.clone(), event.clone());
+                    existing
+                        .run_event_counts
+                        .entry(event.run_id.clone())
+                        .and_modify(|count| *count = count.saturating_add(1))
+                        .or_insert(1);
                 } else if existing.overflow_runs.contains(&event.run_id) {
+                    existing
+                        .run_event_counts
+                        .entry(event.run_id.clone())
+                        .and_modify(|count| *count = count.saturating_add(1))
+                        .or_insert(1);
                 } else if existing.overflow_runs.len() < max_retained {
                     existing.overflow_runs.insert(event.run_id.clone());
+                    existing
+                        .run_event_counts
+                        .entry(event.run_id.clone())
+                        .and_modify(|count| *count = count.saturating_add(1))
+                        .or_insert(1);
                 } else {
                     existing.overflow_runs_capped = true;
                 }
@@ -310,10 +328,9 @@ impl WakeCoalescer {
             })
             .or_insert_with(|| {
                 let mut latest_by_run = BTreeMap::new();
-                latest_by_run.insert(
-                    event.run_id.clone(),
-                    (event.from_state.clone(), event.to_state.clone()),
-                );
+                latest_by_run.insert(event.run_id.clone(), event.clone());
+                let mut run_event_counts = BTreeMap::new();
+                run_event_counts.insert(event.run_id.clone(), 1);
                 ProjectWakeBucket {
                     first_observed_at: request.received_at,
                     last_observed_at: request.received_at,
@@ -322,6 +339,7 @@ impl WakeCoalescer {
                     events: vec![event],
                     latest_by_run,
                     overflow_runs: BTreeSet::new(),
+                    run_event_counts,
                     overflow_runs_capped: false,
                 }
             });
@@ -415,11 +433,22 @@ fn build_immediate_wake(request: WakeRequest, summary_max_bytes: usize) -> Coale
         }
     };
 
+    let latest_events = events.clone();
+    let mut run_event_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for ev in &latest_events {
+        run_event_counts
+            .entry(ev.run_id.clone())
+            .and_modify(|count| *count = count.saturating_add(1))
+            .or_insert(1);
+    }
     CoalescedWake {
         project_id: request.project_id,
         provenance: request.provenance,
         event_count: 1,
         events,
+        latest_events,
+        overflow_runs: Vec::new(),
+        run_event_counts,
         summary,
         first_observed_at: request.received_at,
         last_observed_at: request.received_at,
@@ -440,11 +469,16 @@ fn finalize_bucket(
         &bucket.latest_by_run,
         summary_max_bytes,
     );
+    let latest_events = bucket.latest_by_run.into_values().collect();
+    let overflow_runs = bucket.overflow_runs.into_iter().collect();
     CoalescedWake {
         project_id,
         provenance: WakeProvenance::TransitionNotice,
         event_count: bucket.total_events,
         events: bucket.events,
+        latest_events,
+        overflow_runs,
+        run_event_counts: bucket.run_event_counts,
         summary,
         first_observed_at: bucket.first_observed_at,
         last_observed_at: bucket.last_observed_at,
@@ -452,17 +486,14 @@ fn finalize_bucket(
     }
 }
 
-fn format_transition_summary(
+pub fn format_transition_summary(
     total_events: usize,
     events: &[TransitionEvent],
     max_bytes: usize,
 ) -> String {
-    let mut latest_by_run: BTreeMap<String, (Option<String>, String)> = BTreeMap::new();
+    let mut latest_by_run: BTreeMap<String, TransitionEvent> = BTreeMap::new();
     for ev in events {
-        latest_by_run.insert(
-            ev.run_id.clone(),
-            (ev.from_state.clone(), ev.to_state.clone()),
-        );
+        latest_by_run.insert(ev.run_id.clone(), ev.clone());
     }
     format_latest_by_run_summary(
         total_events,
@@ -477,7 +508,7 @@ fn format_latest_by_run_summary(
     total_events: usize,
     total_runs: usize,
     runs_capped: bool,
-    latest_by_run: &BTreeMap<String, (Option<String>, String)>,
+    latest_by_run: &BTreeMap<String, TransitionEvent>,
     max_bytes: usize,
 ) -> String {
     let mut out = String::new();
@@ -486,15 +517,15 @@ fn format_latest_by_run_summary(
         out,
         "{total_events} transition(s) across {total_runs}{plus} run(s):"
     );
-    for (idx, (run_id, (from, to))) in latest_by_run.iter().enumerate() {
+    for (idx, (run_id, ev)) in latest_by_run.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
         out.push(' ');
-        if let Some(prev) = from {
-            let _ = write!(out, "{run_id}({prev}->{to})");
+        if let Some(prev) = &ev.from_state {
+            let _ = write!(out, "{run_id}({prev}->{})", ev.to_state);
         } else {
-            let _ = write!(out, "{run_id}(->{to})");
+            let _ = write!(out, "{run_id}(->{})", ev.to_state);
         }
     }
 

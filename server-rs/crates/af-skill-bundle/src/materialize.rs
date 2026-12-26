@@ -37,13 +37,6 @@ impl ClientTarget {
         }
     }
 
-    pub fn active_dir_rel(self, skill_id: &str) -> PathBuf {
-        match self {
-            Self::Claude => Path::new(".claude").join("skills").join(skill_id),
-            Self::Codex | Self::Agy => Path::new(".agents").join("skills").join(skill_id),
-        }
-    }
-
     pub fn active_dir_rel_str(self, skill_id: &str) -> String {
         match self {
             Self::Claude => format!(".claude/skills/{skill_id}"),

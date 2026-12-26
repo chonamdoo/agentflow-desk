@@ -88,6 +88,17 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(\.searchHitHost, SearchHitHost(stores: stores))
+        .environment(
+            \.projectWorkspaceContext,
+            ProjectWorkspaceContext(
+                notifications: stores.notifications.state.items,
+                readNotificationIds: stores.notifications.state.readIds,
+                lastReadAt: stores.notifications.state.lastReadAt,
+                approvals: stores.inbox.state.approvals,
+                estopActive: stores.halt.state.estop.active
+            )
+        )
         .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
@@ -515,15 +526,16 @@ public struct RootView: View {
                 return
             }
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
+            var sawInitialHostResync = false
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
-                switch event {
-                case .changed(let payload):
-                    stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
-                case .reconnected:
-                    stores.hostResources.send(.reconnected)
-                case .disconnected:
-                    stores.hostResources.send(.setOffline(true))
-                }
+                Self.handleHostResourcesEvent(
+                    event,
+                    hostId: hostId,
+                    sawInitialHostResync: &sawInitialHostResync,
+                    sendHostResources: { stores.hostResources.send($0) },
+                    shouldPoll: stores.shouldPoll,
+                    refreshData: { stores.refreshData() }
+                )
             }
         }
         .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
@@ -679,7 +691,8 @@ public struct RootView: View {
                     evidence: stores.evidence,
                     card: card,
                     authenticate: { await stores.authenticate(reason: "\(card.title) 변경 내용과 검증 결과를 엽니다") },
-                    loadImage: { try await stores.loadEvidenceImage($0) }
+                    loadImage: { try await stores.loadEvidenceImage($0) },
+                    runActionsBlocked: RunActionGate.blockedReason(scope: stores.connection.state.activeProfile?.scope)
                 )
             } else {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
@@ -712,6 +725,7 @@ public struct RootView: View {
                 projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
+                swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
@@ -719,6 +733,16 @@ public struct RootView: View {
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
+            .followingMovedSession { movedId in
+                stores.projects.send(.load)
+                router.follow(
+                    from: route,
+                    to: .projectSession(
+                        projectId: projectId, sessionId: movedId,
+                        projectName: projectName, initialTitle: initialTitle
+                    )
+                )
+            }
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
                 projectId: projectId,
@@ -850,6 +874,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 browserCapabilities: stores.bots.state.browserCapabilitiesByBotId[botId] ?? BotBrowserCapabilities(),
+                browserWallRequest: stores.bots.state.browserWallRequestByBotId[botId],
                 routines: stores.bots.state.routinesByBotId[botId] ?? [],
                 routineBusyIds: stores.bots.state.routineBusyIds,
                 routineError: stores.bots.state.routineError,
@@ -907,8 +932,8 @@ public struct RootView: View {
                 onLoadScreenshot: { artifactId in
                     try await stores.loadBrowserScreenshot(botId: botId, artifactId: artifactId)
                 },
-                onResolveBrowserWall: { action, wallRunId in
-                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId))
+                onResolveBrowserWall: { action, wallRunId, wallAt in
+                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId, wallAt: wallAt))
                 },
                 onResumeSession: { sessionId in
                     stores.bots.send(.resumeSessionRecovery(sessionId: sessionId))
@@ -1031,12 +1056,6 @@ public struct RootView: View {
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onDismiss: router.dismissal(for: route)
             )
-        case .stopHandoff(let runId, let exitCode):
-            RemoteStopHandoffView(
-                runId: runId,
-                exitCode: exitCode,
-                onOpenGlobalHalt: { router.push(.halt) }
-            )
         case .notifications:
             NotificationsView(
                 store: stores.notifications,
@@ -1076,7 +1095,6 @@ public struct RootView: View {
                 router: router,
                 initialPage: route.initialPreference
             )
-                .onAppear { stores.bots.send(.loadConnectors) }
         case .personalDevice:
             SettingsPersonalDeviceGate(
                 connection: stores.connection,
@@ -1113,6 +1131,28 @@ public struct RootView: View {
             CapabilitiesView()
         case .resultCodes:
             ResultCodesView()
+        }
+    }
+
+    static func handleHostResourcesEvent(
+        _ event: HostResourcesRealtimeEvent,
+        hostId: String,
+        sawInitialHostResync: inout Bool,
+        sendHostResources: (HostResourcesIntent) -> Void,
+        shouldPoll: Bool,
+        refreshData: () -> Void
+    ) {
+        switch event {
+        case .changed(let payload):
+            sendHostResources(.realtimeChanged(hostId: hostId, payload: payload))
+        case .reconnected:
+            sendHostResources(.reconnected)
+            if sawInitialHostResync, shouldPoll {
+                refreshData()
+            }
+            sawInitialHostResync = true
+        case .disconnected:
+            sendHostResources(.setOffline(true))
         }
     }
 }
