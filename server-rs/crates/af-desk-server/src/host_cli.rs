@@ -70,7 +70,7 @@ Options:
   --migrations-dir <dir>         Migrations of the release to compare with <home>/agentflow.db (exit 78 when the database is newer)
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
   --hostctl <path>               Override afdesk-hostctl binary path
-  --url <baseUrl>                Override local loopback AgentFlow server URL
+  --url <baseUrl>                Override local loopback Nara server URL
   --token-file <path>            Read local install token from file instead of <home>/install-token
   --lock-home <dir>              Override server lock directory (default AFDESK_LOCK_HOME or --home)
   --home <dir>                   Data directory
@@ -852,7 +852,7 @@ async fn host_status_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -
                 return CliOutput::err(
                     1,
                     format!(
-                        "Local AgentFlow server at {} is running but /api/host/status failed ({status_label}): {detail}",
+                        "Local Nara server at {} is running but /api/host/status failed ({status_label}): {detail}",
                         t.origin
                     ),
                 );
@@ -861,7 +861,7 @@ async fn host_status_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -
                 return CliOutput::err(
                     1,
                     format!(
-                        "Failed to reach local AgentFlow server at {}: {detail}",
+                        "Failed to reach local Nara server at {}: {detail}",
                         t.origin
                     ),
                 );
@@ -1093,13 +1093,13 @@ fn check_exclusive_lock_in_dir(dir: &Path) -> Option<String> {
     if let Some(owner_pid) = parse_exclusive_lock_pid(&raw) {
         if is_pid_alive(owner_pid) {
             return Some(format!(
-                "Desk server lock \"{}\" is held by live pid {owner_pid}.",
+                "Nara server lock \"{}\" is held by live pid {owner_pid}.",
                 exclusive_lock_path.display()
             ));
         }
     } else if !raw.trim().is_empty() {
         return Some(format!(
-            "Desk server lock \"{}\" is held.",
+            "Nara server lock \"{}\" is held.",
             exclusive_lock_path.display()
         ));
     }
@@ -1120,7 +1120,7 @@ async fn find_active_server_for_adopt(
         for dir in &dirs {
             if let Some((target, pid)) = probe_running_server_from_lock(dir).await {
                 return Some(format!(
-                    "Desk server is currently running (pid {pid}, port {}).",
+                    "Nara server is currently running (pid {pid}, port {}).",
                     target.port
                 ));
             }
@@ -1143,7 +1143,7 @@ async fn find_active_server_for_adopt(
                 && is_pid_alive(pid)
             {
                 return Some(format!(
-                    "Desk server lock \"{}\" references live pid {pid}.",
+                    "Nara server lock \"{}\" references live pid {pid}.",
                     server_json_path.display()
                 ));
             }
@@ -1223,7 +1223,7 @@ async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) ->
     if let Some(running_reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
         return CliOutput::err(
             1,
-            format!("Refusing host adopt: {running_reason} Stop the Desk server first."),
+            format!("Refusing host adopt: {running_reason} Stop the Nara server first."),
         );
     }
 
@@ -1468,7 +1468,7 @@ async fn host_restore_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) 
     if let Some(reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
         return CliOutput::err(
             1,
-            format!("Cannot restore backup while Desk server is active: {reason}"),
+            format!("Cannot restore backup while Nara server is active: {reason}"),
         );
     }
 
@@ -1618,7 +1618,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
             return CliOutput::err(
                 1,
                 format!(
-                    "Local install token not found at \"{}\". Start or initialize the AgentFlow server first.",
+                    "Local install token not found at \"{}\". Start or initialize the Nara server first.",
                     path.display()
                 ),
             );
@@ -1653,7 +1653,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
                 1,
                 scrub_secret(
                     &format!(
-                        "Failed to reach local AgentFlow server at {}: {detail}",
+                        "Failed to reach local Nara server at {}: {detail}",
                         target.origin
                     ),
                     Some(&install_token),
@@ -1674,7 +1674,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
     let Some(issued) = parse_valid_device_issue_response(&reply.body) else {
         return CliOutput::err(
             1,
-            "Local AgentFlow server returned an invalid device issue response.",
+            "Local Nara server returned an invalid device issue response.",
         );
     };
 

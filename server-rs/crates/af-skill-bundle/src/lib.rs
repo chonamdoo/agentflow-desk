@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auto_resolve;
+pub mod choice_card_request;
 pub mod fs_no_follow;
 pub mod lock;
 pub mod materialize;

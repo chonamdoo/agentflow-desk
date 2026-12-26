@@ -141,6 +141,7 @@ data class BotApprovalDto(
     val expiresAt: JsonPrimitive? = null,
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
     val botExplanation: String = "",
 )
@@ -163,8 +164,17 @@ data class NeedsYouCardDto(
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
     val botExplanation: String = "",
+    val source: String = "",
+    val status: String = "",
+    val actionId: String = "",
+    val actionClass: String = "write_external",
+    val reversible: Boolean = true,
+    val tainted: Boolean = false,
+    val createdAt: JsonPrimitive? = null,
+    val expiresAt: JsonPrimitive? = null,
 )
 
 @Serializable
@@ -332,10 +342,21 @@ data class SessionThreadDto(
 )
 
 @Serializable
+data class QueuedMessageDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val input: JsonElement? = null,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val queuedMessages: List<QueuedMessageDto> = emptyList(),
 )
 
 @Serializable
@@ -353,6 +374,18 @@ data class StopSubagentResponseDto(
 data class OrchestratorSessionResponseDto(
     val session: SessionDto? = null,
     val seq: Long = 0L,
+)
+
+@Serializable
+data class DismissInboxRequestDto(
+    val ids: List<String>,
+)
+
+@Serializable
+data class DismissInboxResponseDto(
+    val ok: Boolean = false,
+    val updated: Int = 0,
+    val skippedAfIds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -499,9 +532,23 @@ data class MobileSettingsDto(
 )
 
 @Serializable
+data class ResponseStyleSettingsDto(
+    val preset: String? = null,
+    val customText: String = "",
+)
+
+@Serializable
+data class CompactionSettingsDto(
+    val autoCompactThresholdPercent: Int? = null,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
+    val responseStyle: ResponseStyleSettingsDto? = null,
+    val compaction: CompactionSettingsDto? = null,
+    val autoCompactThresholdPercent: Int? = null,
 )
 
 @Serializable
@@ -1141,7 +1188,7 @@ data class AfOperationRequestDto(
 
 @Serializable
 data class AfOperationResponseDto(
-    val code: Int = 0,
+    val code: Int? = null,
     val stdout: String = "",
     val stderr: String = "",
     val timedOut: Boolean = false,
@@ -1300,6 +1347,8 @@ data class HostStatusDto(
     val canResume: Boolean = false,
     val instanceId: String = "",
     val desktopConnected: Boolean? = null,
+    val hostResources: HostResourcesSnapshotDto? = null,
+    val servers: List<HostLocalServerDto>? = null,
 )
 
 @Serializable
@@ -1449,6 +1498,8 @@ data class OutboundSendPreviewDto(
     val attachmentSha256s: List<String> = emptyList(),
     val threadId: String? = null,
     val payloadSha256: String = "",
+    @SerialName(OUTBOUND_SEND_PREVIEW_WIRE_KEY)
+    val wire: JsonObject? = null,
 )
 
 @Serializable

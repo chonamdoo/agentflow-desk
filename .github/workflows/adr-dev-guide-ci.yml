@@ -8,6 +8,8 @@ on:
     branches:
       - main
   workflow_dispatch:
+  schedule:
+    - cron: "0 18 * * *"
 
 permissions:
   contents: read
@@ -16,11 +18,75 @@ concurrency:
   group: adr-dev-guide-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  AF_CI_CHANGED_ONLY: "true"
+  SCCACHE_GHA_ENABLED: "true"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+  CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+
 jobs:
-  adr-dev-guide-ci:
-    name: ADR Dev Guide Gate (Rust / GPUI / Web / Mobile)
+  plan:
+    name: Plan CI Gates
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 5
+    outputs:
+      base_ref: ${{ steps.plan.outputs.base_ref }}
+      full_run: ${{ steps.plan.outputs.full_run }}
+      stages: ${{ steps.plan.outputs.stages }}
+      static_stage10_substeps: ${{ steps.plan.outputs.static_stage10_substeps }}
+      run_fast_checks: ${{ steps.plan.outputs.run_fast_checks }}
+      run_clippy_gpui: ${{ steps.plan.outputs.run_clippy_gpui }}
+      run_rust_crates: ${{ steps.plan.outputs.run_rust_crates }}
+      run_rust_test_build: ${{ steps.plan.outputs.run_rust_test_build }}
+      run_rust_test_shard: ${{ steps.plan.outputs.run_rust_test_shard }}
+      run_web_e2e: ${{ steps.plan.outputs.run_web_e2e }}
+      run_release_journeys: ${{ steps.plan.outputs.run_release_journeys }}
+      run_stage8: ${{ steps.plan.outputs.run_stage8 }}
+      run_stage10_e2e: ${{ steps.plan.outputs.run_stage10_e2e }}
+      run_stage12: ${{ steps.plan.outputs.run_stage12 }}
+      run_feature_map: ${{ steps.plan.outputs.run_feature_map }}
+      gates_changed: ${{ steps.plan.outputs.gates_changed }}
+      server_changed: ${{ steps.plan.outputs.server_changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Resolve base ref and compute changed-only plan
+        id: plan
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "${BASE_REF:-}" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="origin/main"
+          fi
+          echo "base_ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
+          gates=(tools/check-adr-ci.sh tools/test-check-adr-ci-ssot.sh tools/ci-unrun-tests-pending.txt .github/workflows/adr-dev-guide-ci.yml)
+          if ! git diff --quiet --no-renames "$BASE_REF" HEAD -- "${gates[@]}"; then
+            echo "gates_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gates_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if ! git diff --quiet --no-renames "$BASE_REF" HEAD -- server-rs "${gates[@]}"; then
+            echo "server_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "server_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${AF_CI_CHANGED_ONLY:-}" = "true" ]; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --changed-only --print-plan >> "$GITHUB_OUTPUT"
+          else
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --print-plan >> "$GITHUB_OUTPUT"
+          fi
+
+  fast-checks:
+    name: Fast Lint, Policy & Contract Gates
+    needs: [plan]
+    if: needs.plan.outputs.run_fast_checks == 'true' || needs.plan.outputs.gates_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -31,7 +97,77 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.94.1"
-          components: rustfmt, clippy
+          components: rustfmt
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: server-rs -> target
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+
+      - name: Run gate SSOT self-test
+        if: needs.plan.outputs.gates_changed == 'true'
+        shell: bash
+        run: bash tools/test-check-adr-ci-ssot.sh
+
+      - name: Run fast ADR, lint, rustfmt, arch, and static Stage 10 gates
+        shell: bash
+        env:
+          CI: "true"
+          RUSTC_WRAPPER: sccache
+          BASE_REF: ${{ needs.plan.outputs.base_ref }}
+          STAGES_CSV: ${{ needs.plan.outputs.stages }}
+          STATIC_SUBSTEPS: ${{ needs.plan.outputs.static_stage10_substeps }}
+          IS_MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          has_stage() {
+            case ",${STAGES_CSV}," in
+              *",$1,"*) return 0 ;;
+            esac
+            return 1
+          }
+          for s in 1 2 3 7 9; do
+            if ! has_stage "$s"; then
+              continue
+            fi
+            if [ "$s" = "9" ] && [ "$IS_MAIN_PUSH" = "true" ]; then
+              bash tools/check-adr-ci.sh --base "$BASE_REF" --stage "$s" --allow-policy-update
+            else
+              bash tools/check-adr-ci.sh --base "$BASE_REF" --stage "$s"
+            fi
+          done
+          if [ -n "${STATIC_SUBSTEPS:-}" ]; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 10 --stage10-substeps "$STATIC_SUBSTEPS"
+          fi
+
+  clippy-and-gpui:
+    name: Clippy & desk-protocol Unit Tests
+    needs: [plan]
+    if: needs.plan.outputs.run_clippy_gpui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.94.1"
+          components: clippy
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
 
       - name: Cache Cargo workspaces
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -39,6 +175,542 @@ jobs:
           workspaces: |
             server-rs -> target
             experiments/desk-gpui -> target
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+
+      - name: Run Clippy and desk-protocol unit checks
+        shell: bash
+        env:
+          CI: "true"
+          RUSTC_WRAPPER: sccache
+          BASE_REF: ${{ needs.plan.outputs.base_ref }}
+        run: |
+          bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 4
+          bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 5
+          bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 10 --stage10-substeps desk_protocol_unit
+
+  rust-crates:
+    name: Stage 10 Crate Tests
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_crates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.94.1"
+          components: rustfmt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm cache
+        id: pnpm-cache
+        shell: bash
+        run: |
+          corepack enable
+          attempt=1
+          store_dir=""
+          while true; do
+            rc=0
+            store_dir="$(pnpm --dir app store path --silent)" || rc=$?
+            if [ "$rc" -eq 0 ] && [ -n "$store_dir" ]; then
+              break
+            fi
+            if [ "$rc" -eq 0 ]; then
+              rc=1
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              exit "$rc"
+            fi
+            echo "pnpm store path failed (attempt ${attempt}/3, exit ${rc}); retrying..." >&2
+            sleep $((attempt * 5))
+            attempt=$((attempt + 1))
+          done
+          echo "store_dir=${store_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store_dir }}
+          key: pnpm-${{ runner.os }}-${{ hashFiles('app/pnpm-lock.yaml') }}
+          restore-keys: pnpm-${{ runner.os }}-
+
+      - name: Install app dependencies
+        working-directory: app
+        shell: bash
+        run: |
+          attempt=1
+          while true; do
+            rc=0
+            pnpm install --frozen-lockfile || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              exit "$rc"
+            fi
+            echo "pnpm install failed (attempt ${attempt}/3, exit ${rc}); retrying..." >&2
+            sleep $((attempt * 5))
+            attempt=$((attempt + 1))
+          done
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
+        with:
+          tool: cargo-nextest
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: server-rs -> target
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+
+      - name: Run Stage 10 non-server crate tests from SSOT
+        shell: bash
+        env:
+          CI: "true"
+          RUSTC_WRAPPER: sccache
+        run: |
+          bash tools/check-adr-ci.sh --print-ssot > "$RUNNER_TEMP/ssot.txt"
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const lines = fs.readFileSync(process.argv[1], "utf8").trim().split("\n");
+            for (const line of lines) {
+              if (!line.startsWith("TEST|server-rs/Cargo.toml|")) continue;
+              const parts = line.split("|");
+              const pkg = parts[2];
+              const flagsRaw = parts[3].replace(/^flags:/, "");
+              const flags = flagsRaw ? flagsRaw.split("+") : [];
+              if (pkg === "af-adr-lint" || pkg === "af-desk-server") continue;
+              if (pkg === "af-journey-runner" && flags.includes("j09_fake_cost")) continue;
+              const nextestArgs = ["nextest", "run", "--locked", "--manifest-path", "server-rs/Cargo.toml", "--config-file", "server-rs/.config/nextest.toml", "-p", pkg, ...flags];
+              execFileSync("cargo", nextestArgs, { stdio: "inherit" });
+              if (flags.length === 0) {
+                execFileSync("cargo", ["test", "--locked", "--manifest-path", "server-rs/Cargo.toml", "-p", pkg, "--doc"], { stdio: "inherit" });
+              }
+            }
+          ' "$RUNNER_TEMP/ssot.txt"
+
+  rust-test-build:
+    name: Build Server Bin & Nextest Archive
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_test_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.94.1"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
+        with:
+          tool: cargo-nextest
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: server-rs -> target
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+
+      - name: Build af-desk-server debug binary
+        shell: bash
+        env:
+          RUSTC_WRAPPER: sccache
+        run: |
+          cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server
+          cp server-rs/target/debug/af-desk-server "$RUNNER_TEMP/af-desk-server-default"
+
+      - name: Upload af-desk-server debug binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: af-desk-server-debug
+          path: server-rs/target/debug/af-desk-server
+          retention-days: 1
+
+      - name: Archive af-desk-server tests and run single-build checks
+        if: needs.plan.outputs.run_rust_test_shard == 'true'
+        shell: bash
+        env:
+          CI: "true"
+          RUSTC_WRAPPER: sccache
+          RUN_STAGE8: ${{ needs.plan.outputs.run_stage8 }}
+          RUN_STAGE10_E2E: ${{ needs.plan.outputs.run_stage10_e2e }}
+          SERVER_CHANGED: ${{ needs.plan.outputs.server_changed }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/archives"
+          bash tools/check-adr-ci.sh --print-ssot > "$RUNNER_TEMP/ssot.txt"
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const ssotPath = process.argv[1];
+            const outDir = process.argv[2];
+            const runStage8 = process.env.RUN_STAGE8 === "true";
+            const runStage10E2e = process.env.RUN_STAGE10_E2E === "true";
+            const lines = fs.readFileSync(ssotPath, "utf8").trim().split("\n");
+            const esc = (s) => s.replace(/\\/g, "\\\\").replace(/\)/g, "\\)").replace(/,/g, "\\,");
+            const testTargets = new Set();
+            const binTargets = new Set();
+            let includeLib = false;
+            const libFilters = [];
+
+            const stage8Line = lines.find((l) => l.startsWith("STAGE|8|"));
+            const rawStage8 = stage8Line.split("|")[5];
+            const firstSep = rawStage8.indexOf("::");
+            const secondSep = rawStage8.indexOf("::", firstSep + 2);
+            const stage8Tests = rawStage8.slice(firstSep + 2, secondSep).split("+");
+            const stage8Filters = rawStage8.slice(secondSep + 2).split("+");
+            if (runStage8) {
+              includeLib = true;
+              for (const t of stage8Tests) testTargets.add(t);
+              for (const f of stage8Filters) libFilters.push(f);
+            }
+
+            if (runStage10E2e) {
+              for (const line of lines) {
+                if (!line.startsWith("TEST|server-rs/Cargo.toml|af-desk-server|")) continue;
+                const flagsRaw = line.split("|")[3].replace(/^flags:/, "");
+                const flags = flagsRaw ? flagsRaw.split("+") : [];
+                if (flags.includes("pinned_af_capability_contract")) continue;
+                if (flags.includes("g1_wiring_gate")) continue;
+                if (flags.includes("fourth_provider_e2e")) continue;
+                if (flags.includes("--lib")) continue;
+                if (stage8Tests.length > 0 && flags.includes(stage8Tests[0])) continue;
+                for (let i = 0; i < flags.length; i++) {
+                  if (flags[i] === "--test" && flags[i + 1]) testTargets.add(flags[i + 1]);
+                  if (flags[i] === "--bin" && flags[i + 1]) binTargets.add(flags[i + 1]);
+                }
+              }
+            }
+
+            const archiveArgs = ["nextest", "archive", "--locked", "--manifest-path", "server-rs/Cargo.toml", "-p", "af-desk-server", "--features", "test-support"];
+            if (includeLib) archiveArgs.push("--lib");
+            for (const b of [...binTargets].sort()) archiveArgs.push("--bin", b);
+            for (const t of [...testTargets].sort()) archiveArgs.push("--test", t);
+            const archiveFile = path.join(outDir, "af-desk-server.tar.zst");
+            archiveArgs.push("--archive-file", archiveFile);
+            execFileSync("cargo", archiveArgs, { stdio: "inherit" });
+
+            if (includeLib) {
+              const extractDir = path.join(outDir, "list-extract");
+              fs.mkdirSync(extractDir, { recursive: true });
+              const listed = execFileSync("cargo", [
+                "nextest", "list",
+                "--archive-file", archiveFile,
+                "--workspace-remap", "server-rs",
+                "--extract-to", extractDir,
+                "--config-file", "server-rs/.config/nextest.toml",
+                "-E", "kind(=lib) & package(=af-desk-server)",
+                "--message-format", "human"
+              ], { encoding: "utf8" });
+              fs.rmSync(extractDir, { recursive: true, force: true });
+              const listLines = listed.split("\n").filter((l) => l.startsWith("    "));
+              for (const f of libFilters) {
+                if (!listLines.some((l) => l.includes(f))) {
+                  console.error(`lib test filter matches no test: ${f}`);
+                  process.exit(1);
+                }
+              }
+            }
+
+            const clauses = [];
+            if (includeLib && libFilters.length > 0) {
+              const fExpr = libFilters.map((f) => `test(~${esc(f)})`).join(" | ");
+              clauses.push(`(kind(=lib) & package(=af-desk-server) & (${fExpr}))`);
+            }
+            const normalTests = [...testTargets].sort();
+            if (normalTests.length > 0) {
+              const tExpr = normalTests.map((t) => `binary(=${esc(t)})`).join(" | ");
+              clauses.push(`(kind(=test) & package(=af-desk-server) & (${tExpr}))`);
+            }
+            const bins = [...binTargets].sort();
+            if (bins.length > 0) {
+              const bExpr = bins.map((b) => `binary(=${esc(b)})`).join(" | ");
+              clauses.push(`(kind(=bin) & package(=af-desk-server) & (${bExpr}))`);
+            }
+            fs.writeFileSync(path.join(outDir, "filterset.txt"), clauses.join(" | "), "utf8");
+          ' "$RUNNER_TEMP/ssot.txt" "$RUNNER_TEMP/archives"
+
+          if [ "$RUN_STAGE8" = "true" ]; then
+            cargo nextest run --locked --manifest-path server-rs/Cargo.toml --config-file server-rs/.config/nextest.toml -p af-desk-server --features test-support,synthetic-provider --test fourth_provider_e2e
+          fi
+
+          if [ "$SERVER_CHANGED" = "true" ]; then
+            routing=regression_8_custom_af_workflow_multi_provider_step_routing_and_claude_weekly_limit
+            cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test user_regression_cases -- --exact "$routing" | tee "$RUNNER_TEMP/routing.log"
+            grep -Fx "test $routing ... ok" "$RUNNER_TEMP/routing.log"
+          fi
+
+          if [ "$RUN_STAGE10_E2E" = "true" ]; then
+            AFDESK_SERVER_BIN="$RUNNER_TEMP/af-desk-server-default" \
+              node -e '
+                const fs = require("node:fs");
+                const { execFileSync } = require("node:child_process");
+                const lines = fs.readFileSync(process.argv[1], "utf8").trim().split("\n");
+                for (const line of lines) {
+                  if (!line.startsWith("TEST|server-rs/Cargo.toml|af-journey-runner|")) continue;
+                  const flags = line.split("|")[3].replace(/^flags:/, "").split("+");
+                  if (!flags.includes("j09_fake_cost")) continue;
+                  execFileSync("cargo", ["nextest", "run", "--locked", "--manifest-path", "server-rs/Cargo.toml", "--config-file", "server-rs/.config/nextest.toml", "-p", "af-journey-runner", ...flags], { stdio: "inherit" });
+                }
+              ' "$RUNNER_TEMP/ssot.txt"
+          fi
+
+      - name: Build shard helper binaries
+        if: needs.plan.outputs.run_rust_test_shard == 'true'
+        shell: bash
+        env:
+          RUSTC_WRAPPER: sccache
+        run: cargo build --locked --manifest-path server-rs/Cargo.toml -p af-journey-runner --bin af-journey-runner -p af-qa-node --bin qa-node
+
+      - name: Upload shard helper binaries
+        if: needs.plan.outputs.run_rust_test_shard == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shard-helper-bins
+          path: |
+            server-rs/target/debug/af-journey-runner
+            server-rs/target/debug/qa-node
+          retention-days: 1
+
+      - name: Upload server nextest archive
+        if: needs.plan.outputs.run_rust_test_shard == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: server-nextest-archive
+          path: |
+            ${{ runner.temp }}/archives/af-desk-server.tar.zst
+            ${{ runner.temp }}/archives/filterset.txt
+          compression-level: 0
+          retention-days: 1
+
+  rust-test-shard:
+    name: Server Tests Shard (${{ matrix.shard }}/4)
+    needs: [plan, rust-test-build]
+    if: needs.plan.outputs.run_rust_test_shard == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.94.1"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
+        with:
+          tool: cargo-nextest
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+
+      - name: Download server nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: server-nextest-archive
+          path: ${{ runner.temp }}/archives
+
+      - name: Download shard helper binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: shard-helper-bins
+          path: ${{ runner.temp }}/helper-bins
+
+      - name: Run sharded nextest partition
+        shell: bash
+        env:
+          CI: "true"
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [ ! -s "$RUNNER_TEMP/archives/filterset.txt" ]; then
+            echo "filterset.txt is missing or empty" >&2
+            exit 1
+          fi
+          FILTERSET="$(cat "$RUNNER_TEMP/archives/filterset.txt")"
+          if [ -z "$FILTERSET" ]; then
+            echo "filterset.txt resolved to an empty expression" >&2
+            exit 1
+          fi
+          chmod +x "$RUNNER_TEMP/helper-bins/af-journey-runner" "$RUNNER_TEMP/helper-bins/qa-node"
+          export AFDESK_JOURNEY_RUNNER_BIN="$RUNNER_TEMP/helper-bins/af-journey-runner"
+          export AFDESK_QA_NODE_BIN="$RUNNER_TEMP/helper-bins/qa-node"
+          cargo-nextest nextest run \
+            --archive-file "$RUNNER_TEMP/archives/af-desk-server.tar.zst" \
+            --workspace-remap server-rs \
+            --extract-to server-rs \
+            --extract-overwrite \
+            --config-file server-rs/.config/nextest.toml \
+            -E "$FILTERSET" \
+            --partition "count:${SHARD}/4" \
+            --no-tests fail
+
+  web-and-e2e:
+    name: Web Unit, Build & Playwright E2E
+    needs: [plan, rust-test-build]
+    if: "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_web_e2e == 'true' && (needs.rust-test-build.result == 'success' || needs.rust-test-build.result == 'skipped') }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm cache
+        id: pnpm-cache
+        shell: bash
+        run: |
+          corepack enable
+          attempt=1
+          store_dir=""
+          while true; do
+            rc=0
+            store_dir="$(pnpm --dir app store path --silent)" || rc=$?
+            if [ "$rc" -eq 0 ] && [ -n "$store_dir" ]; then
+              break
+            fi
+            if [ "$rc" -eq 0 ]; then
+              rc=1
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              exit "$rc"
+            fi
+            echo "pnpm store path failed (attempt ${attempt}/3, exit ${rc}); retrying..." >&2
+            sleep $((attempt * 5))
+            attempt=$((attempt + 1))
+          done
+          echo "store_dir=${store_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store_dir }}
+          key: pnpm-${{ runner.os }}-${{ hashFiles('app/pnpm-lock.yaml') }}
+          restore-keys: pnpm-${{ runner.os }}-
+
+      - name: Install app dependencies
+        working-directory: app
+        shell: bash
+        run: |
+          attempt=1
+          while true; do
+            rc=0
+            pnpm install --frozen-lockfile || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              exit "$rc"
+            fi
+            echo "pnpm install failed (attempt ${attempt}/3, exit ${rc}); retrying..." >&2
+            sleep $((attempt * 5))
+            attempt=$((attempt + 1))
+          done
+
+      - name: Resolve Playwright version
+        id: pw-ver
+        shell: bash
+        run: |
+          ver="$(node -e 'console.log(require("./app/apps/web/package.json").devDependencies["@playwright/test"] || require("./app/apps/web/package.json").dependencies["@playwright/test"] || "default")')"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw-ver.outputs.version }}
+
+      - name: Download af-desk-server debug binary
+        if: needs.rust-test-build.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: af-desk-server-debug
+          path: ${{ runner.temp }}/server-bin
+
+      - name: Run web unit, build, and E2E checks
+        shell: bash
+        env:
+          CI: "true"
+          BASE_REF: ${{ needs.plan.outputs.base_ref }}
+          PW_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+          SERVER_BIN_READY: ${{ needs.rust-test-build.result }}
+        run: |
+          if [ "$SERVER_BIN_READY" = "success" ]; then
+            chmod +x "$RUNNER_TEMP/server-bin/af-desk-server"
+            export AFDESK_SERVER_BIN="$RUNNER_TEMP/server-bin/af-desk-server"
+            export AF_CI_PREBUILT_SERVER_BIN=1
+          fi
+          if [ "$PW_CACHE_HIT" = "true" ]; then
+            export AF_CI_SKIP_PLAYWRIGHT_INSTALL=1
+          fi
+          bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 10 --stage10-substeps web_unit,web_build,web_server_e2e
+
+  release-and-journeys:
+    name: Release Build, Wiring Ratchet & Journeys
+    needs: [plan]
+    if: needs.plan.outputs.run_release_journeys == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.94.1"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+
+      - name: Cache Cargo workspaces
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: |
+            server-rs -> target
+            experiments/desk-gpui -> target
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -48,32 +720,86 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
 
-      - name: Install app dependencies for boundary lints
-        working-directory: app
-        run: |
-          corepack enable
-          pnpm install --frozen-lockfile
-
-      - name: Run ADR Development Guide CI and selected regressions
+      - name: Run Gate G1 release build, Stage 11 wiring ratchet, Stage 12 journeys, and feature map report
         shell: bash
         env:
           CI: "true"
-          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          RUSTC_WRAPPER: sccache
+          BASE_REF: ${{ needs.plan.outputs.base_ref }}
+          STAGES_CSV: ${{ needs.plan.outputs.stages }}
+          RUN_STAGE12: ${{ needs.plan.outputs.run_stage12 }}
+          RUN_FEATURE_MAP: ${{ needs.plan.outputs.run_feature_map }}
         run: |
-          if [ -z "${BASE_REF:-}" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
-            BASE_REF="origin/main"
+          has_stage() {
+            case ",${STAGES_CSV}," in
+              *",$1,"*) return 0 ;;
+            esac
+            return 1
+          }
+          if has_stage 6; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 6
           fi
-          gates=(tools/check-adr-ci.sh tools/test-check-adr-ci-ssot.sh tools/ci-unrun-tests-pending.txt .github/workflows/adr-dev-guide-ci.yml)
-          if ! git diff --quiet "$BASE_REF" HEAD -- "${gates[@]}"; then
-            bash tools/test-check-adr-ci-ssot.sh
+          if has_stage 11; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 11
           fi
-          if ! git diff --quiet "$BASE_REF" HEAD -- server-rs "${gates[@]}"; then
-            routing=regression_8_custom_af_workflow_multi_provider_step_routing_and_claude_weekly_limit
-            cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test user_regression_cases -- --exact "$routing" | tee "$RUNNER_TEMP/routing.log"
-            grep -Fx "test $routing ... ok" "$RUNNER_TEMP/routing.log"
+          if [ "$RUN_STAGE12" = "true" ]; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 12
           fi
-          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            bash tools/check-adr-ci.sh --base "$BASE_REF" --allow-policy-update
-          else
-            bash tools/check-adr-ci.sh --base "$BASE_REF"
+          if [ "$RUN_FEATURE_MAP" = "true" ]; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --stage 10 --stage10-substeps feature_map
+          fi
+
+  adr-dev-guide-ci:
+    name: ADR Dev Guide Gate (Rust / GPUI / Web / Mobile)
+    needs: [plan, fast-checks, clippy-and-gpui, rust-crates, rust-test-build, rust-test-shard, web-and-e2e, release-and-journeys]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required gate jobs succeeded
+        shell: bash
+        env:
+          PLAN_RES: ${{ needs.plan.result }}
+          FAST_REQ: ${{ needs.plan.outputs.run_fast_checks == 'true' || needs.plan.outputs.gates_changed == 'true' }}
+          FAST_RES: ${{ needs.fast-checks.result }}
+          CLIPPY_REQ: ${{ needs.plan.outputs.run_clippy_gpui }}
+          CLIPPY_RES: ${{ needs.clippy-and-gpui.result }}
+          CRATES_REQ: ${{ needs.plan.outputs.run_rust_crates }}
+          CRATES_RES: ${{ needs.rust-crates.result }}
+          BUILD_REQ: ${{ needs.plan.outputs.run_rust_test_build }}
+          BUILD_RES: ${{ needs.rust-test-build.result }}
+          SHARD_REQ: ${{ needs.plan.outputs.run_rust_test_shard }}
+          SHARD_RES: ${{ needs.rust-test-shard.result }}
+          WEB_REQ: ${{ needs.plan.outputs.run_web_e2e }}
+          WEB_RES: ${{ needs.web-and-e2e.result }}
+          REL_REQ: ${{ needs.plan.outputs.run_release_journeys }}
+          REL_RES: ${{ needs.release-and-journeys.result }}
+        run: |
+          failed=0
+          check_job() {
+            local name="$1" req="$2" res="$3"
+            echo "job=${name} required=${req} result=${res}"
+            case "$req" in
+              true)
+                [ "$res" = "success" ] || failed=1
+                ;;
+              false)
+                [ "$res" = "skipped" ] || [ "$res" = "success" ] || failed=1
+                ;;
+              *)
+                failed=1
+                ;;
+            esac
+          }
+          check_job plan true "$PLAN_RES"
+          check_job fast-checks "$FAST_REQ" "$FAST_RES"
+          check_job clippy-and-gpui "$CLIPPY_REQ" "$CLIPPY_RES"
+          check_job rust-crates "$CRATES_REQ" "$CRATES_RES"
+          check_job rust-test-build "$BUILD_REQ" "$BUILD_RES"
+          check_job rust-test-shard "$SHARD_REQ" "$SHARD_RES"
+          check_job web-and-e2e "$WEB_REQ" "$WEB_RES"
+          check_job release-and-journeys "$REL_REQ" "$REL_RES"
+          if [ "$failed" -ne 0 ]; then
+            echo "ADR Dev Guide Gate failed: one or more required jobs did not succeed" >&2
+            exit 1
           fi

@@ -1,4 +1,4 @@
-import { AfStartRefusalDiagnostic } from "@codeden/contracts";
+import { type AfOperationResult, AfStartRefusalDiagnostic } from "@codeden/contracts";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -15,6 +15,7 @@ export interface ApiRequestErrorDetails {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 }
 
 export function capabilityDetails(payload: unknown): ApiRequestErrorDetails | undefined {
@@ -42,6 +43,7 @@ export class ApiRequestError extends Error {
   readonly conflictBody?: unknown;
   readonly capability?: string;
   readonly capabilityReason?: string;
+  readonly response?: Response;
 
   constructor(
     readonly status: number,
@@ -72,11 +74,45 @@ export class ApiRequestError extends Error {
       if ("conflictBody" in details) {
         this.conflictBody = details.conflictBody;
       }
+      if (details.response !== undefined) {
+        this.response = details.response;
+      }
       if (details.capability !== undefined) {
         this.capability = details.capability;
         this.capabilityReason = details.capabilityReason;
       }
     }
+  }
+}
+
+export function throwIfAfResultFailed(
+  op: string,
+  res: AfOperationResult,
+  reportsPartial = false,
+): void {
+  if (res.timedOut) {
+    throw new ApiRequestError(200, "af_timeout", `af ${op} timed out`, {
+      exitCode: res.code,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      timedOut: true,
+    });
+  }
+  if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
+    const detail = (res.stderr || res.stdout).trim();
+    throw new ApiRequestError(
+      200,
+      "af_failed",
+      detail
+        ? `af ${op} failed (exit ${res.code}): ${detail}`
+        : `af ${op} failed with exit code ${res.code}`,
+      {
+        exitCode: res.code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        timedOut: false,
+      },
+    );
   }
 }
 
@@ -202,7 +238,7 @@ export function createFetcher(
       });
     } catch (err) {
       if (signal?.aborted) throw err;
-      throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+      throw new ApiRequestError(0, "network", "Can't reach the Nara server");
     }
     if (
       !res.ok &&
@@ -336,11 +372,12 @@ export function createFetcher(
         onUnauthorized(errCode ?? "unauthorized");
       }
       const capabilityInfo = capabilityDetails(payload);
+      const details = capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails;
       throw new ApiRequestError(
         res.status,
         errCode ?? fallbackCode,
         finalMessage,
-        capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails,
+        res.status === 403 ? { ...details, response: res } : details,
       );
     }
     return res;

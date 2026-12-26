@@ -9,9 +9,9 @@ use tokio::time::Instant;
 
 use super::{WorktreeRemovalOutcome, git_stdout, kept_while_git_runs, outcome_from_claim_error};
 use crate::factory::github_gh::{GhCli, PullRequestHead};
-use crate::factory::loop_task::{parse_github_remote_url, resolve_project_repo};
+pub use crate::factory::loop_task::{parse_github_remote_url, resolve_project_repo};
 use crate::factory::ports::{PortError, RepoRef};
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 
 const COMMITS_PER_GIT_CALL: usize = 500;
 
@@ -449,6 +449,11 @@ async fn has_commits_only_in_history(
     Ok(history.commits.iter().any(|commit| {
         without_a_ref.contains(commit) && !kept_by_branches.contains(commit.as_str())
     }))
+}
+
+pub(crate) async fn has_history_only_commits(worktree: &Path) -> Option<bool> {
+    let history = read_history(worktree).await.ok()?;
+    has_commits_only_in_history(worktree, &history).await.ok()
 }
 
 pub(super) async fn ensure_published(

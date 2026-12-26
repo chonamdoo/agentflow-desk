@@ -23,13 +23,14 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::approved_recall::RecallProjectScope;
+use crate::batch1_context::db_error_response;
+use crate::batch2_state::Batch2State;
 use crate::event_hub::Batch4State;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::is_owner_approval_actor;
+use crate::http_primitives::run_db;
 use crate::mobile_project_scope::bot_in_scope;
-use crate::oncall_repro::is_owner_approval_actor;
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::Batch2State;
-use crate::routes_batch2::network_mobile_config::{read_network_json, sanitize_network_response};
+pub use crate::network_config_file::{read_network_json, sanitize_network_response};
 use crate::routes_batch3::channels_ops::{BotTicketOp, handle_bot_ticket_route};
 use crate::routes_batch3::mobile_crypto::{
     is_valid_p256_spki_b64, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
@@ -993,7 +994,7 @@ fn resolve_push_target_device_id(
 
 async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let caller_id = verified_mobile_session_id(ctx);
-    let is_scoped = crate::mobile_project_guard::request_read_scope(ctx).is_restricted();
+    let is_scoped = crate::routes_batch3::request_read_scope(ctx).is_restricted();
     let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {
@@ -1160,8 +1161,12 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .unwrap_or(true);
     if enabled {
         ctx.b2.personal_device_queries.revoke_all();
-        return match crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
-            .await
+        return match crate::policy_shadow::activate_estop_and_sweep(
+            ctx.db,
+            &ctx.state.session,
+            ctx.realtime,
+        )
+        .await
         {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),

@@ -43,6 +43,7 @@ pub struct FolderFileEntry {
     pub kind: &'static str,
     #[serde(rename = "sizeBytes")]
     pub size: u64,
+    pub is_executable: bool,
 }
 
 #[derive(Serialize)]
@@ -344,19 +345,33 @@ pub fn list_folder_tree(root: &Path) -> Result<FolderFilesResponse, (&'static st
                 continue;
             };
             if ftype.is_symlink() {
+                let is_executable = af_protocol::is_executable_name_and_mode(&rel, None, false);
                 entries.push(FolderFileEntry {
                     path: rel,
                     kind: "file",
                     size: 0,
+                    is_executable,
                 });
             } else if ftype.is_dir() {
                 dirs.push((item.path(), rel));
             } else if ftype.is_file() {
-                let size = item.metadata().map(|m| m.len()).unwrap_or(0);
+                let (size, unix_mode) = match item.metadata() {
+                    Ok(meta) => {
+                        #[cfg(unix)]
+                        let mode =
+                            Some(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()));
+                        #[cfg(not(unix))]
+                        let mode = None;
+                        (meta.len(), mode)
+                    }
+                    Err(_) => (0, None),
+                };
+                let is_executable = af_protocol::is_executable_name_and_mode(&rel, unix_mode, true);
                 files.push(FolderFileEntry {
                     path: rel,
                     kind: "file",
                     size,
+                    is_executable,
                 });
             }
         }
@@ -367,10 +382,12 @@ pub fn list_folder_tree(root: &Path) -> Result<FolderFilesResponse, (&'static st
                 truncated = true;
                 break;
             }
+            let is_executable = af_protocol::is_executable_name_and_mode(rel, None, false);
             entries.push(FolderFileEntry {
                 path: rel.clone(),
                 kind: "dir",
                 size: 0,
+                is_executable,
             });
         }
         for file_entry in files {
@@ -1554,6 +1571,55 @@ mod tests {
 
         drop(db);
         server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_folder_tree_flags_is_executable_without_flagging_plain_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "af-folder-tree-exec-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        let plain_dir = root.join("subdir");
+        let app_dir = root.join("Sample.app");
+        let sh_file = root.join("build.sh");
+        let bin_file = root.join("runner");
+        let txt_file = root.join("notes.txt");
+        fs::create_dir_all(&plain_dir).expect("mkdir subdir");
+        fs::create_dir_all(&app_dir).expect("mkdir app");
+        fs::write(&sh_file, b"echo ok\n").expect("write sh");
+        fs::write(&bin_file, b"#!/bin/sh\nexit 0\n").expect("write bin");
+        fs::write(&txt_file, b"hello\n").expect("write txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&plain_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod plain_dir");
+            fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod app_dir");
+            fs::set_permissions(&sh_file, fs::Permissions::from_mode(0o644)).expect("chmod sh");
+            fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+            fs::set_permissions(&txt_file, fs::Permissions::from_mode(0o644)).expect("chmod txt");
+        }
+
+        let listed = super::list_folder_tree(&root).expect("list_folder_tree");
+        let find_exec = |target: &str| {
+            listed
+                .entries
+                .iter()
+                .find(|entry| entry.path == target)
+                .unwrap_or_else(|| panic!("missing entry {target}"))
+                .is_executable
+        };
+        assert!(find_exec("build.sh"));
+        assert!(find_exec("Sample.app"));
+        assert!(!find_exec("subdir"));
+        assert!(!find_exec("notes.txt"));
+        if cfg!(unix) {
+            assert!(find_exec("runner"));
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

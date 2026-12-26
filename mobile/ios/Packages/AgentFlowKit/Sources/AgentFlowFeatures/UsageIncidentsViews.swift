@@ -13,36 +13,71 @@ public struct UsageView: View {
         self.connection = connection
     }
 
+    public static func limitLoadState(
+        window: UsageLimitWindow,
+        isStale: Bool = false,
+        hasLoadError: Bool = false
+    ) -> NaraLoadState {
+        NaraLoadState.forUsageValue(
+            hasValue: window.usedPercent != nil,
+            isLoading: false,
+            isStale: isStale,
+            hasLoadError: hasLoadError
+        )
+    }
+
+    public static func budgetLoadState(
+        budget: UsageBudgetRow,
+        isStale: Bool = false,
+        hasLoadError: Bool = false
+    ) -> NaraLoadState {
+        NaraLoadState.forUsageValue(
+            hasValue: budget.limitUsd.isFinite && budget.spentUsd.isFinite,
+            isLoading: false,
+            isStale: isStale,
+            hasLoadError: hasLoadError
+        )
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
+        let overviewState = NaraLoadState.forUsageValue(
+            hasValue: state.overview != nil,
+            isLoading: state.isLoading,
+            isStale: state.overview != nil && state.errorMessage != nil,
+            hasLoadError: state.errorMessage != nil
+        )
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "사용량을 불러오지 못했습니다", detail: error)
+                    NaraNote(
+                        message: "사용량을 불러오지 못했습니다",
+                        reason: error,
+                        tone: state.overview != nil ? .offline : .failed,
+                        actionTitle: NaraCopy.retryAction,
+                        actionIdentifier: "usage-retry-button",
+                        onAction: { store.send(.load) }
+                    )
                 }
                 if let usage = state.overview {
                     Text(Self.rangeLabel(usage))
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                        Text("API 환산 비용")
-                            .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-                        Text(usage.costLabel)
-                            .font(AgentFlowFont.display).foregroundStyle(palette.fg)
-                        if usage.unpricedTurns == 0 {
-                            Text("\(UsageFormat.usd(usage.averagePerDayUsd))/일" + (usage.billedBySubscription ? " · 구독 로그인" : ""))
-                                .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
-                        }
-                        if usage.billedBySubscription {
-                            Text("구독 로그인이라 이 금액은 같은 작업을 API 크레딧으로 돌렸을 때의 값이지 청구액이 아닙니다.")
-                                .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.top, AgentFlowSpace.u1)
-                        }
+                    NaraNum(
+                        label: "API 환산 비용",
+                        value: usage.costLabel,
+                        unit: usage.billedBySubscription ? "구독 로그인" : nil,
+                        comparison: usage.unpricedTurns == 0 ? "\(UsageFormat.usd(usage.averagePerDayUsd))/일" : nil,
+                        sampledAt: overviewState == .offline ? "이전 값 표시 중" : nil,
+                        failed: overviewState.isFailed
+                    )
+                    if usage.billedBySubscription {
+                        NaraNote(
+                            message: "구독 로그인 기준 환산액",
+                            reason: "이 금액은 같은 작업을 API 크레딧으로 돌렸을 때의 값이지 청구액이 아닙니다.",
+                            tone: .neutral
+                        )
                     }
-                    .padding(AgentFlowSpace.u4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .agentFlowCard()
 
                     SectionHeading(text: "지난 \(usage.dailyUsd.count)일")
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -59,38 +94,72 @@ public struct UsageView: View {
 
                     SectionHeading(text: "구독 한도")
                     if usage.limits.isEmpty {
-                        EmptyStateCard(title: "한도 정보가 없습니다", detail: "관측된 프로바이더 한도가 없습니다.")
+                        NaraNote(message: "한도 정보가 없습니다", reason: "관측된 프로바이더 한도가 없습니다.", tone: .neutral)
                     }
                     ForEach(usage.limits) { window in
                         let presentation = Self.limitPresentation(for: window)
-                        row(
-                            title: window.label,
-                            trailing: presentation.trailing,
-                            trailingColor: presentation.isNeutral
-                                ? palette.fg3
-                                : limitColor(window.status, palette: palette, text: true),
-                            barColor: limitColor(window.status, palette: palette, text: false),
-                            fraction: presentation.fraction,
-                            caption: window.resetsAt.map { "재개 \(BoardCard.clock($0))" },
-                            palette: palette
+                        let windowLoadState = Self.limitLoadState(
+                            window: window,
+                            isStale: overviewState == .offline,
+                            hasLoadError: false
                         )
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                Text(verbatim: window.label)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                Spacer(minLength: 0)
+                                StatusPill(
+                                    text: Self.limitStatusLabel(for: window),
+                                    tone: Self.limitStatusTone(for: window)
+                                )
+                            }
+                            NaraNum(
+                                label: "사용률",
+                                value: window.usedPercent.map(String.init),
+                                unit: window.usedPercent == nil ? nil : "%",
+                                comparison: window.resetsAt.map { "재개 \(BoardCard.clock($0))" },
+                                ratio: presentation.fraction,
+                                sampledAt: windowLoadState == .offline ? "이전 값 표시 중" : nil,
+                                failed: windowLoadState.isFailed
+                            )
+                        }
                     }
 
                     SectionHeading(text: "예산 알림")
                     if usage.budgets.isEmpty {
-                        EmptyStateCard(title: "예산이 없습니다", detail: "예산은 데스크톱에서 설정합니다.")
+                        NaraNote(message: "예산이 없습니다", reason: "예산은 데스크톱에서 설정합니다.", tone: .neutral)
                     }
                     ForEach(usage.budgets) { budget in
-                        row(
-                            title: budget.scopeName,
-                            trailing: "\(UsageFormat.usd(budget.spentUsd)) / \(UsageFormat.usd(budget.limitUsd))",
-                            trailingColor: budgetColor(budget.state, palette: palette, text: true),
-                            barColor: budgetColor(budget.state, palette: palette, text: false),
-                            fraction: budget.fraction,
-                            caption: "\(budget.periodLabelKo) · \(budget.state.labelKo)",
-                            palette: palette
+                        let budgetLoadState = Self.budgetLoadState(
+                            budget: budget,
+                            isStale: overviewState == .offline,
+                            hasLoadError: false
                         )
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                Text(verbatim: budget.scopeName)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                Spacer(minLength: 0)
+                                StatusPill(
+                                    text: budget.state.labelKo,
+                                    tone: Self.budgetStatusTone(budget.state)
+                                )
+                            }
+                            NaraNum(
+                                label: budget.periodLabelKo,
+                                value: UsageFormat.usd(budget.spentUsd),
+                                unit: "/ \(UsageFormat.usd(budget.limitUsd))",
+                                comparison: budget.state.labelKo,
+                                ratio: budget.fraction,
+                                sampledAt: budgetLoadState == .offline ? "이전 값 표시 중" : nil,
+                                failed: budgetLoadState.isFailed
+                            )
+                        }
                     }
+                } else if overviewState == .failed {
+                    NaraNum(label: "API 환산 비용", value: nil, failed: true)
                 } else if state.isLoading {
                     ProgressView().frame(maxWidth: .infinity)
                 }
@@ -98,11 +167,10 @@ public struct UsageView: View {
                     UsageSettingsSectionView(connection: connection)
                         .id(DirectoryScope(connection.state))
                 } else {
-                    InlineNotice(
-                        tone: .failed,
-                        icon: "lock",
-                        title: "모바일에서는 읽기만 합니다",
-                        detail: "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다."
+                    NaraNote(
+                        message: "모바일에서는 읽기만 합니다",
+                        reason: "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다.",
+                        tone: .neutral
                     )
                 }
             }
@@ -130,30 +198,49 @@ public struct UsageView: View {
 
     private func chart(_ usage: UsageOverview, palette: AgentFlowPalette) -> some View {
         let maxValue = max(usage.dailyUsd.max() ?? 0, 0.0001)
+        let maxBarHeight = AgentFlowComponentSize.controlLg * 2
         return HStack(alignment: .bottom, spacing: AgentFlowSpace.u1) {
             ForEach(Array(usage.dailyUsd.enumerated()), id: \.offset) { _, value in
-                RoundedRectangle(cornerRadius: AgentFlowLegacyRadius.v3)
-                    .fill(palette.running)
-                    .frame(height: max(2, 100 * value / maxValue))
+                RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
+                    .fill(palette.fg2)
+                    .frame(height: max(AgentFlowSpace.u0_5, maxBarHeight * value / maxValue))
             }
         }
-        .frame(height: 104, alignment: .bottom)
+        .frame(height: maxBarHeight, alignment: .bottom)
         .accessibilityHidden(true)
     }
 
-    private func limitColor(_ status: UsageLimitWindow.Status, palette: AgentFlowPalette, text: Bool) -> Color {
+    public static func limitStatusLabel(for window: UsageLimitWindow) -> String {
+        guard window.usedPercent != nil else { return "미확인" }
+        return limitStatusLabel(window.status)
+    }
+
+    public static func limitStatusTone(for window: UsageLimitWindow) -> StatusTone {
+        guard window.usedPercent != nil else { return .idle }
+        return limitStatusTone(window.status)
+    }
+
+    public static func limitStatusLabel(_ status: UsageLimitWindow.Status) -> String {
         switch status {
-        case .ok: return text ? palette.fg3 : palette.done
-        case .warning: return palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark)
-        case .limited: return palette.failed
+        case .ok: return "정상"
+        case .warning: return "주의"
+        case .limited: return "한도 도달"
         }
     }
 
-    private func budgetColor(_ state: UsageBudgetRow.State, palette: AgentFlowPalette, text: Bool) -> Color {
+    public static func limitStatusTone(_ status: UsageLimitWindow.Status) -> StatusTone {
+        switch status {
+        case .ok: return .done
+        case .warning: return .needs
+        case .limited: return .failed
+        }
+    }
+
+    public static func budgetStatusTone(_ state: UsageBudgetRow.State) -> StatusTone {
         switch state {
-        case .ok: return text ? palette.fg3 : palette.done
-        case .warning: return palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark)
-        case .exceeded: return palette.failed
+        case .ok: return .done
+        case .warning: return .needs
+        case .exceeded: return .failed
         }
     }
 
@@ -173,42 +260,6 @@ public struct UsageView: View {
             isNeutral: false
         )
     }
-
-    private func row(
-        title: String,
-        trailing: String,
-        trailingColor: Color,
-        barColor: Color,
-        fraction: Double?,
-        caption: String?,
-        palette: AgentFlowPalette
-    ) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-            HStack {
-                Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                Spacer(minLength: 0)
-                Text(trailing).font(AgentFlowFont.monoSmall).foregroundStyle(trailingColor)
-            }
-            if let fraction {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(palette.sunk)
-                            .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                        Capsule()
-                            .fill(barColor)
-                            .frame(width: proxy.size.width * min(max(fraction, 0), 1))
-                    }
-                }
-                .frame(height: 8)
-            }
-            if let caption {
-                Text(caption).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-            }
-        }
-        .padding(AgentFlowSpace.u3)
-        .agentFlowCard()
-    }
 }
 
 /// 장애 접수: drafts from the incident intake. Approval and public sending stay on the desktop.
@@ -226,66 +277,45 @@ public struct IncidentsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "장애 초안을 불러오지 못했습니다", detail: error)
-                    Button {
-                        store.send(.load)
-                    } label: {
-                        Text("다시 시도")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    NaraNote(
+                        message: "장애 초안을 불러오지 못했습니다",
+                        reason: error,
+                        tone: .failed,
+                        actionTitle: NaraCopy.retryAction,
+                        onAction: { store.send(.load) }
+                    )
                 }
                 if let overview = state.overview {
                     Text("공유 초안 \(overview.sharedDrafts.count) · 민감 \(overview.privateDrafts.count)")
                         .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
                     if !overview.publishSupported {
-                        InlineNotice(
-                            tone: .needs,
-                            icon: "lock",
-                            title: "외부 전송이 꺼져 있습니다",
-                            detail: "이 기기에서는 초안 확인과 저장소 지정만 할 수 있습니다. 승인과 외부 공개는 데스크톱에서 하세요."
+                        NaraNote(
+                            message: "외부 전송이 꺼져 있습니다",
+                            reason: "이 기기에서는 초안 확인과 저장소 지정만 할 수 있습니다. 승인과 외부 공개는 데스크톱에서 하세요.",
+                            tone: .neutral
                         )
                     } else {
-                        InlineNotice(
-                            tone: .needs,
-                            icon: "lock",
-                            title: "이 기기에서는 초안을 읽을 수만 있습니다",
-                            detail: "승인과 공용 발송은 데스크톱에서만 됩니다."
+                        NaraNote(
+                            message: "이 기기에서는 초안을 읽을 수만 있습니다",
+                            reason: "승인과 공용 발송은 데스크톱에서만 됩니다.",
+                            tone: .neutral
                         )
                     }
                     SectionHeading(text: "공유 가능 초안")
                     if overview.sharedDrafts.isEmpty {
-                        EmptyStateCard(title: "공유 가능 초안이 없습니다", detail: "접수된 장애 초안이 생기면 여기에 나옵니다.")
+                        NaraNote(message: "공유 가능 초안이 없습니다", reason: "접수된 장애 초안이 생기면 여기에 나옵니다.", tone: .neutral)
                     }
                     ForEach(overview.sharedDrafts) { draft in draftRow(draft, palette: palette) }
                     SectionHeading(text: "민감 · 비공개")
                     if overview.privateDrafts.isEmpty {
-                        EmptyStateCard(title: "비공개 초안이 없습니다", detail: "민감 정보가 포함된 초안은 자동으로 분리됩니다.")
+                        NaraNote(message: "비공개 초안이 없습니다", reason: "민감 정보가 포함된 초안은 자동으로 분리됩니다.", tone: .neutral)
                     }
                     ForEach(overview.privateDrafts) { draft in draftRow(draft, palette: palette) }
                     SectionHeading(text: "미관측 / 환경 오류")
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                        HStack {
-                            Text("미관측(unobserved)")
-                                .font(AgentFlowFont.ui)
-                                .foregroundStyle(palette.fg2)
-                            Spacer(minLength: 0)
-                            Text("\(overview.unobservedCount)건")
-                                .font(AgentFlowFont.monoSmall)
-                                .foregroundStyle(palette.fg)
-                        }
-                        HStack {
-                            Text("환경 오류(env_only)")
-                                .font(AgentFlowFont.ui)
-                                .foregroundStyle(palette.fg2)
-                            Spacer(minLength: 0)
-                            Text("\(overview.envOnlyCount)건")
-                                .font(AgentFlowFont.monoSmall)
-                                .foregroundStyle(palette.fg)
-                        }
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        NaraNum(label: "미관측(unobserved)", value: "\(overview.unobservedCount)", unit: "건")
+                        NaraNum(label: "환경 오류", value: "\(overview.envOnlyCount)", unit: "건")
                     }
-                    .padding(AgentFlowSpace.u3)
-                    .agentFlowCard()
                 } else if state.isLoading {
                     ProgressView().frame(maxWidth: .infinity)
                 }
@@ -314,30 +344,12 @@ private struct IncidentDraftCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-            HStack {
-                Text(draft.ownerRepoLabel)
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                Spacer(minLength: 0)
-                if draft.isPrivate {
-                    Text("전송 차단")
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.failed)
-                        .padding(.horizontal, AgentFlowSpace.u2).padding(.vertical, AgentFlowLegacySpace.v3)
-                        .background(Capsule(style: .continuous).fill(palette.failed.opacity(0.14)))
-                        .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.4), lineWidth: AgentFlowBorder.hairline))
-                } else {
-                    KindTag(draft.statusLabelKo)
-                }
-            }
-            Text("발생 \(draft.occurrenceCount)건")
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg3)
-            if let linkedIssue = draft.linkedIssue, !linkedIssue.isEmpty {
-                Text(linkedIssue)
-                    .font(AgentFlowFont.monoSmall)
-                    .foregroundStyle(palette.fg3)
-            }
+            NaraHist(
+                timestamp: "발생 \(draft.occurrenceCount)건",
+                change: draft.ownerRepoLabel,
+                author: draft.linkedIssue ?? draft.statusLabelKo,
+                nonRevertibleReason: draft.isPrivate ? "전송 차단 · 데스크톱에서 관리" : "승인·발송은 데스크톱에서 관리"
+            )
             DisclosureGroup(isExpanded: $diagnosticsExpanded) {
                 VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                     Text("초안 ID: \(draft.id)")

@@ -334,7 +334,7 @@ struct StageDirGuard {
 }
 
 impl StageDirGuard {
-    fn create(parent: &Path) -> Result<Self, HostAdoptError> {
+    pub fn create(parent: &Path) -> Result<Self, HostAdoptError> {
         let name = format!(".af-adopt-stage-{}-{}", std::process::id(), Uuid::new_v4());
         let path = parent.join(name);
         fs::create_dir(&path).map_err(|err| {
@@ -1752,7 +1752,7 @@ struct SanitizationContext<'a> {
     report: SqliteRestoreSanitizationReport,
 }
 
-pub(crate) fn sanitize_and_verify_restored_desk_db(
+pub fn sanitize_and_verify_restored_desk_db(
     staged_db_path: &Path,
     live_epochs: &BTreeMap<String, i64>,
     live_estop_active: bool,
@@ -2592,6 +2592,11 @@ fn sanitize_p45_tables(
         .map_err(sqlite_stage_err)?;
     }
 
+    if tables.contains("session_cli_processes") {
+        conn.execute("DELETE FROM session_cli_processes", [])
+            .map_err(sqlite_stage_err)?;
+    }
+
     if tables.contains("personal_web_sessions") {
         let changed = conn
             .execute(
@@ -3183,6 +3188,13 @@ fn verify_p45_tables_read_only(
             ));
         }
     }
+    assert_zero_rows(
+        conn,
+        tables,
+        "session_cli_processes",
+        "SELECT COUNT(*) FROM session_cli_processes",
+        "Post-restore verification failed: session_cli_processes rows remain",
+    )?;
     assert_zero_rows(
         conn,
         tables,
@@ -4142,13 +4154,14 @@ mod tests {
         .expect("sanitize");
 
         let conn = Connection::open(&staged).expect("reopen");
-        let row: (
+        type CheckProcessIdentityRow = (
             Option<i64>,
             Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = conn
+        );
+        let row: CheckProcessIdentityRow = conn
             .query_row(
                 "SELECT check_pgid, check_boot_id, check_leader_lstart, \
                         check_restore_generation, check_unverified_since \

@@ -2707,6 +2707,13 @@ pub fn inspect_text_clean(text: &str) -> Result<(), SecretVerdict> {
     }
 }
 
+pub fn inspect_plain_text_clean(text: &str) -> Result<(), SecretVerdict> {
+    match spans::verdict_from_plain_text_scan(text) {
+        SecretVerdict::Clean => Ok(()),
+        verdict => Err(verdict),
+    }
+}
+
 /// Compile-time redacted text wrapper guaranteed to pass `inspect_text_clean`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedactedText(String);

@@ -1,11 +1,8 @@
 use af_desk_db::budget_periods::BudgetPeriods;
 use af_desk_db::migrate::DbError;
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 
-pub(crate) fn budget_periods(
-    tz_name: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<BudgetPeriods, DbError> {
+pub fn budget_periods(tz_name: Option<&str>, now: DateTime<Utc>) -> Result<BudgetPeriods, DbError> {
     match CronTimezone::resolve(tz_name) {
         CronTimezone::Iana(tz) => BudgetPeriods::at(&tz, now),
         CronTimezone::Local => BudgetPeriods::at(&chrono::Local, now),
@@ -14,14 +11,14 @@ pub(crate) fn budget_periods(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum CronTimezone {
+pub enum CronTimezone {
     Iana(chrono_tz::Tz),
     Local,
     Fixed(FixedOffset),
 }
 
 impl CronTimezone {
-    pub(crate) fn resolve(tz_name: Option<&str>) -> Self {
+    pub fn resolve(tz_name: Option<&str>) -> Self {
         let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
         if let Some(name) = trimmed {
             if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
@@ -35,6 +32,41 @@ impl CronTimezone {
             return Self::Iana(tz);
         }
         Self::Local
+    }
+
+    pub fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
+        match self {
+            Self::Iana(tz) => {
+                let local = dt_utc.with_timezone(&tz);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Local => {
+                let local = dt_utc.with_timezone(&chrono::Local);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Fixed(offset) => {
+                let local = dt_utc.with_timezone(&offset);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+        }
     }
 }
 
@@ -57,7 +89,7 @@ pub fn resolve_timezone_offset(tz_name: Option<&str>, fallback_offset_minutes: i
         .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"))
 }
 
-pub(crate) fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
+pub fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
     match name.to_ascii_lowercase().as_str() {
         "asia/seoul" | "asia/tokyo" | "kst" | "jst" => Some(540),
         "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
@@ -72,7 +104,7 @@ pub(crate) fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
     }
 }
 
-pub(crate) fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
+pub fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
     let stripped = raw
         .strip_prefix("UTC")
         .or_else(|| raw.strip_prefix("utc"))

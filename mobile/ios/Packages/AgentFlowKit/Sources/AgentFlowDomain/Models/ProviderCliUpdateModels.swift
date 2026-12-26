@@ -321,17 +321,17 @@ public enum ProviderCliUpdateCopy {
             return nil
         }
         switch trimmed.lowercased() {
-        case "af_run_active": return "진행 중인 af 작업 종료 대기 (af_run_active)"
-        case "provider_turn_running": return "실행 중인 대화 턴 종료 대기 (provider_turn_running)"
-        case "approval_pending": return "승인 대기 중 (approval_pending)"
-        case "auth_in_progress": return "공식 CLI 로그인 진행 중 (auth_in_progress)"
-        case "state_unknown": return "작업 상태 확인 불가로 보류 (state_unknown)"
-        case "release_soak_pending": return "배포 후 24시간 출시 대기 중 (release_soak_pending)"
-        case "retry_backoff": return "일시 오류 후 24시간 재시도 대기 중 (retry_backoff)"
-        case "host_boot_hold": return "호스트 보류 상태 (host_boot_hold)"
-        case "estop_active": return "전체 정지 활성 (estop_active)"
-        case "provider_disabled": return "프로바이더 꺼짐 (provider_disabled)"
-        case "unsupported_install_method": return "지원하지 않는 설치 방식 (unsupported_install_method)"
+        case "af_run_active": return "진행 중인 코딩 작업 종료 대기"
+        case "provider_turn_running": return "실행 중인 대화 턴 종료 대기"
+        case "approval_pending": return "승인 대기 중"
+        case "auth_in_progress": return "공식 CLI 로그인 진행 중"
+        case "state_unknown": return "작업 상태 확인 불가로 보류"
+        case "release_soak_pending": return "배포 후 24시간 출시 대기 중"
+        case "retry_backoff": return "일시 오류 후 24시간 재시도 대기 중"
+        case "host_boot_hold": return "호스트 보류 상태"
+        case "estop_active": return "전체 정지 활성"
+        case "provider_disabled": return "프로바이더 꺼짐"
+        case "unsupported_install_method": return "지원하지 않는 설치 방식"
         default: return "업데이트 보류 (\(trimmed))"
         }
     }

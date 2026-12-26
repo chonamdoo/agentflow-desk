@@ -1,8 +1,13 @@
-import type { McpCatalogEntry, McpMarketplaceInstallView } from "@codeden/contracts";
+import type {
+  McpCatalogEntry,
+  McpMarketplaceCatalogResponse,
+  McpMarketplaceInstallView,
+} from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as channelsApi from "@/components/channels/channels-api";
 import { McpMarketplaceView } from "@/components/mcp-marketplace/McpMarketplaceView";
+import { ApiRequestError } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -126,12 +131,14 @@ function setupMockClient(initialInstalls: McpMarketplaceInstallView[] = []) {
     ...client,
     mcpMarketplace: {
       ...client.mcpMarketplace,
-      catalog: vi.fn(async () => ({
-        entries: [GITHUB_ENTRY, POSTGRES_ENTRY],
-        source: "builtin" as const,
-        currentHostKind: "local_mac" as const,
-        remoteUpdatedAt: null,
-      })),
+      catalog: vi.fn(
+        async (): Promise<McpMarketplaceCatalogResponse> => ({
+          entries: [GITHUB_ENTRY, POSTGRES_ENTRY],
+          source: "builtin",
+          currentHostKind: "local_mac",
+          remoteUpdatedAt: null,
+        }),
+      ),
       installs: vi.fn(async () => ({ installs: initialInstalls })),
       preview: previewSpy,
       install: installSpy,
@@ -182,6 +189,79 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
     fireEvent.click(screen.getByTestId("mcp-cat-collab_messenger"));
     fireEvent.click(screen.getByRole("button", { name: /Manage channels|연결 관리 열기/ }));
     expect(open).toHaveBeenCalledOnce();
+  });
+
+  it("loads a remote list and shows which list is on screen", async () => {
+    const { client } = setupMockClient();
+    const refreshRemote = vi.fn(async () => ({
+      ok: true,
+      count: 1,
+      source: "remote_cached" as const,
+      updatedAt: 1_800_000_000_000,
+    }));
+    client.mcpMarketplace.refreshRemote = refreshRemote;
+    renderWithClient(<McpMarketplaceView />, client);
+    await screen.findByTestId("mcp-card-github");
+    expect(screen.queryByTestId("mcp-remote-catalog-active")).toBeNull();
+    vi.mocked(client.mcpMarketplace.catalog).mockResolvedValue({
+      entries: [POSTGRES_ENTRY],
+      source: "remote_cached",
+      currentHostKind: "local_mac",
+      remoteUpdatedAt: 1_800_000_000_000,
+      hiddenEntries: 2,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Load a remote list" }));
+    const submit = screen.getByRole("button", { name: "Load" });
+    expect(submit).toHaveProperty("disabled", true);
+    fireEvent.change(screen.getByLabelText("List address"), {
+      target: { value: " https://registry.example.com/list.json " },
+    });
+    fireEvent.change(screen.getByLabelText("SHA-256 (optional)"), { target: { value: "abc" } });
+    expect(submit).toHaveProperty("disabled", true);
+    fireEvent.change(screen.getByLabelText("SHA-256 (optional)"), {
+      target: { value: "A".repeat(64) },
+    });
+    fireEvent.click(submit);
+
+    expect(await screen.findByTestId("mcp-remote-catalog-active")).toBeTruthy();
+    expect(refreshRemote.mock.calls).toEqual([
+      [{ url: "https://registry.example.com/list.json", expectedSha256: "a".repeat(64) }],
+    ]);
+    expect(screen.queryByTestId("mcp-card-github")).toBeNull();
+    expect(screen.getByTestId("mcp-marketplace-status").textContent).toContain("1");
+    expect(screen.getByTestId("mcp-catalog-hidden").textContent).toContain("2");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it.each([
+    [403, "remote_registry_host_not_allowed", "this address is not one of them"],
+    [409, "remote_registry_hosts_unreadable", "couldn't read its list of allowed hosts"],
+    [400, "invalid_url", "This address can't be used"],
+    [502, "remote_catalog_fetch_failed", "couldn't get the list"],
+    [502, "invalid_remote_catalog", "isn't a list this server can read"],
+    [403, "owner_required", "Only the owner can do this"],
+    [500, "unseen_code", "The request didn't go through. Try again. (unseen_code)"],
+    [0, "network", "Couldn't reach the server"],
+  ])("keeps the address when the remote list is refused (%s %s)", async (status, code, shown) => {
+    const { client } = setupMockClient();
+    client.mcpMarketplace.refreshRemote = vi.fn(async () => {
+      throw new ApiRequestError(status, code, "raw server text");
+    });
+    renderWithClient(<McpMarketplaceView />, client);
+    fireEvent.click(await screen.findByRole("button", { name: "Load a remote list" }));
+    fireEvent.change(screen.getByLabelText("List address"), {
+      target: { value: "https://other.example.com/list.json" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(shown);
+    expect(alert.textContent).not.toContain("raw server text");
+    expect(screen.getByLabelText("List address")).toHaveProperty(
+      "value",
+      "https://other.example.com/list.json",
+    );
+    expect(client.mcpMarketplace.catalog).toHaveBeenCalledOnce();
   });
 
   it("filters catalog entries by category and search query", async () => {

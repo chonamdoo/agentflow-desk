@@ -1,0 +1,160 @@
+package com.agentflow.mobile.e2e
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.SessionDetailFetchException
+import com.agentflow.mobile.ui.screens.NaraInboxSiftPolicy
+import com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy
+import com.agentflow.mobile.ui.screens.NotificationsScreen
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import java.io.File
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+class NaraChatInboxServerTest : WiringServerCase() {
+    @Test
+    fun realServerQueueRoundTripMissingSessionAndNotificationsWorkEndToEnd() {
+        val workDir = File(root, "work-nara-chat")
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"nara-chat-live","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val sessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Live chat"}""",
+        ).text("sessionId")
+
+        val queuedOne = call(
+            "POST",
+            "/api/sessions/$sessionId/queue",
+            """{"input":{"text":"첫 대기 말"}}""",
+        ).getValue("message").jsonObject.text("id")
+        val queuedTwo = call(
+            "POST",
+            "/api/sessions/$sessionId/queue",
+            """{"input":{"text":"둘째 대기 말"}}""",
+        ).getValue("message").jsonObject.text("id")
+
+        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val loadedBefore = runBlocking { device.sessions.loadSession(sessionId).getOrThrow() }
+        assertEquals(listOf(queuedOne, queuedTwo), loadedBefore.queuedMessages.map { it.messageId })
+        assertEquals(listOf("첫 대기 말", "둘째 대기 말"), loadedBefore.queuedMessages.map { it.text })
+
+        val cancelResult = runBlocking { device.sessions.cancelQueuedMessage(sessionId, queuedOne) }
+        assertTrue("expected DELETE queue 2xx, got: ${cancelResult.exceptionOrNull()}", cancelResult.isSuccess)
+        val loadedAfterCancel = runBlocking { device.sessions.loadSession(sessionId).getOrThrow() }
+        assertEquals(listOf(queuedTwo), loadedAfterCancel.queuedMessages.map { it.messageId })
+
+        val sendNowResult = runBlocking { device.sessions.sendQueuedMessageNow(sessionId, queuedTwo) }
+        assertTrue("expected send-now 2xx from real server, got: ${sendNowResult.exceptionOrNull()}", sendNowResult.isSuccess)
+
+        val missingResult = runBlocking { device.sessions.loadSession("nonexistent-nara-session") }
+        val missingError = missingResult.exceptionOrNull() as? SessionDetailFetchException
+        assertEquals(404, missingError?.httpStatus)
+
+        val normalInboxId = "nara-run-failed-1"
+        val afInboxId = "af:nara-chat-live:card-1:attach_failed"
+        sqlite(
+            "INSERT INTO inbox_items(id,kind,status,title,created_at,updated_at,notify) VALUES " +
+                "('$normalInboxId','run_failed','open','실행 실패 알림','2026-12-23T01:00:00Z','2026-12-23T01:00:00Z','failure')," +
+                "('$afInboxId','attach_failed','open','자동 항목','2026-12-23T00:00:00Z','2026-12-23T00:00:00Z','failure');",
+        )
+
+        val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        val owningProject = snapshot.projects.first { it.projectId == projectId }
+        val liveSession = owningProject.sessions.first { it.sessionId == sessionId }
+        assertTrue("expected non-empty notifications from real server", snapshot.notifications.isNotEmpty())
+        val normalEntry = snapshot.notifications.first { it.id == normalInboxId }
+        val afEntry = snapshot.notifications.first { it.id == afInboxId }
+        assertEquals("run_failed", normalEntry.rawKind)
+        assertEquals("attach_failed", afEntry.rawKind)
+        snapshot.notifications.forEach { entry ->
+            assertTrue("expected non-blank server rawKind for ${entry.id}", entry.rawKind.isNotBlank())
+            assertTrue("rawKind must be server wire token, not Korean label: ${entry.rawKind}", entry.rawKind.all { it.code < 128 })
+        }
+
+        val afDismiss = runBlocking { device.snapshots.dismissInboxItems(listOf(afInboxId)) }.getOrThrow()
+        assertEquals(0, afDismiss.updated)
+        assertEquals(listOf(afInboxId), afDismiss.skippedAfIds)
+
+        val normalDismiss = runBlocking { device.snapshots.dismissInboxItems(listOf(normalInboxId)) }.getOrThrow()
+        assertEquals(1, normalDismiss.updated)
+        assertTrue(normalDismiss.skippedAfIds.isEmpty())
+        assertEquals("dismissed", sqlite("SELECT status FROM inbox_items WHERE id = '$normalInboxId';"))
+        val snapshotAfterDismiss = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(snapshotAfterDismiss.notifications.none { it.id == normalInboxId })
+        assertTrue(snapshotAfterDismiss.notifications.any { it.id == afInboxId })
+
+        var wentBack = 0
+        var retries = 0
+        var showSession by mutableStateOf(true)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                if (showSession) {
+                    ProjectSessionScreen(
+                        state = ProjectSessionUiState(
+                            sessionId = liveSession.sessionId,
+                            projectName = owningProject.name,
+                            session = liveSession,
+                            errorMessage = missingError?.message,
+                            errorHttpStatus = missingError?.httpStatus,
+                            errorCode = missingError?.errorCode,
+                            queuedMessages = loadedAfterCancel.queuedMessages,
+                        ),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = { retries += 1 },
+                        onBack = { wentBack += 1 },
+                    )
+                } else {
+                    NotificationsScreen(
+                        entries = snapshot.notifications,
+                        connected = true,
+                        filter = NotificationFilter.ALL,
+                        lastReadEpochMs = 0L,
+                        nowMs = System.currentTimeMillis(),
+                        onSelectFilter = {},
+                        onMarkAllRead = {},
+                        routeFor = { null },
+                        onOpenRoute = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("nara-inaccessible-session-note").assertIsDisplayed()
+        compose.onNodeWithText(NaraStoppedWorkCopy.INACCESSIBLE_TITLE).assertIsDisplayed()
+        compose.onNodeWithText("다시 확인").performClick()
+        assertEquals(1, retries)
+        compose.onNodeWithText("목록으로").performClick()
+        assertEquals(1, wentBack)
+
+        compose.runOnIdle { showSession = false }
+        compose.onNodeWithText("알림함").assertIsDisplayed()
+    }
+}

@@ -304,7 +304,7 @@ class UnifiedChatComposerReplySpecTest {
             "bot:provider" to "제공자 기본 정책",
             "bot:session" to "이 세션",
             "bot:user" to "전역 사용자 설정",
-            "bot:desk" to "Desk 직접 관리",
+            "bot:desk" to "Nara 직접 관리",
         )
         for ((id, label) in labels) {
             session = id

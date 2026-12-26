@@ -255,7 +255,8 @@ pub fn load_diff_text(repo_root: &Path, source: &DiffSource) -> Result<String, S
                 ],
             )
         }
-        DiffSource::DiffFile(path) => fs::read_to_string(path)
+        DiffSource::DiffFile(path) => fs::read(path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .map_err(|err| format!("failed to read {}: {err}", path.display())),
     }
 }
@@ -283,7 +284,9 @@ pub fn load_file_content(
         DiffSource::Base(_) => fs::read_to_string(repo_root.join(rel_path)).ok(),
         DiffSource::Range(range) => load_range_target_content(repo_root, range, rel_path)
             .or_else(|| fs::read_to_string(repo_root.join(rel_path)).ok()),
-        DiffSource::DiffFile(_) => fs::read_to_string(repo_root.join(rel_path)).ok(),
+        DiffSource::DiffFile(_) => fs::read(repo_root.join(rel_path))
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
     };
 
     if let Some(content) = candidate

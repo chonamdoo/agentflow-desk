@@ -18,7 +18,7 @@ import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { browserSttAvailability, resetBrowserSttAvailability, tts } from "@/lib/voice/engines";
 import { speak, speechQueue } from "@/lib/voice/speak";
 import { localSttCanRun, localSttNeedsSetup, useLocalStt } from "./local-whisper";
-import { SecretField, useSecrets } from "./secret-field";
+import { SecretField, useSecrets, withSecretStorage } from "./secret-field";
 import { LocalWhisperRows } from "./sections-voice-local";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { QuietHoursRow, ShortcutRecorder } from "./voice-controls";
@@ -124,6 +124,7 @@ export function VoiceSettings() {
           }
         >
           <Segmented
+            wrap
             value={v.dictation.engine}
             onChange={(engine) => {
               // Picking the browser engine again gives a remembered failure another try.
@@ -192,7 +193,7 @@ export function VoiceSettings() {
         {v.dictation.engine === "openai" && (
           <SettingRow
             label={t("settings.voice.openaiKey")}
-            help={t("settings.voice.openaiKeyHelp")}
+            help={withSecretStorage(t("settings.voice.openaiKeyHelp"), secrets.data?.backend, t)}
           >
             <SecretField secret="openai.apiKey" label="OpenAI key" />
           </SettingRow>
@@ -312,7 +313,10 @@ export function VoiceSettings() {
           />
         </SettingRow>
         <QuietHoursRow />
-        <SettingRow label={t("settings.voice.elevenKey")} help={t("settings.voice.elevenKeyHelp")}>
+        <SettingRow
+          label={t("settings.voice.elevenKey")}
+          help={withSecretStorage(t("settings.voice.elevenKeyHelp"), secrets.data?.backend, t)}
+        >
           <SecretField secret="elevenlabs.apiKey" label="ElevenLabs key" />
         </SettingRow>
       </SettingsSection>

@@ -4,7 +4,7 @@ use serde_json::Value;
 use super::live_progress::NormalizedItemStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileChangeKind {
+pub enum FileChangeKind {
     Add,
     Modify,
     Delete,
@@ -12,7 +12,7 @@ pub(crate) enum FileChangeKind {
 }
 
 impl FileChangeKind {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Add => "add",
             Self::Modify => "modify",
@@ -23,13 +23,13 @@ impl FileChangeKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FileChange {
-    pub(crate) path: String,
-    pub(crate) change: FileChangeKind,
-    pub(crate) previous_path: Option<String>,
-    pub(crate) diff: Option<String>,
-    pub(crate) additions: Option<usize>,
-    pub(crate) deletions: Option<usize>,
+pub struct FileChange {
+    pub path: String,
+    pub change: FileChangeKind,
+    pub previous_path: Option<String>,
+    pub diff: Option<String>,
+    pub additions: Option<usize>,
+    pub deletions: Option<usize>,
 }
 
 impl FileChange {
@@ -46,7 +46,7 @@ impl FileChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ToolAction {
+pub enum ToolAction {
     Command {
         command: String,
         cwd: Option<String>,
@@ -80,17 +80,17 @@ pub(crate) enum ToolAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NormalizedToolCall {
-    pub(crate) call_id: String,
-    pub(crate) parent_child_id: Option<String>,
-    pub(crate) status: NormalizedItemStatus,
-    pub(crate) tool_name: String,
-    pub(crate) title: String,
-    pub(crate) input: Option<Value>,
-    pub(crate) output: Option<String>,
-    pub(crate) error: Option<String>,
-    pub(crate) duration_ms: Option<u64>,
-    pub(crate) action: ToolAction,
+pub struct NormalizedToolCall {
+    pub call_id: String,
+    pub parent_child_id: Option<String>,
+    pub status: NormalizedItemStatus,
+    pub tool_name: String,
+    pub title: String,
+    pub input: Option<Value>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub action: ToolAction,
 }
 
 impl NormalizedToolCall {
@@ -129,7 +129,7 @@ impl NormalizedToolCall {
         };
     }
 
-    pub(crate) fn only_adds_output_to(&self, earlier: &Self) -> bool {
+    pub fn only_adds_output_to(&self, earlier: &Self) -> bool {
         self.status == NormalizedItemStatus::InProgress
             && self.status == earlier.status
             && self.tool_name == earlier.tool_name

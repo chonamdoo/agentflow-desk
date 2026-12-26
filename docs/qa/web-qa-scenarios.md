@@ -20,7 +20,7 @@ This document defines the UI element/action inventory and executable QA scenario
 
 | ID | Route / Surface | Role / Element | Locator / Test ID | Supported User Actions | State / Visibility Conditions |
 |---|---|---|---|---|---|
-| `UI-SETUP-01` | `/setup` (`SetupPage`) | Setup checklist container | `[data-testid="setup-checklist"]`, `[data-check="claude\|codex\|agy\|gh\|git\|browser"]`, `[data-testid="setup-optional-providers"]` | Wait for detection settle, click `Skip setup` | Visible on initial run or direct `/setup` visit |
+| `UI-SETUP-01` | `/setup` (`SetupPage`) | Setup checklist container | `[data-testid="setup-checklist"]`, `[data-check="claude\|codex\|agy\|gh\|git\|node"]` | Wait for detection settle, click `Skip setup` | Visible on initial run or direct `/setup` visit |
 | `UI-SHELL-01` | App Shell (`Sidebar`) | Left sidebar & resize separator | `aside`, `[data-testid="sidebar-projects"]`, `[role="separator"][aria-label="Resize sidebar"]` | Pointer drag resize (`220px` min–`420px` max, `268px` default) | Desktop inline sidebar (`>= 1024px` non-coarse) |
 | `UI-SHELL-02` | App Shell (`ProjectGroup`) | Project header & `afKit` sub-row | `[data-project-id]`, `[data-testid="sidebar-af-kit-version"]`, `[data-testid="sidebar-af-kit-differs"]`, `[data-testid="sidebar-af-kit-install"]` | Expand/collapse project, hover action links, install kit | `afKit` sub-row renders when `snapshot.af.projects` has kit info |
 | `UI-SHELL-03` | App Shell (`CommandPalette`, `SidebarFooter`, `MobileNavDrawer`) | Palette dialog, theme toggle, mobile drawer | `Mod+K` (`Meta+k` macOS / `Control+k` Linux), `button[aria-label="Light theme"\|"Dark theme"]`, `[data-testid="mobile-nav-button"]`, `[data-testid="mobile-nav"]` | Keyboard open/search/navigate, theme toggle, mobile drawer open/close | Mobile nav button visible at `< 768px` or coarse `< 1024px` |
@@ -47,7 +47,7 @@ This document defines the UI element/action inventory and executable QA scenario
 - **data**: Isolated `E2eServer` session cookie and synthetic incident overview payload.
 - **steps**:
   1. Navigate to `CODEDEN_E2E_LAUNCH_URL` (and `/setup` if setup was already completed by an earlier spec).
-  2. Wait for `setup-checklist` primary tool checks (`claude`, `codex`, `agy`, `gh`, `git`, `browser`) and `setup-optional-providers` to finish checking.
+  2. Wait for `setup-checklist` primary tool checks (`claude`, `codex`, `agy`, `gh`, `git`, `node`) to finish checking.
   3. Click `Skip setup` and verify navigation away from `/setup`.
   4. Navigate sequentially to `/home`, `/inbox`, `/bots`, `/channels`, `/reports`, `/incidents`, `/think`, and `/settings/general`.
 - **expected**:

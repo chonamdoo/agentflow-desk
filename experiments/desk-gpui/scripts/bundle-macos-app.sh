@@ -7,10 +7,10 @@ REPO_ROOT="$(CDPATH= cd -- "$ROOT_DIR/../.." && pwd)"
 MANIFEST="$ROOT_DIR/Cargo.toml"
 SERVER_MANIFEST="$REPO_ROOT/server-rs/Cargo.toml"
 BIN_SRC="$ROOT_DIR/target/release/desk-gpui"
-SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-desk-server"
-SKILLS_MCP_BIN_SRC="$REPO_ROOT/server-rs/target/release/desk-skills"
-SKILLS_CLI_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-skills"
-SKILL_EVAL_LOOP_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-skill-eval-loop"
+SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-desk-server"
+SKILLS_MCP_BIN_SRC="$REPO_ROOT/server-rs/target/dist/desk-skills"
+SKILLS_CLI_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-skills"
+SKILL_EVAL_LOOP_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-skill-eval-loop"
 APP_DIR="$ROOT_DIR/dist/AgentFlow.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -31,7 +31,7 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$MANIFEST"
-python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
+python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --profile dist --manifest-path "$SERVER_MANIFEST" --offline --locked
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$RESOURCES_DIR/bin"
@@ -68,9 +68,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentFlow</string>
+  <string>Nara</string>
   <key>CFBundleName</key>
-  <string>AgentFlow</string>
+  <string>Nara</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -188,9 +188,9 @@ if [ -f "$COMPUTER_USE_PKG_DIR/Package.swift" ] && command -v swift >/dev/null 2
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentFlow Computer Use</string>
+  <string>Nara Computer Use</string>
   <key>CFBundleName</key>
-  <string>AgentFlowComputerUse</string>
+  <string>Nara Computer Use</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

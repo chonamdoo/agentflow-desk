@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+#[path = "support/af_gc_run.rs"]
+mod af_gc_run;
+
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
@@ -597,6 +600,51 @@ exit 1
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_sha}");
+
+    let (st, mismatched_sha) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/prs/{}:7/merge", proj.id),
+        Some(json!({ "method": "squash", "sha": "aaa111", "headSha": "bbb222" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{mismatched_sha}");
+    assert_eq!(mismatched_sha["error"]["code"], "invalid_request");
+
+    let gh_log_before_missing = fs::read_to_string(&log_file).unwrap_or_default();
+    for missing_body in [
+        json!({ "method": "squash" }),
+        json!({ "method": "squash", "sha": null }),
+        json!({ "method": "squash", "sha": "", "headSha": "   " }),
+    ] {
+        let (st, missing_resp) = http_req(
+            port,
+            token,
+            Method::POST,
+            &format!("/api/prs/{}:7/merge", proj.id),
+            Some(missing_body.clone()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{missing_body}: {missing_resp}"
+        );
+        assert_eq!(
+            missing_resp["error"]["code"], "missing_head_sha",
+            "{missing_body}: {missing_resp}"
+        );
+    }
+    let gh_log_after_missing = fs::read_to_string(&log_file).unwrap_or_default();
+    assert_eq!(
+        gh_log_after_missing, gh_log_before_missing,
+        "missing head SHA must not invoke gh"
+    );
+    assert!(
+        !gh_log_after_missing.contains("pr merge"),
+        "{gh_log_after_missing}"
+    );
 
     for (merge_path, stale_body) in [
         (
@@ -1820,7 +1868,7 @@ case "$1 $2" in
   "issue list") echo '[]' ;;
   "pr list") printf '['; cat "{dir}/github/104.json"; printf ']' ;;
   "pr view")
-    [ -f "{dir}/slow" ] && sleep 3
+    [ -f "{dir}/slow" ] && sleep 1.2
     [ -f "{dir}/github/$3.json" ] || {{ echo "HTTP 502: bad gateway" >&2; exit 1; }}
     cat "{dir}/github/$3.json"
     ;;
@@ -2309,7 +2357,7 @@ async fn mismatch_stays_while_the_board_cannot_be_read_and_leaves_with_the_card(
     let id = ObservedPrs::notice_id(1, "merge_mismatch");
     let (mut observer, shown) = fx.observer_with_notices();
     observer.run_round(0, &stop).await;
-    assert_eq!(notice_ids(&shown), [id.clone()]);
+    assert_eq!(notice_ids(&shown), std::slice::from_ref(&id));
 
     let unreadable = json!({ "projects": [
         { "id": "af-demo", "path": fx.repo, "error": "locked" }

@@ -14,6 +14,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -456,7 +457,7 @@ class SessionToolApprovalLiveTest {
         compose.onNodeWithText("승인").assertIsNotEnabled()
 
         authExpired = true
-        compose.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
+        compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertCountEquals(0)
         compose.onAllNodesWithText("이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요.").assertCountEquals(0)
         compose.onNodeWithText("승인").assertIsNotEnabled()
         compose.onNodeWithText("거절").assertIsNotEnabled()

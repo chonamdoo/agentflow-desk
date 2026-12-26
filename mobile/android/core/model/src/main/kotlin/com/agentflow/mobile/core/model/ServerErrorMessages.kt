@@ -51,6 +51,7 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "approval_already_consumed" to SETTLED_KO,
     "approval_expired" to "승인 시간이 지났습니다. 새 요청을 확인해 주세요.",
     "approval_not_found" to "승인 요청을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "needs_you_run_not_found" to "이미 취소됐거나 끝난 실행입니다",
     "invalid_request" to INVALID_INPUT_KO,
     "invalid_input" to INVALID_INPUT_KO,
     "invalid_json" to INVALID_INPUT_KO,
@@ -64,9 +65,11 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
 
 private val KOREAN_SENTENCE = Regex("^[^A-Za-z]*[가-힣]|[가-힣](니다|세요|시오|아요|어요|해요|예요|에요)")
 
+fun serverErrorReasonKo(code: String): String? = SERVER_ERROR_REASONS_KO[code.lowercase()]
+
 fun serverErrorMessageKo(code: String?, message: String?): String? {
     val text = message?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     if (KOREAN_SENTENCE.containsMatchIn(text)) return text
     val cleanCode = code?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    return SERVER_ERROR_REASONS_KO[cleanCode.lowercase()] ?: "처리하지 못했습니다 ($cleanCode)"
+    return serverErrorReasonKo(cleanCode) ?: "처리하지 못했습니다 ($cleanCode)"
 }

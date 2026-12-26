@@ -469,7 +469,8 @@ final class SignOutClientTests: XCTestCase {
 
         let signOutFailed = reducer.reduce(state: first.state, intent: .signOutFailed("boom"))
         XCTAssertFalse(signOutFailed.state.isSigningOut)
-        XCTAssertEqual(signOutFailed.state.devicesError, "boom")
+        XCTAssertEqual(signOutFailed.state.disconnectError, "boom")
+        XCTAssertNil(signOutFailed.state.devicesError)
 
         let unauthorized = reducer.reduce(state: first.state, intent: .sessionUnauthorized)
         XCTAssertFalse(unauthorized.state.isSigningOut)

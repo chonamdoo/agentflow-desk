@@ -371,6 +371,7 @@ pub enum BackendMsg {
         result: Result<SessionTranscriptExport, String>,
     },
     HomeProjectRequestStarted {
+        request: u64,
         target_label: String,
         content: String,
     },
@@ -3250,7 +3251,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
                 connection,
                 session_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -3305,7 +3306,7 @@ impl BackendController {
                 .try_send(BackendMsg::SessionCompactionPolicyPatched {
                     connection,
                     session_id,
-                    result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                 });
             return;
         };
@@ -3344,7 +3345,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::SessionExported {
                 session_id,
                 format,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -3377,7 +3378,7 @@ impl BackendController {
                 parent_session_id: session_id,
                 created_child_session_id: existing_child_id,
                 had_attachments,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -3531,7 +3532,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
                 item_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -3690,7 +3691,7 @@ impl BackendController {
                     request_id,
                     result: Err(
                         crate::session_question_card::SessionQuestionRespondError::plain(
-                            "Desk 서버에 연결되지 않았습니다.",
+                            "Nara 서버에 연결되지 않았습니다.",
                         ),
                     ),
                 });
@@ -3730,7 +3731,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
                 item_id: id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -3766,7 +3767,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::AttachRetryResult {
                 item_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -3793,7 +3794,7 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::AddProjectResult(Err(Box::new(
-                    ProjectAddFailure::plain("Desk 서버에 연결되지 않았습니다."),
+                    ProjectAddFailure::plain("Nara 서버에 연결되지 않았습니다."),
                 ))));
             return;
         };
@@ -3823,7 +3824,7 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::OrchestratorStartedFresh(Err(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                    "Nara 서버에 연결되지 않았습니다.".to_string(),
                 )));
             return;
         };
@@ -4326,7 +4327,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -4363,7 +4364,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::ProjectRemoved {
                 project_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -4426,7 +4427,7 @@ impl BackendController {
                 .ui_tx
                 .try_send(BackendMsg::SessionResumeRecoveryResult {
                     session_id,
-                    result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                 });
             return;
         };
@@ -4473,7 +4474,7 @@ impl BackendController {
     pub fn start_session(&self, submit: NewSessionSubmit) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionStarted(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -4513,7 +4514,7 @@ impl BackendController {
                 project_id,
                 request_seq,
                 result: Err(desk_protocol::StarterIssuesApiError::offline(
-                    "Desk 서버에 연결되지 않았습니다.",
+                    "Nara 서버에 연결되지 않았습니다.",
                 )),
             });
             return true;
@@ -4559,7 +4560,7 @@ impl BackendController {
                 for_send: req.for_send,
                 request_seq: req.request_seq,
                 result: Err(desk_protocol::StarterIssuesApiError::offline(
-                    "Desk 서버에 연결되지 않았습니다.",
+                    "Nara 서버에 연결되지 않았습니다.",
                 )),
             });
             return true;
@@ -4604,7 +4605,7 @@ impl BackendController {
                 connection,
                 session_id,
                 patch_gen,
-                message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                message: "Nara 서버에 연결되지 않았습니다.".to_string(),
             });
             return;
         };
@@ -4801,7 +4802,7 @@ impl BackendController {
         let Some(client) = self.client_for_view(generation) else {
             let _ = self.ui_tx.try_send(BackendMsg::ProviderAccountCreated(
                 generation,
-                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             ));
             return;
         };
@@ -5254,7 +5255,7 @@ impl BackendController {
                     keys,
                     default,
                     apply_all,
-                    result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                 });
             return;
         };
@@ -5872,7 +5873,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch: true,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -5908,7 +5909,7 @@ impl BackendController {
     pub fn patch_project_settings(&self, project_id: String, patch: ProjectSettingsPatch) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::ProjectSettingsPatched(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -5940,7 +5941,7 @@ impl BackendController {
     pub fn put_secret(&self, key: String, value: String) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::SecretActionDone(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -5962,7 +5963,7 @@ impl BackendController {
     pub fn delete_secret(&self, key: String) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::SecretActionDone(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6051,7 +6052,7 @@ impl BackendController {
     pub fn refresh_computer_status(&self) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::ComputerStatusLoaded(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6068,7 +6069,7 @@ impl BackendController {
     pub fn set_bot_computer_takeover(&self, bot_id: String, mode: String) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotComputerActionDone(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6096,7 +6097,7 @@ impl BackendController {
     pub fn stop_bot_computer(&self, bot_id: String) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotComputerActionDone(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6226,7 +6227,7 @@ impl BackendController {
     pub fn test_image_generation(&self, project_id: Option<String>) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::ImageTestDone(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6279,7 +6280,7 @@ impl BackendController {
         }
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkPasswordUpdated(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6296,7 +6297,7 @@ impl BackendController {
     pub fn set_network_enabled(&self, enabled: bool) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkSettingsUpdated(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6333,7 +6334,7 @@ impl BackendController {
     pub fn update_network_settings(&self, req: NetworkPutRequest) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkSettingsUpdated(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6428,7 +6429,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotCreated(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6473,7 +6474,7 @@ impl BackendController {
     pub fn load_bot_templates(&self) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotTemplatesLoaded(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6490,7 +6491,7 @@ impl BackendController {
     pub fn preview_bot_template(&self, template_id: String, pack_version: u32) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotImportPreviewReady(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6529,7 +6530,7 @@ impl BackendController {
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotImportPreviewReady(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6555,7 +6556,7 @@ impl BackendController {
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotImportPreviewReady(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6590,7 +6591,7 @@ impl BackendController {
                 intent_id,
                 preview_sha256,
                 policy_epoch,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -6647,7 +6648,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotImportCommitted(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6732,7 +6733,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotImportCommitted(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -6979,7 +6980,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 patch_gen,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                 subagent_config: None,
             });
             return patch_gen;
@@ -7010,7 +7011,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7212,7 +7213,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7249,7 +7250,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7323,7 +7324,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7368,7 +7369,7 @@ impl BackendController {
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotModelPatchFailed {
                 bot_id,
-                message: "Not connected to Desk server".to_string(),
+                message: "Not connected to Nara server".to_string(),
             });
             return;
         };
@@ -7409,7 +7410,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7442,7 +7443,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7497,7 +7498,7 @@ impl BackendController {
                     .await
                     .map(|_| ())
                     .map_err(|err| err.to_string()),
-                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                None => Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             };
             let _ = tx
                 .send(BackendMsg::BotPageRevoked {
@@ -7523,7 +7524,7 @@ impl BackendController {
                     }
                 },
                 None => (
-                    Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                     false,
                     false,
                 ),
@@ -7551,7 +7552,7 @@ impl BackendController {
                         (Err(err.to_string()), forbidden)
                     }
                 },
-                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
+                None => (Err("Nara 서버에 연결되지 않았습니다.".to_string()), false),
             };
             let _ = tx
                 .send(BackendMsg::BotMemoryLoaded {
@@ -7585,7 +7586,7 @@ impl BackendController {
                         (Err(err.to_string()), forbidden)
                     }
                 },
-                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
+                None => (Err("Nara 서버에 연결되지 않았습니다.".to_string()), false),
             };
             let _ = tx
                 .send(BackendMsg::ProjectMaterialsLoaded {
@@ -7611,7 +7612,7 @@ impl BackendController {
                     .list_harness_progress(project_id.as_deref(), provider.as_deref())
                     .await
                     .map_err(|err| err.to_string()),
-                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                None => Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             };
             let _ = tx
                 .send(BackendMsg::HarnessProgressLoaded { serial, result })
@@ -7627,7 +7628,7 @@ impl BackendController {
                     .get_harness_progress(&run_id)
                     .await
                     .map_err(|err| err.to_string()),
-                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                None => Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             };
             let _ = tx
                 .send(BackendMsg::HarnessProgressDetailLoaded { serial, result })
@@ -7648,7 +7649,7 @@ impl BackendController {
                     .get_project_material(&project_id, &material_id, for_send)
                     .await
                     .map_err(|err| err.to_string()),
-                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                None => Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             };
             let _ = tx
                 .send(BackendMsg::ProjectMaterialDetailLoaded { project_id, result })
@@ -7698,7 +7699,7 @@ impl BackendController {
                     }
                 }
                 None => (
-                    Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                     false,
                     false,
                 ),
@@ -7732,7 +7733,7 @@ impl BackendController {
                         edit_note_id: note_id,
                         conflict_code: None,
                         forbidden: false,
-                        message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                        message: "Nara 서버에 연결되지 않았습니다.".to_string(),
                     })
                     .await;
                 return;
@@ -7796,7 +7797,7 @@ impl BackendController {
                         edit_note_id: None,
                         conflict_code: None,
                         forbidden: false,
-                        message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                        message: "Nara 서버에 연결되지 않았습니다.".to_string(),
                     })
                     .await;
                 return;
@@ -7872,7 +7873,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7903,7 +7904,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7929,7 +7930,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7960,7 +7961,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -7988,7 +7989,7 @@ impl BackendController {
             let _ = tx.try_send(BackendMsg::BotDeleted {
                 connection: tx.connection(),
                 bot_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8033,7 +8034,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -8062,7 +8063,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -8124,7 +8125,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -8159,7 +8160,7 @@ impl BackendController {
     pub fn upsert_and_test_connector(&self, req: UpsertConnectorRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::ConnectorUpserted(Err(
-                "Not connected to Desk server".to_string(),
+                "Not connected to Nara server".to_string(),
             )));
             return;
         };
@@ -8278,7 +8279,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -8343,7 +8344,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -8474,7 +8475,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::RoutineSaved(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -8500,7 +8501,7 @@ impl BackendController {
     ) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let err = "Desk 서버에 연결되지 않았습니다.".to_string();
+            let err = "Nara 서버에 연결되지 않았습니다.".to_string();
             if from_modal {
                 let _ = tx.try_send(BackendMsg::RoutineSaved(Err(err)));
             } else {
@@ -8528,7 +8529,7 @@ impl BackendController {
     pub fn delete_bot_routine(&self, bot_id: String, routine_id: String, from_modal: bool) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let err = "Desk 서버에 연결되지 않았습니다.".to_string();
+            let err = "Nara 서버에 연결되지 않았습니다.".to_string();
             if from_modal {
                 let _ = tx.try_send(BackendMsg::RoutineSaved(Err(err)));
             } else {
@@ -8558,7 +8559,7 @@ impl BackendController {
             let _ = tx.try_send(BackendMsg::BotGenUiTriangulated {
                 bot_id,
                 block_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8583,7 +8584,7 @@ impl BackendController {
             let _ = tx.try_send(BackendMsg::RoomCardTriangulated {
                 room_id,
                 card_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8605,7 +8606,7 @@ impl BackendController {
     pub fn dry_run_bot_routine(&self, bot_id: String, routine_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::RoutineDryRunResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -8673,7 +8674,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::ScheduleCalendarLoaded {
                 request_gen,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8703,7 +8704,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::TranscriptSearchLoaded {
                 request_gen,
                 append,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8734,7 +8735,7 @@ impl BackendController {
                 project_id,
                 from,
                 to,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8761,7 +8762,7 @@ impl BackendController {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageBreakdownLoaded {
                 request_gen,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8805,7 +8806,7 @@ impl BackendController {
     pub fn load_usage_budgets(&self, tz_offset_minutes: i32) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageBudgetsLoaded(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -8844,7 +8845,7 @@ impl BackendController {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageSettingsLoaded {
                 saved: true,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8880,7 +8881,7 @@ impl BackendController {
                 request_gen,
                 from,
                 to,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -8981,7 +8982,7 @@ impl BackendController {
     pub fn export_usage_csv(&self, query: UsageReportQuery) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageCsvExported(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9028,7 +9029,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9047,7 +9048,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9104,7 +9105,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::WorkflowSaved(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9130,7 +9131,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::WorkflowSaved(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9154,7 +9155,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9171,7 +9172,7 @@ impl BackendController {
     pub fn dry_run_bot_workflow(&self, bot_id: String, workflow_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::WorkflowDryRunResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9189,7 +9190,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9338,7 +9339,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::HealthStudioLoaded {
                 request_gen,
                 snapshot: desk_protocol::HealthStudioSnapshot {
-                    health_error: Some("Desk 서버에 연결되지 않았습니다".to_string()),
+                    health_error: Some("Nara 서버에 연결되지 않았습니다".to_string()),
                     ..Default::default()
                 },
             });
@@ -9370,7 +9371,7 @@ impl BackendController {
     pub fn start_hill_climb_run(&self, req: desk_protocol::StartHillClimbRequest) {
         let Some(client) = self.client_slot.lock().ok().and_then(|g| g.clone()) else {
             let _ = self.ui_tx.try_send(BackendMsg::HillClimbRunStarted(Err(
-                "Desk 서버에 연결되지 않았습니다".to_string(),
+                "Nara 서버에 연결되지 않았습니다".to_string(),
             )));
             return;
         };
@@ -9387,7 +9388,7 @@ impl BackendController {
     pub fn resume_host(&self) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::HostResumeResult(Err(
-                "Desk 서버에 연결되지 않았습니다".to_string(),
+                "Nara 서버에 연결되지 않았습니다".to_string(),
             )));
             return;
         };
@@ -9432,7 +9433,7 @@ impl BackendController {
                 connection,
                 request,
                 project_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9482,7 +9483,7 @@ impl BackendController {
                 request,
                 project_id,
                 composition_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9521,7 +9522,7 @@ impl BackendController {
     pub fn check_af_composition(&self, project_id: String, yaml: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::AfCompositionChecked(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9554,7 +9555,7 @@ impl BackendController {
                 save,
                 default_error: None,
                 project_id: req.project,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9607,7 +9608,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::AfCompositionDeleted {
                 project_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9630,7 +9631,7 @@ impl BackendController {
     pub fn start_af_run(&self, req: AfStartRunRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::AfRunStarted(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -9714,7 +9715,7 @@ impl BackendController {
                 connection,
                 project_id,
                 request_seq,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9746,7 +9747,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::AfReviewConfigSaved {
                 connection,
                 project_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9789,7 +9790,7 @@ impl BackendController {
                 result: Err(desk_protocol::AfReviewApiError {
                     code: None,
                     status: None,
-                    message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                    message: "Nara 서버에 연결되지 않았습니다.".to_string(),
                 }),
             });
             return true;
@@ -9850,7 +9851,7 @@ impl BackendController {
                 connection,
                 project_id,
                 request_seq,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9876,7 +9877,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::AfKitInstalled {
                 project_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -9950,7 +9951,7 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::McpMarketplacePreviewLoaded(Err(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                    "Nara 서버에 연결되지 않았습니다.".to_string(),
                 )));
             return;
         };
@@ -9970,7 +9971,7 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::McpMarketplacePreviewTestLoaded(Err(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                    "Nara 서버에 연결되지 않았습니다.".to_string(),
                 )));
             return;
         };
@@ -9990,7 +9991,7 @@ impl BackendController {
     pub fn install_mcp_marketplace(&self, req: McpMarketplaceInstallRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -10095,7 +10096,7 @@ impl BackendController {
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::QaActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다".to_string(),
+                "Nara 서버에 연결되지 않았습니다".to_string(),
             )));
             return;
         };
@@ -10259,7 +10260,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::RoomCreated(Err(
-                "Desk 서버에 연결되지 않았습니다".to_string(),
+                "Nara 서버에 연결되지 않았습니다".to_string(),
             )));
             return;
         };
@@ -10282,7 +10283,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::RoomCreated(Err(
-                "Desk 서버에 연결되지 않았습니다".to_string(),
+                "Nara 서버에 연결되지 않았습니다".to_string(),
             )));
             return;
         };
@@ -10619,7 +10620,7 @@ impl BackendController {
             let _ = tx.try_send(BackendMsg::RoomCardCommitted {
                 card_id,
                 fallback_bot_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -10809,7 +10810,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkStatusLoaded {
                 request_gen: net_gen,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -10849,7 +10850,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::MobilePairIssued {
                 request_gen,
                 scope: effective_scope,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -10887,7 +10888,7 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::TailscaleToggled {
                 request_gen,
                 keep_busy: false,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -10952,7 +10953,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::TailscalePairIssued {
                 request_gen,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
@@ -10989,7 +10990,7 @@ impl BackendController {
         self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkDeviceRevoked(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -11010,7 +11011,7 @@ impl BackendController {
         self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkDeviceRevoked(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
@@ -11040,7 +11041,7 @@ impl BackendController {
                     .sync_agent_config_to_cli(project_id.as_deref(), targets.as_deref())
                     .await
                     .map_err(|err| err.to_string()),
-                None => Err("실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string()),
+                None => Err("실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string()),
             };
             let _ = tx
                 .send(BackendMsg::AgentConfigCliSynced {
@@ -14710,7 +14711,7 @@ mod tests {
                 assert_eq!(keys, vec!["core-stage1".to_string()]);
                 assert_eq!(msg_default, Some(default.clone()));
                 assert!(!apply_all);
-                assert_eq!(result.unwrap_err(), "Desk 서버에 연결되지 않았습니다.");
+                assert_eq!(result.unwrap_err(), "Nara 서버에 연결되지 않았습니다.");
             }
             _ => panic!("unexpected backend message"),
         }
@@ -14741,7 +14742,7 @@ mod tests {
             } => {
                 assert_eq!(connection, stale_connection);
                 assert!(apply_all);
-                assert_eq!(result.unwrap_err(), "Desk 서버에 연결되지 않았습니다.");
+                assert_eq!(result.unwrap_err(), "Nara 서버에 연결되지 않았습니다.");
             }
             _ => panic!("unexpected backend message"),
         }

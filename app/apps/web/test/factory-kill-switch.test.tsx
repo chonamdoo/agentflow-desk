@@ -144,7 +144,7 @@ it("releases only the revision shown when the global confirmation opened", async
     .mockRejectedValue(new Error("The stop setting changed"));
   let current = { killSwitch: true, killSwitchRevision: 11 };
   vi.spyOn(client.factory, "getGlobalKillSwitch").mockImplementation(async () => current);
-  const { queryClient } = renderWithClient(<GeneralSettings />, client);
+  const { queryClient } = renderWithClient(<GeneralSettings />, client, { withRouter: true });
   fireEvent.click(await screen.findByRole("button", { name: "Release global kill switch" }));
   const release = await screen.findByRole("button", { name: "Release" });
   current = { killSwitch: true, killSwitchRevision: 12 };
@@ -186,7 +186,7 @@ it("shows and releases an acknowledged desktop stop when the general snapshot ca
       });
     }),
   );
-  const { queryClient } = renderWithClient(<GeneralSettings />, client);
+  const { queryClient } = renderWithClient(<GeneralSettings />, client, { withRouter: true });
   await waitFor(() => {
     expect(snapshots).toBeGreaterThan(0);
     expect(reads).toBe(1);
@@ -228,7 +228,7 @@ it("uses the legacy switch, not loop resume, to release a legacy project or glob
       return Response.json({ on: false, stoppedSessions: [] });
     }),
   );
-  renderWithClient(<GeneralSettings />, client);
+  renderWithClient(<GeneralSettings />, client, { withRouter: true });
   fireEvent.click(await screen.findByRole("button", { name: "Release global kill switch" }));
   fireEvent.click(await screen.findByRole("button", { name: "Release" }));
   await screen.findByText(t("settings.general.killSwitchOffHelp"));

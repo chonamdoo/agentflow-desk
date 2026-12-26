@@ -73,7 +73,7 @@ const BotDashboardDecisionSchema = z.object({
   itemId: S,
   title: S,
   reason: S,
-  status: z.enum(["open", "resolved", "dismissed"]),
+  status: S,
   evidenceLinks: z.array(BotDashboardEvidenceSchema),
   updatedAt: I,
 });
@@ -82,6 +82,7 @@ const BotDashboardBaseSchema = z.object({
   botId: S,
   starterQuestions: z.array(BotDashboardStarterSchema),
   confirmedVersion: I,
+  decisionsVersion: S.optional(),
   codingComplete: z.literal(false),
 });
 
@@ -210,17 +211,19 @@ const BotDashboardDecisionInputSchema = z.strictObject({
   itemId: S.optional(),
   title: S.min(1),
   reason: S.optional(),
-  status: z.enum(["open", "resolved", "dismissed"]).optional(),
+  status: S.optional(),
   evidenceLinks: z.array(BotDashboardEvidenceSchema).optional(),
 });
 
 export const BotDashboardDecisionsRequestSchema = z.strictObject({
   decisionItems: z.array(BotDashboardDecisionInputSchema).min(1),
+  expectedDecisionsVersion: S.optional(),
 });
 
 export const BotDashboardDecisionsResponseSchema = z.object({
   botId: S,
   decisionItems: z.array(BotDashboardDecisionSchema),
+  decisionsVersion: S.optional(),
 });
 
 export const BotDashboardDeleteResponseSchema = z.object({
@@ -285,10 +288,6 @@ export const BotMemoryListSchema = z.object({
 export const BotMemoryReceiptSchema = z.object({
   note: BotMemoryNoteSchema,
   memoryGeneration: I,
-});
-
-export const BotMemoryProposeResponseSchema = z.object({
-  note: BotMemoryNoteSchema,
 });
 
 export const BotMemoryForgetResponseSchema = z.object({

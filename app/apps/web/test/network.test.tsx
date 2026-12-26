@@ -242,7 +242,7 @@ describe("Settings › Network access", () => {
     expect(screen.getAllByTestId("network-device")).toHaveLength(1);
   });
 
-  it("does not treat revoked:false or mismatched id as successful device revocation", async () => {
+  it("syncs device lists on revoked:false without treating it or mismatched id as success", async () => {
     const user = userEvent.setup();
     const client = createMockClient();
     const baseStatus = await client.network.status();
@@ -284,10 +284,117 @@ describe("Settings › Network access", () => {
     const callsBefore = statusCalls;
     await user.click(within(mobileRow).getByTestId("tailscale-revoke-device"));
     await waitFor(() => expect(signOutDevice).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(statusCalls).toBe(callsBefore + 1));
+
+    const callsAfterAlreadyRevoked = statusCalls;
     await user.click(within(mobileRow).getByTestId("tailscale-revoke-device"));
     await waitFor(() => expect(signOutDevice).toHaveBeenCalledTimes(2));
-    expect(statusCalls).toBe(callsBefore);
+    expect(statusCalls).toBe(callsAfterAlreadyRevoked);
     expect(screen.getByTestId("tailscale-mobile-device")).toBeTruthy();
+  });
+
+  it("allows Tailscale pairing on ssh-attach while keeping device revocation disabled", async () => {
+    const fetchSpy = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          authenticated: true,
+          signedIn: true,
+          remote: true,
+          mode: "ssh-attach",
+          scope: "desktop:attach",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const client = createMockClient();
+      const baseStatus = await client.network.status();
+      const mobileOnly = {
+        id: "mob-ssh-1",
+        label: "iPhone 16 Pro",
+        address: null,
+        scope: "mobile:standard" as const,
+        platform: "ios" as const,
+        boundHost: "https://desk.tailnet.ts.net",
+        createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+        lastSeenAt: null,
+        expiresAt: new Date(Date.now() + 29 * 86_400_000).toISOString(),
+        current: false,
+      };
+      const sshClient: CodeDenClient = {
+        ...client,
+        draftIdentity: {
+          origin: "http://127.0.0.1:4327",
+          read: vi.fn(async () => null),
+        },
+        network: {
+          ...client.network,
+          status: async () => ({ ...baseStatus, remote: true, devices: [mobileOnly] }),
+        },
+      };
+
+      renderWithClient(<NetworkSettings />, sshClient);
+      expect(await screen.findByTestId("tailscale-mobile-section")).toBeTruthy();
+      expect(screen.queryByTestId("tailscale-remote-readonly")).toBeNull();
+      expect((screen.getByTestId("tailscale-revoke-device") as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      expect(screen.getByTestId("tailscale-revoke-readonly-notice")).toBeTruthy();
+      expect(
+        (screen.getByRole("button", { name: /Sign out all/i }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(screen.getByTestId("network-revoke-readonly-notice")).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("displays server pairUri and verificationCode and keeps Sign out all visible for mobile-only devices", async () => {
+    const user = userEvent.setup();
+    const client = createMockClient();
+    await client.network.tailscale.enable();
+    const baseStatus = await client.network.status();
+    const basePair = await client.network.tailscale.pair({ scope: "mobile:standard" });
+    const serverPairUri =
+      "agentflow://pair?host=https%3A%2F%2Fdesk.ts.net&code=abc&scope=mobile%3Astandard";
+    const mobileOnly = {
+      id: "mob-only-1",
+      label: "iPhone 16 Pro",
+      address: null,
+      scope: "mobile:standard" as const,
+      platform: "ios" as const,
+      boundHost: "https://desk.tailnet.ts.net",
+      createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+      lastSeenAt: null,
+      expiresAt: new Date(Date.now() + 29 * 86_400_000).toISOString(),
+      current: false,
+    };
+    const customClient: CodeDenClient = {
+      ...client,
+      network: {
+        ...client.network,
+        status: async () => ({ ...baseStatus, devices: [mobileOnly] }),
+        tailscale: {
+          ...client.network.tailscale,
+          pair: async () => ({
+            ...basePair,
+            pairUri: serverPairUri,
+            verificationCode: "9ED — CA4",
+            verificationVersion: 1,
+          }),
+        },
+      },
+    };
+
+    renderWithClient(<NetworkSettings />, customClient);
+    await user.click(await screen.findByTestId("tailscale-pair-button"));
+    const card = await screen.findByTestId("tailscale-pairing-card");
+    expect(within(card).getByTestId("tailscale-mobile-deeplink").textContent).toBe(serverPairUri);
+    expect(within(card).getByTestId("tailscale-verification-code").textContent).toBe("9ED — CA4");
+    expect(
+      (screen.getByRole("button", { name: /Sign out all/i }) as HTMLButtonElement).disabled,
+    ).toBe(false);
   });
 
   it("does not treat signOutAll ok:false as successful sign-out", async () => {
@@ -317,7 +424,7 @@ describe("Settings › Network access", () => {
     expect(screen.getByTestId("network-device")).toBeTruthy();
   });
 
-  it("explains how to enable Tailscale mobile pairing when the feature flag is off", async () => {
+  it("says Tailscale mobile pairing is off when the feature flag is off", async () => {
     const client = createMockClient();
     const disabledClient: CodeDenClient = {
       ...client,
@@ -338,8 +445,8 @@ describe("Settings › Network access", () => {
 
     renderWithClient(<NetworkSettings />, disabledClient);
     const notice = await screen.findByTestId("tailscale-disabled-notice");
-    expect(notice.textContent).toContain("AFDESK_TAILSCALE_MOBILE=1");
-    expect(notice.textContent).toContain("--tailscale-mobile");
+    expect(notice.textContent).toBe("Tailscale mobile pairing is turned off on this server.");
+    expect(notice.textContent).not.toContain("--tailscale-mobile");
   });
 });
 
@@ -357,8 +464,8 @@ describe("QR codes", () => {
 
 describe("remote auth api", () => {
   it("offers no password sign-in", () => {
-    expect(Object.keys(httpAuthApi("http://127.0.0.1:4317")).sort()).toEqual(["signOut", "status"]);
-    expect(Object.keys(mockAuthApi()).sort()).toEqual(["signOut", "status"]);
+    expect(Object.keys(httpAuthApi("http://127.0.0.1:4317")).sort()).toEqual(["status"]);
+    expect(Object.keys(mockAuthApi()).sort()).toEqual(["status"]);
   });
 
   it("validates strict revoke responses without accepting NetworkStatus union", async () => {

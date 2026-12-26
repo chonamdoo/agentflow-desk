@@ -3,36 +3,58 @@ package com.agentflow.mobile.ui.screens
 import android.app.TimePickerDialog
 import android.text.format.DateFormat
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
+import androidx.compose.material3.MaterialTheme
 import com.agentflow.mobile.core.designsystem.components.BackHeader
-import com.agentflow.mobile.core.designsystem.components.LayerHeader
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
-import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPick
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPickItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProviderEntry
@@ -42,10 +64,10 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
-import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
@@ -106,14 +128,19 @@ internal fun SettingsLayerList(
         return
     }
     Column(modifier.fillMaxSize().background(AgentFlowTokens.colors.bg)) {
-        LayerHeader(
+        NaraHead(
             title = backLabel,
-            action = action,
-            closeLabel = "설정 닫기",
-            onClose = onClose,
             onBack = onBack,
-            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
+            actions = buildList {
+                add(NaraHeadAction(contentDescription = "설정 닫기", icon = DsIcons.Close, onClick = onClose))
+            },
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
         )
+        if (action != null) {
+            Column(Modifier.padding(horizontal = AgentFlowSpacing.s4u)) {
+                action()
+            }
+        }
         ScreenList(modifier = Modifier.weight(1f).then(listModifier), spacing = spacing, content = content)
     }
 }
@@ -133,12 +160,67 @@ internal fun SettingsIndex(
     }
     SettingsLayerList(onClose, modifier, spacing = Dp.Hairline) {
         item { SearchInput("설정 검색", query, update) }
-        if (groups.isEmpty()) item { Text("검색 결과가 없습니다") }
+        if (groups.isEmpty()) item { NaraRow(title = "검색 결과가 없습니다", state = NaraLoadState.EMPTY) }
         groups.forEach { (area, pages) ->
             item(key = area.name) { SectionLabel(area.label, Modifier.padding(vertical = AgentFlowSpacing.s3u)) }
-            pages.forEachIndexed { index, page ->
+            pages.forEach { page ->
                 item(key = page.name) {
-                    NavigationGroupRow(page.title, page.detail, page.icon, index, pages.size, onClick = { open(page) })
+                    val tokens = AgentFlowTokens.colors
+                    if (page == SettingsPage.MODELS) {
+                        val shape = RoundedCornerShape(AgentFlowRadius.md)
+                        val interactionSource = remember { MutableInteractionSource() }
+                        val focused by interactionSource.collectIsFocusedAsState()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
+                                .clip(shape)
+                                .naraFocusBorder(focused, shape)
+                                .clickable(
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClick = { open(page) },
+                                )
+                                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                        ) {
+                            Icon(
+                                imageVector = page.icon,
+                                contentDescription = null,
+                                tint = tokens.fg3,
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                            ) {
+                                Text(
+                                    text = page.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = tokens.fg2,
+                                )
+                                Text(
+                                    text = page.detail,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tokens.fg3,
+                                )
+                            }
+                        }
+                    } else {
+                        NaraRow(
+                            title = page.title,
+                            subtitle = page.detail,
+                            leading = {
+                                Icon(
+                                    imageVector = page.icon,
+                                    contentDescription = null,
+                                    tint = tokens.fg3,
+                                )
+                            },
+                            onClick = { open(page) },
+                        )
+                    }
                 }
             }
         }
@@ -153,19 +235,25 @@ internal fun QuietRangeDialog(prefs: DevicePrefsState, dismiss: () -> Unit, save
     fun choose(value: LocalTime, onSet: (LocalTime) -> Unit) {
         TimePickerDialog(context, { _, hour, minute -> onSet(LocalTime.of(hour, minute)) }, value.hour, value.minute, DateFormat.is24HourFormat(context)).show()
     }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("조용한 시간") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                SettingsRow("시작", subtitle = start.toString(), onClick = { choose(start) { start = it } })
-                SettingsRow("종료", subtitle = end.toString(), onClick = { choose(end) { end = it } })
+    NaraSheet(
+        title = "조용한 시간",
+        sheetId = "settings-quiet-range",
+        onDismiss = dismiss,
+        primaryLabel = "저장",
+        primaryEnabled = start != end,
+        onPrimary = {
+            save(start, end)
+            dismiss()
+        },
+    ) {
+        NaraForm(modifier = Modifier.weight(1f, fill = false)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                NaraRow(title = "시작", subtitle = start.toString(), onClick = { choose(start) { start = it } })
+                NaraRow(title = "종료", subtitle = end.toString(), onClick = { choose(end) { end = it } })
                 Text(if (start == end) "시작과 종료는 달라야 합니다." else "이 시간에는 이 기기의 작업 알림을 보내지 않습니다.")
             }
-        },
-        confirmButton = { TextButton({ save(start, end); dismiss() }, enabled = start != end) { Text("저장") } },
-        dismissButton = { TextButton(dismiss) { Text("취소") } },
-    )
+        }
+    }
 }
 
 @Composable
@@ -173,42 +261,68 @@ private fun PreferenceDialog(
     title: String,
     enabled: Boolean,
     close: () -> Unit,
+    onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     save: suspend () -> Result<String>,
     content: @Composable (Boolean) -> Unit,
 ) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-    AlertDialog(
-        modifier = Modifier.imePadding(),
-        onDismissRequest = { if (!busy) close() },
-        title = { Text(title) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
-                content(busy)
-                error?.let { Text(it) }
+    var active by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        active = true
+        onDispose { active = false }
+    }
+    val currentOnSaveFailure by rememberUpdatedState(onSaveFailure)
+    val currentClose by rememberUpdatedState(close)
+    NaraSheet(
+        title = title,
+        sheetId = "settings-pref:$title",
+        onDismiss = { currentClose() },
+        primaryLabel = if (busy) "저장 중" else "저장",
+        primaryEnabled = enabled && !busy,
+        onPrimary = {
+            if (busy) return@NaraSheet
+            busy = true
+            error = null
+            saveScope.launch {
+                try {
+                    save()
+                        .onSuccess { if (active) currentClose() }
+                        .onFailure { err ->
+                            val msg = err.message ?: "저장하지 못했습니다."
+                            if (active) {
+                                error = msg
+                            } else {
+                                currentOnSaveFailure?.invoke(msg)
+                            }
+                        }
+                } finally {
+                    if (active) busy = false
+                }
             }
         },
-        confirmButton = {
-            TextButton(enabled = enabled && !busy, onClick = {
-                if (busy) return@TextButton
-                busy = true
-                scope.launch {
-                    try {
-                        save().onSuccess { close() }.onFailure { error = it.message }
-                    } finally { busy = false }
-                }
-            }) { Text(if (busy) "저장 중" else "저장") }
-        },
-        dismissButton = { TextButton(close, enabled = !busy) { Text("취소") } },
-    )
+        modifier = Modifier.imePadding(),
+    ) {
+        NaraForm(modifier = Modifier.weight(1f, fill = false)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
+                content(busy)
+                error?.let { NaraNote(title = "저장하지 못했어요", reason = it, isError = true) }
+            }
+        }
+    }
 }
 
 @Composable
-internal fun BudgetDialog(close: () -> Unit, save: suspend (Double) -> Result<String>) {
+internal fun BudgetDialog(
+    close: () -> Unit,
+    onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
+    save: suspend (Double) -> Result<String>,
+) {
     var amount by rememberSaveable { mutableStateOf("") }
     val value = amount.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
-    PreferenceDialog("예산 알림", value != null, close, { save(requireNotNull(value)) }) { busy ->
+    PreferenceDialog("예산 알림", value != null, close, onSaveFailure, saveScope, { save(requireNotNull(value)) }) { busy ->
         Text("전체 프로젝트의 일일 알림 한도입니다. 80%부터 경고합니다. 기존 모바일 알림은 이 값으로 변경됩니다.")
         OutlinedTextField(amount, { amount = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !busy,
             label = { Text("한도 (USD)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -217,11 +331,16 @@ internal fun BudgetDialog(close: () -> Unit, save: suspend (Double) -> Result<St
 }
 
 @Composable
-internal fun AccountDialog(close: () -> Unit, save: suspend (WorkspaceEdit.Account) -> Result<String>) {
+internal fun AccountDialog(
+    close: () -> Unit,
+    onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
+    save: suspend (WorkspaceEdit.Account) -> Result<String>,
+) {
     val providers = LocalProviderDirectory.current.entries
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
-    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
+    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, onSaveFailure, saveScope, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
         AccountFields(providers, provider, name, busy, onProvider = { provider = it }, onName = { name = it })
     }
 }
@@ -236,20 +355,35 @@ internal fun AccountFields(
     onName: (String) -> Unit,
 ) {
     Text("새 프로필은 비활성 상태로 추가됩니다. 연결된 컴퓨터에서 로그인하고 사용을 허용하세요.")
-    if (providers.isEmpty()) Text("연결된 컴퓨터에서 프로바이더 목록을 받지 못했습니다. 연결을 확인하세요.")
-    providers.forEach { option ->
-        val reason = if (option.usesLogin) null else "이 프로바이더는 로그인 계정을 쓰지 않습니다."
-        SettingsRow(
-            option.displayName,
-            subtitle = reason ?: if (provider == option.id.wire) "선택됨" else null,
-            onClick = if (busy || reason != null) null else ({ onProvider(option.id.wire) }),
-        )
+    if (providers.isEmpty()) {
+        Text("연결된 컴퓨터에서 프로바이더 목록을 받지 못했습니다. 연결을 확인하세요.")
+    } else {
+        val selectable = providers.filter { it.usesLogin }
+        selectable.forEach { option ->
+            val selected = provider == option.id.wire
+            NaraRow(
+                title = option.displayName,
+                selected = selected,
+                trailing = if (selected) "선택됨" else null,
+                onClick = if (busy) null else ({ onProvider(option.id.wire) }),
+            )
+        }
+        providers.filterNot { it.usesLogin }.forEach { option ->
+            NaraRow(title = option.displayName, subtitle = "이 프로바이더는 로그인 계정을 쓰지 않습니다.")
+        }
     }
     OutlinedTextField(name, onName, Modifier.fillMaxWidth(), label = { Text("계정 표시 이름") }, singleLine = true, enabled = !busy)
 }
 
 @Composable
-internal fun ImageDialog(host: HostProfile, workspace: WorkspaceViewModel, writable: Boolean, close: () -> Unit) {
+internal fun ImageDialog(
+    host: HostProfile,
+    workspace: WorkspaceViewModel,
+    writable: Boolean,
+    onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
+    close: () -> Unit,
+) {
     var engines by remember { mutableStateOf<List<ImageEngine>?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<String?>(null) }
@@ -258,21 +392,26 @@ internal fun ImageDialog(host: HostProfile, workspace: WorkspaceViewModel, writa
         failure = null
         workspace.imageEngines(host).onSuccess { engines = it }.onFailure { failure = it.message }
     }
-    PreferenceDialog("이미지와 보조 모델", writable && selected != null, close,
+    PreferenceDialog("이미지와 보조 모델", writable && selected != null, close, onSaveFailure, saveScope,
         { workspace.apply(host, WorkspaceEdit.Image(requireNotNull(selected))) }) { busy ->
         when {
-            failure != null -> SettingsRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
+            failure != null -> NaraRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
             engines == null -> Text("이미지 모델 확인 중")
             else -> {
-                SettingsRow("자동 선택", subtitle = if (selected == "auto") "선택됨" else null,
-                    onClick = if (writable && !busy) ({ selected = "auto" }) else null)
-                engines.orEmpty().forEach { engine ->
-                    SettingsRow(engine.label, subtitle = when {
-                        !engine.available -> "사용할 수 없음"
-                        selected == engine.id -> "선택됨"
-                        engine.active -> "사용 중"
-                        else -> null
-                    }, onClick = if (writable && !busy && engine.available) ({ selected = engine.id }) else null)
+                val options = buildList {
+                    add(NaraPickItem(id = "auto", title = "자동 선택"))
+                    engines.orEmpty().filter { it.available }.forEach { engine ->
+                        add(NaraPickItem(id = engine.id, title = engine.label, subtitle = if (engine.active) "사용 중" else null))
+                    }
+                }
+                NaraPick(
+                    items = options,
+                    selectedId = selected,
+                    onSelect = { if (writable && !busy) selected = it.id },
+                    searchPlaceholder = "이미지 모델 찾기",
+                )
+                engines.orEmpty().filterNot { it.available }.forEach { engine ->
+                    NaraRow(title = engine.label, subtitle = "사용할 수 없음")
                 }
             }
         }

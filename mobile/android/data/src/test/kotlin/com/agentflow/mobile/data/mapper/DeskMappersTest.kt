@@ -167,6 +167,10 @@ class DeskMappersTest {
         assertFalse(busy.accepted)
         assertEquals("잠시 바쁨 · 잠시 후 다시 시도하세요", busy.detail)
         assertEquals(AfExitCode.BUSY, DeskMappers.mapAfExit("a", 0, timedOut = true).exitCode)
+        val missingTimedOut = DeskMappers.mapAfExit("a", null, timedOut = true)
+        assertFalse(missingTimedOut.accepted)
+        assertTrue(missingTimedOut.awaitingSnapshot)
+        assertEquals("결과를 확인하지 못했어요. 접수됐을 수 있으니 새 상태를 확인해 주세요.", missingTimedOut.detail)
         assertEquals(AfExitCode.CONFIG_ERROR, DeskMappers.mapAfExit("a", 78, timedOut = false).exitCode)
         assertTrue(DeskMappers.mapAfExit("a", 4, timedOut = false).accepted)
         assertFalse(DeskMappers.mapAfExit("a", 2, timedOut = false).accepted)
@@ -572,6 +576,20 @@ class DeskMappersTest {
         assertTrue(snapshot.windows[0].label.contains("개인"))
         assertTrue(snapshot.windows[1].label.contains("acct-work"))
         assertEquals("주간 창", snapshot.windows[2].label)
+    }
+
+    @Test
+    fun factoryWorkerRefusalTitleIsShownForAProviderTheAppHasNeverSeen() {
+        val title = "데모: 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요."
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            InboxItemDto.serializer(),
+            """{"id":"factory:p1:worker:provider-from-the-future:unknown_provider","kind":"message","status":"open","title":"$title","body":"공장이 새 작업을 시작하지 않아요.","projectId":"p1","createdAt":"2026-12-22T00:00:00Z"}""",
+        )
+        val entry = DeskMappers.mapNotification(dto)
+        assertEquals(title, entry.title)
+        assertTrue(entry.isOpen)
+        assertFalse(entry.isError)
+        assertTrue(entry.kindTag.isNotBlank())
     }
 
     @Test

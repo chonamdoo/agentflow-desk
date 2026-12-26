@@ -36,12 +36,35 @@ describe("project mode acknowledgement", () => {
       mode: "manual",
       limits: {
         ...limits,
+        dailyBudget: { tokens: 125 },
+        itemBudget: {},
         dailyBudgetUsd: 10,
         itemBudgetUsd: 2,
         maxConcurrentBuilds: 1,
         consecutiveFailureLimit: 4,
       },
     });
+  });
+
+  it("drops stale nested usd budgets when canonical server scalars are removed", async () => {
+    const legacy = {
+      dailyBudget: { usd: 15, tokens: 50 },
+      itemBudget: { usd: 3 },
+      maxConcurrentBuilds: 1,
+      consecutiveFailureLimit: 2,
+    };
+    const send = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ...saved, factoryLimits: legacy }),
+    );
+    vi.stubGlobal("fetch", send);
+    const read = await api.setMode("p1", { mode: "manual" });
+    expect(read.limits.dailyBudget).toEqual({ tokens: 50 });
+    expect(read.limits.itemBudget).toEqual({});
+    await api.setMode("p1", { mode: "manual", limits: read.limits });
+    const sent = JSON.parse(String(send.mock.calls[1]?.[1]?.body));
+    expect(sent.limits.dailyBudget).toEqual({ tokens: 50 });
+    expect(sent.limits.dailyBudgetUsd).toBeUndefined();
+    expect(sent.limits.itemBudgetUsd).toBeUndefined();
   });
 
   it("keeps saved budget, concurrency, approval and path limits on downgrade", async () => {

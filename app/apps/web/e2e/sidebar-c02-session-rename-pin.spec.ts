@@ -11,7 +11,7 @@ async function assertUnlocked(page: Page) {
   });
   expect(status).toBe(200);
   const txt = await page.evaluate(() => document.body?.textContent ?? "");
-  expect(txt).not.toContain("AgentFlow is locked");
+  expect(txt).not.toContain("Nara is locked");
 }
 
 async function activateControl(locator: Locator, isTouch: boolean) {
@@ -237,7 +237,7 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
         }
         await activateControl(menuBtn, surface.isTouch);
 
-        const renameItem = page.getByRole("menuitem", { name: "Rename" });
+        const renameItem = page.getByRole("menuitem", { name: "이름 바꾸기" });
         await activateControl(renameItem, surface.isTouch);
 
         const renameInput = page.getByTestId(`sidebar-project-task-rename-input-${sessionId}`);
@@ -318,7 +318,7 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
           await taskLink.hover();
         }
         await activateControl(renamedMenuBtn, surface.isTouch);
-        const archiveItem = page.getByRole("menuitem", { name: "Archive" });
+        const archiveItem = page.getByRole("menuitem", { name: "보관" });
         await activateControl(archiveItem, surface.isTouch);
         await expect(taskLink).toHaveCount(0, { timeout: 15_000 });
 
@@ -344,7 +344,9 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
         await activateControl(archivedTab, surface.isTouch);
         await expect(page.getByText(renamedTitle).first()).toBeVisible({ timeout: 10_000 });
 
-        const restoreBtn = page.getByRole("button", { name: `Unarchive ${renamedTitle}` });
+        const restoreBtn = page.getByRole("button", {
+          name: new RegExp(`^(?:Unarchive|보관 해제) ${renamedTitle}$`),
+        });
         await expect(restoreBtn).toBeVisible({ timeout: 10_000 });
         const unarchivePromise = page.waitForResponse(
           (res) =>

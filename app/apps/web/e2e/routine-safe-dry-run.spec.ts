@@ -168,7 +168,7 @@ test.describe("routine safe dry-run against real server", () => {
       }
     });
 
-    await page.goto(`${server.url}/bots`);
+    await page.goto(`${server.url}/bots/${encodeURIComponent(botId as string)}`);
     await expect(page.getByTestId("bot-workspace")).toBeVisible();
 
     const botBtn = page

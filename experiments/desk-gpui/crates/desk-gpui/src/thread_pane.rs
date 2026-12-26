@@ -2,6 +2,8 @@
 pub mod chat_send;
 #[path = "dictation.rs"]
 mod dictation;
+#[path = "moved_chat.rs"]
+pub(crate) mod moved_chat;
 #[path = "send_recovery.rs"]
 mod send_recovery;
 #[path = "slash_commands.rs"]
@@ -1939,6 +1941,7 @@ pub struct ThreadPane {
     composer_content_height: Pixels,
     composer_viewport_height: Pixels,
     outbox: SendOutbox,
+    moved_chats: moved_chat::MovedChats,
     send_server: Option<Arc<str>>,
     send_ready: bool,
     pub(crate) draft_scope_locked: bool,
@@ -2145,6 +2148,7 @@ impl ThreadPane {
             composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
             composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
             outbox: SendOutbox::default(),
+            moved_chats: moved_chat::MovedChats::default(),
             send_server: None,
             send_ready: false,
             draft_scope_locked: false,
@@ -4625,6 +4629,13 @@ impl ThreadPane {
             })
             .flatten()
             .unwrap_or_default();
+        let elsewhere = self.moved_chats.sent_elsewhere.remove(&id);
+        if !failed
+            && !elsewhere
+            && let Some(entry) = self.outbox.entries.get(&id)
+        {
+            self.moved_chats.forget(&entry.intent.origin);
+        }
         let active = self.outbox.finish(id, result.err());
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
@@ -5470,7 +5481,19 @@ impl ThreadPane {
         }
     }
 
+    pub fn is_any_composer_composing(&self) -> bool {
+        self.composer.is_composing() || self.search_composer.is_composing()
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::ime::should_guard_ime_key(
+            self.is_any_composer_composing(),
+            event.keystroke.key.as_str(),
+            None,
+        ) {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
             && !self.context_panel_expanded
@@ -8640,6 +8663,10 @@ impl Render for ThreadPane {
             );
         }
 
+        if let Some(card) = self.render_moved_chat(palette) {
+            root = root.child(card);
+        }
+
         let mut out = root.child(
             div()
                 .w_full()
@@ -9508,7 +9535,7 @@ fn render_assistant_message(
                             on_select_choice,
                             on_toggle,
                         };
-                        let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                        let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
                         ctx.core_choice_surface = choice_surface;
                         ctx.provenance = provenance;
@@ -9724,7 +9751,7 @@ fn render_assistant_message(
                         on_select_choice,
                         on_toggle,
                     };
-                    let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                    let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                     ctx.scope_key = Some(&a2ui_ctx.scope_key);
                     ctx.core_choice_surface = choice_surface;
                     ctx.provenance = provenance;
@@ -11208,7 +11235,7 @@ pub fn compaction_owner_label_ko(owner: &str) -> &'static str {
         "session" => "세션",
         "user" => "전역 사용자",
         "provider" => "프로바이더",
-        "desk" => "Desk",
+        "desk" => "Nara",
         _ => "미상",
     }
 }
@@ -11219,8 +11246,8 @@ pub fn compaction_source_label_ko(source: &str) -> &'static str {
         "session_provider_delegation" => "세션 · 프로바이더 위임",
         "user_setting" => "전역 설정 상속",
         "provider_default" => "프로바이더 기본 위임",
-        "desk_bot_window" => "Desk 직접 요약 (최근 20개)",
-        "desk_bot_threshold" => "Desk 봇 문맥 임계값",
+        "desk_bot_window" => "Nara 직접 요약 (최근 20개)",
+        "desk_bot_threshold" => "Nara 봇 문맥 임계값",
         _ => "알 수 없음",
     }
 }
@@ -11295,7 +11322,7 @@ pub fn build_session_context_display(
             ""
         };
         format!(
-            "실제 압축 · Desk {} · 프로바이더 {} · 합계 {}{}",
+            "실제 압축 · Nara {} · 프로바이더 {} · 합계 {}{}",
             compaction.desk_compact_count,
             compaction.provider_compact_count,
             compaction.total_compact_count,
@@ -13512,18 +13539,19 @@ mod tests {
                 desk_compact_count: 2,
                 provider_compact_count: 1,
                 count_status: Some("exact".to_string()),
+                idle: None,
             },
         };
         let d_bot = build_session_context_display(&desk_bot_window);
-        assert_eq!(d_bot.owner_label, "Desk");
-        assert_eq!(d_bot.source_label, "Desk 직접 요약 (최근 20개)");
+        assert_eq!(d_bot.owner_label, "Nara");
+        assert_eq!(d_bot.source_label, "Nara 직접 요약 (최근 20개)");
         assert_eq!(
             d_bot.policy_summary,
             "설정 기준 · 최근 20개 유지 (전역 임계값 미적용)"
         );
         assert_eq!(
             d_bot.counts_summary,
-            "실제 압축 · Desk 2 · 프로바이더 1 · 합계 3"
+            "실제 압축 · Nara 2 · 프로바이더 1 · 합계 3"
         );
 
         let mut desk_bot_unknown = desk_bot_window.clone();

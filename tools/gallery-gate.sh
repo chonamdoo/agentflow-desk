@@ -5,16 +5,22 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PRODUCT="$ROOT/experiments/desk-gpui"
 LOCK="$PRODUCT/Cargo.lock"
 TARGET=${CARGO_TARGET_DIR:-"$PRODUCT/target/gallery"}
+CACHE_ROOT=""
 if [ -n "${GALLERY_CACHE_DIR:-}" ]; then
   CACHE_ROOT="$GALLERY_CACHE_DIR"
 elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
   CACHE_ROOT="$CARGO_TARGET_DIR/gallery-cache"
 elif [ -n "${XDG_CACHE_HOME:-}" ]; then
-  CACHE_ROOT="$XDG_CACHE_HOME/agentflow-gallery"
-elif [ -n "${HOME:-}" ]; then
-  CACHE_ROOT="$HOME/.cache/agentflow-gallery"
-else
-  CACHE_ROOT="$PRODUCT/target/gallery-cache"
+  case "$XDG_CACHE_HOME" in
+    /*) CACHE_ROOT="$XDG_CACHE_HOME/agentflow-gallery" ;;
+  esac
+fi
+if [ -z "$CACHE_ROOT" ]; then
+  if [ -n "${HOME:-}" ]; then
+    CACHE_ROOT="$HOME/.cache/agentflow-gallery"
+  else
+    CACHE_ROOT="$PRODUCT/target/gallery-cache"
+  fi
 fi
 COPY_ROOT="$TARGET/gallery-copy"
 COPY="$COPY_ROOT/experiments/desk-gpui"
@@ -350,7 +356,7 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
         CACHE_STATUS="seeded"
         BASE_TREE_JSON="$CACHE_FILE"
       else
-        rm -f "$CACHE_TMP"
+        [ -n "$CACHE_TMP" ] && rm -f "$CACHE_TMP"
         CACHE_TMP=""
         echo "gallery-gate: FAIL could not write baseline cache $CACHE_FILE" >&2
         BASE_RC=1
@@ -371,7 +377,7 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
         CACHE_TMP=""
         BASE_TREE_JSON="$CACHE_FILE"
       else
-        rm -f "$CACHE_TMP"
+        [ -n "$CACHE_TMP" ] && rm -f "$CACHE_TMP"
         CACHE_TMP=""
         echo "gallery-gate: FAIL baseline full render failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none})" >&2
         BASE_RC=1
@@ -436,7 +442,7 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
           CACHE_TMP=""
           BASE_TREE_JSON="$CACHE_FILE"
         else
-          rm -f "$CACHE_TMP"
+          [ -n "$CACHE_TMP" ] && rm -f "$CACHE_TMP"
           CACHE_TMP=""
           echo "gallery-gate: FAIL baseline render at $BASE_SHA failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none}, see $OUT/base-check.log)" >&2
           BASE_RC=1

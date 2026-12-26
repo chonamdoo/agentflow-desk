@@ -133,7 +133,7 @@ assert_eq "$LAST_STATUS" "0" "linked worktree with --worktree exits 0"
 assert_contains "$LAST_STDOUT" "linked_worktree=1" "detects linked worktree"
 assert_contains "$LAST_STDOUT" "isolated=1" "marks launch isolated"
 assert_contains "$LAST_STDOUT" "data_dir=$FAKE_TMP/agentflow-desk-worktrees/" "derives isolated data dir under TMPDIR"
-assert_not_contains "$LAST_STDOUT" "$FAKE_HOME/.agentflow-desk" "never points to primary Desk home"
+assert_not_contains "$LAST_STDOUT" "$FAKE_HOME/.agentflow-desk" "never points to primary Nara home"
 assert_contains "$LAST_STDOUT" "port=0" "defaults isolated worktree to ephemeral port 0"
 
 run_case "$WT_DIR" "$WT_LAUNCHER" --worktree custom-slot --dry-run
@@ -177,14 +177,14 @@ assert_eq "$LAST_STATUS" "2" "linked worktree with primary port 4317 exits 2"
 assert_contains "$LAST_STDERR" "refused:" "primary port refusal prefix"
 
 run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$FAKE_HOME/.agentflow-desk" --port 4517 --dry-run
-assert_eq "$LAST_STATUS" "2" "linked worktree targeting primary Desk home exits 2"
+assert_eq "$LAST_STATUS" "2" "linked worktree targeting primary Nara home exits 2"
 assert_contains "$LAST_STDERR" "refused:" "primary home refusal prefix"
 
 PRIMARY_SYMLINK="$TMP_ROOT/alias_to_primary"
 ln -s "$FAKE_HOME/.agentflow-desk" "$PRIMARY_SYMLINK"
 
 run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$PRIMARY_SYMLINK" --port 4517 --dry-run
-assert_eq "$LAST_STATUS" "2" "linked worktree targeting symlink to primary Desk home exits 2"
+assert_eq "$LAST_STATUS" "2" "linked worktree targeting symlink to primary Nara home exits 2"
 assert_contains "$LAST_STDERR" "refused:" "symlink primary home refusal prefix"
 
 run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$PRIMARY_SYMLINK/nested/sub" --port 4517 --dry-run
@@ -246,5 +246,13 @@ assert_contains "$LAST_STDOUT" "EXECUTED_DEBUG AFDESK_HOME= AFDESK_WORKTREE_ISOL
 run_case "$WT_DIR" "$WT_LAUNCHER" --worktree --debug
 assert_eq "$LAST_STATUS" "0" "linked worktree exec with --worktree --debug succeeds"
 assert_contains "$LAST_STDOUT" "EXECUTED_DEBUG AFDESK_HOME= AFDESK_WORKTREE_ISOLATED= ARGS=--data-dir $FAKE_TMP/agentflow-desk-worktrees/" "--worktree --debug keeps worktree isolation"
+
+run_case "$NORMAL_DIR" "$NORMAL_LAUNCHER" --debug --release --dry-run
+assert_eq "$LAST_STATUS" "0" "--debug --release in dry-run exits 0"
+assert_contains "$LAST_STDOUT" "profile=release" "--release overrides earlier --debug"
+
+run_case "$NORMAL_DIR" "$NORMAL_LAUNCHER" -- --debug
+assert_eq "$LAST_STATUS" "0" "-- --debug forwards --debug to release binary"
+assert_contains "$LAST_STDOUT" "EXECUTED AFDESK_HOME= AFDESK_WORKTREE_ISOLATED= ARGS=-- --debug" "-- --debug preserves passthrough without switching profile"
 
 printf 'PASS: all launch-real-desk.sh worktree guard checks passed\n'

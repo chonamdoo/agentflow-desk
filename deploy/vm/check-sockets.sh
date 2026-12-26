@@ -180,9 +180,9 @@ with open(ss_path, "r", encoding="utf-8") as fh:
 
 if not allow_stopped:
     if not seen_main_4317:
-        errors.append("missing required Desk main listener on 127.0.0.1:4317")
+        errors.append("missing required Nara main listener on 127.0.0.1:4317")
     if not seen_attach_4327:
-        errors.append("missing required Desk ssh-attach listener on 127.0.0.1:4327")
+        errors.append("missing required Nara ssh-attach listener on 127.0.0.1:4327")
 
 if errors:
     for err in errors:
