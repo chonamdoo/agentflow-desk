@@ -15,13 +15,13 @@ pub const PRIMITIVES_SOURCE_REL: &str = "design/tokens/primitives.json";
 
 pub const WEB_TOKENS_OUT_REL: &str = "app/apps/web/src/styles/generated-tokens.css";
 pub const GPUI_TOKENS_OUT_REL: &str =
-    "experiments/desk-gpui/crates/desk-gpui/src/generated_tokens.rs";
+    "experiments/desk-gpui/crates/desk-ui-kit/src/generated_tokens.rs";
 pub const ANDROID_TOKENS_OUT_REL: &str = "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowTokens.kt";
 pub const IOS_TOKENS_OUT_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowTokens.swift";
 
 pub const WEB_WIRING_REL: &str = "app/apps/web/src/index.css";
-pub const GPUI_WIRING_REL: &str = "experiments/desk-gpui/crates/desk-gpui/src/theme.rs";
+pub const GPUI_WIRING_REL: &str = "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs";
 pub const ANDROID_WIRING_REL: &str = "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/AgentFlowTheme.kt";
 pub const IOS_WIRING_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift";

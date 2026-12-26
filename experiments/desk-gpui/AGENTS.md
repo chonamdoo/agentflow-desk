@@ -1,6 +1,6 @@
 # experiments/desk-gpui/: Mac GPUI 데스크톱 클라이언트 작업 안내
 
-> 저장소 공통 불변식(`run.done`, `af` 단일 코어, 리뷰 최대 3라운드, `lint-diff`)은 루트 [`../../AGENTS.md`](../../AGENTS.md)를 먼저 따른다. 이 파일은 `experiments/desk-gpui/` 아래 `desk-protocol`과 `desk-gpui` 크레이트를 다룰 때만 본다.
+> 저장소 공통 불변식(`run.done`, `af` 단일 코어, 리뷰 최대 3라운드, `lint-diff`)은 루트 [`../../AGENTS.md`](../../AGENTS.md)를 먼저 따른다. 이 파일은 `experiments/desk-gpui/` 아래 `desk-protocol`, `desk-ui-kit`, `desk-pane-chat`, `desk-pane-bots`, `desk-pane-ops`, `desk-gpui` 크레이트를 다룰 때만 본다.
 
 ## 범위와 정본 `§` 포인터
 

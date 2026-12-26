@@ -10,7 +10,11 @@ mod backend;
 pub(crate) mod banners;
 #[allow(dead_code)]
 pub(crate) mod bench;
-pub(crate) mod bot_avatars;
+pub mod bot_avatars;
+pub use desk_pane_bots;
+pub use desk_pane_chat;
+pub use desk_pane_ops;
+pub use desk_ui_kit::{generated_spacing, generated_tokens};
 pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
 pub(crate) mod bots_pane;
@@ -90,7 +94,7 @@ pub(crate) mod swarm_view;
 pub(crate) mod task_pane;
 #[cfg(any(test, feature = "test-support"))]
 mod test_server_bin;
-pub(crate) mod theme;
+pub mod theme;
 pub(crate) mod thread_pane;
 mod ui_components;
 pub(crate) mod workbench_git_pane;
