@@ -475,8 +475,13 @@ async fn korean_renamed_file_diff_and_restore_work_across_same_and_different_fol
     init_git_repo(repo);
     fs::create_dir_all(repo.join("문서")).expect("create doc dir");
     fs::create_dir_all(repo.join("원본폴더")).expect("create src dir");
+    fs::create_dir_all(repo.join("회의 폴더")).expect("create meeting dir");
     fs::write(repo.join("문서/옛.md"), "같은 폴더 원문\n").expect("write same-folder file");
     fs::write(repo.join("원본폴더/자료.md"), "다른 폴더 원문\n").expect("write diff-folder file");
+    fs::write(repo.join("회의 기록.md"), "회의 원문\n").expect("write spaced file");
+    fs::write(repo.join("회의 폴더/표.md"), "표 원문\n").expect("write nested spaced file");
+    fs::write(repo.join("sp ace.md"), "ascii spaced\n").expect("write ascii spaced file");
+    fs::write(repo.join("지운 메모.md"), "지울 내용\n").expect("write deleted spaced file");
     run_git_sync(repo, &["add", "-A"]);
     run_git_sync(repo, &["commit", "-m", "add korean rename targets"]);
     let (st, proj) = harness
@@ -515,8 +520,16 @@ async fn korean_renamed_file_diff_and_restore_work_across_same_and_different_fol
     run_git_sync(repo, &["mv", "원본폴더/자료.md", "이동폴더/자료.md"]);
     fs::write(repo.join("이동폴더/자료.md"), "다른 폴더 원문\n이동 줄\n")
         .expect("edit diff-folder file");
+    fs::write(repo.join("회의 기록.md"), "회의 원문\n회의 추가 줄\n").expect("edit spaced file");
+    fs::write(repo.join("회의 폴더/표.md"), "표 원문\n표 추가 줄\n")
+        .expect("edit nested spaced file");
+    fs::write(repo.join("sp ace.md"), "ascii spaced\nadded line\n")
+        .expect("edit ascii spaced file");
+    fs::remove_file(repo.join("지운 메모.md")).expect("delete spaced file");
 
     run_git_sync(repo, &["config", "core.quotepath", "true"]);
+    run_git_sync(repo, &["config", "diff.noprefix", "true"]);
+    run_git_sync(repo, &["config", "diff.mnemonicPrefix", "true"]);
     let (st, quoted) = harness
         .call(
             Method::POST,
@@ -552,7 +565,24 @@ async fn korean_renamed_file_diff_and_restore_work_across_same_and_different_fol
     );
     assert!(moved_patch.contains("+이동 줄"), "{moved_patch}");
 
+    for (expected_path, expected_change, needle) in [
+        ("회의 기록.md", "modify", "+회의 추가 줄"),
+        ("회의 폴더/표.md", "modify", "+표 추가 줄"),
+        ("sp ace.md", "modify", "+added line"),
+        ("지운 메모.md", "delete", "-지울 내용"),
+    ] {
+        let entry = files
+            .iter()
+            .find(|f| f["path"] == expected_path)
+            .unwrap_or_else(|| panic!("missing {expected_path}: {quoted}"));
+        assert_eq!(entry["change"], expected_change, "{entry}");
+        let patch = entry["patch"].as_str().unwrap_or_default();
+        assert!(patch.contains(needle), "{expected_path}: {patch}");
+    }
+
     run_git_sync(repo, &["config", "core.quotepath", "false"]);
+    run_git_sync(repo, &["config", "diff.noprefix", "false"]);
+    run_git_sync(repo, &["config", "diff.mnemonicPrefix", "false"]);
     let (st, unquoted) = harness
         .call(
             Method::POST,
