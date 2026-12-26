@@ -5,28 +5,6 @@ import Foundation
 import XCTest
 
 final class EmptyProjectRealServerTests: XCTestCase {
-    private struct EmptyProjectBody: Encodable, Sendable {
-        let name: String
-        let parentDir: String?
-    }
-
-    private struct EmptyProjectReceipt: Decodable, Sendable {
-        struct Registration: Decodable, Sendable {
-            struct Project: Decodable, Sendable {
-                let id: String
-                let path: String
-            }
-            let project: Project
-        }
-        struct ErrorDetail: Decodable, Sendable {
-            let code: String?
-            let message: String?
-        }
-        let code: Int?
-        let error: ErrorDetail?
-        let registration: Registration?
-    }
-
     private struct CreateSessionBody: Encodable, Sendable {
         struct Input: Encodable, Sendable {
             let text: String
@@ -52,76 +30,55 @@ final class EmptyProjectRealServerTests: XCTestCase {
             let roPhone = try await desk.pair(.readonly)
             let spoofingPhone = try await desk.pair(.readonly, shownAs: .standard)
             let repo = phone.repository()
+            let workspace = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile)
+            let roWorkspace = WorkspaceClient(api: roPhone.api, profiles: roPhone.profiles, host: roPhone.profile)
+            let spoofingWorkspace = WorkspaceClient(api: spoofingPhone.api, profiles: spoofingPhone.profiles, host: spoofingPhone.profile)
             let rawToken = await phone.profiles.bearerToken(for: phone.profile.id)
             let token = try XCTUnwrap(rawToken)
-            let rawSpoofingToken = await spoofingPhone.profiles.bearerToken(for: spoofingPhone.profile.id)
-            let spoofingToken = try XCTUnwrap(rawSpoofingToken)
-            let parentDir = desk.homeDir.appendingPathComponent("empty-projects", isDirectory: true)
-            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
             try Self.installAfStub(in: desk.homeDir)
 
-            let projectName = "nara-empty-proj"
-            let created: EmptyProjectReceipt = try await phone.api.post(
-                baseURL: desk.baseURL,
-                path: "/api/projects/empty",
-                body: EmptyProjectBody(name: projectName, parentDir: parentDir.path),
-                bearerToken: token
-            )
-            XCTAssertEqual(created.code, 0)
-            let project = try XCTUnwrap(created.registration?.project)
-            XCTAssertFalse(project.id.isEmpty)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: project.path))
-            XCTAssertTrue(FileManager.default.fileExists(atPath: URL(fileURLWithPath: project.path).appendingPathComponent(".git").path))
+            let projectName = "nara-empty-\(UUID().uuidString.prefix(8).lowercased())"
+            let created = try await workspace.createEmpty(name: projectName)
+            defer { try? FileManager.default.removeItem(atPath: created.path) }
+            XCTAssertFalse(created.id.isEmpty)
+            XCTAssertTrue(created.path.hasSuffix("/AgentFlow/\(projectName)"))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: created.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: URL(fileURLWithPath: created.path).appendingPathComponent(".git").path))
 
             let listed = try await repo.fetchProjectsWithCapabilities()
-            XCTAssertTrue(listed.projects.contains { $0.id == project.id && $0.path == project.path })
+            XCTAssertTrue(listed.projects.contains { $0.id == created.id && $0.path == created.path })
 
             do {
-                let duplicate: EmptyProjectReceipt = try await phone.api.post(
-                    baseURL: desk.baseURL,
-                    path: "/api/projects/empty",
-                    body: EmptyProjectBody(name: projectName, parentDir: parentDir.path),
-                    bearerToken: token
-                )
-                XCTAssertNotEqual(duplicate.code, 0)
-                XCTAssertEqual(duplicate.error?.code, "project_folder_exists")
-            } catch DomainError.serverRefused(let code, _) {
-                XCTAssertEqual(code, "project_folder_exists")
+                _ = try await workspace.createEmpty(name: projectName)
+                XCTFail("expected duplicate empty project refusal")
+            } catch {
+                XCTAssertTrue(WorkspaceClient.isProjectFolderExists(error), "unexpected error: \(error)")
             }
 
-            let rawRoToken = await roPhone.profiles.bearerToken(for: roPhone.profile.id)
-            let roToken = try XCTUnwrap(rawRoToken)
+            let roBlockedName = "ro-blocked-\(UUID().uuidString.prefix(8).lowercased())"
             await assertRefused(
                 "readonly empty project create",
                 codes: ["forbidden", "mobile_readonly", "readonly_forbidden", "project_add_restricted"]
             ) {
-                let _: EmptyProjectReceipt = try await roPhone.api.post(
-                    baseURL: desk.baseURL,
-                    path: "/api/projects/empty",
-                    body: EmptyProjectBody(name: "ro-blocked", parentDir: parentDir.path),
-                    bearerToken: roToken
-                )
+                _ = try await roWorkspace.createEmpty(name: roBlockedName)
             }
+            let spoofBlockedName = "ro-spoof-\(UUID().uuidString.prefix(8).lowercased())"
             await assertRefused(
                 "spoofing readonly empty project create",
                 codes: ["forbidden", "mobile_readonly", "readonly_forbidden", "project_add_restricted"]
             ) {
-                let _: EmptyProjectReceipt = try await spoofingPhone.api.post(
-                    baseURL: desk.baseURL,
-                    path: "/api/projects/empty",
-                    body: EmptyProjectBody(name: "ro-spoof-blocked", parentDir: parentDir.path),
-                    bearerToken: spoofingToken
-                )
+                _ = try await spoofingWorkspace.createEmpty(name: spoofBlockedName)
             }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: parentDir.appendingPathComponent("ro-blocked").path))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: parentDir.appendingPathComponent("ro-spoof-blocked").path))
+            let defaultParent = URL(fileURLWithPath: created.path).deletingLastPathComponent()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: defaultParent.appendingPathComponent(roBlockedName).path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: defaultParent.appendingPathComponent(spoofBlockedName).path))
 
             let reqId = "empty-msg-\(UUID().uuidString)"
             let sessionReceipt: CreateSessionReceipt = try await phone.api.post(
                 baseURL: desk.baseURL,
                 path: "/api/sessions",
                 body: CreateSessionBody(
-                    projectId: project.id,
+                    projectId: created.id,
                     role: "worker",
                     input: CreateSessionBody.Input(text: "첫 메시지"),
                     clientMessageId: reqId,
@@ -130,11 +87,11 @@ final class EmptyProjectRealServerTests: XCTestCase {
                 bearerToken: token
             )
             XCTAssertFalse(sessionReceipt.session.id.isEmpty)
-            XCTAssertEqual(sessionReceipt.session.projectId, project.id)
+            XCTAssertEqual(sessionReceipt.session.projectId, created.id)
 
             let detail = try await repo.fetchSessionDetail(sessionId: sessionReceipt.session.id)
             XCTAssertEqual(detail.session.id, sessionReceipt.session.id)
-            XCTAssertEqual(detail.session.projectId, project.id)
+            XCTAssertEqual(detail.session.projectId, created.id)
             XCTAssertTrue(detail.messages.contains { $0.content.contains("첫 메시지") || $0.rawText.contains("첫 메시지") })
         }
     }

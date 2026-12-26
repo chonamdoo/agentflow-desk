@@ -681,6 +681,7 @@ struct ProjectChooser: View {
     let choose: (ProjectSummary?) -> Void
     @State private var query = ""
     @State private var adding = false
+    @State private var addingBusy = false
     @State private var registeredId: String?
     @State private var failure: String?
 
@@ -692,6 +693,7 @@ struct ProjectChooser: View {
             title: adding ? "프로젝트 추가" : (home ? "받는 곳" : "프로젝트 선택"),
             onClose: {
                 if adding {
+                    guard !addingBusy else { return }
                     adding = false
                 } else {
                     dismiss()
@@ -706,7 +708,8 @@ struct ProjectChooser: View {
                         store: store,
                         connection: connection,
                         onRefresh: { store.send(.load) },
-                        onOpen: { id in openProject(id) }
+                        onOpen: { id in openProject(id) },
+                        onBusyChange: { addingBusy = $0 }
                     )
                 } else {
                     WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
@@ -763,6 +766,7 @@ struct ProjectChooser: View {
             else { failure = "등록한 프로젝트가 아직 목록에 없습니다. 목록을 다시 불러오세요." }
         }
         .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
+        .interactiveDismissDisabled(addingBusy)
         .presentationDetents([.fraction(0.8), .large])
     }
 
@@ -834,18 +838,21 @@ struct AddProjectForm: View {
     let connection: ConnectionStore
     let onRefresh: () -> Void
     let onOpen: (String) -> Void
+    let onBusyChange: (Bool) -> Void
 
     init(
         store: ProjectsStore,
         connection: ConnectionStore,
         onRefresh: @escaping () -> Void,
         onOpen: @escaping (String) -> Void,
-        initialName: String = ""
+        initialName: String = "",
+        onBusyChange: @escaping (Bool) -> Void = { _ in }
     ) {
         self.store = store
         self.connection = connection
         self.onRefresh = onRefresh
         self.onOpen = onOpen
+        self.onBusyChange = onBusyChange
         _name = State(initialValue: initialName)
     }
 
@@ -1025,6 +1032,12 @@ struct AddProjectForm: View {
             }
         }
         .interactiveDismissDisabled(busy)
+        .onChange(of: busy) { _, isBusy in
+            onBusyChange(isBusy)
+        }
+        .onDisappear {
+            onBusyChange(false)
+        }
         .onChange(of: name) { _, _ in
             checkingExisting = nil
             existingProject = nil
