@@ -43,14 +43,19 @@ impl BotsSnapshot {
             .or_else(|| bots.first());
         let running_count = runs
             .iter()
-            .filter(|r| matches!(r.state.as_str(), "running" | "starting" | "queued"))
+            .filter(|r| {
+                matches!(
+                    r.state.trim().to_ascii_lowercase().as_str(),
+                    "queued" | "precheck" | "running" | "verifying" | "waiting_delegation"
+                )
+            })
             .count();
         let pending_approval_count = runs
             .iter()
             .filter(|r| {
                 matches!(
-                    r.state.as_str(),
-                    "waiting_approval" | "awaiting_approval" | "needs_approval"
+                    r.state.trim().to_ascii_lowercase().as_str(),
+                    "waiting_approval" | "waiting_human_wall" | "awaiting_signoff" | "needs_you"
                 )
             })
             .count();
@@ -163,26 +168,37 @@ mod tests {
     fn from_protocol_counts_runs_and_prioritizes_pending_approvals() {
         let bots = vec![sample_bot("bot-1", json!(null))];
         let runs_needs = vec![
-            sample_run("r-1", "running"),
-            sample_run("r-2", "waiting_approval"),
-            sample_run("r-3", "completed"),
+            sample_run("r-1", "RUNNING"),
+            sample_run("r-2", "WAITING_APPROVAL"),
+            sample_run("r-3", "WAITING_HUMAN_WALL"),
+            sample_run("r-4", "AWAITING_SIGNOFF"),
+            sample_run("r-5", "NEEDS_YOU"),
+            sample_run("r-6", "DONE"),
         ];
         let needs = BotsSnapshot::from_protocol(&bots, &runs_needs, Some("bot-1"));
         assert_eq!(needs.running_count, 1);
-        assert_eq!(needs.pending_approval_count, 1);
+        assert_eq!(needs.pending_approval_count, 4);
         assert_eq!(bots_status_tone(&needs), StatusTone::Needs);
 
         let running = BotsSnapshot::from_protocol(
             &bots,
-            &[sample_run("r-1", "starting"), sample_run("r-2", "queued")],
+            &[
+                sample_run("r-1", "QUEUED"),
+                sample_run("r-2", "PRECHECK"),
+                sample_run("r-3", "VERIFYING"),
+                sample_run("r-4", "WAITING_DELEGATION"),
+                sample_run("r-5", "DONE"),
+            ],
             None,
         );
         assert_eq!(running.active_bot_id.as_deref(), Some("bot-1"));
-        assert_eq!(running.running_count, 2);
+        assert_eq!(running.running_count, 4);
+        assert_eq!(running.pending_approval_count, 0);
         assert_eq!(bots_status_tone(&running), StatusTone::Running);
 
-        let idle = BotsSnapshot::from_protocol(&bots, &[sample_run("r-3", "completed")], None);
+        let idle = BotsSnapshot::from_protocol(&bots, &[sample_run("r-6", "DONE")], None);
         assert_eq!(idle.running_count, 0);
+        assert_eq!(idle.pending_approval_count, 0);
         assert_eq!(bots_status_tone(&idle), StatusTone::Idle);
     }
 }

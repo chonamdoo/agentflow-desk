@@ -1979,7 +1979,7 @@ mod tests {
                 continue;
             }
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(file_name, "theme.rs" | "server_host.rs") {
+            if file_name == "theme.rs" {
                 continue;
             }
             let contents = std::fs::read_to_string(&path).expect("read source file");

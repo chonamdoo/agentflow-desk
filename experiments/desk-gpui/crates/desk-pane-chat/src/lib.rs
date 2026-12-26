@@ -43,15 +43,7 @@ impl ChatSnapshot {
                 SessionStatus::Starting | SessionStatus::Running | SessionStatus::Queued
             )
         });
-        let can_interrupt = active.is_some_and(|s| {
-            matches!(
-                s.status,
-                SessionStatus::Starting
-                    | SessionStatus::Running
-                    | SessionStatus::Queued
-                    | SessionStatus::Waiting
-            )
-        });
+        let can_interrupt = streaming;
         Self {
             connection,
             active_session_id: active.map(|s| s.id.clone()),
@@ -138,7 +130,7 @@ mod tests {
 
         let waiting = ChatSnapshot::from_protocol(ConnectionState::Open, &snapshot, Some("s-wait"));
         assert!(!waiting.streaming);
-        assert!(waiting.can_interrupt);
+        assert!(!waiting.can_interrupt);
         assert_eq!(chat_status_tone(&waiting), StatusTone::Idle);
 
         let fallback =
