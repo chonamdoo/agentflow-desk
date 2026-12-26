@@ -253,6 +253,7 @@ public struct ProjectSessionView: View {
         let resolvedTitle = session?.title.isEmpty == false ? session!.title : initialTitle
         let isTurnInFlight = state.isTurnInFlight
             || (state.session == nil && cachedSession?.isActiveTurn == true)
+        let requiresRepair = connectionStore?.state.requiresRepair ?? false
         let connectionOffline = connectionStore.map {
             $0.state.activeProfile == nil
                 || $0.state.requiresRepair
@@ -586,8 +587,8 @@ public struct ProjectSessionView: View {
                 .environment(\.searchHitHost, nil)
             }
         }
-        .task(id: "\(sessionId)-\(scenePhase == .active)-\(isTurnInFlight)") {
-            guard scenePhase == .active else { return }
+        .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)") {
+            guard scenePhase == .active, !requiresRepair else { return }
             let refresh: @MainActor () -> Void = {
                 workItemsRefreshToken &+= 1
             }
@@ -599,8 +600,8 @@ public struct ProjectSessionView: View {
             )
         }
         .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
-        .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
-            guard scenePhase == .active, let realtimeClient else { return }
+        .task(id: "rt-\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)") {
+            guard scenePhase == .active, !requiresRepair, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
                 Self.handleRealtimeEvent(event, store: store) {

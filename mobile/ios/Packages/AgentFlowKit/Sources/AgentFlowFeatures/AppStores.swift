@@ -505,6 +505,15 @@ public final class AppStores {
                 clearRealtimeConnectionId()
             }
         }
+        if let liveRealtime = roomRealtimeClient as? LiveDeskRoomRealtimeClient {
+            liveRealtime.setUnauthorizedHandler { [weak connection] profileId in
+                Task { @MainActor in
+                    guard let connection, connection.state.activeProfile?.id == profileId else { return }
+                    clearRealtimeConnectionId()
+                    connection.send(.sessionUnauthorized)
+                }
+            }
+        }
 
         let currentHost: @MainActor () -> String? = { connection.state.computerKey }
 
@@ -1496,7 +1505,11 @@ public final class AppStores {
             }
         }
 
-        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
+        self.evidence = makeEvidenceStore(
+            repository: evidenceRepo,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        ) { board.state.pullRequests }
 
         let hostResources = Self.makeHostResourcesStore(
             hostModeRepo: hostModeRepo,
@@ -2579,7 +2592,10 @@ public final class AppStores {
                     }
                 case .disconnectCurrent(let profileId):
                     do {
-                        try await deviceRepo.revokeCurrentDevice()
+                        do {
+                            try await deviceRepo.revokeCurrentDevice()
+                        } catch DomainError.unauthorized {
+                        }
                         try await connectionRepo.deleteProfile(id: profileId)
                         resolvedPushSync.reset()
                         dispatch(.disconnected(profileId))
@@ -2588,16 +2604,23 @@ public final class AppStores {
                     }
                 case .signOutCurrent(let profileId):
                     do {
-                        let client = await MainActor.run { connectionRef.store?.state.workspace?.wave3ParityClient() }
-                        guard let client else {
-                            throw DomainError.noActiveProfile
+                        let (client, isAlreadyUnauthorized) = await MainActor.run {
+                            let state = connectionRef.store?.state
+                            return (state?.workspace?.wave3ParityClient(), state?.requiresRepair == true)
                         }
-                        let outcome = try await client.signOut()
-                        guard outcome.ok, outcome.hostId == profileId else {
-                            throw DomainError.serverRefused(
-                                code: "sign_out_unconfirmed",
-                                message: "서버에서 로그아웃 완료를 확인하지 못했습니다."
-                            )
+                        if let client {
+                            do {
+                                let outcome = try await client.signOut()
+                                guard outcome.ok, outcome.hostId == profileId else {
+                                    throw DomainError.serverRefused(
+                                        code: "sign_out_unconfirmed",
+                                        message: "서버에서 로그아웃 완료를 확인하지 못했습니다."
+                                    )
+                                }
+                            } catch DomainError.unauthorized {
+                            }
+                        } else if !isAlreadyUnauthorized {
+                            throw DomainError.noActiveProfile
                         }
                         try await connectionRepo.deleteProfile(id: profileId)
                         resolvedPushSync.reset()
