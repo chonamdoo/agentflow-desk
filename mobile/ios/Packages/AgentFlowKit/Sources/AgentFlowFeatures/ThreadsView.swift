@@ -4,10 +4,126 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+public enum NaraBotFaceMapper {
+    public static let allowedSilhouettes: [BotSilhouette] = [.circle, .drop, .tri, .cloud]
+
+    public static func canonicalSeed(slug: String, id: String) -> String {
+        let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? id : trimmed
+    }
+
+    public static func silhouette(for seed: String, preset: BotProfilePreset? = nil) -> BotSilhouette {
+        let raw: BotSilhouette
+        if let preset {
+            switch preset {
+            case .circle, .hexagon, .star, .gem:
+                raw = .circle
+            case .drop, .egg, .leaf, .ghost:
+                raw = .drop
+            case .triangle, .shield, .cat, .rabbit:
+                raw = .tri
+            case .cloud, .flower, .heart, .bear:
+                raw = .cloud
+            }
+        } else {
+            raw = BotVisualIdentity.derived(from: seed).silhouette
+        }
+        switch raw {
+        case .circle, .hex:
+            return .circle
+        case .drop, .egg:
+            return .drop
+        case .tri, .shield:
+            return .tri
+        case .cloud:
+            return .cloud
+        }
+    }
+
+    public static func hueIndex(for seed: String, preset: BotProfilePreset? = nil) -> Int {
+        let base = preset.map { ($0.rawValue % 7) + 1 } ?? BotVisualIdentity.derived(from: seed).hueIndex
+        switch base {
+        case 1, 2:
+            return 1
+        case 3:
+            return 3
+        case 4, 6:
+            return 4
+        default:
+            return 5
+        }
+    }
+
+    public static func identity(for seed: String, preset: BotProfilePreset? = nil) -> BotVisualIdentity {
+        BotVisualIdentity(
+            silhouette: silhouette(for: seed, preset: preset),
+            hueIndex: hueIndex(for: seed, preset: preset)
+        )
+    }
+}
+
+struct NaraBotFace: View {
+    let seed: String
+    var preset: BotProfilePreset? = nil
+    var state: BotCharacterState = .idle
+    var size: CGFloat = AgentFlowComponentSize.avatarSm
+    var groundColor: Color? = nil
+
+    var body: some View {
+        BotCharacterView(
+            identity: NaraBotFaceMapper.identity(for: seed, preset: preset),
+            preset: nil,
+            state: state,
+            size: size,
+            groundColor: groundColor,
+            showPip: false
+        )
+    }
+}
+
+struct NaraRemoteBotFace: View {
+    let url: URL?
+    let seed: String
+    var preset: BotProfilePreset? = nil
+    var state: BotCharacterState = .idle
+    var size: CGFloat = AgentFlowComponentSize.avatarMd
+    var groundColor: Color? = nil
+
+    var body: some View {
+        if let url {
+            AsyncImage(url: url) { phase in
+                if case .success(let image) = phase {
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(Circle())
+                } else {
+                    NaraBotFace(
+                        seed: seed,
+                        preset: preset,
+                        state: state,
+                        size: size,
+                        groundColor: groundColor
+                    )
+                }
+            }
+            .frame(width: size, height: size)
+        } else {
+            NaraBotFace(
+                seed: seed,
+                preset: preset,
+                state: state,
+                size: size,
+                groundColor: groundColor
+            )
+        }
+    }
+}
+
 public struct ThreadsView: View {
-    @ScaledMetric(relativeTo: .subheadline) private var botNameSize = AgentFlowTypeSize.ui
-    @ScaledMetric(relativeTo: .footnote) private var botDetailSize = AgentFlowTypeSize.xxs
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let bots: BotsStore
     private let connection: ConnectionStore
     private let estopActive: Bool
@@ -22,6 +138,7 @@ public struct ThreadsView: View {
     @State private var createRoomPresented = false
     @State private var botDetailPickerPresented = false
     @State private var pendingDeleteBot: BotSummary?
+    @State private var estopAlertPresented = false
     @State private var searchQuery = ""
     @FocusState private var searchFocused: Bool
 
@@ -79,26 +196,15 @@ public struct ThreadsView: View {
         self.onPair = onPair
     }
 
-    private func botLabel(_ bot: BotSummary, palette: AgentFlowPalette) -> some View {
-        HStack(spacing: AgentFlowSpace.u3) {
-            RemoteAvatarView(
-                url: bot.avatarURL,
-                seed: bot.slug,
-                preset: bot.avatarPreset,
-                state: bot.state,
-                size: 36,
-                groundColor: palette.s1
-            )
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                Text(bot.displayName)
-                    .font(.system(size: botNameSize, weight: .semibold))
-                    .foregroundStyle(palette.fg)
-                Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
-                    .font(.system(size: botDetailSize))
-                    .foregroundStyle(palette.fg3)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-        }
+    private func botFace(_ bot: BotSummary, palette: AgentFlowPalette, size: CGFloat = AgentFlowComponentSize.avatarMd) -> some View {
+        NaraRemoteBotFace(
+            url: bot.avatarURL,
+            seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
+            preset: bot.avatarPreset,
+            state: bot.state,
+            size: size,
+            groundColor: palette.s1
+        )
     }
 
     public var body: some View {
@@ -111,354 +217,354 @@ public struct ThreadsView: View {
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let visibleBots = Self.filterBots(state.bots, query: trimmedQuery)
         let visibleRooms = Self.filterRooms(state.rooms, query: trimmedQuery)
-        VStack(spacing: 0) {
-            AgentFlowMobileHeader(
-                title: UserFacingCopy.conversationsTitle,
-                leading: {
-                    if let onBack {
-                        AgentFlowCircleIconButton(
-                            systemName: "arrow.left",
-                            accessibilityLabel: "뒤로",
-                            accessibilityIdentifier: "bots-back-button",
-                            action: onBack
-                        )
-                    } else if let onOpenHealthStudio {
-                        AgentFlowCircleIconButton(systemName: "slider.horizontal.3", accessibilityLabel: "봇·스킬 운영 점검", action: onOpenHealthStudio)
-                    } else {
-                        Color.clear.frame(width: 44, height: 44)
-                    }
-                },
-                trailing: {
-                    if onBack != nil, let onOpenHealthStudio {
-                        AgentFlowCircleIconButton(systemName: "slider.horizontal.3", accessibilityLabel: "봇·스킬 운영 점검", action: onOpenHealthStudio)
-                    }
-                    if canCreateRoom {
-                        AgentFlowCircleIconButton(systemName: "plus", accessibilityLabel: UserFacingCopy.createRoomTitle) {
-                            bots.send(.clearRoomCreationNotice)
-                            createRoomPresented = true
-                        }
-                    } else {
-                        Color.clear.frame(width: 44, height: 44)
-                    }
-                }
-            )
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if connection.state.activeProfile == nil {
-                        EmptyStateCard(
-                            title: "연결된 Nara가 없습니다",
-                            detail: "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
-                            actionTitle: "기기 연결",
-                            action: onPair
-                        )
-                    } else {
-                        HStack(spacing: AgentFlowSpace.u3) {
-                            Image(systemName: "list.bullet")
-                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                                .foregroundStyle(palette.fg3)
-                            TextField("봇 또는 그룹 이름", text: $searchQuery)
-                                .font(AgentFlowFont.body)
-                                .foregroundStyle(palette.fg)
-                                .focused($searchFocused)
-                                .frame(minHeight: 44)
-                            if !searchQuery.isEmpty {
-                                Button {
-                                    searchQuery = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(palette.fg4)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                                .accessibilityLabel("검색어 지우기")
-                            }
-                        }
-                        .padding(.leading, AgentFlowSpace.u4)
-                        .padding(.trailing, searchQuery.isEmpty ? AgentFlowSpace.u4 : AgentFlowSpace.u1)
-                        .frame(minHeight: 47)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                        .contentShape(Rectangle())
-                        .onTapGesture { searchFocused = true }
+        let leadingAction: NaraHeadAction? = {
+            if let onBack {
+                return NaraHeadAction(id: "bots-back-button", systemImage: "arrow.left", label: NaraCopy.backAction, action: onBack)
+            }
+            if let onOpenHealthStudio {
+                return NaraHeadAction(id: "bots-health-studio-head", systemImage: "slider.horizontal.3", label: "봇·스킬 운영 점검", action: onOpenHealthStudio)
+            }
+            return nil
+        }()
+        let headActions: [NaraHeadAction] = {
+            var list: [NaraHeadAction] = []
+            if onBack != nil, let onOpenHealthStudio {
+                list.append(NaraHeadAction(id: "bots-health-studio-head", systemImage: "slider.horizontal.3", label: "봇·스킬 운영 점검", action: onOpenHealthStudio))
+            }
+            return list
+        }()
 
-                        HStack(spacing: AgentFlowSpace.u3) {
-                            if !state.bots.isEmpty {
-                                Button {
-                                    if let target = Self.directBotDetailTarget(bots: state.bots, selectedBotId: state.selectedBotId) {
-                                        onOpenBot(target)
-                                    } else {
-                                        botDetailPickerPresented = true
-                                    }
-                                } label: {
-                                    Text("봇 상세 · 설정")
-                                        .font(AgentFlowFont.ui.weight(.medium))
-                                        .foregroundStyle(palette.accent)
-                                        .frame(minHeight: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                                .accessibilityIdentifier("threads-bot-detail-button")
-                            }
-                            Spacer(minLength: 0)
-                            if canCreateRoom {
-                                Button {
-                                    bots.send(.clearRoomCreationNotice)
-                                    createRoomPresented = true
-                                } label: {
-                                    HStack(spacing: AgentFlowSpace.u1) {
-                                        Image(systemName: "plus")
-                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                        Text(UserFacingCopy.createRoomTitle)
-                                            .font(AgentFlowFont.ui.weight(.medium))
-                                    }
-                                    .foregroundStyle(palette.accent)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                                .accessibilityIdentifier("threads-create-room-button")
-                            }
-                        }
-
-                        if let error = state.errorMessage {
-                            RefusalNoticeBanner(title: "봇 목록을 불러오지 못했습니다", detail: error)
-                        }
-                    }
-                    if let detail = state.detailError {
-                        RefusalNoticeBanner(title: "일부를 불러오지 못했습니다", detail: detail)
-                    }
-                    if connection.state.activeProfile != nil,
-                       (!state.resumableSessions.isEmpty || state.resumableNotice != nil || state.resumableError != nil) {
-                        ResumableSessionsBanner(
-                            sessions: state.resumableSessions,
-                            busySessionIds: state.resumableBusySessionIds,
-                            notice: state.resumableNotice,
-                            error: state.resumableError,
-                            canResume: MobileBotActionGate.canResumeRecovery(
-                                scope: connection.state.activeProfile?.scope,
-                                estopActive: estopActive,
-                                hostMode: nil
-                            ),
-                            onResume: { sessionId in
-                                bots.send(.resumeSessionRecovery(sessionId: sessionId))
-                            },
-                            onDismissNotice: {
-                                bots.send(.dismissResumableNotice)
-                            }
-                        )
-                    }
-                    if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
-                        EmptyStateCard(title: "봇이 없습니다", detail: "Nara에 등록된 봇이 생기면 여기에 표시됩니다.")
-                    } else if connection.state.activeProfile != nil, !trimmedQuery.isEmpty, visibleBots.isEmpty && visibleRooms.isEmpty {
-                        EmptyStateCard(title: "일치하는 봇이 없습니다", detail: "다른 봇이나 그룹 이름으로 검색해 보세요.")
-                    }
-
-                    if !visibleBots.isEmpty {
-                        SectionHeading(text: "개인 봇")
-                        AgentFlowGroupedBox {
-                            ForEach(Array(visibleBots.enumerated()), id: \.element.id) { index, bot in
-                                if index > 0 {
-                                    AgentFlowGroupedRowDivider()
-                                }
-                                let canDelete = MobileBotActionGate.canDeleteBot(
-                                    scope: connection.state.activeProfile?.scope,
-                                    estopActive: estopActive
-                                ) && onDeleteBot != nil
-                                Button {
-                                    onOpenBot(bot)
-                                } label: {
-                                    HStack(spacing: AgentFlowSpace.u3) {
-                                        botLabel(bot, palette: palette)
-                                        Spacer(minLength: 0)
-                                        if bot.pendingApprovals > 0 {
-                                            Text("확인 \(bot.pendingApprovals)")
-                                                .font(AgentFlowFont.xxxs)
-                                                .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
-                                        } else if bot.cardState != .idle {
-                                            CardStateBadge(state: bot.cardState)
-                                        }
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                            .foregroundStyle(palette.fg4)
-                                    }
-                                    .padding(.horizontal, AgentFlowSpace.u3)
-                                    .padding(.vertical, AgentFlowSpace.u3)
-                                    .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(TactileCardButtonStyle())
-                                .contextMenu {
-                                    if canDelete {
-                                        Button(role: .destructive) {
-                                            pendingDeleteBot = bot
-                                        } label: {
-                                            Label(UserFacingCopy.deleteBotLabel, systemImage: "trash")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if connection.state.activeProfile != nil {
-                        SectionHeading(text: "그룹 대화")
-                        if visibleRooms.isEmpty {
-                            EmptyStateCard(
-                                title: trimmedQuery.isEmpty ? "그룹 대화가 없습니다" : "일치하는 그룹 대화가 없습니다",
-                                detail: "봇 2명 이상을 묶어 함께 논의하는 그룹 대화를 만들 수 있습니다."
+        ZStack {
+            VStack(spacing: 0) {
+                NaraHead(
+                    title: UserFacingCopy.conversationsTitle,
+                    leading: leadingAction,
+                    actions: headActions
+                )
+                ScrollView {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        if connection.state.activeProfile == nil {
+                            NaraNote(
+                                message: "연결된 Nara가 없어요",
+                                reason: "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시돼요.",
+                                tone: .neutral,
+                                actionTitle: "기기 연결",
+                                onAction: onPair
                             )
                         } else {
-                            AgentFlowGroupedBox {
-                                ForEach(Array(visibleRooms.enumerated()), id: \.element.id) { index, room in
-                                    if index > 0 {
-                                        AgentFlowGroupedRowDivider()
+                            if estopActive {
+                                NaraNote(
+                                    message: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                                    reason: "전체 정지 중에는 새 그룹 대화와 봇 실행·삭제가 비활성화돼요.",
+                                    tone: .failed,
+                                    actionTitle: "자세히",
+                                    actionIdentifier: "threads-estop-detail-button",
+                                    onAction: {
+                                        let alert = NaraAlertModel(
+                                            id: "threads-estop-blocked",
+                                            title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                                            message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
+                                            primaryLabel: NaraCopy.confirmFallback
+                                        )
+                                        guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
+                                        estopAlertPresented = true
                                     }
-                                    Button {
-                                        onOpenRoom?(room)
-                                    } label: {
-                                        HStack(spacing: AgentFlowSpace.u3) {
-                                            Image(systemName: "bubble.left.and.bubble.right")
-                                                .font(.system(size: AgentFlowTypeSize.ui, weight: .medium))
-                                                .foregroundStyle(palette.running)
-                                                .frame(width: 34, height: 34)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                                        .fill(palette.running.opacity(0.14))
-                                                )
-                                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                                Text(room.name)
-                                                    .font(AgentFlowFont.ui.weight(.semibold))
-                                                    .foregroundStyle(palette.fg)
-                                                Text(room.metaLine)
-                                                    .font(AgentFlowFont.xxs)
-                                                    .foregroundStyle(palette.fg3)
+                                )
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("threads-estop-note")
+                            }
+
+                            WorkspaceSearchField(text: $searchQuery, prompt: "봇 또는 그룹 이름") {}
+
+                            if !state.bots.isEmpty || canCreateRoom || estopActive {
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    if !state.bots.isEmpty {
+                                        Button {
+                                            if let target = Self.directBotDetailTarget(bots: state.bots, selectedBotId: state.selectedBotId) {
+                                                onOpenBot(target)
+                                            } else {
+                                                guard sheetCoordinator?.presentSheet(id: "threads-bot-picker") ?? true else { return }
+                                                botDetailPickerPresented = true
                                             }
-                                            Spacer(minLength: 0)
-                                            Image(systemName: "chevron.right")
-                                                .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                                .foregroundStyle(palette.fg4)
+                                        } label: {
+                                            Text("봇 상세 · 설정")
                                         }
-                                        .padding(.horizontal, AgentFlowSpace.u3)
-                                        .padding(.vertical, AgentFlowSpace.u3)
-                                        .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
-                                        .contentShape(Rectangle())
+                                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                                        .accessibilityIdentifier("threads-bot-detail-button")
                                     }
-                                    .buttonStyle(TactileCardButtonStyle())
-                                    .accessibilityIdentifier("threads-room-row-\(room.id)")
+                                    if connection.state.activeProfile != nil {
+                                        Button {
+                                            if estopActive {
+                                                let alert = NaraAlertModel(
+                                                    id: "threads-estop-blocked",
+                                                    title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                                                    message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
+                                                    primaryLabel: NaraCopy.confirmFallback
+                                                )
+                                                guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
+                                                estopAlertPresented = true
+                                            } else if canCreateRoom {
+                                                guard sheetCoordinator?.presentSheet(id: "threads-create-room") ?? true else { return }
+                                                bots.send(.clearRoomCreationNotice)
+                                                createRoomPresented = true
+                                            }
+                                        } label: {
+                                            Label(UserFacingCopy.createRoomTitle, systemImage: "plus")
+                                        }
+                                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                                        .disabled(!canCreateRoom)
+                                        .accessibilityIdentifier("threads-create-room-button")
+                                    }
+                                }
+                            }
+
+                            if let error = state.errorMessage {
+                                NaraNote(message: "봇 목록을 불러오지 못했어요", reason: error, tone: .failed)
+                            }
+                        }
+                        if let detail = state.detailError {
+                            NaraNote(message: "일부를 불러오지 못했어요", reason: detail, tone: .failed)
+                        }
+                        if connection.state.activeProfile != nil,
+                           (!state.resumableSessions.isEmpty || state.resumableNotice != nil || state.resumableError != nil) {
+                            ResumableSessionsBanner(
+                                sessions: state.resumableSessions,
+                                busySessionIds: state.resumableBusySessionIds,
+                                notice: state.resumableNotice,
+                                error: state.resumableError,
+                                canResume: MobileBotActionGate.canResumeRecovery(
+                                    scope: connection.state.activeProfile?.scope,
+                                    estopActive: estopActive,
+                                    hostMode: nil
+                                ),
+                                onResume: { sessionId in
+                                    bots.send(.resumeSessionRecovery(sessionId: sessionId))
+                                },
+                                onDismissNotice: {
+                                    bots.send(.dismissResumableNotice)
+                                }
+                            )
+                        }
+                        if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
+                            NaraNote(message: "봇이 없어요", reason: "Nara에 등록된 봇이 생기면 여기에 표시돼요.", tone: .neutral)
+                        } else if connection.state.activeProfile != nil, !trimmedQuery.isEmpty, visibleBots.isEmpty && visibleRooms.isEmpty {
+                            NaraNote(message: "일치하는 봇이 없어요", reason: "다른 봇이나 그룹 이름으로 검색해 보세요.", tone: .neutral)
+                        }
+
+                        if !visibleBots.isEmpty {
+                            Text("개인 봇")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg3)
+                                .accessibilityAddTraits(.isHeader)
+                            VStack(spacing: AgentFlowSpace.u1) {
+                                ForEach(visibleBots) { bot in
+                                    let canDelete = MobileBotActionGate.canDeleteBot(
+                                        scope: connection.state.activeProfile?.scope,
+                                        estopActive: estopActive
+                                    ) && onDeleteBot != nil
+                                    let rowState: NaraRowState = bot.pendingApprovals > 0
+                                        ? .waiting
+                                        : (bot.state == .estopped || bot.state == .blocked ? .failed : .normal)
+                                    NaraRow(
+                                        title: bot.displayName,
+                                        subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                        trailingText: bot.pendingApprovals > 0 ? nil : (bot.cardState == .idle ? nil : bot.cardState.localizedLabelKo),
+                                        state: rowState,
+                                        badgeCount: bot.pendingApprovals,
+                                        action: { onOpenBot(bot) }
+                                    ) {
+                                        botFace(bot, palette: palette)
+                                    }
+                                    .contextMenu {
+                                        if canDelete {
+                                            Button(role: .destructive) {
+                                                let alert = NaraAlertModel(
+                                                    id: "threads-delete-\(bot.id)",
+                                                    title: UserFacingCopy.deleteBotConfirmTitle,
+                                                    message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
+                                                    primaryLabel: "삭제",
+                                                    secondaryLabel: NaraCopy.cancelFallback,
+                                                    isDestructive: true
+                                                )
+                                                guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
+                                                pendingDeleteBot = bot
+                                            } label: {
+                                                Label(UserFacingCopy.deleteBotLabel, systemImage: "trash")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        if onOpenSchedules != nil || onOpenCatalog != nil || onOpenHealthStudio != nil {
-                            SectionHeading(text: "운영 도구")
-                            AgentFlowGroupedBox {
-                                if let onOpenSchedules {
-                                    Button(action: onOpenSchedules) {
-                                        NavRowLabel(
+                        if connection.state.activeProfile != nil {
+                            Text("그룹 대화")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg3)
+                                .accessibilityAddTraits(.isHeader)
+                            if visibleRooms.isEmpty {
+                                NaraNote(
+                                    message: trimmedQuery.isEmpty ? "그룹 대화가 없어요" : "일치하는 그룹 대화가 없어요",
+                                    reason: "봇 2명 이상을 묶어 함께 논의하는 그룹 대화를 만들 수 있어요.",
+                                    tone: .neutral
+                                )
+                            } else {
+                                VStack(spacing: AgentFlowSpace.u1) {
+                                    ForEach(visibleRooms) { room in
+                                        NaraRow(
+                                            title: room.name,
+                                            subtitle: room.metaLine,
+                                            action: { onOpenRoom?(room) }
+                                        ) {
+                                            Image(systemName: "bubble.left.and.bubble.right")
+                                                .foregroundStyle(palette.fg2)
+                                        }
+                                        .accessibilityIdentifier("threads-room-row-\(room.id)")
+                                    }
+                                }
+                            }
+
+                            if onOpenSchedules != nil || onOpenCatalog != nil || onOpenHealthStudio != nil {
+                                Text("운영 도구")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg3)
+                                    .accessibilityAddTraits(.isHeader)
+                                VStack(spacing: AgentFlowSpace.u1) {
+                                    if let onOpenSchedules {
+                                        NaraRow(
                                             title: "예약 스케줄",
-                                            subtitle: "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 및 지금 실행"
-                                        )
+                                            subtitle: "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 및 지금 실행",
+                                            action: onOpenSchedules
+                                        ) {
+                                            Image(systemName: "calendar")
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        .accessibilityIdentifier("bots-open-schedules")
                                     }
-                                    .buttonStyle(TactileCardButtonStyle())
-                                    .accessibilityIdentifier("bots-open-schedules")
-                                }
-                                if let onOpenCatalog {
-                                    if onOpenSchedules != nil {
-                                        AgentFlowGroupedRowDivider(leadingInset: AgentFlowSpace.u4)
-                                    }
-                                    Button(action: onOpenCatalog) {
-                                        NavRowLabel(
+                                    if let onOpenCatalog {
+                                        NaraRow(
                                             title: UserFacingCopy.botCatalogTitle,
-                                            subtitle: "템플릿 구성을 읽기 전용으로 둘러보기"
-                                        )
+                                            subtitle: "템플릿 구성을 읽기 전용으로 둘러보기",
+                                            action: onOpenCatalog
+                                        ) {
+                                            Image(systemName: "square.grid.2x2")
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        .accessibilityIdentifier("bots-open-catalog")
                                     }
-                                    .buttonStyle(TactileCardButtonStyle())
-                                    .accessibilityIdentifier("bots-open-catalog")
-                                }
-                                if let onOpenHealthStudio {
-                                    if onOpenSchedules != nil || onOpenCatalog != nil {
-                                        AgentFlowGroupedRowDivider(leadingInset: AgentFlowSpace.u4)
-                                    }
-                                    Button(action: onOpenHealthStudio) {
-                                        NavRowLabel(
+                                    if let onOpenHealthStudio {
+                                        NaraRow(
                                             title: "봇·스킬 운영 점검",
-                                            subtitle: "실행 상태, 문제 재현, 스킬 자동 개선"
-                                        )
+                                            subtitle: "실행 상태, 문제 재현, 스킬 자동 개선",
+                                            action: onOpenHealthStudio
+                                        ) {
+                                            Image(systemName: "slider.horizontal.3")
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        .accessibilityIdentifier("bots-open-health-studio")
                                     }
-                                    .buttonStyle(TactileCardButtonStyle())
-                                    .accessibilityIdentifier("bots-open-health-studio")
                                 }
                             }
                         }
                     }
+                    .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
+                    .padding(.top, AgentFlowSpace.u1)
+                    .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
                 }
-                .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
-                .padding(.top, AgentFlowSpace.u1)
-                .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+                .refreshable {
+                    bots.send(.load)
+                    bots.send(.loadResumableSessions)
+                }
             }
-            .refreshable {
-                bots.send(.load)
-                bots.send(.loadResumableSessions)
+
+            if estopAlertPresented {
+                palette.scrim
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        sheetCoordinator?.dismissAlert()
+                        estopAlertPresented = false
+                    }
+                NaraAlert(
+                    model: NaraAlertModel(
+                        id: "threads-estop-blocked",
+                        title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                        message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
+                        primaryLabel: NaraCopy.confirmFallback
+                    ),
+                    onPrimary: {
+                        sheetCoordinator?.dismissAlert()
+                        estopAlertPresented = false
+                    }
+                )
+                .padding(.horizontal, AgentFlowSpace.u4)
+            } else if let bot = pendingDeleteBot {
+                palette.scrim
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        sheetCoordinator?.dismissAlert()
+                        pendingDeleteBot = nil
+                    }
+                NaraAlert(
+                    model: NaraAlertModel(
+                        id: "threads-delete-\(bot.id)",
+                        title: UserFacingCopy.deleteBotConfirmTitle,
+                        message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
+                        primaryLabel: "삭제",
+                        secondaryLabel: NaraCopy.cancelFallback,
+                        isDestructive: true
+                    ),
+                    onPrimary: {
+                        if !estopActive {
+                            onDeleteBot?(bot.id)
+                        }
+                        sheetCoordinator?.dismissAlert()
+                        pendingDeleteBot = nil
+                    },
+                    onSecondary: {
+                        sheetCoordinator?.dismissAlert()
+                        pendingDeleteBot = nil
+                    }
+                )
+                .padding(.horizontal, AgentFlowSpace.u4)
             }
         }
         .screenBackground(palette)
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         #endif
-        .sheet(isPresented: $botDetailPickerPresented) {
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                        SectionHeading(text: "상세 · 설정을 열 봇 선택")
-                        AgentFlowGroupedBox {
-                            ForEach(Array(state.bots.enumerated()), id: \.element.id) { index, bot in
-                                if index > 0 {
-                                    AgentFlowGroupedRowDivider()
-                                }
-                                Button {
-                                    botDetailPickerPresented = false
-                                    onOpenBot(bot)
-                                } label: {
-                                    HStack(spacing: AgentFlowSpace.u3) {
-                                        botLabel(bot, palette: palette)
-                                        Spacer(minLength: 0)
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                            .foregroundStyle(palette.fg4)
-                                    }
-                                    .padding(.horizontal, AgentFlowSpace.u3)
-                                    .padding(.vertical, AgentFlowSpace.u3)
-                                    .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(TactileCardButtonStyle())
-                                .accessibilityIdentifier("threads-bot-detail-choice-\(bot.id)")
+        .sheet(
+            isPresented: $botDetailPickerPresented,
+            onDismiss: { sheetCoordinator?.dismissSheet(id: "threads-bot-picker") }
+        ) {
+            NaraSheet(
+                title: "봇 상세 · 설정",
+                onClose: { botDetailPickerPresented = false }
+            ) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text("상세 · 설정을 열 봇 선택")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    ForEach(state.bots) { bot in
+                        NaraRow(
+                            title: bot.displayName,
+                            subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                            action: {
+                                botDetailPickerPresented = false
+                                onOpenBot(bot)
                             }
+                        ) {
+                            botFace(bot, palette: palette)
                         }
-                    }
-                    .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
-                    .padding(.vertical, AgentFlowSpace.u3)
-                }
-                .screenBackground(palette)
-                .navigationTitle("봇 상세 · 설정")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("닫기") { botDetailPickerPresented = false }
+                        .accessibilityIdentifier("threads-bot-detail-choice-\(bot.id)")
                     }
                 }
             }
+            .onDisappear { sheetCoordinator?.dismissSheet(id: "threads-bot-picker") }
         }
-        .sheet(isPresented: $createRoomPresented) {
+        .sheet(
+            isPresented: $createRoomPresented,
+            onDismiss: { sheetCoordinator?.dismissSheet(id: "threads-create-room") }
+        ) {
             CreateRoomSheetView(
                 bots: state.bots,
                 isCreating: state.isCreatingRoom,
@@ -475,6 +581,7 @@ public struct ThreadsView: View {
                     )
                 )
             }
+            .onDisappear { sheetCoordinator?.dismissSheet(id: "threads-create-room") }
         }
         .onChange(of: state.lastCreatedRoom) { _, created in
             guard let created else { return }
@@ -482,27 +589,16 @@ public struct ThreadsView: View {
             bots.send(.clearRoomCreationNotice)
             onOpenRoom?(created)
         }
-        .alert(
-            UserFacingCopy.deleteBotConfirmTitle,
-            isPresented: Binding(
-                get: { pendingDeleteBot != nil },
-                set: { if !$0 { pendingDeleteBot = nil } }
-            ),
-            presenting: pendingDeleteBot
-        ) { bot in
-            Button("삭제", role: .destructive) {
-                onDeleteBot?(bot.id)
-                pendingDeleteBot = nil
-            }
-            Button("취소", role: .cancel) {
-                pendingDeleteBot = nil
-            }
-        } message: { bot in
-            Text(UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName))
-        }
         .onAppear {
             if connection.state.activeProfile != nil {
                 bots.send(.loadResumableSessions)
+            }
+        }
+        .onDisappear {
+            if estopAlertPresented || pendingDeleteBot != nil {
+                sheetCoordinator?.dismissAlert()
+                estopAlertPresented = false
+                pendingDeleteBot = nil
             }
         }
     }
@@ -594,6 +690,7 @@ public struct BotLiveRunView: View {
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let browserCapabilities: BotBrowserCapabilities
+    private let browserWallRequest: BrowserWallRequest?
     private let routines: [BotRoutineSummary]
     private let routineBusyIds: Set<String>
     private let routineError: String?
@@ -625,7 +722,7 @@ public struct BotLiveRunView: View {
     private let onOpenSchedules: (() -> Void)?
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
-    private let onResolveBrowserWall: ((String, String?) -> Void)?
+    private let onResolveBrowserWall: ((String, String?, String) -> Void)?
     private let onResumeSession: ((String) -> Void)?
     private let onDismissResumableNotice: (() -> Void)?
     private let onLoadPreSendContext: (() -> Void)?
@@ -732,6 +829,7 @@ public struct BotLiveRunView: View {
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         browserCapabilities: BotBrowserCapabilities = BotBrowserCapabilities(),
+        browserWallRequest: BrowserWallRequest? = nil,
         routines: [BotRoutineSummary] = [],
         routineBusyIds: Set<String> = [],
         routineError: String? = nil,
@@ -763,7 +861,7 @@ public struct BotLiveRunView: View {
         onOpenSchedules: (() -> Void)? = nil,
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
-        onResolveBrowserWall: ((String, String?) -> Void)? = nil,
+        onResolveBrowserWall: ((String, String?, String) -> Void)? = nil,
         onResumeSession: ((String) -> Void)? = nil,
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
@@ -830,6 +928,7 @@ public struct BotLiveRunView: View {
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.browserCapabilities = browserCapabilities
+        self.browserWallRequest = browserWallRequest
         self.routines = routines
         self.routineBusyIds = routineBusyIds
         self.routineError = routineError
@@ -998,20 +1097,16 @@ public struct BotLiveRunView: View {
         let transcript = ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
-                    BotCharacterView(
-                        seed: botId,
+                    NaraBotFace(
+                        seed: botSummary.map { NaraBotFaceMapper.canonicalSeed(slug: $0.slug, id: $0.id) } ?? botId,
                         preset: botSummary?.avatarPreset,
                         state: header.character,
-                        size: 38,
-                        groundColor: palette.bg,
-                        showPip: badge != nil
+                        size: AgentFlowComponentSize.avatarMd,
+                        groundColor: palette.bg
                     )
-                    VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
-                        Text(botName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
-                        Text(Self.connectionLabel(state.connectionStatus))
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
-                    }
+                    Text(Self.connectionLabel(state.connectionStatus))
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)
                     if let badge {
                         CardStateBadge(state: badge)
@@ -1088,6 +1183,7 @@ public struct BotLiveRunView: View {
                         botId: botId,
                         activity: mergedBrowserActivity,
                         canResolveWall: MobileBotActionGate.canResolveBrowserWall(scope: sessionScope, estopActive: estopActive),
+                        wallRequest: browserWallRequest,
                         loadScreenshot: onLoadScreenshot,
                         onResolveWall: onResolveBrowserWall
                     )
@@ -2171,11 +2267,10 @@ public struct BotLiveRunView: View {
                 RefusalNoticeBanner(title: "봇을 삭제하지 못했습니다", detail: botDeleteError)
             }
             if estopActive {
-                InlineNotice(
-                    tone: .failed,
-                    icon: "hand.raised.fill",
-                    title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
-                    detail: "전체 봇 멈춤이 켜져 있어 개별 봇을 다시 켜거나 삭제할 수 없습니다."
+                NaraNote(
+                    message: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                    reason: "전체 봇 멈춤이 켜져 있어 개별 봇을 다시 켜거나 삭제할 수 없어요.",
+                    tone: .failed
                 )
             }
             HStack(spacing: AgentFlowSpace.u2) {
@@ -2496,7 +2591,7 @@ public enum WorkingCardMapper {
             id: sessionState.activeRunId ?? botId,
             isPlain: isPlain,
             botName: isPlain ? nil : botName,
-            botIdentity: isPlain ? nil : (botIdentity ?? BotVisualIdentity.derived(from: botId)),
+            botIdentity: isPlain ? nil : (botIdentity ?? NaraBotFaceMapper.identity(for: botId)),
             stage: stage,
             state: cardState,
             elapsedSeconds: elapsedSeconds,

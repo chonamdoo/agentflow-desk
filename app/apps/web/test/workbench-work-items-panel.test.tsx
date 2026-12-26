@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isTodoListActive, TodoCard } from "@/components/thread/cards/simple-cards";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { formatWorkItemError, WorkItemApiError } from "@/components/workbench/work-items-api";
 import { WorkItemsPanel } from "@/components/workbench/work-items-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
@@ -1352,5 +1353,275 @@ describe("WorkItemsPanel (#856 C52)", () => {
 
     expect(title.value).toBe("");
     expect(constraint.value).toBe("");
+  });
+
+  it("distinguishes unemitted AI plan (null) from explicit clear (entries: []) and preserves inner step status when outer turn closes", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        sessionId: AGENT_SESSION.id,
+        workItems: [],
+        completionAuthority: "af_run_done_only",
+        isRunDoneTruth: false,
+      }),
+    );
+
+    const now = "2026-12-26T12:00:00Z";
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    await screen.findByTestId("work-items-empty");
+
+    expect(screen.queryByTestId("work-items-ai-todos")).toBeNull();
+    expect(screen.queryByTestId("work-items-ai-todos-cleared")).toBeNull();
+
+    const activePlan: ItemOf<"todo_list"> = {
+      id: "todo-life-1",
+      kind: "todo_list",
+      status: "in_progress",
+      todos: [
+        { id: "step-1", text: "완료된 단계", status: "completed" },
+        { id: "step-2", text: "진행 중이던 단계", status: "in_progress" },
+      ],
+    };
+
+    act(() => {
+      useTranscriptsStore.getState().load(
+        {
+          session: { ...AGENT_SESSION, rootThreadId: "th-root" },
+          seq: 1,
+          threads: [
+            {
+              id: "th-root",
+              sessionId: AGENT_SESSION.id,
+              parentThreadId: null,
+              parentItemId: null,
+              title: null,
+              agentType: null,
+              createdAt: now,
+            },
+          ],
+          turns: [
+            {
+              id: "turn-1",
+              threadId: "th-root",
+              sessionId: AGENT_SESSION.id,
+              status: "running",
+              startedAt: now,
+              completedAt: null,
+              error: null,
+            },
+          ],
+          items: [
+            {
+              sessionId: AGENT_SESSION.id,
+              threadId: "th-root",
+              turnId: "turn-1",
+              position: 0,
+              item: activePlan,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          earlierTurns: 0,
+        },
+        { replace: true },
+      );
+    });
+
+    const activeCard = await screen.findByTestId("work-items-ai-todos");
+    expect(activeCard.querySelector('[data-todo-icon="running"]')).not.toBeNull();
+    expect(screen.queryByTestId("work-items-ai-todos-cleared")).toBeNull();
+
+    act(() => {
+      useTranscriptsStore.getState().apply(
+        AGENT_SESSION.id,
+        {
+          type: "turn.completed",
+          threadId: "th-root",
+          turnId: "turn-1",
+        },
+        2,
+        now,
+      );
+    });
+
+    const closedTurnCard = screen.getByTestId("work-items-ai-todos");
+    expect(closedTurnCard.querySelector('[data-todo-icon="running"]')).toBeNull();
+    expect(closedTurnCard.querySelector('[data-todo-icon="stopped"]')).not.toBeNull();
+    expect(closedTurnCard.textContent).toContain("1/2");
+
+    act(() => {
+      useTranscriptsStore.getState().apply(
+        AGENT_SESSION.id,
+        {
+          type: "item.updated",
+          threadId: "th-root",
+          turnId: "turn-1",
+          item: { ...activePlan, status: "completed", todos: [] },
+        },
+        3,
+        now,
+      );
+    });
+
+    expect(screen.queryByTestId("work-items-ai-todos")).toBeNull();
+    expect(screen.getByTestId("work-items-ai-todos-cleared").getAttribute("data-plan-state")).toBe(
+      "cleared",
+    );
+  });
+
+  it("displays pinned, humanProtected, and lastEditor badges, sends expectedRevision, and formats all 6 D23 conflict codes", async () => {
+    const protectedItem = {
+      id: "wi-prot-1",
+      sessionId: AGENT_SESSION.id,
+      projectId: AGENT_SESSION.projectId,
+      originTurnSeq: 1,
+      title: "사람이 보호한 항목",
+      assignee: null,
+      dependsOn: [],
+      verbatimConstraint: null,
+      status: "open" as const,
+      evidenceRef: null,
+      revision: 4,
+      pinned: true,
+      humanProtected: true,
+      lastEditor: "human" as const,
+      createdAt: "2026-12-26T12:00:00Z",
+      updatedAt: "2026-12-26T12:00:00Z",
+    };
+    const patchBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/work-items") && method === "GET") {
+        return jsonResponse({
+          sessionId: AGENT_SESSION.id,
+          workItems: [protectedItem],
+          completionAuthority: "af_run_done_only",
+          isRunDoneTruth: false,
+        });
+      }
+      if (url.endsWith("/work-items/wi-prot-1") && method === "PATCH") {
+        patchBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse(
+          { error: { code: "work_item_human_protected", message: "protected" } },
+          409,
+        );
+      }
+      return jsonResponse({
+        sessionId: AGENT_SESSION.id,
+        history: [],
+        isRunDoneTruth: false,
+        completionAuthority: "af_run_done_only",
+      });
+    });
+
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+
+    const row = await screen.findByTestId("work-item-row-wi-prot-1");
+    expect(row.getAttribute("data-pinned")).toBe("true");
+    expect(row.getAttribute("data-human-protected")).toBe("true");
+    expect(row.getAttribute("data-last-editor")).toBe("human");
+    expect(screen.getByTestId("work-item-pinned-wi-prot-1").textContent).toBe("고정");
+    expect(screen.getByTestId("work-item-protected-wi-prot-1").textContent).toBe("사람 보호");
+    expect(screen.getByTestId("work-item-last-editor-wi-prot-1").textContent).toBe(
+      "마지막 수정: 사람",
+    );
+
+    fireEvent.click(screen.getByTestId("work-item-start-wi-prot-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("work-items-error-code").textContent).toBe(
+        "work_item_human_protected",
+      );
+    });
+    expect(patchBodies[0]?.expectedRevision).toBe(4);
+
+    for (const [status, code] of [
+      [409, "work_item_revision_conflict"],
+      [409, "work_item_human_protected"],
+      [409, "work_item_terminal_locked"],
+      [409, "work_item_idempotency_mismatch"],
+      [409, "work_item_idempotency_conflict"],
+      [409, "work_item_dependency_incomplete"],
+      [400, "too_many_work_items"],
+      [400, "work_item_limit_exceeded"],
+    ] as const) {
+      const formatted = formatWorkItemError(new WorkItemApiError(status, code, "conflict"), true);
+      expect(formatted.code).toBe(code);
+      expect(formatted.message).toContain(code);
+      expect(formatted.message).not.toContain("지금 상태에서는 바꿀 수 없어요.");
+      if (status === 400) {
+        expect(formatted.message).toContain("최대 개수");
+      }
+    }
+  });
+
+  it("does not show cleared AI plan notice when an empty todo_list is failed or in_progress", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        sessionId: AGENT_SESSION.id,
+        workItems: [],
+        completionAuthority: "af_run_done_only",
+        isRunDoneTruth: false,
+      }),
+    );
+
+    const now = "2026-12-26T12:00:00Z";
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    await screen.findByTestId("work-items-empty");
+
+    for (const status of ["in_progress", "failed", "declined"] as const) {
+      act(() => {
+        useTranscriptsStore.getState().load(
+          {
+            session: { ...AGENT_SESSION, rootThreadId: "th-root" },
+            seq: 1,
+            threads: [
+              {
+                id: "th-root",
+                sessionId: AGENT_SESSION.id,
+                parentThreadId: null,
+                parentItemId: null,
+                title: null,
+                agentType: null,
+                createdAt: now,
+              },
+            ],
+            turns: [
+              {
+                id: "turn-1",
+                threadId: "th-root",
+                sessionId: AGENT_SESSION.id,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+                error: null,
+              },
+            ],
+            items: [
+              {
+                sessionId: AGENT_SESSION.id,
+                threadId: "th-root",
+                turnId: "turn-1",
+                position: 0,
+                item: {
+                  id: `todo-empty-${status}`,
+                  kind: "todo_list",
+                  status,
+                  todos: [],
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+            earlierTurns: 0,
+          },
+          { replace: true },
+        );
+      });
+      expect(screen.queryByTestId("work-items-ai-todos-cleared")).toBeNull();
+      expect(screen.queryByTestId("work-items-ai-todos")).toBeNull();
+    }
   });
 });

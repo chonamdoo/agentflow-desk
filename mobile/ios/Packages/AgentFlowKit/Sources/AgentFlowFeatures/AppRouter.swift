@@ -20,7 +20,6 @@ public enum AppRoute: Hashable, Sendable {
     case qaList
     case qaDetail(afRun: String, requestId: String, platform: QaPlatform?, attempt: Int?)
     case hostModeResume
-    case stopHandoff(runId: String, exitCode: Int?)
     case notifications
     case settings
     case workflowSettings
@@ -340,6 +339,11 @@ public final class AppRouter {
         }
         let index = self[keyPath: selectedPath].count - 1
         self[keyPath: selectedPath][index] = route
+    }
+
+    func follow(from expected: AppRoute, to route: AppRoute) {
+        guard self[keyPath: selectedPath].last == expected else { return }
+        push(route)
     }
 
     func pop() {

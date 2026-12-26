@@ -6,6 +6,7 @@ public struct ProviderDescriptorDTO: Decodable, Sendable {
     public let displayName: String?
     public let aliases: [String]?
     public let loginCommand: String?
+    public let capabilities: ProviderAccountCapabilities?
 }
 
 extension ProviderDirectory {

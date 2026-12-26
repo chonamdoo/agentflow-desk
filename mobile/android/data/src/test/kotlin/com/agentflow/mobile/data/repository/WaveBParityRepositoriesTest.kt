@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.ExternalConnectorState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IntegrationAuthKind
 import com.agentflow.mobile.core.model.McpPreviewStatus
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.BotIntegrationDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
@@ -13,10 +14,14 @@ import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
 import com.agentflow.mobile.core.network.dto.QaNodeDto
 import com.agentflow.mobile.core.network.dto.QaNodeSimulatorDto
 import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
+import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionsResponseDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
+import com.agentflow.mobile.core.network.dto.SessionQueueResponseDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -235,5 +240,63 @@ class WaveBParityRepositoriesTest {
         val err = usageRepo.load().exceptionOrNull()
         assertTrue(err?.message?.contains("invalid_datetime") == true)
         assertTrue(err?.message?.contains("날짜 또는 시각이 올바르지 않습니다") == true)
+    }
+
+    @Test
+    fun loadSessionAroundFetchesQueueAndPreservesTurnStates() = runTest {
+        val hostRepo = FakeHostRepository()
+        val parser = Json { ignoreUnknownKeys = true }
+        val windowDto = parser.decodeFromString(
+            SessionWindowResponseDto.serializer(),
+            """{"session":{"id":"s1"},"turns":[{"id":"t-new","status":"queued"}],""" +
+                """"items":[{"sessionId":"s1","threadId":"r","turnId":"t-new","position":20,""" +
+                """"item":{"id":"m-new","kind":"user_message","input":{"text":"대기"}}}],""" +
+                """"focused":{"turns":[{"id":"t-old","status":"cancelled"}],""" +
+                """"items":[{"sessionId":"s1","threadId":"r","turnId":"t-old","position":1,""" +
+                """"item":{"id":"m-old","kind":"user_message","input":{"text":"취소"}}}]},""" +
+                """"earlierTurns":5,"hasMoreTurns":true}""",
+        )
+        var queueCode = 200
+        var queueCalls = 0
+        val api = object : StubApiService() {
+            override suspend fun getSessionWindow(sessionId: String, itemId: String): Response<SessionWindowResponseDto> =
+                Response.success(windowDto)
+
+            override suspend fun getSessionQueue(sessionId: String): Response<SessionQueueResponseDto> {
+                queueCalls += 1
+                return when (queueCode) {
+                    200 -> Response.success(
+                        SessionQueueResponseDto(
+                            messages = listOf(
+                                QueuedMessageDto(
+                                    id = "q-1",
+                                    sessionId = sessionId,
+                                    input = Json.parseToJsonElement("""{"text":"다음 지시"}"""),
+                                    editable = true,
+                                ),
+                            ),
+                        ),
+                    )
+                    401 -> Response.error(401, "{}".toResponseBody("application/json".toMediaType()))
+                    else -> Response.error(queueCode, "{}".toResponseBody("application/json".toMediaType()))
+                }
+            }
+        }
+        val repo = ProjectSessionRepositoryImpl(hostRepo, api)
+        val detail = repo.loadSessionAround("s1", "m-old").getOrThrow()
+        assertEquals(1, queueCalls)
+        assertEquals(listOf("q-1"), detail.queuedMessages.map { it.messageId })
+        assertEquals("다음 지시", detail.queuedMessages.single().text)
+        assertEquals(SessionMessageTurnState.CANCELLED, detail.messages.first { it.messageId == "m-old" }.turnState)
+        assertEquals(SessionMessageTurnState.QUEUED, detail.messages.first { it.messageId == "m-new" }.turnState)
+
+        queueCode = 500
+        val fallback = repo.loadSessionAround("s1", "m-old").getOrThrow()
+        assertTrue(fallback.queuedMessages.isEmpty())
+        assertEquals(2, fallback.messages.size)
+
+        queueCode = 401
+        val authErr = repo.loadSessionAround("s1", "m-old").exceptionOrNull()
+        assertTrue(authErr is UnauthorizedSessionException)
     }
 }

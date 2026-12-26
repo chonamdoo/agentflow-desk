@@ -96,7 +96,7 @@ export function SetupPage() {
   const [step, setStep] = useState(0);
   const status = useSetupStatus({ staleTime: 60_000 });
   const ready = status.data?.ready ?? false;
-  const claudeInstalled = status.data?.checks.some((c) => c.id === "claude" && c.installed);
+  const claudeInstalled = status.data?.checks.some((c) => c.sdkRequired === true && c.installed);
   const sdk = useClaudeSdkStatus(claudeInstalled === true).data;
   const installSdk = useInstallClaudeSdk();
   const [waitingForSdk, setWaitingForSdk] = useState(false);
