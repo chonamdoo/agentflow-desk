@@ -41,13 +41,13 @@ async function apiJson<T>(
   return { status: res.status, json: (text ? JSON.parse(text) : null) as T };
 }
 
-function seedOpenPmWorkTask(home: string, projectId: string, pmSessionId: string) {
+function seedOpenPmWorkTask(home: string, projectId: string, pmSessionId: string, suffix = "1") {
   const db = new DatabaseSync(join(home, "agentflow.db"));
   const now = new Date().toISOString();
-  const planId = `plan-e2e-${Date.now()}`;
+  const planId = `plan-e2e-${Date.now()}-${suffix}`;
   const planSha = "0123456789abcdef";
   const noteId = `note-${planId}`;
-  const sliceId = `slice-open-${Date.now()}`;
+  const sliceId = `slice-open-${Date.now()}-${suffix}`;
   try {
     db.prepare(
       `INSERT INTO pm_swarm_notes (
@@ -144,7 +144,8 @@ test("archive and project removal dialogs show open PM work tasks against real s
     const pmSessionId = pmRes.json.session?.id ?? pmRes.json.sessionId ?? "";
     expect(pmSessionId).toBeTruthy();
 
-    const sliceId = seedOpenPmWorkTask(server.home, projectId, pmSessionId);
+    const sliceId = seedOpenPmWorkTask(server.home, projectId, pmSessionId, "session");
+    const projectSliceId = seedOpenPmWorkTask(server.home, projectId, pmSessionId, "project");
 
     const wtRes = await apiJson<{ session?: { id: string }; sessionId?: string }>(
       server.url,
@@ -281,9 +282,61 @@ test("archive and project removal dialogs show open PM work tasks against real s
       "session-3btn dark 1440",
     );
     await captureIfRequested(page, "session-archive-dark-1440.png");
-    await page.keyboard.press("Escape");
+
+    const keepResPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        res.url().endsWith(`/api/sessions/${wtSessionId}/archive`),
+    );
+    await headerDialog.getByTestId("archive-keep-work-tasks-btn").click();
+    const keepRes = await keepResPromise;
+    expect(keepRes.status()).toBeLessThan(300);
+    expect(keepRes.request().postDataJSON()?.workTasks).toBeUndefined();
     await expect(headerDialog).toBeHidden();
+    await expect(page.getByText(/대화를 보관했어요|Chat archived/)).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: /^(?:보관함 열기|Open the archive)$/ }),
+    ).toBeVisible();
+
+    const unarchiveRes = await apiJson(
+      server.url,
+      "POST",
+      `/sessions/${wtSessionId}/unarchive`,
+      server.token,
+      {},
+    );
+    expect(unarchiveRes.status).toBeLessThan(300);
+
     await setTheme(page, "light");
+    await page.goto(`${server.url}/sessions/${wtSessionId}`);
+    await page
+      .getByLabel(/더보기|More/)
+      .first()
+      .click();
+    await page.getByTestId("thread-archive-session").click();
+    const stopDialog = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
+    await expect(stopDialog).toBeVisible();
+    const stopResPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        res.url().endsWith(`/api/sessions/${wtSessionId}/archive`),
+    );
+    await stopDialog.getByTestId("archive-stop-work-tasks-btn").click();
+    const stopRes = await stopResPromise;
+    expect(stopRes.status()).toBeLessThan(300);
+    expect(stopRes.request().postDataJSON()).toMatchObject({ workTasks: "stop" });
+    await expect(stopDialog).toBeHidden();
+
+    const sessionStopDb = new DatabaseSync(join(server.home, "agentflow.db"));
+    try {
+      const row = sessionStopDb
+        .prepare("SELECT stopped_at FROM pm_swarm_slices WHERE slice_id = ?")
+        .get(sliceId) as { stopped_at?: string | null } | undefined;
+      expect(row?.stopped_at).toBeTruthy();
+    } finally {
+      sessionStopDb.close();
+    }
+
     await openProjectInSidebar(page, server, projectId);
 
     await group.locator("a").first().hover();
@@ -291,7 +344,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     const dialog = page.getByTestId(`archive-project-dialog-${projectId}`);
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByTestId(`open-work-task-${sliceId}`)).toBeVisible();
+    await expect(dialog.getByTestId(`open-work-task-${projectSliceId}`)).toBeVisible();
     await expect(dialog.getByTestId("archive-project-stop-work-tasks-btn")).toContainText(
       "모두 멈추고 프로젝트 제거하기",
     );
@@ -321,7 +374,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
     try {
       const row = db
         .prepare("SELECT stopped_at FROM pm_swarm_slices WHERE slice_id = ?")
-        .get(sliceId) as { stopped_at?: string | null } | undefined;
+        .get(projectSliceId) as { stopped_at?: string | null } | undefined;
       expect(row?.stopped_at).toBeTruthy();
     } finally {
       db.close();

@@ -658,17 +658,15 @@ export function ThreadHeader({
             onClose={() => setDeleteOpen(false)}
           />
         ) : null}
-        {session.projectId ? (
-          <ArchiveSessionDialog
-            sessionId={session.id}
-            projectId={session.projectId}
-            title={session.title ?? session.purpose}
-            session={session}
-            active
-            open={archiveOpen}
-            onOpenChange={setArchiveOpen}
-          />
-        ) : null}
+        <ArchiveSessionDialog
+          sessionId={session.id}
+          projectId={session.projectId}
+          title={session.title ?? session.purpose}
+          session={session}
+          active
+          open={archiveOpen}
+          onOpenChange={setArchiveOpen}
+        />
         {fresh.dialog}
       </div>
     </header>

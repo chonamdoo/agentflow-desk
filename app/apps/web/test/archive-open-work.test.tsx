@@ -1,5 +1,12 @@
 import type { Session, WorkTasksView } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -9,7 +16,8 @@ import {
 import { ArchiveProjectDialog } from "@/components/shell/sidebar/archive-project-dialog";
 import { ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
-import { ApiRequestError } from "@/lib/api";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ApiRequestError, ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import type { SessionActions } from "@/lib/session-actions";
@@ -675,6 +683,122 @@ describe("archive and project removal with open work tasks (#2778)", () => {
       });
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+
+  it("shows archiveChatDone with openArchive action when worktree status is none, and omits it for null projectId", async () => {
+    const successSpy = vi.spyOn(toast, "success");
+    try {
+      const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+      const projSession: Session = {
+        ...baseSession,
+        id: "proj-archive-toast",
+        role: "agent",
+        title: "Project chat",
+        status: "idle",
+        archivedAt: null,
+      };
+      const everydaySession: Session = {
+        ...baseSession,
+        id: "everyday-archive-null-proj",
+        projectId: null,
+        role: "agent",
+        title: "Everyday chat",
+        status: "idle",
+        archivedAt: null,
+      };
+      const nextSnapshot = { ...snapshot, sessions: [projSession, everydaySession] };
+      client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+      client.getSessionWorkTasks = vi.fn().mockResolvedValue(null);
+      client.archiveSession = vi.fn(async (id: string) => ({
+        session: {
+          ...(id === projSession.id ? projSession : everydaySession),
+          archivedAt: new Date().toISOString(),
+        },
+        worktree: { status: "none" as const, message: null },
+      }));
+
+      const first = renderWithClient(
+        <ArchiveSessionDialog
+          sessionId={projSession.id}
+          projectId={project.id}
+          title={projSession.title ?? projSession.purpose}
+          session={projSession}
+          open
+          onOpenChange={() => undefined}
+        />,
+        client,
+        { withRouter: true },
+      );
+      first.queryClient.setQueryData(snapshotKey, nextSnapshot);
+      const firstConfirmBtn = (await screen.findByTestId(
+        "confirm-task-delete-btn",
+      )) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(firstConfirmBtn.disabled).toBe(false);
+      });
+      fireEvent.click(firstConfirmBtn);
+      await waitFor(() => {
+        expect(successSpy).toHaveBeenCalledWith(
+          expect.stringMatching(/대화를 보관했어요|Chat archived/),
+          expect.objectContaining({
+            action: expect.objectContaining({
+              label: expect.stringMatching(/보관함 열기|Open the archive/),
+            }),
+          }),
+        );
+      });
+      first.unmount();
+      successSpy.mockClear();
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      queryClient.setQueryData(snapshotKey, nextSnapshot);
+      const router = createRouter({
+        routeTree: createRootRoute({
+          component: () => (
+            <ArchiveSessionDialog
+              sessionId={everydaySession.id}
+              projectId={null}
+              title={everydaySession.title ?? everydaySession.purpose}
+              session={everydaySession}
+              active
+              open
+              onOpenChange={() => undefined}
+            />
+          ),
+        }),
+        history: createMemoryHistory({
+          initialEntries: [`/sessions/${everydaySession.id}`],
+        }),
+      });
+      const second = render(
+        <ClientProvider client={client}>
+          <QueryClientProvider client={queryClient}>
+            <TooltipProvider>
+              <RouterProvider router={router} />
+            </TooltipProvider>
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+      const secondConfirmBtn = (await screen.findByTestId(
+        "confirm-task-delete-btn",
+      )) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(secondConfirmBtn.disabled).toBe(false);
+      });
+      fireEvent.click(secondConfirmBtn);
+      await waitFor(() => {
+        expect(successSpy).toHaveBeenCalledWith(
+          expect.stringMatching(/대화를 보관했어요|Chat archived/),
+          undefined,
+        );
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe("/");
+      });
+      second.unmount();
+    } finally {
+      successSpy.mockRestore();
     }
   });
 });

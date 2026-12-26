@@ -178,7 +178,7 @@ export function ArchiveSessionDialog({
   onOpenChange,
 }: {
   readonly sessionId: string;
-  readonly projectId: string;
+  readonly projectId: string | null;
   readonly title: string;
   readonly session?: Session;
   readonly active?: boolean;
@@ -243,6 +243,25 @@ export function ArchiveSessionDialog({
         : s,
     );
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    if (archived.worktree.status === "none" || archived.worktree.status === "removed") {
+      toast.success(
+        t("sidebar.archiveChatDone"),
+        projectId
+          ? {
+              action: {
+                label: t("sidebar.openArchive"),
+                onClick: () =>
+                  void navigate({
+                    to: "/projects/$projectId",
+                    params: { projectId },
+                    search: { tab: "work", archived: true },
+                  }),
+              },
+            }
+          : undefined,
+      );
+      return;
+    }
     announceArchive(archived, {
       undo: () => {
         if (isClientDisconnected()) {
@@ -307,7 +326,11 @@ export function ArchiveSessionDialog({
       onOpenChange(false);
       applyArchivedResult(archived, workTasks);
       if (active) {
-        void navigate({ to: "/projects/$projectId", params: { projectId } });
+        if (projectId) {
+          void navigate({ to: "/projects/$projectId", params: { projectId } });
+        } else {
+          void navigate({ to: "/" });
+        }
       }
     } catch (error) {
       const notStopped = isWorkTasksNotStoppedError(error);
