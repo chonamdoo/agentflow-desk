@@ -1168,7 +1168,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             }
         )
         await fulfillment(of: [failExp], timeout: 2.0)
-        XCTAssertEqual(recordedFailure, "offline")
+        XCTAssertEqual(recordedFailure, DomainError.networkFailure("offline").userFacingMessageKo)
         XCTAssertEqual(defaults.object(forKey: DevicePreferences.quietEnabledKey) as? Bool, false)
         XCTAssertEqual(coordinator.lastSentKey?.quietHours.enabled, true)
 
