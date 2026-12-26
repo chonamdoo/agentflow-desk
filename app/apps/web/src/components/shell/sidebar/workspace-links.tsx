@@ -9,6 +9,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Hotkey } from "@/components/common/bits";
 import { useI18n } from "@/lib/i18n";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -65,6 +66,12 @@ export function SidebarFilter({
         placeholder={t("nav.filterProjects")}
         value={filter}
         onChange={(event) => setFilter(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && isImeComposingEvent(event)) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
       />
       <Hotkey
         keys={formatCombo(shortcut("filterSidebar").combo)}

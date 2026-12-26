@@ -43,17 +43,19 @@ describe("QueuedMessages", () => {
         <QueuedMessages session={session({ provider })} running={false} />,
         withQueue({ list: async () => items, sendNow }),
       );
-      const second = (await screen.findAllByTestId("queued-message"))[1] as HTMLElement;
-      const send = within(second).getByRole("button", { name: /^(Send now|지금 보내기)$/ });
+      const toggle = await screen.findByTestId("queued-waiting-toggle");
+      fireEvent.click(toggle);
+      const firstRow = screen.getAllByTestId("queued-message")[0] as HTMLElement;
+      const send = within(firstRow).getByRole("button", { name: /^(Send now|지금 보내기)$/ });
       expect(send.getAttribute("title")).toMatch(/^(Send now|지금 보내기)$/);
       fireEvent.click(send);
       await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
-      expect(sendNow).toHaveBeenCalledExactlyOnceWith("s-q", "b");
-      expect(screen.getByText("left first")).toBeTruthy();
+      expect(sendNow).toHaveBeenCalledExactlyOnceWith("s-q", "a");
+      expect(screen.getByText("left second")).toBeTruthy();
     },
   );
 
-  it("edits inline and deletes", async () => {
+  it("collapses earlier messages, edits inline, cancels and restores draft", async () => {
     let items = [queued("a", "first"), queued("b", "second")];
     const edit = vi.fn(async (_s: string, id: string, text: string) => {
       items = items.map((m) => (m.id === id ? { ...m, input: { ...m.input, text } } : m));
@@ -62,10 +64,14 @@ describe("QueuedMessages", () => {
     const remove = vi.fn(async (_s: string, id: string) => {
       items = items.filter((m) => m.id !== id);
     });
+    useComposerStore.getState().setText("s-q", "");
     renderWithClient(
       <QueuedMessages session={session()} running />,
       withQueue({ list: async () => items, edit, remove }),
     );
+    expect(await screen.findAllByTestId("queued-message")).toHaveLength(1);
+    expect(screen.getByTestId("queued-send-now-warning")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("queued-waiting-toggle"));
     const [first] = await screen.findAllByTestId("queued-message");
     fireEvent.click(within(first as HTMLElement).getByRole("button", { name: /^(Edit|수정)$/ }));
     const box = screen.getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ });
@@ -74,10 +80,11 @@ describe("QueuedMessages", () => {
     await screen.findByText("first, but better");
     expect(edit).toHaveBeenCalledWith("s-q", "a", "first, but better");
 
-    const second = screen.getAllByTestId("queued-message")[1] as HTMLElement;
-    fireEvent.click(within(second).getByRole("button", { name: /^(Delete|삭제)$/ }));
+    const latest = screen.getAllByTestId("queued-message")[1] as HTMLElement;
+    fireEvent.click(within(latest).getByTestId("queued-cancel-btn"));
     await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
     expect(remove).toHaveBeenCalledWith("s-q", "b");
+    expect(getDraft(useComposerStore.getState(), "s-q").text).toBe("second");
   });
 
   it("says so when delivery took the message first (409)", async () => {
@@ -91,7 +98,7 @@ describe("QueuedMessages", () => {
       <QueuedMessages session={session()} running />,
       withQueue({ list: async () => items, remove }),
     );
-    fireEvent.click(await screen.findByRole("button", { name: /^(Delete|삭제)$/ }));
+    fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
     await waitFor(() => expect(error).toHaveBeenCalledWith("This message was already sent"));
     await waitFor(() => expect(screen.queryByTestId("queued-message")).toBeNull());
   });

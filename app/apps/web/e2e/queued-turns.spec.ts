@@ -185,10 +185,8 @@ test("a real approval holds one editable queue until delivery", async ({ page },
     for (const tag of ["ONE", "TWO", "THREE"]) {
       expect((await send(page, tag)).sessionId).toBe(started.sessionId);
     }
+    await page.getByTestId("queued-waiting-toggle").click();
     await expect(rows).toHaveCount(3);
-    for (const [index, position] of ["Next", "2nd", "3rd"].entries()) {
-      await expect(rows.nth(index)).toContainText(position);
-    }
     const before = await queue();
     expect(before.map((row) => row.input.text)).toEqual(["AFX-ONE", "AFX-TWO", "AFX-THREE"]);
     expect(new Set(before.map((row) => row.id)).size).toBe(3);
@@ -196,6 +194,7 @@ test("a real approval holds one editable queue until delivery", async ({ page },
     await waiting();
     await page.screenshot({ path: info.outputPath("held.png") });
     await page.reload();
+    await page.getByTestId("queued-waiting-toggle").click();
     await expect(rows).toHaveCount(3);
     await waiting();
     await rows
@@ -212,10 +211,10 @@ test("a real approval holds one editable queue until delivery", async ({ page },
       .click();
     await expect(rows.nth(0)).toContainText("AFX-EDITED");
     await waiting();
-    await rows
-      .nth(1)
-      .getByRole("button", { name: /^(Delete|삭제)$/ })
-      .click();
+    await rows.nth(1).getByTestId("queued-cancel-btn").click();
+    const field = page.getByLabel("Message", { exact: true });
+    await expect(field).toHaveValue("AFX-TWO");
+    await field.fill("");
     await expect(rows).toHaveCount(2);
     await expect(rows.nth(1)).toContainText("AFX-THREE");
     expect((await queue()).map((row) => row.id)).toEqual([before[0]?.id, before[2]?.id]);
@@ -223,6 +222,7 @@ test("a real approval holds one editable queue until delivery", async ({ page },
     await waiting();
     await page.screenshot({ path: info.outputPath("edited.png") });
     await page.reload();
+    await page.getByTestId("queued-waiting-toggle").click();
     await expect(rows).toHaveCount(2);
     await expect(rows.nth(0)).toContainText("AFX-EDITED");
     await expect(rows.nth(1)).toContainText("AFX-THREE");
@@ -325,7 +325,7 @@ test("Home-bound queued PM turn hides Edit, rejects PATCH, and keeps Delete", as
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("AFX-BOUNDNEXT");
     await expect(row.getByRole("button", { name: /^(Edit|수정)$/ })).toHaveCount(0);
-    await expect(row.getByRole("button", { name: /^(Delete|삭제)$/ })).toHaveCount(1);
+    await expect(row.getByTestId("queued-cancel-btn")).toHaveCount(1);
     await page.screenshot({ path: info.outputPath("home-bound-queued-light.png") });
     await page.evaluate(() => document.documentElement.classList.add("dark"));
     await page.screenshot({ path: info.outputPath("home-bound-queued-dark.png") });

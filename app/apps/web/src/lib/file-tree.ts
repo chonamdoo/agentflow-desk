@@ -28,6 +28,7 @@ export function buildFileTree(
       path: e.path,
       kind: e.kind,
       ...(e.kind === "dir" ? { children: [] } : {}),
+      ...(typeof e.isExecutable === "boolean" ? { isExecutable: e.isExecutable } : {}),
     };
     const badge = badges.get(e.path);
     if (badge) node.status = badge;

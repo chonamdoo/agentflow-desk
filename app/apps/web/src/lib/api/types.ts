@@ -44,6 +44,7 @@ export interface FileNode {
   children?: FileNode[];
   /** Git status in the worktree. */
   status?: "added" | "modified" | "deleted";
+  isExecutable?: boolean;
 }
 
 export interface MentionCandidate {
