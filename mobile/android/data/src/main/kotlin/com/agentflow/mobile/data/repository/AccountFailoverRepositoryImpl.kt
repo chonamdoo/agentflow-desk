@@ -35,7 +35,7 @@ class AccountFailoverRepositoryImpl @Inject constructor(
         val activeHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val (snapRes, settingsDto, accountsRes, limits) = coroutineScope {
             val snapDeferred = async { api.getSnapshot() }
-            val accountsDeferred = async { api.getProviderAccounts() }
+            val accountsDeferred = async { runSuspendCatching { api.getProviderAccounts() } }
             val limitsDeferred = async { runSuspendCatching { api.getUsageLimits() }.getOrNull()?.body()?.windows.orEmpty() }
             val snap = snapDeferred.await()
             if (snap.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
@@ -45,7 +45,7 @@ class AccountFailoverRepositoryImpl @Inject constructor(
                 if (!res.isSuccessful) throw IllegalStateException(parseApiError(res.errorBody()?.string())?.message ?: "설정을 불러오지 못했습니다 (HTTP ${res.code()})")
                 res.body() ?: DeskSettingsDto()
             }
-            val accounts = accountsDeferred.await()
+            val accounts = accountsDeferred.await().getOrThrow()
             if (accounts.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
             if (!accounts.isSuccessful) throw IllegalStateException(parseApiError(accounts.errorBody()?.string())?.message ?: "프로바이더 계정을 불러오지 못했습니다 (HTTP ${accounts.code()})")
             FailoverReads(snap, resolvedSettings, accounts, limitsDeferred.await())
