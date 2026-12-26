@@ -748,7 +748,7 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
         "read-only hook discovery/guidance must never execute hook commands"
     );
 
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 async fn run_project_session(
@@ -966,7 +966,7 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
     )
     .await;
 
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -1153,7 +1153,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
     )
     .await;
 
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -1503,7 +1503,7 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
     )
     .await;
 
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -2414,5 +2414,5 @@ async fn integrated_compaction_resume_preserves_instructions_and_hooks_while_bot
     }))
     .await;
 
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(root);
 }

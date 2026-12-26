@@ -2876,7 +2876,8 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
 
 #[test]
 fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
-    assert!(!cfg!(feature = "synthetic-provider"));
+    let synthetic_enabled = cfg!(feature = "synthetic-provider");
+    assert!(!synthetic_enabled);
     assert!(SupportedProvider::from_id("synthetic").is_err());
     assert!(SupportedProvider::from_id("synthetic-cli").is_err());
     assert!(
