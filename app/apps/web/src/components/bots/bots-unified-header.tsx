@@ -56,6 +56,7 @@ export interface BotsUnifiedHeaderProps {
   readonly openCreateRoomTriggerRef: RefObject<HTMLButtonElement | null>;
   readonly actionsTriggerRef?: RefObject<HTMLButtonElement | null>;
   readonly openingDialogRef?: RefObject<boolean>;
+  readonly afterMenuCloseFocusRef?: RefObject<(() => void) | null>;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenCreateBot: () => void;
   readonly onBackToList: () => void;
@@ -78,6 +79,7 @@ export function BotsUnifiedHeader({
   openCreateRoomTriggerRef,
   actionsTriggerRef: externalActionsTriggerRef,
   openingDialogRef: externalOpeningDialogRef,
+  afterMenuCloseFocusRef,
   onOpenCreateRoom,
   onOpenCreateBot,
   onBackToList,
@@ -386,6 +388,9 @@ export function BotsUnifiedHeader({
                 if (openingDialogRef.current) {
                   event.preventDefault();
                   openingDialogRef.current = false;
+                  const focusTarget = afterMenuCloseFocusRef?.current;
+                  if (afterMenuCloseFocusRef) afterMenuCloseFocusRef.current = null;
+                  focusTarget?.();
                 }
               }}
             >

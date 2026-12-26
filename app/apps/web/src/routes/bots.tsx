@@ -615,6 +615,7 @@ function ScopedBotsPage({
   const openCreateRoomTriggerRef = useRef<HTMLButtonElement>(null);
   const ambientActionsTriggerRef = useRef<HTMLButtonElement>(null);
   const headerOpeningDialogRef = useRef(false);
+  const headerAfterCloseFocusRef = useRef<(() => void) | null>(null);
   const roomCreateAttempt = useRef(0);
   const releaseRoomCreate = useRef<(() => void) | null>(null);
   const closeRoomCreate = useCallback(() => {
@@ -2467,9 +2468,11 @@ function ScopedBotsPage({
       {activeView === "bot" ? (
         <BotWorkspace
           {...botWorkspaceProps}
-          onBeforeOpenOverlay={() => {
+          onBeforeOpenOverlay={(afterClose) => {
             headerOpeningDialogRef.current = true;
+            headerAfterCloseFocusRef.current = afterClose ?? null;
           }}
+          searchReturnFocusRef={ambientActionsTriggerRef}
           renderBotChrome={({
             header,
             botMenuItems,
@@ -2494,6 +2497,7 @@ function ScopedBotsPage({
                 openCreateRoomTriggerRef={openCreateRoomTriggerRef}
                 actionsTriggerRef={ambientActionsTriggerRef}
                 openingDialogRef={headerOpeningDialogRef}
+                afterMenuCloseFocusRef={headerAfterCloseFocusRef}
                 onOpenCreateRoom={openRoomCreate}
                 onOpenCreateBot={openCreateBotModal}
                 onBackToList={handleBackToList}

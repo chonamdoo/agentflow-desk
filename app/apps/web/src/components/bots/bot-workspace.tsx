@@ -22,6 +22,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
@@ -595,7 +596,8 @@ export interface BotWorkspaceProps {
   readonly loadError?: string | null;
   readonly retrying?: boolean;
   readonly onRetryLoad?: () => void;
-  readonly onBeforeOpenOverlay?: () => void;
+  readonly onBeforeOpenOverlay?: (afterClose?: () => void) => void;
+  readonly searchReturnFocusRef?: RefObject<HTMLElement | null>;
   readonly renderBotChrome?: (args: {
     readonly header: ReactNode;
     readonly botMenuItems: ReactNode;
@@ -1402,6 +1404,7 @@ export function BotWorkspace({
   retrying = false,
   onRetryLoad,
   onBeforeOpenOverlay,
+  searchReturnFocusRef,
   renderBotChrome,
   onOpenCodingSessionPrefill,
 }: BotWorkspaceProps) {
@@ -3929,7 +3932,7 @@ export function BotWorkspace({
         <DropdownMenuItem
           className="md:hidden"
           onSelect={() => {
-            onBeforeOpenOverlay?.();
+            onBeforeOpenOverlay?.(() => messageSearchRef.current?.focusInput());
             messageSearchRef.current?.open();
           }}
         >
@@ -4038,6 +4041,7 @@ export function BotWorkspace({
                 feed={botRunsListRef}
                 hasOlder={Boolean(hasOlderMessages)}
                 triggerClassName="max-md:hidden"
+                returnFocusTo={searchReturnFocusRef}
                 badges={
                   <>
                     <span
