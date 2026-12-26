@@ -1,6 +1,10 @@
 import type { BrowserServerMessage } from "@codeden/contracts";
 import { afterEach, expect, it, vi } from "vitest";
-import { runBoxing, runVisualDecision } from "@/components/workbench/browser/visual-decision";
+import {
+  decisionModels,
+  runBoxing,
+  runVisualDecision,
+} from "@/components/workbench/browser/visual-decision";
 import type { BrowserChannel } from "@/lib/api/feature-apis";
 
 const selection = {
@@ -53,7 +57,16 @@ function fixture(
         { openChannel: () => channel },
         selection,
         mode === "plan"
-          ? { ...selection, model: { ...selection.model, provider: "agy", model: "gemini-4-neon" } }
+          ? {
+              ...selection,
+              model: {
+                ...selection.model,
+                provider: "agy",
+                model: "gemini-4-neon",
+                supportsBoxing: true,
+                supportsHorizontal: false,
+              },
+            }
           : undefined,
         cancel.signal,
         applied,
@@ -240,4 +253,45 @@ it.each([
   await expect(f.result).rejects.toThrow("video_unavailable");
   expect(f.decision.mock.calls).toEqual([[{ type: "decision.observe", game: "live" }]]);
   expect(f.close).toHaveBeenCalledOnce();
+});
+
+it("filters decisionModels using server supportsBoxing and supportsHorizontal flags", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValueOnce(
+      Response.json({
+        models: [
+          {
+            provider: "aurora",
+            accountId: "host:aurora",
+            model: "aurora-box",
+            label: "Aurora Box",
+            efforts: [],
+            supportsBoxing: true,
+            supportsHorizontal: false,
+          },
+          {
+            provider: "aurora",
+            accountId: "host:aurora",
+            model: "aurora-horiz",
+            label: "Aurora Horiz",
+            efforts: [],
+            supportsBoxing: false,
+            supportsHorizontal: true,
+          },
+          {
+            provider: "aurora",
+            accountId: "host:aurora",
+            model: "aurora-text-only",
+            label: "Aurora Text",
+            efforts: [],
+            supportsBoxing: false,
+            supportsHorizontal: false,
+          },
+        ],
+      }),
+    ),
+  );
+  const models = await decisionModels("http://localhost", "bot", new AbortController().signal);
+  expect(models.map((m) => m.model)).toEqual(["aurora-box", "aurora-horiz"]);
 });

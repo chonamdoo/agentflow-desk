@@ -510,6 +510,27 @@ impl WorkingCardData {
             1.0
         }
     }
+
+    pub fn is_auth_expired(&self) -> bool {
+        self.visual_state == WorkingVisualState::Failed
+            && self
+                .note
+                .as_ref()
+                .and_then(|note| note.lead.as_deref())
+                .is_some_and(|lead| lead == AUTH_EXPIRED_LEAD)
+    }
+
+    pub fn note_dismiss_key_with_turn(&self, turn_key: &str) -> Option<String> {
+        if !matches!(
+            self.visual_state,
+            WorkingVisualState::Stopped | WorkingVisualState::Failed
+        ) {
+            return None;
+        }
+        let note = self.note.as_ref()?;
+        let lead = note.lead.as_deref().unwrap_or("");
+        Some(format!("{}:{turn_key}:{lead}:{}", self.id, note.body))
+    }
 }
 
 pub type WorkingActionHandler = Arc<dyn Fn(&mut gpui::App) + Send + Sync>;
@@ -521,6 +542,8 @@ pub struct WorkingCardCallbacks {
     pub on_retry: Option<WorkingActionHandler>,
     pub on_toggle_details: Option<WorkingActionHandler>,
     pub on_copy_command: Option<WorkingCopyHandler>,
+    pub on_relogin: Option<WorkingActionHandler>,
+    pub on_dismiss: Option<WorkingActionHandler>,
 }
 
 #[derive(Clone)]
@@ -590,6 +613,24 @@ pub fn default_stopped_note() -> WorkingNote {
 }
 
 pub const AUTH_REQUIRED_ERROR_CODE: &str = "auth_required";
+pub const AUTH_EXPIRED_LEAD: &str = "프로바이더 로그인이 만료되었습니다.";
+
+pub fn default_stopped_note_with_reason(reason: Option<&str>) -> WorkingNote {
+    let cleaned = reason.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        crate::ui_components::nara::humanize_stalled_reason(
+            s,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+    });
+    match cleaned {
+        Some(detail) => WorkingNote {
+            kind: WorkingNoteKind::Info,
+            lead: Some("여기까지 끝내고 멈췄습니다.".to_string()),
+            body: format!("멈춘 이유: {detail}"),
+        },
+        None => default_stopped_note(),
+    }
+}
 
 pub fn is_auth_expired_error_message(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
@@ -625,12 +666,18 @@ pub fn default_failed_note_with_code(code: Option<&str>, reason: Option<&str>) -
         };
         return WorkingNote {
             kind: WorkingNoteKind::Bad,
-            lead: Some("프로바이더 로그인이 만료되었습니다.".to_string()),
+            lead: Some(AUTH_EXPIRED_LEAD.to_string()),
             body,
         };
     }
     let detail = trimmed
-        .map(|s| format!("{s} 다시 하기를 누르면 같은 자리에서 이어서 합니다."))
+        .map(|s| {
+            let humanized = crate::ui_components::nara::humanize_stalled_reason(
+                s,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            );
+            format!("{humanized} 다시 하기를 누르면 같은 자리에서 이어서 합니다.")
+        })
         .unwrap_or_else(|| {
             "무엇이 실패했는지 그대로 남겼습니다. 다시 하기를 누르면 같은 자리에서 이어서 합니다."
                 .to_string()
@@ -1378,6 +1425,51 @@ fn render_working_card_observed(
             && let Some(note) = data.note.as_ref()
         {
             details_rail = details_rail.child(render_note_bar(note, palette, probe.clone()));
+            let can_relogin = data.is_auth_expired() && callbacks.on_relogin.is_some();
+            let can_dismiss = matches!(
+                data.visual_state,
+                WorkingVisualState::Stopped | WorkingVisualState::Failed
+            ) && callbacks.on_dismiss.is_some();
+            if can_relogin || can_dismiss {
+                let mut action_row = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(space::S2U));
+                if can_relogin && let Some(on_relogin) = callbacks.on_relogin.clone() {
+                    let btn_id = SharedString::from(format!("wk-relogin-{}", data.id));
+                    action_row = action_row.child(
+                        crate::ui_components::nara::nara_action_button(
+                            btn_id,
+                            "다시 로그인",
+                            true,
+                            false,
+                            palette,
+                        )
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_relogin(cx);
+                        }),
+                    );
+                }
+                if can_dismiss && let Some(on_dismiss) = callbacks.on_dismiss.clone() {
+                    let btn_id = SharedString::from(format!("wk-dismiss-{}", data.id));
+                    action_row = action_row.child(
+                        crate::ui_components::nara::nara_action_button(
+                            btn_id, "닫기", false, false, palette,
+                        )
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_dismiss(cx);
+                        }),
+                    );
+                }
+                details_rail = details_rail.child(action_row);
+            }
         }
 
         if data.shows_details() {
@@ -2462,6 +2554,28 @@ mod tests {
 
         let non_auth = default_failed_note_with_code(Some("cli_error"), Some("token expired"));
         assert_eq!(non_auth.lead.as_deref(), Some("명령이 실패했습니다."));
+
+        let mut card = sample_card(
+            WorkingHeaderKind::Plain,
+            WorkingStage::Done,
+            WorkingVisualState::Failed,
+        );
+        card.note = Some(auth);
+        assert!(card.is_auth_expired());
+        assert!(card.note_dismiss_key_with_turn("turn-1").is_some());
+
+        let stopped = default_stopped_note_with_reason(Some("attach_stalled"));
+        assert!(stopped.body.contains("멈춘 이유:"));
+        assert!(stopped.body.contains("진행이 없어서 멈췄어요."));
+        assert!(!stopped.body.contains("attach_stalled"));
+
+        let failed_stalled = default_failed_note_with_code(
+            Some("cli_error"),
+            Some("attach_stalled: provider exited 137"),
+        );
+        assert!(failed_stalled.body.contains("진행이 없어서 멈췄어요."));
+        assert!(failed_stalled.body.contains("provider exited 137"));
+        assert!(!failed_stalled.body.contains("attach_stalled"));
     }
 
     #[test]

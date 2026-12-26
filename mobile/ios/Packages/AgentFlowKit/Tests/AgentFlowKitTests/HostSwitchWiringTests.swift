@@ -3,12 +3,71 @@
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Factory
+import os
 import SwiftUI
 import XCTest
 
 private struct IdleRealtimeClient: RoomRealtimeClient {
     func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent> { AsyncStream { $0.finish() } }
     func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> { AsyncStream { $0.finish() } }
+}
+
+private actor GatedUsageRepository: UsageRepository {
+    private let stale: UsageOverview
+    private let fresh: UsageOverview
+    private var callCount = 0
+    private var firstEntered = false
+    private var firstReleased = false
+    private var firstReturned = false
+    private(set) var firstCallWasCancelled = false
+    private var firstEnteredWaiter: CheckedContinuation<Void, Never>?
+    private var firstReleaseWaiter: CheckedContinuation<Void, Never>?
+    private var firstReturnedWaiter: CheckedContinuation<Void, Never>?
+
+    init(stale: UsageOverview, fresh: UsageOverview) {
+        self.stale = stale
+        self.fresh = fresh
+    }
+
+    func fetchUsage(now: Date) async throws -> UsageOverview {
+        callCount += 1
+        if callCount == 1 {
+            firstEntered = true
+            firstEnteredWaiter?.resume()
+            firstEnteredWaiter = nil
+            if !firstReleased {
+                await withCheckedContinuation { continuation in
+                    firstReleaseWaiter = continuation
+                }
+            }
+            firstCallWasCancelled = Task.isCancelled
+            firstReturned = true
+            firstReturnedWaiter?.resume()
+            firstReturnedWaiter = nil
+            return stale
+        }
+        return fresh
+    }
+
+    func waitForFirstCall() async {
+        if firstEntered { return }
+        await withCheckedContinuation { continuation in
+            firstEnteredWaiter = continuation
+        }
+    }
+
+    func releaseFirstCall() {
+        firstReleased = true
+        firstReleaseWaiter?.resume()
+        firstReleaseWaiter = nil
+    }
+
+    func waitForFirstReturn() async {
+        if firstReturned { return }
+        await withCheckedContinuation { continuation in
+            firstReturnedWaiter = continuation
+        }
+    }
 }
 
 @MainActor
@@ -232,6 +291,79 @@ final class HostSwitchWiringTests: XCTestCase {
         XCTAssertFalse(validScope.isCurrent)
         validScope.limit { (_: Int) in delivered += 1 }(3)
         XCTAssertEqual(delivered, 1)
+    }
+
+    private func waitForUsageState(
+        _ store: UsageStore,
+        until predicate: @MainActor (UsageState) -> Bool
+    ) async {
+        while !predicate(store.state) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                withObservationTracking {
+                    _ = store.state
+                } onChange: {
+                    let shouldResume = resumed.withLock { flag in
+                        if flag { return false }
+                        flag = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    func testLateFirstUsageResponseDoesNotOverwriteNewerLoad() async throws {
+        let (desk, _) = try await prepare()
+        let stale = UsageOverview(
+            rangeFrom: "2026-11-26",
+            rangeTo: "2026-12-25",
+            timezone: "UTC",
+            totalCostUsd: 11.0,
+            averagePerDayUsd: 0.5,
+            dailyUsd: [11.0],
+            dailyLabels: ["2026-12-25"],
+            billedBySubscription: false,
+            limits: [],
+            budgets: []
+        )
+        let fresh = UsageOverview(
+            rangeFrom: "2026-11-26",
+            rangeTo: "2026-12-25",
+            timezone: "UTC",
+            totalCostUsd: 22.0,
+            averagePerDayUsd: 1.0,
+            dailyUsd: [22.0],
+            dailyLabels: ["2026-12-25"],
+            billedBySubscription: false,
+            limits: [],
+            budgets: []
+        )
+        let stub = GatedUsageRepository(stale: stale, fresh: fresh)
+        Container.shared.usageRepository.register { stub }
+        let stores = AppStores(receivesSystemNotifications: false)
+        stores.connection.send(.loaded(profiles: [desk.profile], activeId: desk.profile.id, vpn: stores.connection.state.vpnStatus))
+
+        stores.usage.send(.load)
+        await stub.waitForFirstCall()
+
+        stores.usage.send(.load)
+        await waitForUsageState(stores.usage) { $0.overview == fresh && !$0.isLoading }
+
+        await stub.releaseFirstCall()
+        await stub.waitForFirstReturn()
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        let firstCancelled = await stub.firstCallWasCancelled
+        XCTAssertTrue(firstCancelled)
+        XCTAssertEqual(stores.usage.state.overview, fresh)
+        XCTAssertFalse(stores.usage.state.isLoading)
+        XCTAssertNil(stores.usage.state.errorMessage)
     }
 }
 #endif

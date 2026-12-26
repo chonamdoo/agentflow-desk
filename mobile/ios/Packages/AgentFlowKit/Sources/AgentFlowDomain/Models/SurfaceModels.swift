@@ -59,6 +59,7 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let isApproval: Bool
     public let sessionId: String?
     public let projectId: String?
+    public let isOpen: Bool
 
     public var isProtectedForSift: Bool {
         if isApproval || kind == .needsYou { return true }
@@ -79,11 +80,13 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
         rawKind: String? = nil,
         isApproval: Bool = false,
         sessionId: String? = nil,
-        projectId: String? = nil
+        projectId: String? = nil,
+        isOpen: Bool = true
     ) {
         self.isApproval = isApproval
         self.sessionId = sessionId
         self.projectId = projectId
+        self.isOpen = isOpen
         self.rawKind = rawKind
         self.id = id
         self.title = title
@@ -120,6 +123,7 @@ public struct InboxDismissResult: Sendable, Equatable {
 public struct NotificationsState: Sendable, Equatable {
     public var items: [NotificationItem]
     public var readIds: Set<String>
+    public var lastReadAt: Date?
     public var filter: NotificationFilter
     public var isLoading: Bool
     public var errorMessage: String?
@@ -131,18 +135,22 @@ public struct NotificationsState: Sendable, Equatable {
     public init(
         items: [NotificationItem] = [],
         readIds: Set<String> = [],
+        lastReadAt: Date? = nil,
         filter: NotificationFilter = .all,
         isLoading: Bool = false,
         errorMessage: String? = nil
     ) {
         self.items = items
         self.readIds = readIds
+        self.lastReadAt = lastReadAt
         self.filter = filter
         self.isLoading = isLoading
         self.errorMessage = errorMessage
     }
 
-    public var unreadCount: Int { items.filter { !readIds.contains($0.id) }.count }
+    public var unreadCount: Int {
+        items.filter { !readIds.contains($0.id) }.count
+    }
     public var errorCount: Int { items.filter(\.isError).count }
 
     public func count(for filter: NotificationFilter) -> Int {
@@ -170,6 +178,7 @@ public struct NotificationsState: Sendable, Equatable {
 public enum NotificationsIntent: Sendable, Equatable {
     case load
     case readIdsRestored(Set<String>)
+    case lastReadRestored(Date?)
     case loaded([NotificationItem])
     case loadFailed(String)
     case loadDiscarded(generation: Int)
@@ -187,6 +196,7 @@ public enum NotificationsEffect: Sendable, Equatable {
     case restoreReadIds
     case fetchNotifications(generation: Int)
     case persistReadIds(Set<String>)
+    case persistLastRead(Date?)
     case dismissNotification(id: String)
 }
 
@@ -206,6 +216,9 @@ public struct NotificationsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.restoreReadIds, .fetchNotifications(generation: next.loadGeneration)])
         case .readIdsRestored(let ids):
             next.readIds = ids
+            return ReduceResult(state: next)
+        case .lastReadRestored(let date):
+            next.lastReadAt = date
             return ReduceResult(state: next)
         case .loaded(let items):
             next.isLoading = false
@@ -246,8 +259,15 @@ public struct NotificationsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
         case .markAllRead:
             next.readIds = Set(next.items.map(\.id))
+            let newestItemDate = next.items.compactMap(\.createdAt).max()
+            let candidate = newestItemDate ?? Date()
+            if let existing = next.lastReadAt {
+                next.lastReadAt = max(existing, candidate)
+            } else {
+                next.lastReadAt = candidate
+            }
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
-            return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
+            return ReduceResult(state: next, effects: [.persistReadIds(next.readIds), .persistLastRead(next.lastReadAt)])
         case .dismiss(let id):
             guard next.items.contains(where: { $0.id == id }),
                   !next.dismissingIds.contains(id) else {

@@ -52,6 +52,7 @@ function mapServerCategoryToUi(raw: string): StudioCategory {
 function mapSessionStatus(raw: string): StudioSessionStatus {
   if (
     raw === "idle" ||
+    raw === "not_executed" ||
     raw === "running" ||
     raw === "needs_review" ||
     raw === "stopped" ||
