@@ -2,6 +2,8 @@ import type { McpCatalogEntry, SetupStatus, SnapshotProviderDescriptor } from "@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
+import { McpServers } from "@/components/agents/mcp-servers";
+import { NewConfigFileDialog } from "@/components/agents/new-config-file-dialog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
 import { SetupChecklist } from "@/components/setup/checklist";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -299,5 +301,49 @@ describe("screens follow the server's provider list", () => {
         ?.state,
     ).toBe("ok");
     expect(getSetupStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it("renders server provider display names dynamically in agent config screens", async () => {
+    const base = await registryClient();
+    const listMcp = vi.fn(async () => ({
+      servers: [
+        {
+          provider: "brand-new-cli",
+          scope: "user" as const,
+          projectId: null,
+          name: "custom-mcp",
+          file: "custom-mcp.json",
+          spec: { type: "stdio" as const, command: "node" },
+        },
+        {
+          provider: "claude",
+          scope: "user" as const,
+          projectId: null,
+          name: "claude-mcp",
+          file: "claude-mcp.json",
+          spec: { type: "stdio" as const, command: "node" },
+        },
+      ],
+    }));
+    renderWithClient(<McpServers projectId={null} />, {
+      ...base,
+      agentConfig: { ...base.agentConfig, listMcp },
+    });
+    expect(await screen.findByText("Brand New CLI")).toBeTruthy();
+    expect(await screen.findByText("Claude")).toBeTruthy();
+    expect(screen.queryByText("Claude Code")).toBeNull();
+
+    renderWithClient(
+      <NewConfigFileDialog
+        kind="skill"
+        projectId={null}
+        open
+        onOpenChange={() => {}}
+        onCreated={() => {}}
+      />,
+      base,
+    );
+    expect(await screen.findByRole("button", { name: "Brand New CLI" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Claude Code" })).toBeNull();
   });
 });

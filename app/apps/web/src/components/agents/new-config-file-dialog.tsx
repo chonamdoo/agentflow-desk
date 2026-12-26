@@ -1,7 +1,7 @@
 import {
   type AgentConfigFileContent,
   type AgentConfigProvider,
-  AgentConfigProvider as AgentConfigProviderSchema,
+  providersWith,
 } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
@@ -20,7 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { PROVIDER_LABELS } from "./agent-config-labels";
+import { useProviderChoices } from "@/lib/provider-choices";
 import {
   CONFIG_NAME,
   type NewConfigKind,
@@ -44,7 +44,18 @@ export function NewConfigFileDialog({
 }) {
   const { t } = useI18n();
   const client = useClient();
-  const [provider, setProvider] = useState<AgentConfigProvider>("claude");
+  const choices = useProviderChoices({});
+  const providerIds =
+    kind === "skill"
+      ? choices.ids
+      : choices.ids.filter((id) =>
+          (providersWith("skillSwitches") as readonly string[]).includes(id),
+        );
+  const [pickedProvider, setPickedProvider] = useState<string | null>(null);
+  const defaultProvider = providerIds[0] ?? choices.first;
+  const providerId =
+    pickedProvider && providerIds.includes(pickedProvider) ? pickedProvider : defaultProvider;
+  const provider = providerId as AgentConfigProvider;
   const [scope, setScope] = useState<"user" | "project">(projectId ? "project" : "user");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -91,12 +102,12 @@ export function NewConfigFileDialog({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
             <Segmented
-              value={provider}
-              onChange={setProvider}
-              options={(kind === "skill"
-                ? AgentConfigProviderSchema.options
-                : (["claude", "codex"] as const)
-              ).map((value) => ({ value, label: PROVIDER_LABELS[value] }))}
+              value={providerId}
+              onChange={(next) => setPickedProvider(next)}
+              options={providerIds.map((value) => ({
+                value,
+                label: choices.label(value),
+              }))}
             />
             <Segmented
               value={scope}
