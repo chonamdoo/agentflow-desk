@@ -6336,6 +6336,7 @@ fn measure_all_secondary_screens(
     let report = UsageReportResponse {
         from: "2026-11-20".to_string(),
         to: "2026-12-04".to_string(),
+        has_totals: true,
         totals: TokenCountsSummary {
             input_tokens: 120_000,
             output_tokens: 45_000,

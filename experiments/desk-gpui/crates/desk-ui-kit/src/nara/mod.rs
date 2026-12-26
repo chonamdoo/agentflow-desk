@@ -35,9 +35,9 @@ pub use shell_parts::{
 };
 pub use work_parts::{
     NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraSentRow,
-    NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_form, nara_hist, nara_num,
-    nara_pick, nara_row, nara_sent, nara_sent_with_actions, nara_sift, nara_sift_with_actions,
-    nara_stop, nara_view,
+    NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_form, nara_hist,
+    nara_hist_with_actions, nara_num, nara_num_with_body, nara_pick, nara_row, nara_sent,
+    nara_sent_with_actions, nara_sift, nara_sift_with_actions, nara_stop, nara_view,
 };
 
 pub use crate::theme::nara_layout::{
@@ -634,11 +634,14 @@ pub(crate) fn render_skeleton_bar(palette: &ThemePalette) -> Div {
 
 pub(crate) fn render_part_label(label: &str, palette: &ThemePalette) -> Div {
     div()
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
+        .truncate()
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(palette.fg3))
-        .whitespace_nowrap()
         .child(label.to_string())
 }
 

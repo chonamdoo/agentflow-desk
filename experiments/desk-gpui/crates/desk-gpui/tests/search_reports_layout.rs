@@ -203,6 +203,7 @@ fn make_reports_fixture(
     let report = UsageReportResponse {
         from: "2026-11-01".to_string(),
         to: "2026-11-30".to_string(),
+        has_totals: true,
         totals: TokenCountsSummary {
             input_tokens: 1_575_000,
             output_tokens: 630_000,

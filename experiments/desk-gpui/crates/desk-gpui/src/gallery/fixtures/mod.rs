@@ -34,6 +34,7 @@ pub mod model_picker;
 pub mod nara_chat_inbox;
 pub mod nara_parts;
 pub mod nara_projects_bots_rooms;
+pub mod nara_usage;
 pub mod new_session_modal;
 pub mod project_header;
 pub mod project_home;

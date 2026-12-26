@@ -32,6 +32,10 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
     neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
+use crate::ui_components::nara::{
+    NaraDisplayLang, NaraHistRow, NaraNumCard, PartState, nara_hist_with_actions,
+    nara_num_with_body,
+};
 use crate::ui_components::{
     format_provider_display_name, quota_period_name, quota_reading, quota_reset_label,
     quota_reset_passed, render_block_scroll_viewport, render_quota_meter, truncate_utf8_preview,
@@ -853,6 +857,28 @@ impl ReportsPane {
         cx.notify();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn is_report_loading(&self) -> bool {
+        self.report_loading
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn usage_query(&self) -> UsageReportQuery {
+        self.current_query()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn stored_report_summary(&self) -> Option<(i64, i64)> {
+        self.report
+            .as_ref()
+            .map(|r| (r.totals.turns, r.totals.total_tokens))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn limits_window_count(&self) -> Option<usize> {
+        self.limits.as_ref().map(|l| l.windows.len())
+    }
+
     /// Applies a completed `GET /api/usage/report` response.
     pub fn apply_report_result(
         &mut self,
@@ -1591,59 +1617,83 @@ impl gpui::Element for NumericInputHook {
     }
 }
 
+fn resolve_kpi_tile_state(
+    report_loading: bool,
+    has_report_error: bool,
+    has_report: bool,
+    value: &str,
+) -> PartState {
+    if !has_report && report_loading {
+        PartState::Loading
+    } else if has_report_error {
+        PartState::Failed
+    } else if !has_report || value.trim().is_empty() || value.trim() == "—" {
+        PartState::Empty
+    } else {
+        PartState::Idle
+    }
+}
+
+fn kpi_tile_content(
+    state: PartState,
+    value: String,
+    sub: String,
+) -> (Option<String>, Option<String>) {
+    if state == PartState::Idle {
+        (Some(value), Some(sub))
+    } else {
+        (None, None)
+    }
+}
+
 fn render_kpi_tile(
     label: &'static str,
     value: String,
     sub: String,
+    state: PartState,
     palette: &'static ThemePalette,
 ) -> Div {
-    div()
-        .flex_1()
-        .min_w(px(dim::legacy::D150))
-        .p(px(space::S3_5U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S1U))
-        .child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg3))
-                .whitespace_nowrap()
-                .child(label),
-        )
-        .child(
-            div()
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T20))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.fg))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(value),
-        )
-        .child(
-            div()
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T10_5))
-                .text_color(rgb(palette.fg4))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(sub),
-        )
+    let (shown_value, shown_comparison) = kpi_tile_content(state, value, sub);
+    nara_num_with_body(
+        NaraNumCard {
+            label: label.to_string(),
+            value: shown_value,
+            unit: String::new(),
+            comparison: shown_comparison.unwrap_or_default(),
+            limit_ratio: None,
+            measured_at: None,
+            state,
+            lang: NaraDisplayLang::Ko,
+        },
+        false,
+        None,
+        palette,
+    )
+    .flex_1()
+    .min_w(px(dim::legacy::D150))
 }
 
 fn render_kpi_row(
     totals: &TokenCountsSummary,
     day_count: usize,
+    report_loading: bool,
+    has_report_error: bool,
+    has_report: bool,
     palette: &'static ThemePalette,
 ) -> Div {
     let avg_day = totals.cost_usd / (day_count.max(1) as f64);
+    let cost_val = format_usd(totals.cost_usd);
+    let cost_state =
+        resolve_kpi_tile_state(report_loading, has_report_error, has_report, &cost_val);
+    let tokens_val = format_tokens_compact(totals.total_tokens);
+    let tokens_state =
+        resolve_kpi_tile_state(report_loading, has_report_error, has_report, &tokens_val);
+    let cache_val = format_fraction_percent(totals.cache_hit_rate());
+    let cache_state =
+        resolve_kpi_tile_state(report_loading, has_report_error, has_report, &cache_val);
+    let turns_val = format_grouped_int(totals.turns);
+    let turns_state =
+        resolve_kpi_tile_state(report_loading, has_report_error, has_report, &turns_val);
     div()
         .w_full()
         .min_w_0()
@@ -1652,35 +1702,39 @@ fn render_kpi_row(
         .gap(px(space::S2_5U))
         .child(render_kpi_tile(
             "집계 비용 (추정 포함)",
-            format_usd(totals.cost_usd),
+            cost_val,
             format!("일 평균 {}", format_usd(avg_day)),
+            cost_state,
             palette,
         ))
         .child(render_kpi_tile(
             "총 토큰",
-            format_tokens_compact(totals.total_tokens),
+            tokens_val,
             format!(
                 "입력 {} · 출력 {} · 캐시 {}",
                 format_tokens_compact(totals.input_tokens),
                 format_tokens_compact(totals.output_tokens),
                 format_tokens_compact(totals.cache_read_tokens),
             ),
+            tokens_state,
             palette,
         ))
         .child(render_kpi_tile(
             "캐시 적중률",
-            format_fraction_percent(totals.cache_hit_rate()),
+            cache_val,
             format!(
                 "쓰기 {} · 추론 {}",
                 format_tokens_compact(totals.cache_write_tokens),
                 format_tokens_compact(totals.reasoning_tokens),
             ),
+            cache_state,
             palette,
         ))
         .child(render_kpi_tile(
             "누적 턴",
-            format_grouped_int(totals.turns),
+            turns_val,
             format!("{day_count}일 기준 집계"),
+            turns_state,
             palette,
         ))
 }
@@ -2022,40 +2076,51 @@ fn render_af_run_usage_section(
                 .flex()
                 .flex_wrap()
                 .gap(px(space::S2_5U))
-                .child(render_kpi_tile(
-                    "완료 실행당 토큰",
-                    per_run,
-                    format!(
-                        "완료 {}/{} 실행",
-                        summary.completed_runs, summary.total_runs
-                    ),
-                    palette,
-                ))
-                .child(render_kpi_tile(
-                    "완료 작업당 토큰",
-                    per_task,
-                    format!(
-                        "완료 {}/{} 작업",
-                        summary.completed_tasks, summary.total_tasks
-                    ),
-                    palette,
-                ))
-                .child(render_kpi_tile(
-                    "추적 실행 토큰",
-                    format_tokens_compact(summary.total_tokens),
-                    format!(
-                        "{}턴 · {}세션",
-                        format_grouped_int(summary.turns),
-                        format_grouped_int(summary.sessions)
-                    ),
-                    palette,
-                ))
-                .child(render_kpi_tile(
-                    "추적 실행 비용",
-                    cost_text,
-                    cost_sub,
-                    palette,
-                )),
+                .child({
+                    let state = resolve_kpi_tile_state(false, false, true, &per_run);
+                    render_kpi_tile(
+                        "완료 실행당 토큰",
+                        per_run,
+                        format!(
+                            "완료 {}/{} 실행",
+                            summary.completed_runs, summary.total_runs
+                        ),
+                        state,
+                        palette,
+                    )
+                })
+                .child({
+                    let state = resolve_kpi_tile_state(false, false, true, &per_task);
+                    render_kpi_tile(
+                        "완료 작업당 토큰",
+                        per_task,
+                        format!(
+                            "완료 {}/{} 작업",
+                            summary.completed_tasks, summary.total_tasks
+                        ),
+                        state,
+                        palette,
+                    )
+                })
+                .child({
+                    let val = format_tokens_compact(summary.total_tokens);
+                    let state = resolve_kpi_tile_state(false, false, true, &val);
+                    render_kpi_tile(
+                        "추적 실행 토큰",
+                        val,
+                        format!(
+                            "{}턴 · {}세션",
+                            format_grouped_int(summary.turns),
+                            format_grouped_int(summary.sessions)
+                        ),
+                        state,
+                        palette,
+                    )
+                })
+                .child({
+                    let state = resolve_kpi_tile_state(false, false, true, &cost_text);
+                    render_kpi_tile("추적 실행 비용", cost_text, cost_sub, state, palette)
+                }),
         );
     }
 
@@ -2081,43 +2146,49 @@ fn render_af_run_usage_section(
             };
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
-            list = list.child(
-                render_sunk_chip_bar(palette)
-                    .child(
-                        div()
-                            .min_w(px(space::S9U + space::S9U))
-                            .flex_1()
-                            .truncate()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .text_color(rgb(palette.fg))
-                            .child(truncate_utf8_preview(
-                                &if row.af_run.is_empty() {
-                                    row.af_task.clone()
-                                } else {
-                                    format!("{} ({})", row.af_task, row.af_run)
-                                },
-                                34,
-                                "…",
-                            )),
-                    )
-                    .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(render_mono_label_strong(palette).child(cost_text))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .child(format!(
-                                "{} · {}/{}실행 · {}턴",
-                                format_tokens_compact(row.total_tokens),
-                                row.completed_runs,
-                                row.runs,
-                                row.turns
-                            )),
-                    ),
+            let title = truncate_utf8_preview(
+                &if row.af_run.is_empty() {
+                    row.af_task.clone()
+                } else {
+                    format!("{} ({})", row.af_task, row.af_run)
+                },
+                34,
+                "…",
             );
+            let trailing = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(status_pill(palette, "•", badge_label, badge_tone))
+                .child(render_mono_label_strong(palette).child(cost_text))
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(format_tokens_compact(row.total_tokens)),
+                )
+                .into_any_element();
+            list = list.child(nara_hist_with_actions(
+                NaraHistRow {
+                    timestamp: format!("{}/{}실행", row.completed_runs, row.runs),
+                    summary: title,
+                    actor: format!("{}턴", row.turns),
+                    revertable: false,
+                    non_revert_reason: Some("감시 기록".to_string()),
+                    state: if row.completed {
+                        PartState::Done
+                    } else {
+                        PartState::Running
+                    },
+                    lang: NaraDisplayLang::Ko,
+                },
+                false,
+                Some(trailing),
+                palette,
+            ));
         }
     } else {
         if af_runs.is_empty() {
@@ -2144,34 +2215,40 @@ fn render_af_run_usage_section(
             };
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
-            list = list.child(
-                render_sunk_chip_bar(palette)
-                    .child(
-                        div()
-                            .min_w(px(space::S9U + space::S9U))
-                            .flex_1()
-                            .truncate()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .text_color(rgb(palette.fg))
-                            .child(truncate_utf8_preview(&label, 34, "…")),
-                    )
-                    .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(render_mono_label_strong(palette).child(cost_text))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .child(format!(
-                                "{} · {}턴 · {}세션",
-                                format_tokens_compact(row.total_tokens),
-                                row.turns,
-                                row.sessions
-                            )),
-                    ),
-            );
+            let trailing = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(status_pill(palette, "•", badge_label, badge_tone))
+                .child(render_mono_label_strong(palette).child(cost_text))
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(format_tokens_compact(row.total_tokens)),
+                )
+                .into_any_element();
+            list = list.child(nara_hist_with_actions(
+                NaraHistRow {
+                    timestamp: format!("{}세션", row.sessions),
+                    summary: truncate_utf8_preview(&label, 34, "…"),
+                    actor: format!("{}턴", row.turns),
+                    revertable: false,
+                    non_revert_reason: Some("감시 기록".to_string()),
+                    state: if row.completed {
+                        PartState::Done
+                    } else {
+                        PartState::Running
+                    },
+                    lang: NaraDisplayLang::Ko,
+                },
+                false,
+                Some(trailing),
+                palette,
+            ));
         }
     }
     card = card.child(list);
@@ -2336,33 +2413,13 @@ pub(crate) fn render_quota_grid(
             None if id.is_empty() || id.starts_with("default:") => display,
             None => format!("{display} · {id}"),
         };
-        let mut p_card = div()
-            .w(px(space::S9U + space::S9U + space::S9U + space::S6U))
-            .min_w_0()
-            .max_w_full()
-            .flex_grow()
-            .p(px(space::S3U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(title),
-            );
-
+        let mut body = div().w_full().flex().flex_col().gap(px(space::S2U));
         if account.is_some_and(|a| a.subscribed)
             && items
                 .first()
                 .is_none_or(|w| quota_period_name(&w.window_id).0 != 0)
         {
-            p_card = p_card.child(
+            body = body.child(
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
@@ -2383,7 +2440,7 @@ pub(crate) fn render_quota_grid(
                 .as_deref()
                 .and_then(|raw| quota_reset_label(raw, None));
             let bar_hex = palette.tone_hex(tone);
-            p_card = p_card.child(
+            body = body.child(
                 div()
                     .w_full()
                     .flex()
@@ -2416,6 +2473,25 @@ pub(crate) fn render_quota_grid(
                     }),
             );
         }
+        let p_card = nara_num_with_body(
+            NaraNumCard {
+                label: title,
+                value: None,
+                unit: String::new(),
+                comparison: String::new(),
+                limit_ratio: None,
+                measured_at: None,
+                state: PartState::Idle,
+                lang: NaraDisplayLang::Ko,
+            },
+            false,
+            Some(body.into_any_element()),
+            palette,
+        )
+        .w(px(space::S9U + space::S9U + space::S9U + space::S6U))
+        .min_w_0()
+        .max_w_full()
+        .flex_grow();
         grid = grid.child(p_card);
     }
 
@@ -2454,6 +2530,7 @@ pub struct ReportsLiveControls<'a> {
     pub session_loading: bool,
     pub session_error: Option<&'a str>,
     pub project_usage: Option<&'a UsageProjectSummary>,
+    pub has_report: bool,
     pub report_loading: bool,
     pub report_error: Option<&'a str>,
     pub limits_error: Option<&'a str>,
@@ -3625,10 +3702,20 @@ pub fn render_reports_inner(
     }
 
     let limits_error = live.as_ref().and_then(|l| l.limits_error);
+    let report_loading = live.as_ref().is_some_and(|l| l.report_loading);
+    let has_report_error = live.as_ref().is_some_and(|l| l.report_error.is_some());
+    let has_report = live.as_ref().is_none_or(|l| l.has_report);
     let calendar_days = inclusive_calendar_days(snap.from_date, snap.to_date)
         .unwrap_or_else(|| usize::try_from(snap.preset.days()).unwrap_or(1));
     let mut content = root
-        .child(render_kpi_row(&snap.report.totals, calendar_days, palette))
+        .child(render_kpi_row(
+            &snap.report.totals,
+            calendar_days,
+            report_loading,
+            has_report_error,
+            has_report,
+            palette,
+        ))
         .child(spend_card);
     if let Some(af_card) = render_af_run_usage_section(
         snap.af_runs,
@@ -3698,9 +3785,9 @@ impl Render for ReportsPane {
             .min_w(px(dim::legacy::D90))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(if self.active_input == BudgetInputField::LimitUsd {
-                palette.active_border()
+                rgb(palette.ring)
             } else {
                 rgba(palette.line2)
             })
@@ -3735,9 +3822,9 @@ impl Render for ReportsPane {
             .min_w(px(dim::legacy::D80))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(if self.active_input == BudgetInputField::WarnPercent {
-                palette.active_border()
+                rgb(palette.ring)
             } else {
                 rgba(palette.line2)
             })
@@ -3771,10 +3858,10 @@ impl Render for ReportsPane {
             .w(px(space::S9U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(
                 if self.active_input == BudgetInputField::RateLimitWarnPercent {
-                    palette.active_border()
+                    rgb(palette.ring)
                 } else {
                     rgba(palette.line2)
                 },
@@ -3872,6 +3959,7 @@ impl Render for ReportsPane {
             session_loading: self.session_loading,
             session_error: self.session_error.as_deref(),
             project_usage: self.project_usage.as_ref(),
+            has_report: self.report.as_ref().is_some_and(|r| r.has_totals),
             report_loading: self.report_loading,
             report_error: self.report_error.as_deref(),
             limits_error: self.limits_error.as_deref(),
@@ -4511,5 +4599,70 @@ mod tests {
         assert!(usage.is_none());
         assert_eq!(project_gen, 5);
         assert!(last_loaded_at.is_none());
+    }
+
+    #[test]
+    fn kpi_tile_state_distinguishes_loading_failed_empty_and_zero() {
+        assert_eq!(
+            resolve_kpi_tile_state(true, false, false, "0"),
+            PartState::Loading
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(true, false, true, "0"),
+            PartState::Idle
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, true, false, "0"),
+            PartState::Failed
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, true, true, "42"),
+            PartState::Failed
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, false, "0"),
+            PartState::Empty
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, true, "—"),
+            PartState::Empty
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, true, ""),
+            PartState::Empty
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, true, "0"),
+            PartState::Idle
+        );
+
+        let missing: UsageReportResponse = serde_json::from_str("{}").unwrap();
+        let zero: UsageReportResponse =
+            serde_json::from_str(r#"{"totals":{"turns":0,"totalTokens":0}}"#).unwrap();
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, missing.has_totals, "0"),
+            PartState::Empty
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, zero.has_totals, "0"),
+            PartState::Idle
+        );
+
+        assert_eq!(
+            kpi_tile_content(PartState::Loading, "$0.00".into(), "일 평균 $0.00".into()),
+            (None, None)
+        );
+        assert_eq!(
+            kpi_tile_content(PartState::Empty, "$0.00".into(), "일 평균 $0.00".into()),
+            (None, None)
+        );
+        assert_eq!(
+            kpi_tile_content(PartState::Failed, "$0.00".into(), "일 평균 $0.00".into()),
+            (None, None)
+        );
+        assert_eq!(
+            kpi_tile_content(PartState::Idle, "0".into(), "7일 기준 집계".into()),
+            (Some("0".into()), Some("7일 기준 집계".into()))
+        );
     }
 }
