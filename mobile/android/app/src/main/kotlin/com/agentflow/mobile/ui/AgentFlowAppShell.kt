@@ -808,6 +808,7 @@ fun AgentFlowAppShell(
                             onLoadModels = briefingViewModel::loadModels,
                             onRecentSessionLogin = briefingViewModel::recentSessionLogin,
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
+                            onReadMaterialResult = briefingViewModel::recentProjectMaterialResult,
                             onCachedMaterial = briefingViewModel::cachedProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
                             projects = activeProjects,

@@ -198,6 +198,7 @@ fun BriefingScreen(
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
     onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
+    onReadMaterialResult: (suspend (HostProfile, String) -> Result<RecentProjectMaterial?>)? = null,
     onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
@@ -419,6 +420,7 @@ fun BriefingScreen(
                     canReadMaterials = !hostOffline && contentState is HomeContentState.Loaded && home.snapshot?.projectMaterialsAvailable == true,
                     snapshotTime = home.snapshot?.generatedAt,
                     onReadMaterial = onReadMaterial,
+                    onReadMaterialResult = onReadMaterialResult,
                     onCachedMaterial = onCachedMaterial,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
@@ -925,6 +927,7 @@ private fun HomeIdleCanvas(
     canReadMaterials: Boolean,
     snapshotTime: String?,
     onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial?,
+    onReadMaterialResult: (suspend (HostProfile, String) -> Result<RecentProjectMaterial?>)? = null,
     onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
@@ -1177,6 +1180,7 @@ private fun HomeIdleCanvas(
                 mutableStateOf(canLoad && initialMaterial == null)
             }
             val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
+            val latestOnReadMaterialResult by rememberUpdatedState(onReadMaterialResult)
             val latestOnCachedMaterial by rememberUpdatedState(onCachedMaterial)
             LaunchedEffect(recent, snapshotTime) {
                 if (activeHost != null && projectId != null && canReadMaterials) {
@@ -1185,9 +1189,14 @@ private fun HomeIdleCanvas(
                         recent.value = cached
                         awaitingMaterial = false
                     }
-                    val material = latestOnReadMaterial(activeHost, projectId)
+                    val reader = latestOnReadMaterialResult
+                    val readResult = if (reader != null) {
+                        reader(activeHost, projectId)
+                    } else {
+                        Result.success(latestOnReadMaterial(activeHost, projectId))
+                    }
                     ensureActive()
-                    if (material != null || recent.value == null) {
+                    readResult.onSuccess { material ->
                         recent.value = material
                     }
                     awaitingMaterial = false

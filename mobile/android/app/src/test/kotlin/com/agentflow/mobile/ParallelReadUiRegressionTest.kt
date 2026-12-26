@@ -27,6 +27,7 @@ import com.agentflow.mobile.ui.navigateToQaDetail
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
@@ -91,7 +92,8 @@ class ParallelReadUiRegressionTest {
         var dark by mutableStateOf(false)
         var hostView: View? = null
         var readCount = 0
-        val secondReadGate = CompletableDeferred<RecentProjectMaterial?>()
+        val secondReadGate = CompletableDeferred<Result<RecentProjectMaterial?>>()
+        val thirdReadGate = CompletableDeferred<Result<RecentProjectMaterial?>>()
         val project = RegisteredProject(
             projectId = "proj-1",
             name = "agentflow-desk",
@@ -126,12 +128,12 @@ class ParallelReadUiRegressionTest {
                     activeScope = "mobile:standard",
                     projects = listOf(project),
                     onCachedMaterial = { _, _ -> null },
-                    onReadMaterial = { _, _ ->
+                    onReadMaterialResult = { _, _ ->
                         readCount += 1
-                        if (readCount == 1) {
-                            RecentProjectMaterial("notes", "낭독회 초안", "핵심 요약 메모")
-                        } else {
-                            secondReadGate.await()
+                        when (readCount) {
+                            1 -> Result.success(RecentProjectMaterial("notes", "낭독회 초안", "핵심 요약 메모"))
+                            2 -> secondReadGate.await()
+                            else -> thirdReadGate.await()
                         }
                     },
                 )
@@ -147,10 +149,17 @@ class ParallelReadUiRegressionTest {
         compose.waitForIdle()
         compose.onNodeWithTag("project-start-material").assertIsDisplayed()
 
-        secondReadGate.complete(null)
+        secondReadGate.complete(Result.failure(IOException("transient")))
         compose.waitForIdle()
         compose.onNodeWithTag("project-start-material").assertIsDisplayed()
         assertEquals(2, readCount)
+
+        compose.runOnIdle { snapshotTime = "2026-12-26T00:02:00Z" }
+        compose.waitForIdle()
+        thirdReadGate.complete(Result.success(null))
+        compose.waitForIdle()
+        compose.onNodeWithTag("project-start-material").assertDoesNotExist()
+        assertEquals(3, readCount)
     }
 
     @Test

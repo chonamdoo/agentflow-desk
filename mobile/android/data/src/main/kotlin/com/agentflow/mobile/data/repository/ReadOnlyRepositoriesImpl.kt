@@ -431,9 +431,13 @@ class QuickInstructionRepositoryImpl @Inject constructor(
             endpoint.hostId != host.id || endpoint.pairedAtEpochMs != host.pairedAtEpochMs || endpoint.baseUrl != host.baseUrl
         ) return@runSuspendCatching null
         val response = api.getRecentProjectMaterialKind(projectId, endpoint.binding)
-        if (!response.isSuccessful || registry.snapshot() !== endpoint || endpoint.isRevoked ||
+        if (registry.snapshot() !== endpoint || endpoint.isRevoked ||
             hostRepository.activeProfile.value != host
         ) return@runSuspendCatching null
+        if (!response.isSuccessful) {
+            if (response.code() in setOf(401, 403, 404)) return@runSuspendCatching null
+            throw IllegalStateException("최근 자료를 불러오지 못했습니다 (HTTP ${response.code()})")
+        }
         response.body()?.takeIf { it.projectId == projectId }?.items?.firstOrNull()
             ?.takeIf { it.projectId == projectId }
             ?.let { RecentProjectMaterial(it.kind, it.title, it.excerpt) }

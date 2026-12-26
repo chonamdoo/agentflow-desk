@@ -2979,7 +2979,7 @@ class BriefingViewModel internal constructor(
         ]
     }
 
-    suspend fun recentProjectMaterial(host: HostProfile, projectId: String): RecentProjectMaterial? {
+    suspend fun recentProjectMaterialResult(host: HostProfile, projectId: String): Result<RecentProjectMaterial?> {
         val epoch = materialCacheEpoch
         val key = MaterialCacheKey(host.id, host.baseUrl, host.pairedAtEpochMs, host.scope, projectId)
         val result = quickInstruction.recentProjectMaterial(host, projectId)
@@ -2991,8 +2991,11 @@ class BriefingViewModel internal constructor(
                 materialCache.remove(key)
             }
         }
-        return result.getOrNull()
+        return result
     }
+
+    suspend fun recentProjectMaterial(host: HostProfile, projectId: String): RecentProjectMaterial? =
+        recentProjectMaterialResult(host, projectId).getOrNull()
 
     suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): RecentSessionLogin? =
         quickInstruction.recentSessionLogin(host, session).getOrNull()
