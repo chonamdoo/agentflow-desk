@@ -66,7 +66,7 @@ pub(crate) fn is_valid_provider_account_id(raw: &str) -> bool {
         })
 }
 
-pub(crate) fn is_valid_reasoning_effort(raw: &str) -> bool {
+pub fn is_valid_reasoning_effort(raw: &str) -> bool {
     matches!(raw, "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
 }
 

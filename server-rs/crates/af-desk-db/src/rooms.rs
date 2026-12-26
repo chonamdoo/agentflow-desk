@@ -1970,6 +1970,30 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
+                    [&room_id],
+                    |r| r.get(0),
+                )?;
+                if purging {
+                    return Err(DbError::Conflict {
+                        code: "room_archived",
+                        message: format!("Room {room_id} is archived"),
+                    });
+                }
+                let existing_state: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM p4_rooms WHERE room_id = ?1 LIMIT 1",
+                        [&room_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if existing_state.as_deref() == Some("ARCHIVED") {
+                    return Err(DbError::Conflict {
+                        code: "room_archived",
+                        message: format!("Room {room_id} is archived"),
+                    });
+                }
                 tx.execute(
                     "INSERT INTO p4_rooms (
                         room_id, name, mode, coordinator_bot_id, state, turn_seq, policy_epoch,
@@ -4491,62 +4515,8 @@ impl DeskDb {
                         ),
                     });
                 }
-                let changed = tx.execute(
-                    "UPDATE p4_rooms
-                     SET state = ?1, turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?2
-                     WHERE room_id = ?3 AND turn_seq = ?4",
-                    params![target_state, now, room.room_id, room.turn_seq],
-                )?;
-                if changed != 1 {
-                    return Err(DbError::Conflict {
-                        code: "turn_seq_conflict",
-                        message: "Concurrent room update detected".to_string(),
-                    });
-                }
                 let card_bot = target_bot_id.as_deref().or(room.turn_owner.as_deref());
-                if let Some(cid) = room.active_chain_id.as_deref() {
-                    tx.execute(
-                        "UPDATE p4_room_chains SET status = 'halted' WHERE chain_id = ?1",
-                        [cid],
-                    )?;
-                    if target_state != "ESTOPPED" {
-                        let card_kind = if target_state == "HALTED_BUDGET" {
-                            "halted_budget"
-                        } else {
-                            "halted_loop"
-                        };
-                        insert_owner_card_tx(
-                            tx,
-                            &OwnerCardInsert {
-                                kind: card_kind,
-                                room_id,
-                                chain_id: cid,
-                                reason: &reason,
-                                bot_id: card_bot,
-                                prompt: None,
-                                status: "pending",
-                                options_json: None,
-                                evidence_json: None,
-                                expires_at: None,
-                                now_ms: now,
-                            },
-                        )?;
-                    }
-                }
-                set_room_meta_tx(tx, room_id, "halt_reason", Some(&reason))?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "room.halted",
-                    &json!({
-                        "roomId": room_id,
-                        "state": target_state,
-                        "reason": reason,
-                        "haltReason": reason,
-                        "botId": card_bot,
-                    }),
-                )?;
-                emit_room_updated_event_tx(tx, room_id)?;
+                halt_room_state_tx(tx, &room, target_state, &reason, card_bot, now)?;
                 let row = load_room_row(tx, room_id)?;
                 serialize_room_summary(tx, &row, true)
             })?;
@@ -4568,25 +4538,7 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let room = load_room_row(tx, room_id)?;
                 verify_turn_seq_cas(body, room.turn_seq)?;
-                let changed = tx.execute(
-                    "UPDATE p4_rooms
-                     SET state = 'ARCHIVED', archived_at = COALESCE(archived_at, ?1),
-                         turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?1
-                     WHERE room_id = ?2 AND turn_seq = ?3",
-                    params![now, room.room_id, room.turn_seq],
-                )?;
-                if changed != 1 {
-                    return Err(DbError::Conflict {
-                        code: "turn_seq_conflict",
-                        message: "Concurrent room update detected".to_string(),
-                    });
-                }
-                if let Some(cid) = room.active_chain_id.as_deref() {
-                    tx.execute(
-                        "UPDATE p4_room_chains SET status = 'closed' WHERE chain_id = ?1",
-                        [cid],
-                    )?;
-                }
+                archive_p4_room_tx(tx, &room, now)?;
                 emit_room_updated_event_tx(tx, room_id)?;
                 Ok(())
             })?;
@@ -4594,6 +4546,142 @@ impl DeskDb {
             serialize_room_summary(conn, &row, true)
         })
     }
+
+    pub fn delete_p4_room(&self, room_id: &str) -> Result<(), DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
+                    [room_id],
+                    |r| r.get(0),
+                )?;
+                if purging {
+                    return Err(DbError::NotFound {
+                        code: "room_not_found",
+                        message: format!("No room {room_id}"),
+                    });
+                }
+                let room = load_room_row(tx, room_id)?;
+                archive_p4_room_tx(tx, &room, now)?;
+                af_desk_db_base::storage_maintenance::enqueue_history_purge_tx(
+                    tx, "room", room_id, now,
+                )?;
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(())
+            })
+        })
+    }
+}
+
+fn halt_room_state_tx(
+    tx: &Connection,
+    room: &RoomRow,
+    target_state: &str,
+    reason: &str,
+    card_bot: Option<&str>,
+    now: i64,
+) -> Result<(), DbError> {
+    let changed = tx.execute(
+        "UPDATE p4_rooms
+         SET state = ?1, turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?2
+         WHERE room_id = ?3 AND turn_seq = ?4",
+        params![target_state, now, room.room_id, room.turn_seq],
+    )?;
+    if changed != 1 {
+        return Err(DbError::Conflict {
+            code: "turn_seq_conflict",
+            message: "Concurrent room update detected".to_string(),
+        });
+    }
+    if let Some(cid) = room.active_chain_id.as_deref() {
+        tx.execute(
+            "UPDATE p4_room_chains SET status = 'halted' WHERE chain_id = ?1",
+            [cid],
+        )?;
+        if target_state != "ESTOPPED" {
+            let card_kind = if target_state == "HALTED_BUDGET" {
+                "halted_budget"
+            } else {
+                "halted_loop"
+            };
+            insert_owner_card_tx(
+                tx,
+                &OwnerCardInsert {
+                    kind: card_kind,
+                    room_id: &room.room_id,
+                    chain_id: cid,
+                    reason,
+                    bot_id: card_bot,
+                    prompt: None,
+                    status: "pending",
+                    options_json: None,
+                    evidence_json: None,
+                    expires_at: None,
+                    now_ms: now,
+                },
+            )?;
+        }
+    }
+    set_room_meta_tx(tx, &room.room_id, "halt_reason", Some(reason))?;
+    append_event_on_conn(
+        tx,
+        None,
+        "room.halted",
+        &json!({
+            "roomId": &room.room_id,
+            "state": target_state,
+            "reason": reason,
+            "haltReason": reason,
+            "botId": card_bot,
+        }),
+    )?;
+    emit_room_updated_event_tx(tx, &room.room_id)?;
+    Ok(())
+}
+
+pub(crate) fn halt_active_rooms_for_bot_tx(
+    tx: &Connection,
+    bot_id: &str,
+    reason: &str,
+    now_ms: i64,
+) -> Result<Vec<String>, DbError> {
+    let mut stmt = tx.prepare(
+        "SELECT room_id FROM p4_rooms
+         WHERE turn_owner = ?1 AND state IN ('TURN_ACTIVE', 'ROUTING')",
+    )?;
+    let room_ids: Vec<String> = stmt
+        .query_map([bot_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for room_id in &room_ids {
+        let room = load_room_row(tx, room_id)?;
+        halt_room_state_tx(tx, &room, "HALTED_LOOP", reason, Some(bot_id), now_ms)?;
+    }
+    Ok(room_ids)
+}
+
+fn archive_p4_room_tx(tx: &Connection, room: &RoomRow, now: i64) -> Result<(), DbError> {
+    let changed = tx.execute(
+        "UPDATE p4_rooms
+         SET state = 'ARCHIVED', archived_at = COALESCE(archived_at, ?1),
+             turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?1
+         WHERE room_id = ?2 AND turn_seq = ?3",
+        params![now, room.room_id, room.turn_seq],
+    )?;
+    if changed != 1 {
+        return Err(DbError::Conflict {
+            code: "turn_seq_conflict",
+            message: "Concurrent room update detected".to_string(),
+        });
+    }
+    if let Some(cid) = room.active_chain_id.as_deref() {
+        tx.execute(
+            "UPDATE p4_room_chains SET status = 'closed' WHERE chain_id = ?1",
+            [cid],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

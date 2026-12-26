@@ -63,6 +63,8 @@ pub struct SessionCompactionCounts {
     pub last_threshold_tokens: Option<i64>,
     #[serde(default)]
     pub last_context_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_handoff_pending: bool,
 }
 
 const fn is_zero_count(count: &u64) -> bool {
@@ -144,6 +146,30 @@ pub(crate) fn read_session_compaction_counts_on_conn(
 ) -> Result<SessionCompactionCounts, DbError> {
     let key = format!("session_compact_counts:{}", session_id.trim());
     read_compaction_counts_by_key_on_conn(conn, &key)
+}
+
+fn is_manual_compact_noop_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    let row: Option<(Option<String>, String, Option<String>)> = conn
+        .query_row(
+            "SELECT resume_token, status, archived_at FROM sessions WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((resume_token, status, archived_at)) = row else {
+        return Ok(false);
+    };
+    if is_session_archived_state(archived_at.as_deref(), &status) {
+        return Ok(false);
+    }
+    if resume_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Ok(false);
+    }
+    Ok(read_session_compaction_counts_on_conn(conn, session_id)?.manual_handoff_pending)
 }
 
 fn push_recorded_provider_turn_id(counts: &mut SessionCompactionCounts, turn_id: &str) -> bool {
@@ -2898,6 +2924,7 @@ impl DeskDb {
                 let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
                 if is_manual {
                     counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
+                    counts.manual_handoff_pending = true;
                 } else {
                     counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
                     let is_desk_reseed = reason_str.eq_ignore_ascii_case("threshold_exceeded")
@@ -2928,6 +2955,42 @@ impl DeskDb {
                 Ok(counts)
             })
         })
+    }
+
+    pub fn has_session_manual_compact_handoff_pending(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(read_session_compaction_counts_on_conn(conn, session_id)?.manual_handoff_pending)
+        })
+    }
+
+    pub fn clear_session_manual_compact_handoff_pending(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
+        let sid = session_id.trim().to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let key = format!("session_compact_counts:{sid}");
+                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+                if !counts.manual_handoff_pending {
+                    return Ok(false);
+                }
+                counts.manual_handoff_pending = false;
+                let encoded = serde_json::to_string(&counts)?;
+                tx.execute(
+                    "UPDATE desk_flags SET value = ?2 WHERE key = ?1",
+                    params![key, encoded],
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn is_session_manual_compact_noop(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| is_manual_compact_noop_on_conn(conn, session_id))
     }
 
     pub fn record_bot_provider_compaction_event(
@@ -3455,6 +3518,37 @@ impl DeskDb {
                     .map(ToString::to_string)
                     .or(session.root_thread_id.clone())
                     .unwrap_or_else(|| sid.clone());
+                if act == "compact" && is_manual_compact_noop_on_conn(tx, &sid)? {
+                    let last_seq: i64 = tx.query_row(
+                        "SELECT MAX(seq) FROM (
+                             SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?1
+                             UNION ALL
+                             SELECT COALESCE(seq, 0) AS seq FROM session_event_head WHERE session_id = ?1
+                         )",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    let has_queued: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('queued', 'running', 'starting'))",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    let compact_status = if session.status != "idle" && has_queued {
+                        "queued"
+                    } else {
+                        "idle"
+                    };
+                    return Ok(json!({
+                        "ok": true,
+                        "seq": last_seq,
+                        "sessionId": sid,
+                        "threadId": thread_id,
+                        "turnId": Value::Null,
+                        "itemId": Value::Null,
+                        "status": compact_status,
+                        "duplicate": true
+                    }));
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
                     params![sid, thread_id, now],

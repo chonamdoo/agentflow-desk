@@ -6931,3 +6931,491 @@ async fn disabled_room_message_cannot_be_started_by_an_empty_advance() {
     }
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn archiving_or_pausing_running_room_bot_halts_turn_and_allows_member_removal() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-bot-archive-running",
+                "name": "Archive Running Bot Room",
+                "mode": "coordinator",
+                "members": ["bot-a", "bot-b"],
+                "coordinatorBotId": "bot-a",
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-bot-archive-running/messages",
+            json!({ "content": "SLOW_TURN archive while running" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    assert_eq!(sent["turnOwner"], "bot-a");
+    let slow_pid = fixture.root.join("slow.pid");
+    tokio::time::timeout(TIMEOUT, async {
+        while !slow_pid.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("running bot turn started");
+    let (st, deleted) = fixture
+        .request(Method::DELETE, "/api/bots/bot-a", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["bot"]["state"], "archived");
+    let (st, halted) = fixture
+        .request(
+            Method::GET,
+            "/api/bots/rooms/room-bot-archive-running",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{halted}");
+    assert_eq!(halted["state"], "HALTED_LOOP");
+    assert!(halted["turnOwner"].is_null());
+    assert_eq!(halted["haltReason"], "room_member_unavailable");
+    wait_for_room_runner_exit(&fixture, "room-bot-archive-running").await;
+    let (st, patched) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/rooms/room-bot-archive-running",
+            json!({
+                "members": ["bot-b"],
+                "coordinatorBotId": "bot-b",
+                "turnSeq": halted["turnSeq"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["members"], json!(["bot-b"]));
+    fixture.finish().await;
+
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-bot-pause-running",
+                "name": "Pause Running Bot Room",
+                "mode": "coordinator",
+                "members": ["bot-a", "bot-b"],
+                "coordinatorBotId": "bot-a",
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-bot-pause-running/messages",
+            json!({ "content": "SLOW_TURN pause while running" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let slow_pid = fixture.root.join("slow.pid");
+    tokio::time::timeout(TIMEOUT, async {
+        while !slow_pid.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("running bot turn started");
+    let (st, paused) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/bot-a",
+            json!({ "state": "paused" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{paused}");
+    assert_eq!(paused["bot"]["state"], "paused");
+    let halted = fixture
+        .wait_for_room_state("room-bot-pause-running", "HALTED_LOOP")
+        .await;
+    assert!(halted["turnOwner"].is_null());
+    assert_eq!(halted["haltReason"], "room_member_unavailable");
+    wait_for_room_runner_exit(&fixture, "room-bot-pause-running").await;
+    let (st, patched) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/rooms/room-bot-pause-running",
+            json!({
+                "members": ["bot-b"],
+                "coordinatorBotId": "bot-b",
+                "turnSeq": halted["turnSeq"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["members"], json!(["bot-b"]));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn delete_room_archives_without_halted_loop_and_blocks_upsert_reuse() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-del-active",
+                "name": "Active Delete Room",
+                "mode": "pipeline",
+                "members": ["bot-a", "bot-b"],
+                "starterPrompt": "SLOW_TURN delete active room",
+                "autoRun": true
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let slow_pid = fixture.root.join("slow.pid");
+    tokio::time::timeout(TIMEOUT, async {
+        while !slow_pid.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("active room started");
+
+    let (st, del_active) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/rooms/room-del-active",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_active}");
+    assert_eq!(del_active["ok"], true);
+    assert_eq!(del_active["purgeQueued"], true);
+    wait_for_room_runner_exit(&fixture, "room-del-active").await;
+
+    let db = fixture.open_db();
+    let (state, turn_owner, name, card_count): (String, Option<String>, String, i64) = db
+        .with_conn(|conn| {
+            let (state, turn_owner, name): (String, Option<String>, String) = conn.query_row(
+                "SELECT state, turn_owner, name FROM p4_rooms WHERE room_id = 'room-del-active'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let cards: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM p4_room_owner_cards WHERE room_id = 'room-del-active'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((state, turn_owner, name, cards))
+        })
+        .expect("query deleted active room");
+    assert_eq!(state, "ARCHIVED");
+    assert!(turn_owner.is_none());
+    assert_eq!(name, "Active Delete Room");
+    assert_eq!(card_count, 0);
+
+    let events = db.list_events_after(0, 1000).expect("list events");
+    let halted_events = events
+        .iter()
+        .filter(|ev| {
+            ev.event_type == "room.halted"
+                && ev.payload["roomId"].as_str() == Some("room-del-active")
+        })
+        .count();
+    assert_eq!(halted_events, 0);
+    let archived_updated_events = events
+        .iter()
+        .filter(|ev| {
+            ev.event_type == "room.updated"
+                && ev.payload["roomId"].as_str() == Some("room-del-active")
+                && ev.payload["state"].as_str() == Some("ARCHIVED")
+        })
+        .count();
+    assert_eq!(archived_updated_events, 1);
+
+    let (st, reuse_purging) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-del-active",
+                "name": "Overwritten Purging",
+                "members": ["bot-a"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{reuse_purging}");
+    assert_eq!(reuse_purging["error"]["code"], "room_archived");
+
+    let (st, created_arch) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-del-archived",
+                "name": "Archived Delete Room",
+                "mode": "coordinator",
+                "members": ["bot-a"],
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_arch}");
+    let (st, archived) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-del-archived/archive",
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+    assert_eq!(archived["state"], "ARCHIVED");
+
+    let (st, reuse_archived) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-del-archived",
+                "name": "Overwritten Archived",
+                "members": ["bot-a"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{reuse_archived}");
+    assert_eq!(reuse_archived["error"]["code"], "room_archived");
+
+    let seq_before_del = db
+        .list_events_after(0, 1000)
+        .expect("list events before delete")
+        .last()
+        .map(|ev| ev.seq)
+        .unwrap_or(0);
+    let (st, del_archived) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/rooms/room-del-archived",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_archived}");
+    assert_eq!(del_archived["purgeQueued"], true);
+    let events_after_del = db
+        .list_events_after(seq_before_del, 100)
+        .expect("list events after delete");
+    let updated_after_del = events_after_del
+        .iter()
+        .filter(|ev| {
+            ev.event_type == "room.updated"
+                && ev.payload["roomId"].as_str() == Some("room-del-archived")
+                && ev.payload["state"].as_str() == Some("ARCHIVED")
+        })
+        .count();
+    assert_eq!(updated_after_del, 1);
+    let halted_after_del = events_after_del
+        .iter()
+        .filter(|ev| {
+            ev.event_type == "room.halted"
+                && ev.payload["roomId"].as_str() == Some("room-del-archived")
+        })
+        .count();
+    assert_eq!(halted_after_del, 0);
+    let persisted_name: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT name FROM p4_rooms WHERE room_id = 'room-del-archived'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read archived room name");
+    assert_eq!(persisted_name, "Archived Delete Room");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn mid_chain_room_member_patch_updates_next_hop_and_steered_followup() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st_c, bot_c) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-c",
+                "slug": "bot-gamma",
+                "displayName": "감마봇",
+                "role": "reviewer",
+                "agentHarness": "claude",
+                "model": "claude-test-model",
+                "instructionsMd": "Review updated handoffs."
+            }),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::CREATED, "{bot_c}");
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-mid-hop",
+                "name": "Mid Hop Patch Room",
+                "mode": "pipeline",
+                "members": ["bot-a", "bot-b"],
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-mid-hop/messages",
+            json!({ "content": "QUEUE_FILES_GATE mid-hop patch" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let ready = fixture.root.join("queue.ready");
+    tokio::time::timeout(TIMEOUT, async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("first hop started");
+    let (st, patched) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/rooms/room-mid-hop",
+            json!({ "members": ["bot-a", "bot-c"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["members"], json!(["bot-a", "bot-c"]));
+    fs::write(fixture.root.join("queue.release"), "").expect("release first hop");
+    let done = fixture
+        .wait_for_room_state("room-mid-hop", "COMPLETED")
+        .await;
+    assert_eq!(fixture.call_count(), 2);
+    let senders: Vec<&str> = done["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|m| m["senderBotId"].as_str())
+        .collect();
+    assert_eq!(senders, vec!["bot-a", "bot-c"]);
+    fixture.finish().await;
+
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st_c, bot_c) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-c",
+                "slug": "bot-gamma",
+                "displayName": "감마봇",
+                "role": "reviewer",
+                "agentHarness": "claude",
+                "model": "claude-test-model",
+                "instructionsMd": "Review steered follow-ups."
+            }),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::CREATED, "{bot_c}");
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-mid-steer",
+                "name": "Mid Steer Patch Room",
+                "mode": "coordinator",
+                "members": ["bot-a", "bot-b"],
+                "coordinatorBotId": "bot-a",
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-mid-steer/messages",
+            json!({
+                "content": "QUEUE_FILES_GATE mid-steer",
+                "replyTarget": { "mode": "bot", "botId": "bot-a" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let ready = fixture.root.join("queue.ready");
+    tokio::time::timeout(TIMEOUT, async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("steered turn started");
+    let (st, patched) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/rooms/room-mid-steer",
+            json!({ "members": ["bot-a", "bot-c"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    let (st, steered) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-mid-steer/messages",
+            json!({
+                "content": "@bot-gamma QUEUE_FILES_GATE follow up",
+                "sendMode": "steer"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{steered}");
+    assert_eq!(steered["steered"], true);
+    fs::write(fixture.root.join("queue.release"), "").expect("release steered turn");
+    let done = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (st, room) = fixture
+                .request(Method::GET, "/api/bots/rooms/room-mid-steer", Value::Null)
+                .await;
+            assert_eq!(st, StatusCode::OK, "{room}");
+            let has_bot_c = room["messages"].as_array().is_some_and(|msgs| {
+                msgs.iter()
+                    .any(|m| m["senderBotId"].as_str() == Some("bot-c"))
+            });
+            if room["state"].as_str() == Some("COMPLETED") && has_bot_c {
+                return room;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("steered follow-up must run newly added bot-c");
+    assert_eq!(fixture.call_count(), 2);
+    let senders: Vec<&str> = done["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|m| m["senderBotId"].as_str())
+        .collect();
+    assert_eq!(senders, vec!["bot-a", "bot-c"]);
+    fixture.finish().await;
+}

@@ -4,7 +4,7 @@ use std::path::Path;
 use af_desk_db_core::DbError;
 use af_desk_db_core::types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub use af_desk_db_bots::write_bots::*;
 
@@ -111,7 +111,7 @@ impl DeskDb {
     }
 
     pub fn update_bot(&self, bot_id: &str, patch: &Value) -> Result<Value, DbError> {
-        self.bots().update_bot(bot_id, patch)
+        self.update_bot_with_actor(bot_id, patch, "desktop_owner:local", true)
     }
 
     pub fn update_bot_with_actor(
@@ -121,12 +121,43 @@ impl DeskDb {
         actor: &str,
         is_owner: bool,
     ) -> Result<Value, DbError> {
-        self.bots()
-            .update_bot_with_actor(bot_id, patch, actor, is_owner)
+        self.update_bot_with_actor_and_halted_rooms(bot_id, patch, actor, is_owner)
+            .map(|(bot, _)| bot)
     }
 
+    pub fn update_bot_with_actor_and_halted_rooms(
+        &self,
+        bot_id: &str,
+        patch: &Value,
+        actor: &str,
+        is_owner: bool,
+    ) -> Result<(Value, Vec<String>), DbError> {
+        self.bots().update_bot_with_actor_and_on_archive(
+            bot_id,
+            patch,
+            actor,
+            is_owner,
+            |tx, bid, now| {
+                crate::rooms::halt_active_rooms_for_bot_tx(tx, bid, "room_member_unavailable", now)
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn archive_bot(&self, bot_id: &str) -> Result<Value, DbError> {
-        self.bots().archive_bot(bot_id)
+        self.update_bot(bot_id, &json!({ "state": "archived" }))
+    }
+
+    pub fn archive_bot_and_halted_rooms(
+        &self,
+        bot_id: &str,
+    ) -> Result<(Value, Vec<String>), DbError> {
+        self.update_bot_with_actor_and_halted_rooms(
+            bot_id,
+            &json!({ "state": "archived" }),
+            "desktop_owner:local",
+            true,
+        )
     }
 
     pub fn create_bot_run(

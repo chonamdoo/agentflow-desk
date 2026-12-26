@@ -144,12 +144,26 @@ fn plan(
 
 fn notice_for(db: &DeskDb, event: &RealtimeEvent) -> Result<Option<Notice>, DbError> {
     if event.event_type == "inbox.created" {
-        return Ok(inbox_notice(&event.payload["item"]));
+        let Some(notice) = inbox_notice(&event.payload["item"]) else {
+            return Ok(None);
+        };
+        if let Some(session_id) = notice.session_id.as_deref()
+            && matches!(
+                db.get_session(session_id),
+                Ok(session) if session.archived_at.is_some() || session.status == "archived"
+            )
+        {
+            return Ok(None);
+        }
+        return Ok(Some(notice));
     }
     let Some(session_id) = event.session_id.as_deref() else {
         return Ok(None);
     };
     let session = db.get_session(session_id)?;
+    if session.archived_at.is_some() || session.status == "archived" {
+        return Ok(None);
+    }
     if event.event_type == "session.tool_approval.requested" {
         return Ok(
             text_field(&event.payload, "approvalId").map(|approval_id| Notice {
@@ -645,5 +659,133 @@ mod tests {
             );
             assert!(sent[0].1["aps"].get("sound").is_none(), "{label}: {sent:?}");
         }
+    }
+
+    #[test]
+    fn archived_session_blocks_tool_approval_creation_and_suppresses_push_notices() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let provider_id = crate::providers::SupportedProvider::ALL[0].id();
+        let (active, _) = db
+            .create_session(
+                &json!({ "provider": provider_id, "cwd": "/tmp" }),
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create active session");
+        let (archived, _) = db
+            .create_session(
+                &json!({ "provider": provider_id, "cwd": "/tmp" }),
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create archived session");
+        db.set_session_archived(&archived.id, true)
+            .expect("archive session");
+
+        let input = json!({ "command": "echo test" });
+        let hash = af_desk_db::session_tool_approvals::compute_tool_action_hash(
+            &archived.id,
+            "turn-1",
+            provider_id,
+            "req-archived-1",
+            "Bash",
+            &input,
+        );
+        let blocked = db.create_session_tool_approval_unless_estopped(
+            &af_desk_db::session_tool_approvals::CreateSessionToolApprovalInput {
+                approval_id: "appr-archived-1",
+                session_id: &archived.id,
+                turn_id: "turn-1",
+                provider: provider_id,
+                request_id: "req-archived-1",
+                tool_name: "Bash",
+                tool_input: &input,
+                risk_level: af_desk_db::session_tool_approvals::ToolApprovalRiskLevel::Medium,
+                action_hash: &hash,
+                created_at: "2026-12-25T00:00:00Z",
+                expires_at: "2026-12-25T01:00:00Z",
+            },
+        );
+        assert!(matches!(
+            blocked,
+            Err(DbError::Conflict {
+                code: "session_archived",
+                ..
+            })
+        ));
+        assert!(
+            db.list_session_tool_approvals(
+                Some(&archived.id),
+                Some("pending"),
+                "2026-12-25T00:00:01Z",
+            )
+            .expect("list archived approvals")
+            .is_empty()
+        );
+
+        let archived_approval_event = RealtimeEvent {
+            seq: 1,
+            event_type: "session.tool_approval.requested".to_string(),
+            bot_id: None,
+            session_id: Some(archived.id.clone()),
+            payload: json!({ "approvalId": "appr-race-1" }),
+        };
+        assert!(
+            notice_for(&db, &archived_approval_event)
+                .expect("notice_for archived approval")
+                .is_none()
+        );
+
+        let archived_inbox_event = RealtimeEvent {
+            seq: 2,
+            event_type: "inbox.created".to_string(),
+            bot_id: None,
+            session_id: None,
+            payload: json!({
+                "item": {
+                    "id": "inbox-archived-1",
+                    "kind": "question",
+                    "notify": "needs_you",
+                    "sessionId": archived.id
+                }
+            }),
+        };
+        assert!(
+            notice_for(&db, &archived_inbox_event)
+                .expect("notice_for archived inbox")
+                .is_none()
+        );
+
+        let active_approval_event = RealtimeEvent {
+            seq: 3,
+            event_type: "session.tool_approval.requested".to_string(),
+            bot_id: None,
+            session_id: Some(active.id.clone()),
+            payload: json!({ "approvalId": "appr-active-1" }),
+        };
+        assert!(
+            notice_for(&db, &active_approval_event)
+                .expect("notice_for active approval")
+                .is_some()
+        );
+
+        let active_inbox_event = RealtimeEvent {
+            seq: 4,
+            event_type: "inbox.created".to_string(),
+            bot_id: None,
+            session_id: None,
+            payload: json!({
+                "item": {
+                    "id": "inbox-active-1",
+                    "kind": "question",
+                    "notify": "needs_you",
+                    "sessionId": active.id
+                }
+            }),
+        };
+        assert!(
+            notice_for(&db, &active_inbox_event)
+                .expect("notice_for active inbox")
+                .is_some()
+        );
     }
 }
