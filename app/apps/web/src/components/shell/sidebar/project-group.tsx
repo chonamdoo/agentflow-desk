@@ -278,7 +278,7 @@ function SessionTaskMenuRow({
             title={task.tooltip}
             data-testid={`sidebar-project-task-${task.id}`}
             data-active={active ? "true" : undefined}
-            className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
+            className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
           >
             <StatusDot tone={task.tone} />
             <span
@@ -430,7 +430,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
               title={task.tooltip}
               data-testid={`sidebar-project-task-${task.id}`}
               data-active={active ? "true" : undefined}
-              className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
+              className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
             >
               <StatusDot tone={task.tone} />
               <span
