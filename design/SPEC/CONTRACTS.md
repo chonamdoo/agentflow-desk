@@ -739,6 +739,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **읽기 전용 휴대폰의 알림 등록 (`#3382`).** `mobile:readonly`는 자기 기기의 푸시 등록과 해제(`POST`·`DELETE /api/mobile/push-token`)를 할 수 있다. 다른 기기의 것은 바꿀 수 없다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
+- **모바일 푸시 조용한 시간(#2653).** POST /api/mobile/push-token은 기기별 선택 필드 quietHours(enabled, start, end, timezone — HH:MM과 IANA 시간대)를 함께 받을 수 있다. 이 필드가 없거나 null인 옛 앱은 조용한 시간이 꺼진 것으로 본다. 서버는 푸시를 보내기 직전 그 기기의 quietHours와 시간대로 현재 시각을 판정해, 조용한 시간 안이면 알림 자체는 보내되 소리만 끈다(APNS는 aps.sound 생략, FCM은 무음 채널 지정). start == end는 빈 구간으로 보고, 자정을 넘는 구간과 기기별 설정을 각 기기 행에 따라 따로 판정한다.
+- **조용한 시간의 오류와 소리 (`#2653`).** 잘못된 `quietHours`는 `400 invalid_quiet_hours`이고 저장된 값을 덮지 않는다. 조용한 시간이면 APNS는 `aps.sound`를 빼고, FCM은 `android.notification.channel_id`에 `agentflow_approvals_silent`를 쓴다.
 - `/ws/live-surface`는 `POST /api/live-surfaces/:id/ticket`으로 발급한 전용 단기 티켓(`ticketScope: "live_surface"`, 기본 TTL `30`초)만 허용하며 `GET /ws/live-surface?surfaceId=:id&ticket=<ticket>` 쿼리로 전달한다. 일반 `/ws` 티켓 재사용과 서버 로그·프록시 출력의 티켓 원문 노출을 금지한다. REST 조회·생성·삭제·티켓 발급, WebSocket 업그레이드, 활성 스트림 유지 중 모두 모바일 세션 철회와 `allowed_project_ids` 프로젝트 스코프를 강제한다. `mobile:readonly`는 허용 프로젝트의 활성 세션에 한해 관측 전용 티켓(`canControl: false`) 발급과 WS 구독(`watch`/`frame.ack`)만 가능하고 생성·삭제·제어 획득(`control.claim`)·입력(`input`)은 `403 forbidden`으로 거절한다. 자격증명·로그인 벽·민감 인증 화면의 원격 미러링과 호스트 클립보드 동기화는 금지한다(세부 계약은 §27.8).
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
@@ -4919,6 +4921,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-25 · #3162 상태 뿌리를 찾지 못할 때 (`§7.1`)
 
 소유자 승인(2026-12-25)에 따라 `af state-root`를 5초, 이어 20초 기한으로 부르고, 그래도 안 되면 확인하지 못한 `af`를 실행하지 않게 했다. 느린 기계에서 5초 안에 답이 없으면 바로 실패했고, 기능 확인은 확인하지 못한 `af`도 실행했기 때문이다. 적용 대상은 `af-desk-server`다.
+
+### 2026-12-25 · #2653 휴대폰 푸시의 조용한 시간 (`§7.6`)
+
+소유자 승인(2026-12-25)에 따라 기기마다 조용한 시간을 저장하고 그 시간에는 소리만 끄는 규칙과, 잘못된 값의 오류 코드와 Android 채널 이름을 적었다. 밤에도 승인 알림을 놓치지 않으면서 소리는 나지 않게 하기 위함이다. 적용 대상은 `af-desk-db`, `af-desk-server`, 휴대폰 앱이다.
 
 ### 2026-12-23 · #2586 새 프로바이더의 봇 연결
 

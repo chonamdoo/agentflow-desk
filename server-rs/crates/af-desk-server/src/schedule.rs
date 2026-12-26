@@ -436,7 +436,7 @@ pub(crate) fn parse_iana_timezone(tz_name: &str) -> Result<chrono_tz::Tz, String
         .map_err(|_| format!("Invalid IANA timezone: {tz_name}"))
 }
 
-pub(crate) fn validate_quiet_hours_config(quiet: &Value) -> Result<(), String> {
+pub fn validate_quiet_hours_config(quiet: &Value) -> Result<(), String> {
     if quiet.is_null() {
         return Ok(());
     }
