@@ -126,6 +126,7 @@ class PersonalDraftEditorTest {
 
     private val success = PersonalDraftOutcome.Success(StyledPersonalDraft("고맙습니다", listOf("e1")))
     private val reconnected = DeskRealtimeEvent.Reconnected("ws_reconnected", 1L)
+    private val resynced = DeskRealtimeEvent.Reconnected("resync", 1L, sameConnection = true)
     private val styleChanged = DeskRealtimeEvent.PersonalStyleChanged(1L)
 
     private val PersonalAuthority.held: PersonalGrant get() = requireNotNull(grant)
@@ -996,5 +997,72 @@ class PersonalDraftEditorTest {
         assertNull(authority.state)
         assertFalse(authority.opened)
         assertEquals("", authority.exampleText)
+    }
+
+    @Test
+    fun aResyncOnTheSameConnectionKeepsTypingButBlocksActionsUntilTheNewGrant() = authorityTest {
+        val session = FakeSession()
+        val server = Server(session)
+        val authority = drafted(server)
+        val old = authority.held
+        server.gate = hold()
+        authority.receive(resynced)
+        runCurrent()
+        assertTrue(authority.grant === old)
+        assertFalse(authority.writable)
+        authority.typeExample(old, "이어 쓴 예문")
+        authority.apply(old, requireNotNull(authority.state).version)
+        authority.save(old)
+        authority.revokeExamples(old)
+        runCurrent()
+        assertEquals("이어 쓴 예문", authority.exampleText)
+        assertEquals(0, session.applied)
+        assertEquals(0, session.saves)
+        assertEquals(0, session.revokes)
+        server.gate?.complete(Unit)
+        runCurrent()
+        assertFalse(authority.held === old)
+        assertTrue(authority.writable)
+        assertEquals("이어 쓴 예문", authority.exampleText)
+    }
+
+    @Test
+    fun aResyncOnTheSameConnectionStillClosesOnDenialAndFailure() = authorityTest {
+        val refusals = listOf<(Server) -> Unit>(
+            { it.result = ReplyStyleResult.Denied },
+            { it.session.examples = PersonalDraftOutcome.Denied },
+        )
+        for (refuse in refusals) {
+            val server = Server(FakeSession())
+            val authority = drafted(server)
+            authority.typeExample(authority.held, "예문")
+            refuse(server)
+            authority.receive(resynced)
+            runCurrent()
+            assertNull(authority.grant)
+            assertNull(authority.state)
+            assertEquals("", authority.exampleText)
+        }
+        val server = Server(FakeSession())
+        val authority = drafted(server)
+        server.failure = IOException()
+        authority.receive(resynced)
+        runCurrent()
+        assertNull(authority.grant)
+        assertNotNull(authority.loadFailure)
+    }
+
+    @Test
+    fun aResyncAfterALostConnectionStaysCoveredUntilReverified() = authorityTest {
+        val server = Server(FakeSession())
+        val authority = drafted(server)
+        authority.receive(DeskRealtimeEvent.Disconnected("ws_closed", 1L))
+        server.gate = hold()
+        authority.receive(resynced)
+        runCurrent()
+        assertNull(authority.grant)
+        server.gate?.complete(Unit)
+        runCurrent()
+        assertNotNull(authority.grant)
     }
 }

@@ -33,10 +33,13 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import com.agentflow.mobile.core.designsystem.components.LocalInsideNaraCard
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -54,31 +57,49 @@ fun NaraNote(
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
     isError: Boolean = false,
+    tone: NoticeTone = if (isError) NoticeTone.DANGER else NoticeTone.INFO,
+    icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val embedded = LocalInsideNaraCard.current
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
+    val surface = if (embedded) {
+        Modifier.heightIn(min = AgentFlowSpacing.s7u)
+    } else {
+        Modifier
+            .heightIn(min = AgentFlowComponentSize.controlMd)
             .clip(shape)
             .background(tokens.s1, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u)
+            .padding(AgentFlowSpacing.s3u)
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(surface)
             .testTag("nara-part-note"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        horizontalArrangement = Arrangement.spacedBy(if (embedded) AgentFlowSpacing.s2u else AgentFlowSpacing.s3u),
     ) {
         Icon(
-            imageVector = if (isError) DsIcons.Warning else DsIcons.Info,
+            imageVector = icon ?: if (tone == NoticeTone.INFO) DsIcons.Info else DsIcons.Warning,
             contentDescription = null,
-            tint = if (isError) tokens.failed else tokens.fg3,
-            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+            tint = when (tone) {
+                NoticeTone.DANGER -> tokens.failed
+                NoticeTone.WARN -> tokens.needs
+                NoticeTone.INFO -> tokens.fg3
+            },
+            modifier = Modifier.size(if (embedded) AgentFlowComponentSize.iconMd else AgentFlowComponentSize.iconLg),
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                color = tokens.fg,
+                color = when {
+                    !embedded -> tokens.fg
+                    tone == NoticeTone.DANGER -> tokens.failed
+                    else -> tokens.fg3
+                },
             )
             if (!reason.isNullOrBlank()) {
                 Text(

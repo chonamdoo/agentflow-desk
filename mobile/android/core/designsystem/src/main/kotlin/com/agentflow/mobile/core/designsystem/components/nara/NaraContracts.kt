@@ -63,7 +63,6 @@ data class NaraAlertSpec(
     val body: String,
     val confirmLabel: String,
     val cancelLabel: String? = null,
-    val destructive: Boolean = false,
     val onConfirm: () -> Unit,
     val onDismiss: () -> Unit = {},
 )

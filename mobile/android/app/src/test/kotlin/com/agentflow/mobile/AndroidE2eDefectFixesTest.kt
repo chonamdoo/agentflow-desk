@@ -136,8 +136,8 @@ class AndroidE2eDefectFixesTest {
             hostStatus = null,
             isOffline = true,
         )
-        assertEquals("오프라인", offlinePill.label)
-        assertEquals(StatusTone.FAILED, offlinePill.tone)
+        assertEquals("연결 끊김", offlinePill.label)
+        assertEquals(StatusTone.IDLE, offlinePill.tone)
         assertEquals(HomeStatusPillAction.RETRY, offlinePill.action)
 
         var retried = 0
@@ -170,7 +170,7 @@ class AndroidE2eDefectFixesTest {
             }
         }
 
-        composeRule.onNodeWithText("오프라인").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("연결 끊김").assertIsDisplayed().performClick()
         assertEquals(1, retried)
         composeRule.onAllNodesWithText("연결됨").assertCountEquals(0)
         composeRule.onNodeWithText("연결 다시 시도").assertIsDisplayed()
@@ -206,7 +206,7 @@ class AndroidE2eDefectFixesTest {
         }
 
         composeRule.onNodeWithText("연결됨").assertIsDisplayed()
-        composeRule.onAllNodesWithText("오프라인").assertCountEquals(0)
+        composeRule.onAllNodesWithText("연결 끊김").assertCountEquals(0)
     }
 
     @Test
@@ -434,7 +434,7 @@ class AndroidE2eDefectFixesTest {
             }
         }
 
-        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("다시 연결").assertIsDisplayed().performClick()
         assertEquals(1, homeRetried)
         assertEquals(1, sessionRetried)
     }

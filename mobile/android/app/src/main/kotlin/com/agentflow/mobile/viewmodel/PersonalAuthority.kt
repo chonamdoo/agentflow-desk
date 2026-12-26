@@ -79,6 +79,7 @@ internal class PersonalAuthority(
 
     val idle: Boolean get() = running == null && !refreshWanted
     val writable: Boolean get() = !refreshWanted && (running == null || running?.work == Work.APPLY)
+    val typable: Boolean get() = running?.work != Work.WRITE
     val creating: Boolean get() = running?.work == Work.CREATE
     val pendingApply: PersonalApply? get() = running?.takeIf { it.work == Work.APPLY }
     val unavailable: Boolean get() = started && (disconnected || idle) && grant == null && loadFailure == null
@@ -229,8 +230,12 @@ internal class PersonalAuthority(
                 requestRefresh()
             }
             is DeskRealtimeEvent.Reconnected -> synchronized(lock) {
-                disconnected = false
-                cover()
+                if (event.sameConnection && !disconnected) {
+                    generation += 1
+                } else {
+                    disconnected = false
+                    cover()
+                }
                 requestRefresh()
             }
             else -> Unit
@@ -284,7 +289,7 @@ internal class PersonalAuthority(
     }
 
     fun typeExample(at: PersonalGrant, text: String) = synchronized(lock) {
-        if (accepts(at, exampleFloor) && running?.work != Work.WRITE) {
+        if (accepts(at, exampleFloor) && typable) {
             exampleFloor = at.serial
             exampleText = text
             exampleNotice = null

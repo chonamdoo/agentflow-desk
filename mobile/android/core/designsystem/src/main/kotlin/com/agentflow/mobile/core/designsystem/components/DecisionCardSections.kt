@@ -34,8 +34,6 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 
 object DecisionCardDefaults {
-    const val TINT_BG_ALPHA = 0.12f
-    const val TINT_BORDER_ALPHA = 0.36f
     const val DASH_BORDER_ALPHA = 0.45f
 
     @Composable
@@ -47,8 +45,7 @@ object DecisionCardDefaults {
             style = MaterialTheme.typography.labelMedium,
             color = tokens.fg,
             modifier = modifier
-                .background(tokens.ember.copy(alpha = TINT_BG_ALPHA), pillShape)
-                .border(AgentFlowBorder.hairline, tokens.ember.copy(alpha = TINT_BORDER_ALPHA), pillShape)
+                .background(tokens.s3, pillShape)
                 .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
             maxLines = 1,
         )
@@ -148,7 +145,7 @@ fun DecisionRecommendationBanner(
     }
     val reasonText = remember(recommendation.reason) { DecisionEvidenceSanitizer.cleanText(recommendation.reason) }
     BorderedSurfaceColumn(
-        tokens.ember.copy(alpha = DecisionCardDefaults.TINT_BG_ALPHA), tokens.ember.copy(alpha = DecisionCardDefaults.TINT_BORDER_ALPHA),
+        tokens.s2, tokens.line,
         AgentFlowRadius.md, AgentFlowSpacing.s3u, AgentFlowSpacing.s3u, AgentFlowSpacing.s2u, modifier,
     ) {
         TagFlowRow {
@@ -173,11 +170,6 @@ fun DecisionTriangulationSection(
     val active = triangulation?.takeIf { it.isRenderable } ?: return
     val outcome = active.parsedOutcome ?: return
     val tokens = AgentFlowTokens.colors
-    val borderColor = when (outcome) {
-        TriangulationOutcome.AGREE -> tokens.human.copy(alpha = DecisionCardDefaults.TINT_BORDER_ALPHA)
-        TriangulationOutcome.SPLIT -> tokens.needs.copy(alpha = DecisionCardDefaults.TINT_BORDER_ALPHA)
-        TriangulationOutcome.ABSTAIN -> tokens.line2
-    }
     val differingRefs = remember(active) { active.splitDifferingEvidenceRefs }
     val verifiedRefs = remember(active.evidenceCheck) {
         active.evidenceCheck.verified.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }.toImmutableList()
@@ -186,7 +178,7 @@ fun DecisionTriangulationSection(
         active.evidenceCheck.failed.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }.toImmutableList()
     }
 
-    BorderedSurfaceColumn(tokens.s2, borderColor, AgentFlowRadius.md, AgentFlowSpacing.s3u, AgentFlowSpacing.s3u, AgentFlowSpacing.s2u, modifier) {
+    BorderedSurfaceColumn(tokens.s2, tokens.line, AgentFlowRadius.md, AgentFlowSpacing.s3u, AgentFlowSpacing.s3u, AgentFlowSpacing.s2u, modifier) {
         TagFlowRow {
             when (outcome) {
                 TriangulationOutcome.AGREE -> StatusPill(outcome.labelKo, StatusTone.HUMAN)
@@ -237,13 +229,12 @@ fun DecisionTriangulationSection(
 @Composable
 fun DecisionOptionCard(
     titleContent: @Composable () -> Unit, claims: DecisionOptionClaims, modifier: Modifier = Modifier,
-    emphasized: Boolean = false, onClick: (() -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
     supportingContent: (@Composable () -> Unit)? = null, trailingBadgeContent: (@Composable () -> Unit)? = null,
     actionContent: (@Composable () -> Unit)? = null, onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val borderColor = if (emphasized) tokens.ember.copy(alpha = DecisionCardDefaults.TINT_BORDER_ALPHA) else tokens.line
-    BorderedSurfaceColumn(tokens.s2, borderColor, AgentFlowRadius.lg, AgentFlowSpacing.s3u, AgentFlowSpacing.s3u, AgentFlowSpacing.s2u, modifier, onClick) {
+    BorderedSurfaceColumn(tokens.s2, tokens.line, AgentFlowRadius.lg, AgentFlowSpacing.s3u, AgentFlowSpacing.s3u, AgentFlowSpacing.s2u, modifier, onClick) {
         TagFlowRow(Modifier.fillMaxWidth()) {
             titleContent()
             trailingBadgeContent?.invoke()

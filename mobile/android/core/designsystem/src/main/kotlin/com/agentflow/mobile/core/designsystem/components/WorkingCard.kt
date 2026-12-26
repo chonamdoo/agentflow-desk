@@ -49,7 +49,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -328,18 +327,8 @@ object WorkingCardStyle {
         else -> BotCharacterState.WORKING
     }
 
-    fun headerBackground(tokens: AgentFlowColors, status: WorkingStatus): Color = when (status) {
-        WorkingStatus.LATE -> tokens.needs.copy(alpha = 0.10f).compositeOver(tokens.s1)
-        WorkingStatus.FAILED -> tokens.failed.copy(alpha = 0.10f).compositeOver(tokens.s1)
-        WorkingStatus.DONE -> tokens.sunk
-        WorkingStatus.RUNNING, WorkingStatus.STOPPED -> tokens.s1
-    }
-
-    fun headerBottomDivider(tokens: AgentFlowColors, status: WorkingStatus): Color? = when (status) {
-        WorkingStatus.LATE -> tokens.needs.copy(alpha = 0.28f)
-        WorkingStatus.FAILED -> tokens.failed.copy(alpha = 0.28f)
-        else -> null
-    }
+    fun headerBackground(tokens: AgentFlowColors, status: WorkingStatus): Color =
+        if (status == WorkingStatus.DONE) tokens.sunk else tokens.s1
 
     fun elapsedTextColor(tokens: AgentFlowColors, status: WorkingStatus, plain: Boolean): Color = when {
         status == WorkingStatus.LATE -> tokens.needs
@@ -382,7 +371,6 @@ fun WorkingCard(
     var expanded by rememberSaveable(model.id) { mutableStateOf(initialExpanded) }
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
     val headerBg = WorkingCardStyle.headerBackground(tokens, model.status)
-    val headerDivider = WorkingCardStyle.headerBottomDivider(tokens, model.status)
     val elapsedLabel = WorkingElapsedFormatter.format(
         elapsedMs = model.elapsedMs,
         completed = model.status == WorkingStatus.DONE,
@@ -475,9 +463,6 @@ fun WorkingCard(
                     onStop = onStop,
                     onRetry = onRetry,
                 )
-            }
-            if (headerDivider != null) {
-                HorizontalDivider(thickness = 1.dp, color = headerDivider)
             }
         }
 
@@ -588,8 +573,8 @@ fun WorkingRoomStack(
             if (activeCount > 0) {
                 Row(
                     modifier = Modifier
-                        .background(tokens.running.copy(alpha = 0.13f), pillShape)
-                        .border(AgentFlowBorder.hairline, tokens.running.copy(alpha = 0.38f), pillShape)
+                        .background(tokens.s2, pillShape)
+                        .border(AgentFlowBorder.hairline, tokens.line, pillShape)
                         .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowLegacySpacing.dp3),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
@@ -598,7 +583,7 @@ fun WorkingRoomStack(
                     Text(
                         text = WorkingCopy.roomActiveCountLabel(activeCount),
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Default),
-                        color = tokens.running,
+                        color = tokens.fg2,
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -609,7 +594,6 @@ fun WorkingRoomStack(
                 WorkingCompactButton(
                     label = WorkingCopy.roomStopLabel(activeCount),
                     icon = DsIcons.Stop,
-                    danger = false,
                     onClick = onStopAll,
                 )
             }
@@ -647,7 +631,6 @@ private fun WorkingHeaderAction(
             WorkingCompactButton(
                 label = WorkingCopy.ACTION_STOP,
                 icon = DsIcons.Stop,
-                danger = false,
                 onClick = onStop,
             )
         }
@@ -655,7 +638,6 @@ private fun WorkingHeaderAction(
             WorkingCompactButton(
                 label = WorkingCopy.ACTION_STOP,
                 icon = DsIcons.Stop,
-                danger = true,
                 onClick = onStop,
             )
         }
@@ -663,7 +645,6 @@ private fun WorkingHeaderAction(
             WorkingCompactButton(
                 label = WorkingCopy.ACTION_RETRY,
                 icon = DsIcons.Retry,
-                danger = false,
                 onClick = onRetry,
             )
         }
@@ -671,7 +652,6 @@ private fun WorkingHeaderAction(
             WorkingCompactButton(
                 label = if (expanded) WorkingCopy.ACTION_COLLAPSE else WorkingCopy.ACTION_DETAILS,
                 icon = if (expanded) DsIcons.ChevronUp else DsIcons.ChevronDown,
-                danger = false,
                 onClick = onToggleExpanded,
             )
         }
@@ -682,15 +662,11 @@ private fun WorkingHeaderAction(
 private fun WorkingCompactButton(
     label: String,
     icon: ImageVector,
-    danger: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
-    val bgColor = if (danger) tokens.failed.copy(alpha = 0.14f) else tokens.s2
-    val borderColor = if (danger) tokens.failed.copy(alpha = 0.38f) else tokens.line2
-    val contentColor = if (danger) tokens.failed else tokens.fg
 
     Box(
         modifier = modifier
@@ -702,14 +678,8 @@ private fun WorkingCompactButton(
             modifier = Modifier
                 .heightIn(min = 30.dp)
                 .clip(pillShape)
-                .background(bgColor, pillShape)
-                .let { base ->
-                    if (danger) {
-                        base.border(AgentFlowBorder.hairline, borderColor, pillShape)
-                    } else {
-                        base.innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = borderColor)
-                    }
-                }
+                .background(tokens.secondaryAction, pillShape)
+                .border(AgentFlowBorder.hairline, tokens.line, pillShape)
                 .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
@@ -717,13 +687,13 @@ private fun WorkingCompactButton(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = contentColor,
+                tint = tokens.fg,
                 modifier = Modifier.size(13.dp),
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = contentColor,
+                color = tokens.fg,
                 maxLines = 1,
                 softWrap = false,
             )
@@ -925,7 +895,6 @@ private fun WorkingDetailDrawer(
                     WorkingCompactButton(
                         label = WorkingCopy.ACTION_COPY,
                         icon = DsIcons.Copy,
-                        danger = false,
                         onClick = { onCopyCommand(command) },
                     )
                 }

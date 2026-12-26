@@ -55,7 +55,7 @@ fun DevicesSection(
             is Loadable.Loaded -> {
                 val overview = state.value
                 if (overview.devices.isEmpty()) {
-                    NoticeBox("목록에 기기가 없습니다", "", emphasized = false)
+                    NoticeBox("목록에 기기가 없습니다", "")
                 }
                 overview.devices.forEach { device -> DeviceCard(device, nowMs) }
                 if (overview.devices.any { it.isCurrent }) {
@@ -67,7 +67,6 @@ fun DevicesSection(
                                 body = "호스트가 이 기기의 세션을 끊습니다. 다시 연결하려면 새 QR이 필요합니다.",
                                 confirmLabel = "연결 해제",
                                 cancelLabel = "취소",
-                                destructive = true,
                                 onConfirm = onRevokeCurrent,
                             )
                             if (sheetController != null) {
@@ -94,7 +93,6 @@ fun DevicesSection(
             body = "호스트가 이 기기의 세션을 끊습니다. 다시 연결하려면 새 QR이 필요합니다.",
             confirmLabel = "연결 해제",
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = {
                 confirmRevoke = false
                 onRevokeCurrent()

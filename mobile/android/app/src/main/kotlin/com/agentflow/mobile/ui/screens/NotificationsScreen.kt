@@ -116,7 +116,6 @@ fun NotificationsScreen(
                     "보기만 권한",
                     "보기만 권한에서는 알림을 숨기거나 해결할 수 없어요.",
                     tone = NoticeTone.INFO,
-                    emphasized = false,
                 )
             }
         }

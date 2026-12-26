@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.runtime.SideEffect
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
@@ -90,10 +91,13 @@ import com.agentflow.mobile.core.model.formatReplyQuote
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
+import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
 import com.agentflow.mobile.ui.components.HostResourcesFormatter
 import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.SideChatSheet
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
@@ -143,7 +147,7 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.HOST_MAINTENANCE -> "호스트 점검 중에는 메시지를 보낼 수 없습니다."
     ProjectSessionComposerLockReason.AUTH_EXPIRED -> NaraReconnectionCopy.COMPOSER_CLEARED
     ProjectSessionComposerLockReason.INACCESSIBLE -> "이 대화에는 메시지를 보낼 수 없어요."
-    ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
+    ProjectSessionComposerLockReason.OFFLINE -> NaraReconnectionCopy.OFFLINE
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
     ProjectSessionComposerLockReason.ARCHIVED -> "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
@@ -238,6 +242,13 @@ fun ProjectSessionScreen(
         sessionLoaded = session != null,
     )
     val canSendRole = lockReason == null && !state.isDeleted
+    val hasDraft = state.inputText.isNotBlank() || state.attachments.isNotEmpty()
+    var composerWasOpen by remember(state.sessionId) { mutableStateOf(false) }
+    val waitsForConnection = sessionSynced && session?.isArchived != true && (
+        lockReason == ProjectSessionComposerLockReason.OFFLINE || lockReason == ProjectSessionComposerLockReason.SYNCING
+    )
+    val composerStays = waitsForConnection && (composerWasOpen || hasDraft)
+    SideEffect { composerWasOpen = lockReason == null || composerStays }
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
@@ -259,7 +270,6 @@ fun ProjectSessionScreen(
             body = NaraStoppedWorkCopy.INTERRUPT_BODY,
             confirmLabel = NaraStoppedWorkCopy.INTERRUPT_CONFIRM,
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = {
                 activeInterruptAlertSpec = null
                 onInterrupt?.invoke()
@@ -280,7 +290,6 @@ fun ProjectSessionScreen(
             body = NaraStoppedWorkCopy.INTERRUPT_BODY,
             confirmLabel = NaraStoppedWorkCopy.INTERRUPT_CONFIRM,
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = {
                 confirmingInterrupt = false
                 onInterrupt?.invoke()
@@ -418,7 +427,7 @@ fun ProjectSessionScreen(
                     )
                 }
             }
-            if (state.errorMessage != null && !isInaccessible && !state.isDeleted) {
+            if (state.errorMessage != null && !isInaccessible && !state.isDeleted && !effectiveOffline) {
                 item {
                     NaraNote(
                         title = "대화를 불러오지 못했어요",
@@ -430,13 +439,7 @@ fun ProjectSessionScreen(
                 }
             }
             if (state.isLoading && state.messages.isEmpty()) {
-                item {
-                    Text(
-                        "대화 기록을 불러오는 중…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
-                }
+                item(key = "conversation-loading") { ConversationLoadingSkeleton() }
             } else if (state.messages.isEmpty() && state.errorMessage == null && !state.isDeleted) {
                 if (session?.isArchived == true) {
                     item(key = "archived-empty-state") {
@@ -652,7 +655,7 @@ fun ProjectSessionScreen(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 parityState.answerMenuNotice?.let { msg ->
-                    NoticeBox("답변 메뉴", msg, emphasized = false)
+                    NoticeBox("답변 메뉴", msg)
                 }
                 parityState.answerMenuError?.let { err ->
                     NoticeBox("답변 메뉴 실패", err, tone = NoticeTone.DANGER)
@@ -810,7 +813,7 @@ fun ProjectSessionScreen(
                         .testTag("session-deleted-notice"),
                 )
             }
-        } else if (lockReason != null) {
+        } else if (lockReason != null && !composerStays) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -844,6 +847,13 @@ fun ProjectSessionScreen(
                     NaraReconnectionNote(
                         draftCleared = true,
                         onReconnect = onReconnect ?: onRetry,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                    )
+                } else if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
+                    ConversationDisconnectedNote(
+                        hasDraft = hasDraft,
+                        isReconnecting = state.isReconnecting,
+                        onReconnect = onRetry,
                         modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
                     )
                 } else {
@@ -912,6 +922,7 @@ fun ProjectSessionScreen(
             val hasBlockingQuestionOrChoice = state.messages.any { it.userQuestion?.isPending == true } ||
                 (state.canSubmitChoice && lastMessageHasDecisionCard)
             val visibleFollowups = if (
+                lockReason == null &&
                 followupsEnabled &&
                 session?.isArchived != true &&
                 !isTurnActive &&
@@ -925,10 +936,18 @@ fun ProjectSessionScreen(
                 null
             }
             liveSurfaceChipSlot?.invoke()
+            if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
+                ConversationDisconnectedNote(
+                    hasDraft = hasDraft,
+                    isReconnecting = state.isReconnecting,
+                    onReconnect = onRetry,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                )
+            }
             UnifiedChatComposer(
                 value = state.inputText,
                 placeholder = "프로젝트 대화에 메시지 보내기",
-                canSend = !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
+                canSend = lockReason == null && !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = onEditInput,
                 onSend = onSendMessage,
@@ -941,7 +960,7 @@ fun ProjectSessionScreen(
                 currentModel = session?.model,
                 selectedModel = state.selectedModel,
                 showModelPicker = true,
-                modelEnabled = !composerBusy && state.sessionId.isNotBlank(),
+                modelEnabled = lockReason == null && !composerBusy && state.sessionId.isNotBlank(),
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
                 onRefreshModels = onRefreshModels.takeIf { canSendRole },
@@ -1332,7 +1351,12 @@ internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> U
         val fields = allowed.payload.fields
         val values = rememberGenUiFormValues(allowed.id, fields)
         val active = onSubmit != null && allowed.isOpen
-        GenUiFrame(result = allowed, formValues = values, formEnabled = active)
+        GenUiFrame(
+            result = allowed,
+            formValues = values,
+            modifier = Modifier.hidesScrollToEnd(active),
+            formEnabled = active,
+        )
         PrimaryActionButton(
             label = allowed.submitLabel ?: "보내기",
             onClick = {
@@ -1341,7 +1365,7 @@ internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> U
                     for (field in fields) append("\n${field.label}: ${values[field.id].orEmpty().trim()}")
                 })
             },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().hidesScrollToEnd(active),
             enabled = active && fields.any { !values[it.id].isNullOrBlank() } &&
                 fields.none { it.required && values[it.id].isNullOrBlank() },
         )
@@ -1357,12 +1381,13 @@ internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> U
         selectedOptionId = selected?.id,
         optionsEnabled = enabled,
         onOptionSelected = { _, optionId -> if (enabled) selectedId = optionId },
+        modifier = Modifier.hidesScrollToEnd(enabled),
     )
     if (selectable) {
         PrimaryActionButton(
             label = allowed?.submitLabel ?: "선택",
             onClick = { selected?.let { onSubmit?.invoke(it.displayName) } },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().hidesScrollToEnd(enabled),
             enabled = enabled && selected != null,
         )
     }

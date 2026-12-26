@@ -175,16 +175,8 @@ class RoomThreadViewModel @Inject constructor(
                 .onSuccess { page ->
                     mutableState.value = RoomThreadReducer.olderMessagesLoaded(mutableState.value, page)
                 }
-                .onFailure { error ->
-                    val msg = formatUserFacingNetworkError(error.message ?: "이전 메시지를 불러오지 못했습니다")
-                    mutableState.value = RoomThreadReducer.olderMessagesLoadFailed(
-                        state = mutableState.value,
-                        message = msg,
-                        roomId = roomId,
-                    )
-                    if (mutableState.value.roomId == roomId) {
-                        messageChannel.trySend(msg)
-                    }
+                .onFailure {
+                    mutableState.value = RoomThreadReducer.olderMessagesLoadFailed(mutableState.value, roomId)
                 }
         }
     }

@@ -9,10 +9,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -44,7 +44,6 @@ internal fun StoppedRunPanel(
     DsCard(
         modifier = modifier,
         contentPadding = 16,
-        borderColorOverride = tokens.needs.copy(alpha = 0.42f),
     ) {
         Text(item.botDisplayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
         Text(
@@ -64,7 +63,7 @@ internal fun StoppedRunPanel(
                 tone = NoticeTone.DANGER,
             )
         }
-        DangerActionButton(
+        SecondaryActionButton(
             label = STOPPED_RUN_CANCEL,
             onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
             modifier = Modifier.fillMaxWidth().testTag("stopped-run-cancel"),

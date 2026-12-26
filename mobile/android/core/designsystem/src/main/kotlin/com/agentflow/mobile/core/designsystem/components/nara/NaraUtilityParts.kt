@@ -38,7 +38,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -331,7 +330,6 @@ fun NaraStop(
                     body = confirmBody,
                     confirmLabel = "멈추기",
                     cancelLabel = "취소",
-                    destructive = true,
                     onConfirm = onStop,
                 ),
             )
@@ -339,23 +337,13 @@ fun NaraStop(
             showLocalConfirm = true
         }
     }
-    if (isGlobalStop) {
-        DangerActionButton(
-            label = label,
-            onClick = trigger,
-            enabled = enabled,
-            icon = DsIcons.Stop,
-            modifier = modifier.testTag("nara-part-stop"),
-        )
-    } else {
-        SecondaryActionButton(
-            label = label,
-            onClick = trigger,
-            enabled = enabled,
-            icon = DsIcons.Stop,
-            modifier = modifier.testTag("nara-part-stop"),
-        )
-    }
+    SecondaryActionButton(
+        label = label,
+        onClick = trigger,
+        enabled = enabled,
+        icon = DsIcons.Stop,
+        modifier = modifier.testTag("nara-part-stop"),
+    )
     if (showLocalConfirm) {
         NaraAlert(
             spec = NaraAlertSpec(
@@ -363,7 +351,6 @@ fun NaraStop(
                 body = confirmBody,
                 confirmLabel = "멈추기",
                 cancelLabel = "취소",
-                destructive = true,
                 onConfirm = {
                     showLocalConfirm = false
                     onStop()

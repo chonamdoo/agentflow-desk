@@ -35,7 +35,6 @@ internal fun BotPauseButton(
                 body = "${name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
                 confirmLabel = "멈추기",
                 cancelLabel = "취소",
-                destructive = true,
                 onConfirm = {
                     if (confirming) {
                         confirming = false

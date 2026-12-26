@@ -121,7 +121,11 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ComposerPickerChip
+import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
+import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
+import com.agentflow.mobile.ui.components.OlderMessagesButton
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomCardCommitExecution
@@ -236,6 +240,7 @@ fun RoomThreadScreen(
         hostMode != HostMode.QUARANTINE &&
         hostMode != HostMode.ADOPTING
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
+    val connectionLost = HomeBriefingHelpers.isConnectivityError(state.errorMessage)
     var showEditMembersSheet by remember { mutableStateOf(false) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
@@ -340,7 +345,6 @@ fun RoomThreadScreen(
                 body = "지금 응답 중인 이 봇의 실행을 멈춥니다. 다음 봇으로 넘어가지 않고 그룹 대화도 함께 멈추며, 나중에 다시 이어서 실행할 수 있습니다.",
                 confirmLabel = "이 봇 멈추기",
                 cancelLabel = "취소",
-                destructive = true,
                 onConfirm = {
                     confirmingStopBotId = null
                     onStopBot?.invoke(progress.botId)
@@ -383,11 +387,7 @@ fun RoomThreadScreen(
             if (room == null) {
                 item(key = "room-loading-or-error", contentType = "empty") {
                     if (state.isLoading) {
-                        NoticeBox(
-                            title = "그룹 대화를 불러오는 중입니다",
-                            body = "참여 봇과 대화 내역을 가져오고 있습니다.",
-                            emphasized = false,
-                        )
+                        ConversationLoadingSkeleton()
                     } else {
                         EmptyStateCard(
                             title = "그룹 대화를 찾을 수 없습니다",
@@ -482,11 +482,12 @@ fun RoomThreadScreen(
                         onResume = onResume,
                         onCommitOption = onCommitOption,
                         onDismissCard = onDismissCard,
+                        modifier = Modifier.hidesScrollToEnd(card.isActionable(liveNowMs)),
                     )
                 }
             }
             val roomErrorMessage = state.errorMessage
-            if (roomErrorMessage != null) {
+            if (roomErrorMessage != null && !connectionLost) {
                 item(key = "room-error", contentType = "notice") {
                     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         NoticeBox(
@@ -508,17 +509,15 @@ fun RoomThreadScreen(
                     NoticeBox(
                         title = "그룹 대화를 시작해 보세요",
                         body = "@봇 이름으로 특정 봇을 지정하거나 메시지를 보내면 참여 봇들이 순서대로 답합니다.",
-                        emphasized = false,
                     )
                 }
             } else {
                 if (state.hasMoreMessages) {
                     item(key = "room-load-older", contentType = "load-older") {
-                        SecondaryActionButton(
-                            label = if (state.isLoadingOlderMessages) "불러오는 중…" else "이전 메시지 더 보기",
-                            onClick = onLoadOlderMessages,
-                            enabled = !state.isLoadingOlderMessages,
-                            modifier = Modifier.fillMaxWidth(),
+                        OlderMessagesButton(
+                            isLoading = state.isLoadingOlderMessages,
+                            hasFailed = state.olderMessagesLoadFailed,
+                            onLoad = onLoadOlderMessages,
                         )
                     }
                 }
@@ -620,10 +619,17 @@ fun RoomThreadScreen(
                         title = "이번 라운드가 완료되었습니다",
                         body = "후속 메시지를 보내면 같은 그룹 대화에서 이어서 진행할 수 있습니다.",
                         tone = NoticeTone.INFO,
-                        emphasized = false,
                     )
                 }
             }
+        }
+        if (room != null && connectionLost) {
+            ConversationDisconnectedNote(
+                hasDraft = state.composerInput.isNotBlank() || state.attachments.isNotEmpty(),
+                isReconnecting = state.isLoading,
+                onReconnect = onRetry,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
         }
         val pending = state.pending?.takeIf { state.delivery != null && state.delivery?.roomId == state.roomId }
         if (pending != null) {
@@ -657,7 +663,6 @@ fun RoomThreadScreen(
                         estopActive -> "전체 봇 멈춤이 켜져 있습니다. 멈춤을 해제하면 다시 보낼 수 있습니다."
                         else -> "현재 호스트 상태(${hostMode.labelKo})에서는 보낼 수 없습니다."
                     },
-                    emphasized = false,
                     modifier = Modifier
                         .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                         .testTag("room-composer-locked"),
@@ -921,7 +926,7 @@ private fun RoomCommitHandoffCard(
         prefill?.summary?.takeIf { it.isNotBlank() }?.let { add(it) }
     }
     val copyableText = prefill?.task ?: prefill?.starterPrompt ?: prefill?.summary
-    DsCard(borderColorOverride = tokens.needs.copy(alpha = 0.45f)) {
+    DsCard(modifier = Modifier.hidesScrollToEnd(true)) {
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -983,12 +988,6 @@ internal fun RoomOwnerCardView(
         RoomOwnerCardStatus.DISMISSED -> StatusTone.IDLE
         RoomOwnerCardStatus.EXPIRED -> StatusTone.FAILED
     }
-    val borderOverride = when {
-        isSettled || card.isManualHalt -> tokens.line
-        card.kind == RoomOwnerCardKind.HALTED_BUDGET || card.kind == RoomOwnerCardKind.HALTED_LOOP ->
-            tokens.failed.copy(alpha = 0.40f)
-        else -> tokens.needs.copy(alpha = 0.45f)
-    }
     val evidenceState = card.evidenceState
     val optionLabels = remember(card.options) {
         card.options.associate { DecisionEvidenceSanitizer.cleanText(it.optionId) to it.actionKind.labelKo }.toImmutableMap()
@@ -999,7 +998,7 @@ internal fun RoomOwnerCardView(
     val splitOptionIds = remember(triangulation) { triangulation?.splitOptionIds ?: persistentSetOf() }
     val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }.toImmutableList() }
 
-    DsCard(modifier = modifier, borderColorOverride = borderOverride) {
+    DsCard(modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -1150,7 +1149,6 @@ private fun RoomActionProposalOptionsBlock(
                     },
                     claims = option.claims,
                     modifier = Modifier.fillMaxWidth(),
-                    emphasized = isRec || isSplit,
                     supportingContent = secondary.takeIf(String::isNotEmpty)?.let { s -> { Text(s, style = MaterialTheme.typography.labelSmall, color = tokens.fg3) } },
                     trailingBadgeContent = if (isRec || isSplit) { { DecisionCardDefaults.OptionBadges(isRec, isSplit) } } else null,
                     onOpenUrl = onOpenUrl,
@@ -1225,22 +1223,20 @@ private fun RoomMessageRow(
             }
         }
         message.isSystem -> {
-            NoticeBox(title = "그룹 안내", body = message.content, emphasized = false)
+            NoticeBox(title = "그룹 안내", body = message.content)
         }
         message.isPassSignal -> {
             val senderName = participant?.displayName ?: message.senderBotId ?: "봇"
             NoticeBox(
                 title = "$senderName 차례 넘김",
                 body = "추가 의견이 없어 다음 차례로 넘어갔습니다.",
-                emphasized = false,
             )
         }
         else -> {
             val senderName = participant?.displayName ?: message.senderBotId ?: "봇"
             val seed = participant?.avatarSeed ?: message.senderBotId ?: message.messageId
             val badge = message.providerModelBadge ?: participant?.providerModelBadge
-            val borderOverride = if (message.isFailed) tokens.failed.copy(alpha = 0.40f) else null
-            DsCard(borderColorOverride = borderOverride) {
+            DsCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),

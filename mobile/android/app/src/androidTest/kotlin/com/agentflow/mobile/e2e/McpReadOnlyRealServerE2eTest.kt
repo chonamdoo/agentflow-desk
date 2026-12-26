@@ -31,7 +31,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -211,7 +211,7 @@ class McpReadOnlyRealServerE2eTest {
     private fun verifyJumpToBottom() {
         val detail = "stdio · 인증 없음"
         val list = screenList
-        val jump = composeRule.onNodeWithContentDescription("맨 아래로 이동")
+        val jump = composeRule.onNodeWithTag("scroll-to-end")
         val integration = hasTestTag("bot-integration-row") and hasAnyDescendant(hasText(detail))
         val status = composeRule.onNode(hasText("연결됨") and hasAnyAncestor(integration), useUnmergedTree = true)
         fun atBottom(): Boolean {
@@ -226,7 +226,7 @@ class McpReadOnlyRealServerE2eTest {
         val bottomBadge = status.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
 
         list.performTouchInput {
-            swipeDown(startY = centerY, endY = centerY + 44.dp.toPx(), durationMillis = 600L)
+            swipeDown(startY = centerY - 100.dp.toPx(), endY = centerY + 100.dp.toPx(), durationMillis = 600L)
         }
         assertTrue("Thread must still scroll forward before jumping", !atBottom())
         composeRule.onNodeWithText(detail).assertIsDisplayed()
@@ -240,9 +240,9 @@ class McpReadOnlyRealServerE2eTest {
         val tray = composeRule.onNodeWithText("전송 전 MCP 상태").fetchSemanticsNode().boundsInWindow
         val geometry = "list=$viewport badge=$badge button=$button tray=$tray bottomBadge=$bottomBadge"
         Log.i("McpJourney", geometry)
-        capture("06-integration-badge-and-jump", detail, "연결됨", "맨 아래로 이동")
+        capture("06-integration-badge-and-jump", detail, "연결됨", "맨 아래로")
         assertTrue(geometry, badge.top > bottomBadge.top && badge.height >= badgeNode.size.height - 1)
-        assertTrue(geometry, badge.bottom <= viewport.bottom && viewport.bottom <= button.top && button.bottom <= tray.top)
+        assertTrue(geometry, badge.bottom <= viewport.bottom && button.bottom <= viewport.bottom && viewport.bottom <= tray.top)
         val diagnostics = composeRule.onNodeWithText("문제 해결 정보")
         if (diagnostics.isDisplayed()) {
             assertTrue(geometry, diagnostics.fetchSemanticsNode().boundsInWindow.bottom <= viewport.bottom)

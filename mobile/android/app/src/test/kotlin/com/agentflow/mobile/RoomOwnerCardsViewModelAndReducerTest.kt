@@ -871,6 +871,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             messages = listOf(msg38, msg39, msg40, msg41, msg42),
         )
 
+        var olderReachable = false
         val repo = object : TestRoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(roomBig))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(roomBig)
@@ -879,6 +880,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 beforeSeq: String?,
                 limit: Int,
             ): Result<RoomMessagesPage> {
+                if (beforeSeq != null && !olderReachable) return Result.failure(java.io.IOException("timeout"))
                 pageRequests += beforeSeq to limit
                 return if (beforeSeq == null) {
                     Result.success(
@@ -936,6 +938,14 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
         vm.loadOlderMessages()
         runCurrent()
+        assertTrue(vm.state.value.olderMessagesLoadFailed)
+        assertNull(vm.state.value.errorMessage)
+        assertTrue(vm.state.value.hasMoreMessages)
+
+        olderReachable = true
+        vm.loadOlderMessages()
+        runCurrent()
+        assertFalse(vm.state.value.olderMessagesLoadFailed)
 
         assertEquals(listOf("m-39", "m-40", "m-41", "m-42"), vm.state.value.room?.messages?.map { it.messageId })
         assertFalse(vm.state.value.hasMoreMessages)

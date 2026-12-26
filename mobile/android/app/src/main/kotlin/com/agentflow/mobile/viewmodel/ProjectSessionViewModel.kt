@@ -195,6 +195,7 @@ data class ProjectSessionUiState(
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
     val isConnectionLost: Boolean = false,
+    val isReconnecting: Boolean = false,
     val isDeleted: Boolean = false,
     val submittedChoiceMessageId: String? = null,
     val followSessionId: String? = null,
@@ -802,6 +803,7 @@ class ProjectSessionViewModel internal constructor(
                 session = if (cachedSession?.isArchived == true) cachedSession else (current.session ?: cachedSession),
                 errorMessage = null,
                 isConnectionLost = false,
+                isReconnecting = false,
                 subagents = nextSubagents,
                 sideChat = if (!wasVisible) current.sideChat.copy(isSending = false) else current.sideChat,
                 awaitingRefresh = current.awaitingRefresh || focusChanged,
@@ -3650,7 +3652,14 @@ class ProjectSessionViewModel internal constructor(
             if (mutableState.value.messages.isEmpty()) {
                 mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
             }
-            when (fetchSessionDetail(sessionId, suppressFailureUi)) {
+            if (!suppressFailureUi && mutableState.value.isConnectionLost) {
+                mutableState.value = mutableState.value.copy(isReconnecting = true)
+            }
+            val outcome = fetchSessionDetail(sessionId, suppressFailureUi)
+            if (outcome != LoadOutcome.SUPERSEDED && mutableState.value.isReconnecting) {
+                mutableState.value = mutableState.value.copy(isReconnecting = false)
+            }
+            when (outcome) {
                 LoadOutcome.APPLIED -> {
                     val isActiveTurn = mutableState.value.session?.isActiveTurn == true
                     ensurePolling(sessionId, forceActive = forcePoll || isActiveTurn)

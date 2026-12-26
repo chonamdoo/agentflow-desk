@@ -32,9 +32,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
@@ -167,7 +167,7 @@ fun BotCatalogScreen(
                                 modifier = Modifier.weight(1f),
                                 onToggle = { paused -> onToggleBotPaused(bot.botId, paused) },
                             )
-                            DangerActionButton(
+                            SecondaryActionButton(
                                 label = "삭제",
                                 onClick = { pendingDeleteBot = bot },
                                 enabled = canDelete && !busy,
@@ -278,7 +278,6 @@ fun BotCatalogScreen(
                 body = "${target.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.",
                 confirmLabel = "삭제",
                 cancelLabel = "취소",
-                destructive = true,
                 onConfirm = {
                     pendingDeleteBot = null
                     onDeleteBot(target.botId)

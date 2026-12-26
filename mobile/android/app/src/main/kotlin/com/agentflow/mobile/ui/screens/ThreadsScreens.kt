@@ -25,7 +25,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -33,7 +32,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -68,11 +66,12 @@ import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -155,9 +154,15 @@ import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.ConversationConnection
+import com.agentflow.mobile.ui.components.ConversationConnectionLine
+import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
+import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.components.conversationConnection
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
@@ -317,7 +322,6 @@ fun ThreadsScreen(
                 NoticeBox(
                     title = "열린 그룹 대화가 없습니다",
                     body = if (canCreateRoom) "새 그룹 대화를 만들어 봇 2명 이상과 함께 논의해 보세요." else "",
-                    emphasized = false,
                 )
             }
         }
@@ -502,6 +506,7 @@ fun BotThreadScreen(
     onOpenQaDetail: (QaRequest) -> Unit = {},
     resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
     resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
+    onReconnect: () -> Unit = {},
     onResumeSession: (String) -> Unit = {},
     botParitySlot: (@Composable () -> Unit)? = null,
 ) {
@@ -784,6 +789,8 @@ fun BotThreadScreen(
                 McpPreSendPreviewTray(servers = live.mcpPreviewServers)
             }
             BotChatComposerSlot(
+                disconnected = conversationConnection(stream.connectionStatus) == ConversationConnection.DISCONNECTED,
+                onReconnect = onReconnect,
                 conversationId = live.conversationId,
                 composerStateFlow = composerStateFlow,
                 placeholder = "${bot.displayName}에게 말하기",
@@ -988,7 +995,7 @@ private fun BotThreadMessageList(
         }
         if (historyError != null) {
             item(key = "history-error", contentType = "notice") {
-                NoticeBox("대화 기록 알림", historyError, tone = NoticeTone.WARN, emphasized = false)
+                NoticeBox("대화 기록 알림", historyError, tone = NoticeTone.WARN)
             }
         }
         items(
@@ -1062,6 +1069,7 @@ private fun BotThreadMessageList(
                     scope = scope,
                     estopActive = estopActive,
                     hostMode = hostMode,
+                    modifier = Modifier.hidesScrollToEnd(true),
                 )
             }
             if (hasAllowedBlocks) {
@@ -1126,19 +1134,21 @@ private fun BotThreadMessageList(
                     ?.takeIf { it.id == inlineFormId }
                     ?.let { inlineValues },
                 onOpenFormSheet = onOpenFormSheet,
+                modifier = Modifier.hidesScrollToEnd(
+                    block is GenUiGateResult.Allowed && block.kind == GenUiAllowedKind.FORM && block.isOpen,
+                ),
             )
         }
         if (timelineRows.isEmpty() && framedBlocks.isEmpty() && approvals.isEmpty() && qaRequests.isEmpty()) {
             item(key = "empty-chat", contentType = "notice") {
-                NoticeBox(
-                    title = if (isLoadingHistory) "대화를 불러오는 중입니다" else "대화를 시작해 보세요",
-                    body = if (isLoadingHistory) {
-                        "이전 대화 내역을 확인하고 있습니다."
-                    } else {
-                        "아래 입력창에서 ${bot.displayName}에게 질문하거나 작업을 바로 요청할 수 있습니다."
-                    },
-                    emphasized = false,
-                )
+                if (isLoadingHistory) {
+                    ConversationLoadingSkeleton()
+                } else {
+                    NoticeBox(
+                        title = "대화를 시작해 보세요",
+                        body = "아래 입력창에서 ${bot.displayName}에게 질문하거나 작업을 바로 요청할 수 있습니다.",
+                    )
+                }
             }
         }
         if (workflows.isNotEmpty()) {
@@ -1367,29 +1377,18 @@ private fun BotThreadMessageList(
         }
     }
     deletingRoutine?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deletingRoutine = null },
-            containerColor = tokens.s2,
-            titleContentColor = tokens.fg,
-            textContentColor = tokens.fg2,
-            title = { Text("스케줄을 삭제할까요?") },
-            text = { Text("'${target.title}' 스케줄을 삭제합니다.") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onDeleteRoutine(target.routineId)
-                        deletingRoutine = null
-                    },
-                ) {
-                    Text("삭제", color = tokens.failed)
-                }
+        val spec = NaraAlertSpec(
+            title = "스케줄을 삭제할까요?",
+            body = "'${target.title}' 스케줄을 삭제합니다.",
+            confirmLabel = "삭제",
+            cancelLabel = "취소",
+            onConfirm = {
+                onDeleteRoutine(target.routineId)
+                deletingRoutine = null
             },
-            dismissButton = {
-                TextButton(onClick = { deletingRoutine = null }) {
-                    Text("취소", color = tokens.fg2)
-                }
-            },
+            onDismiss = { deletingRoutine = null },
         )
+        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
     pendingRunRoutine?.let { target ->
         RoutinePreRunNoticeDialog(
@@ -1446,13 +1445,7 @@ private fun BotThreadHeader(
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             CardStateBadge(bot.cardState)
-            when (connectionStatus) {
-                AgUiConnectionStatus.LIVE -> StatusPill("실시간", StatusTone.DONE)
-                AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중…", StatusTone.NEEDS)
-                AgUiConnectionStatus.FAILED -> StatusPill("연결 끊김", StatusTone.FAILED)
-                AgUiConnectionStatus.CONNECTING -> StatusPill("연결 중", tokens.fg3)
-                AgUiConnectionStatus.IDLE -> StatusPill("대기", tokens.fg3)
-            }
+            ConversationConnectionLine(conversationConnection(connectionStatus))
         }
         if (MobileScope.isMobileOwner(scope)) {
             Row(
@@ -1466,7 +1459,7 @@ private fun BotThreadHeader(
                     modifier = Modifier.weight(1f),
                     onToggle = onToggleBotPaused,
                 )
-                DangerActionButton(
+                SecondaryActionButton(
                     label = if (isDeletingBot) "삭제 중…" else "봇 삭제",
                     onClick = { showDeleteConfirm = true },
                     modifier = Modifier.weight(1f),
@@ -1477,31 +1470,18 @@ private fun BotThreadHeader(
     }
 
     if (showDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            containerColor = tokens.s2,
-            titleContentColor = tokens.fg,
-            textContentColor = tokens.fg2,
-            title = { Text("봇을 삭제할까요?") },
-            text = {
-                Text("${bot.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.")
+        val spec = NaraAlertSpec(
+            title = "봇을 삭제할까요?",
+            body = "${bot.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.",
+            confirmLabel = "삭제",
+            cancelLabel = "취소",
+            onConfirm = {
+                showDeleteConfirm = false
+                onDeleteBot()
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteConfirm = false
-                        onDeleteBot()
-                    },
-                ) {
-                    Text("삭제", color = tokens.failed)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) {
-                    Text("취소", color = tokens.fg2)
-                }
-            },
+            onDismiss = { showDeleteConfirm = false },
         )
+        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
 }
 
@@ -1517,9 +1497,8 @@ internal fun WorkflowRunCard(
 ) {
     val tokens = AgentFlowTokens.colors
     val needsOwner = run.status.requiresOwnerAction
-    val borderOverride = if (needsOwner) tokens.needs.copy(alpha = 0.44f) else null
     val barShape = RoundedCornerShape(AgentFlowRadius.pill)
-    DsCard(borderColorOverride = borderOverride) {
+    DsCard(modifier = Modifier.hidesScrollToEnd(needsOwner)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1578,7 +1557,7 @@ internal fun WorkflowRunCard(
                         modifier = Modifier.weight(1f),
                         icon = DsIcons.Check,
                     )
-                    DangerActionButton(
+                    SecondaryActionButton(
                         label = "거절",
                         onClick = { onReject(handoff.handoffId) },
                         enabled = !isBusy,
@@ -1975,7 +1954,7 @@ private fun BotChatMessageItem(
             }
         }
         BotChatRole.SYSTEM -> {
-            NoticeBox(title = "안내", body = message.content, emphasized = false)
+            NoticeBox(title = "안내", body = message.content)
         }
         BotChatRole.ASSISTANT -> {
             BotProseCard(
@@ -2002,6 +1981,8 @@ private fun genUiLockReason(hold: GenUiHold, form: GenUiGateResult.Allowed): Pro
 
 @Composable
 private fun BotChatComposerSlot(
+    disconnected: Boolean,
+    onReconnect: () -> Unit,
     conversationId: String?,
     botId: String,
     botModel: String?,
@@ -2037,6 +2018,14 @@ private fun BotChatComposerSlot(
         onError = onAttachmentError,
     )
     Column(modifier = Modifier.fillMaxWidth()) {
+        if (disconnected) {
+            ConversationDisconnectedNote(
+                hasDraft = composer.input.isNotBlank() || composer.attachments.isNotEmpty(),
+                isReconnecting = false,
+                onReconnect = onReconnect,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2111,13 +2100,6 @@ private fun BotThreadInlineQaCard(
     onOpenDetail: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val borderColor = when {
-        request.isDiscarded -> tokens.line2
-        request.state == QaRequestState.DRAFT -> tokens.needs.copy(alpha = 0.40f)
-        request.overallVerdict == QaOverallStatus.FAIL -> tokens.failed.copy(alpha = 0.40f)
-        request.overallVerdict == QaOverallStatus.PASS -> tokens.done.copy(alpha = 0.36f)
-        else -> tokens.line2
-    }
     val deviceSummary = request.requiredPlatforms.joinToString(" · ") { platform ->
         request.latestAttempt(platform)?.result?.deviceName?.takeIf { it.isNotBlank() }
             ?: when (platform) {
@@ -2125,8 +2107,11 @@ private fun BotThreadInlineQaCard(
                 QaPlatform.IOS -> "iPhone 16 Sim"
             }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-        DsCard(borderColorOverride = borderColor) {
+    Column(
+        modifier = Modifier.hidesScrollToEnd(request.state == QaRequestState.DRAFT && !request.isDiscarded),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        DsCard {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2316,7 +2301,6 @@ private fun BotThreadInlineQaCard(
                 title = "숫자는 위 카드에만 있습니다",
                 body = "봇은 결과를 다시 적지 않고 가리킵니다. 옮겨 적는 순간 틀릴 수 있습니다.",
                 tone = NoticeTone.INFO,
-                emphasized = false,
             )
         }
     }

@@ -49,6 +49,8 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.TextAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
@@ -376,26 +378,18 @@ fun SchedulesScreen(
     }
 
     pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("스케줄 삭제") },
-            text = { Text("'${target.title}' 스케줄을 삭제할까요?") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onDeleteRoutine(target.botId, target.routineId)
-                        pendingDelete = null
-                    },
-                ) {
-                    Text("삭제", color = tokens.failed)
-                }
+        val spec = NaraAlertSpec(
+            title = "스케줄 삭제",
+            body = "'${target.title}' 스케줄을 삭제할까요?",
+            confirmLabel = "삭제",
+            cancelLabel = "취소",
+            onConfirm = {
+                onDeleteRoutine(target.botId, target.routineId)
+                pendingDelete = null
             },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text("취소")
-                }
-            },
+            onDismiss = { pendingDelete = null },
         )
+        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
 
     pendingRun?.let { target ->

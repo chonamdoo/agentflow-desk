@@ -289,7 +289,7 @@ internal fun ComposerContextButton(
                             Text(reason, style = MaterialTheme.typography.bodySmall, color = colors.fg3)
                         }
                         policyAction.noticeMessage?.let { msg ->
-                            NoticeBox("저장됨", msg, emphasized = false)
+                            NoticeBox("저장됨", msg)
                         }
                         policyAction.errorMessage?.let { err ->
                             NoticeBox("저장 실패", err, tone = NoticeTone.DANGER)

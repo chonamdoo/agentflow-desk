@@ -238,7 +238,6 @@ internal fun ProjectEditor(
                 body = bodyText,
                 confirmLabel = if (writable) confirmLabel else "닫기",
                 cancelLabel = if (writable) "취소" else null,
-                destructive = form == ProjectForm.DISCONNECT,
                 onConfirm = { if (writable) confirmAction() else onClose() },
                 onDismiss = { if (!inFlight) onClose() },
             ),

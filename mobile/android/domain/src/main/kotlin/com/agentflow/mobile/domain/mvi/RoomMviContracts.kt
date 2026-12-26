@@ -68,6 +68,7 @@ data class RoomThreadUiState(
     val hasMoreMessages: Boolean = false,
     val nextBeforeSeq: String? = null,
     val isLoadingOlderMessages: Boolean = false,
+    val olderMessagesLoadFailed: Boolean = false,
     val draftsByRoomId: ImmutableMap<String, RoomComposerDraft> = persistentMapOf(),
     val terminalChainIds: ImmutableSet<String> = persistentSetOf(),
     val terminalMessageIds: ImmutableSet<String> = persistentSetOf(),
@@ -199,6 +200,7 @@ object RoomThreadReducer {
             isUpdating = room.roomId in state.updatingRoomIds,
             isStopping = room.roomId in state.stoppingRoomIds,
             isLoadingOlderMessages = false,
+            olderMessagesLoadFailed = false,
             hasMoreMessages = nextHasMore,
             nextBeforeSeq = nextCursor,
             replyTarget = reconciledReplyTarget,
@@ -216,7 +218,7 @@ object RoomThreadReducer {
     }
 
     fun loadingOlderMessagesStarted(state: RoomThreadUiState): RoomThreadUiState =
-        state.copy(isLoadingOlderMessages = true, errorMessage = null)
+        state.copy(isLoadingOlderMessages = true, olderMessagesLoadFailed = false)
 
     fun olderMessagesLoaded(
         state: RoomThreadUiState,
@@ -232,18 +234,11 @@ object RoomThreadReducer {
             hasMoreMessages = page.hasMore,
             nextBeforeSeq = page.nextBeforeSeq,
             isLoadingOlderMessages = false,
-            errorMessage = null,
         )
     }
 
-    fun olderMessagesLoadFailed(
-        state: RoomThreadUiState,
-        message: String,
-        roomId: String? = state.roomId,
-    ): RoomThreadUiState {
-        if (roomId != null && state.roomId != roomId) return state
-        return state.copy(isLoadingOlderMessages = false, errorMessage = message)
-    }
+    fun olderMessagesLoadFailed(state: RoomThreadUiState, roomId: String): RoomThreadUiState =
+        if (state.roomId != roomId) state else state.copy(isLoadingOlderMessages = false, olderMessagesLoadFailed = true)
 
     fun refreshedAfterSend(state: RoomThreadUiState, room: RoomSummary): RoomThreadUiState {
         if (state.roomId != null && state.roomId != room.roomId) return state

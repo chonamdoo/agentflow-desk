@@ -54,7 +54,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.agentflow.mobile.core.designsystem.components.BackHeader
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -595,7 +594,7 @@ private fun HostConfirmActionFooter(
                 onClick = actions.onCodesMatch,
                 modifier = Modifier.fillMaxWidth(),
             )
-            DangerActionButton(
+            SecondaryActionButton(
                 label = "다릅니다, 중단",
                 onClick = actions.onCodesDiffer,
                 modifier = Modifier.fillMaxWidth(),
@@ -785,11 +784,10 @@ private fun PairedHeader(
                 .fillMaxWidth()
                 .clip(cardShape)
                 .background(tokens.s1, cardShape)
-                .background(tokens.done.copy(alpha = 0.08f), cardShape)
                 .innerTopHighlight(
                     highlightColor = tokens.hl,
                     shape = cardShape,
-                    borderColor = tokens.done.copy(alpha = 0.38f),
+                    borderColor = tokens.line,
                 )
                 .padding(AgentFlowLegacySpacing.dp15),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),

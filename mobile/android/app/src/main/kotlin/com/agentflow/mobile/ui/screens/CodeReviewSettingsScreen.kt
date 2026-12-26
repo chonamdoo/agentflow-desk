@@ -181,7 +181,7 @@ internal fun CodeReviewSettingsScreen(
         }
         if (state.loading && status == null) item { Text("리뷰 설정을 불러오는 중입니다.", color = tokens.fg3) }
         if (state.capabilityAvailable == true && state.projects.isEmpty() && !state.loading) {
-            item { NoticeBox("등록된 프로젝트가 없습니다", "프로젝트를 등록하면 프로젝트별 리뷰 정책을 설정할 수 있습니다.", emphasized = false) }
+            item { NoticeBox("등록된 프로젝트가 없습니다", "프로젝트를 등록하면 프로젝트별 리뷰 정책을 설정할 수 있습니다.") }
         }
         if (state.projects.isNotEmpty()) {
             item {
@@ -211,7 +211,6 @@ internal fun CodeReviewSettingsScreen(
                             "kit 지원 필요",
                             "afdesk/6 또는 afdesk/9 kit 기능이 확인되지 않아 검토 하한 변경이 잠겨 있습니다.",
                             tone = NoticeTone.WARN,
-                            emphasized = false,
                         )
                     } else if (state.writable) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
@@ -238,7 +237,7 @@ internal fun CodeReviewSettingsScreen(
                             }
                         }
                     }
-                    floorSavedMessage?.let { msg -> NoticeBox("변경 완료", msg, emphasized = false) }
+                    floorSavedMessage?.let { msg -> NoticeBox("변경 완료", msg) }
                     floorError?.let { err -> NoticeBox("변경 실패", err, tone = NoticeTone.DANGER) }
                 }
                 pendingFloor?.let { chosen ->
@@ -264,11 +263,11 @@ internal fun CodeReviewSettingsScreen(
         val lockReasons = ReviewPolicyDrafts.lockReasons(status)
         if (lockReasons.isNotEmpty()) {
             item {
-                NoticeBox("잠금·제약 사유", lockReasons.joinToString("\n") { "· $it" }, Modifier.testTag("code-review-lock-reasons"), icon = DsIcons.Lock, emphasized = false)
+                NoticeBox("잠금·제약 사유", lockReasons.joinToString("\n") { "· $it" }, Modifier.testTag("code-review-lock-reasons"), icon = DsIcons.Lock)
             }
         }
         if (!state.writable) {
-            item { NoticeBox("읽기 전용", "이 기기의 권한으로는 리뷰 정책을 바꿀 수 없습니다. 현재 저장된 값만 표시합니다.", Modifier.testTag("code-review-read-only"), icon = DsIcons.Lock, emphasized = false) }
+            item { NoticeBox("읽기 전용", "이 기기의 권한으로는 리뷰 정책을 바꿀 수 없습니다. 현재 저장된 값만 표시합니다.", Modifier.testTag("code-review-read-only"), icon = DsIcons.Lock) }
         }
         if (state.serverMayHaveChanged) {
             item {
@@ -297,7 +296,7 @@ internal fun CodeReviewSettingsScreen(
         }
         state.savedRevision?.let { revision ->
             item {
-                NoticeBox("저장했습니다", "서버가 확인한 정책 판: ${revision.ifBlank { "미표시" }}", Modifier.testTag("code-review-saved"), emphasized = false)
+                NoticeBox("저장했습니다", "서버가 확인한 정책 판: ${revision.ifBlank { "미표시" }}", Modifier.testTag("code-review-saved"))
             }
         }
         item { SectionLabel("실행 방식과 라운드") }
@@ -335,7 +334,7 @@ internal fun CodeReviewSettingsScreen(
         item { SectionLabel("리뷰어 슬롯 (${draft.slots.size})") }
         if (draft.slots.isEmpty()) {
             item {
-                NoticeBox("저장된 리뷰 정책이 없습니다", "서버가 확인한 슬롯이 없습니다. 리뷰어를 직접 추가한 뒤 저장하세요.", Modifier.testTag("code-review-no-policy"), emphasized = false)
+                NoticeBox("저장된 리뷰 정책이 없습니다", "서버가 확인한 슬롯이 없습니다. 리뷰어를 직접 추가한 뒤 저장하세요.", Modifier.testTag("code-review-no-policy"))
             }
         }
         draft.slots.forEachIndexed { slotIndex, slot ->

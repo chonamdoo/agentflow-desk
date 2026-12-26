@@ -239,36 +239,28 @@ fun NaraInput(
             }
         }
         if (!suggestion.isNullOrBlank() && value.isEmpty() && !isRunning && interactive && onInsertSuggestion != null) {
-            Row(
+            val suggestionShape = RoundedCornerShape(AgentFlowRadius.md)
+            val suggestionSource = remember { MutableInteractionSource() }
+            val suggestionFocused by suggestionSource.collectIsFocusedAsState()
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(AgentFlowRadius.md))
+                    .heightIn(min = NaraTouchMetrics.touchTarget)
+                    .clip(suggestionShape)
                     .background(tokens.s2)
-                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    .naraFocusBorder(suggestionFocused, suggestionShape)
+                    .clickable(interactionSource = suggestionSource, indication = null, role = Role.Button) {
+                        onInsertSuggestion(suggestion)
+                    }
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                contentAlignment = Alignment.CenterStart,
             ) {
                 Text(
                     text = suggestion,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                val insertSource = remember { MutableInteractionSource() }
-                val insertFocused by insertSource.collectIsFocusedAsState()
-                Text(
-                    text = "넣기",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = tokens.fg,
-                    modifier = Modifier
-                        .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                        .naraFocusBorder(insertFocused, RoundedCornerShape(AgentFlowRadius.sm))
-                        .clickable(interactionSource = insertSource, indication = null, role = Role.Button) {
-                            onInsertSuggestion(suggestion)
-                        }
-                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2_5u),
                 )
             }
         }

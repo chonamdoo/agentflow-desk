@@ -43,6 +43,7 @@ import com.agentflow.mobile.core.model.SessionQuestion
 import com.agentflow.mobile.core.model.SessionQuestionOption
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 
 @Composable
 fun SessionQuestionCard(
@@ -68,7 +69,7 @@ fun SessionQuestionCard(
             submitRequester.bringIntoView()
         }
     }
-    DsCard(modifier.testTag("session-question-$requestId")) {
+    DsCard(modifier.hidesScrollToEnd(answerable && disabledReason == null).testTag("session-question-$requestId")) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -141,7 +142,7 @@ fun SessionQuestionCard(
                     color = tokens.fg3,
                 )
                 disabledReason?.takeIf { it.isNotBlank() }?.let {
-                    NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN, emphasized = false)
+                    NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN)
                 }
                 errorMessage?.let {
                     NoticeBox("답변을 보내지 못했습니다", it, tone = NoticeTone.DANGER)

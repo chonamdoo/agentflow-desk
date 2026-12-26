@@ -469,7 +469,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
             NoticeBox(
                 PrimaryUiLabels.PENDING_VERIFICATION,
                 "서버가 변경 검증을 마치기 전에는 완료 상태로 표시하지 않습니다.",
-                emphasized = false,
             )
         } else {
             AuthoritySummaryCard(

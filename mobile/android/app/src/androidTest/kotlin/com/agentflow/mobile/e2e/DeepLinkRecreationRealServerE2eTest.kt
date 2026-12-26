@@ -23,6 +23,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.prefs.DisplayMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -305,7 +306,7 @@ class DeepLinkRecreationRealServerE2eTest {
         composeRule.onAllNodesWithText(expectedSession).onFirst().assertIsDisplayed()
         composeRule.onAllNodesWithText(expectedProject).onFirst().assertIsDisplayed()
         composeRule.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)
-        composeRule.onAllNodesWithText("오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요.").assertCountEquals(0)
+        composeRule.onAllNodesWithText(NaraReconnectionCopy.OFFLINE).assertCountEquals(0)
     }
 
     private fun completeInitialPairing() {

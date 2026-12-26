@@ -22,7 +22,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -42,6 +41,7 @@ import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
@@ -74,7 +74,7 @@ fun SessionCompactAction(
             )
         }
         noticeMessage?.let { msg ->
-            NoticeBox("세션 압축 완료", msg, emphasized = false)
+            NoticeBox("세션 압축 완료", msg)
         }
         errorMessage?.let { err ->
             NoticeBox("세션 압축 실패", err, tone = NoticeTone.DANGER)
@@ -164,7 +164,7 @@ fun SessionToolApprovalsSection(
             }
         }
         state.approvalNotice?.let { msg ->
-            NoticeBox("처리 결과", msg, emphasized = false)
+            NoticeBox("처리 결과", msg)
         }
         state.approvalsError?.let { err ->
             NoticeBox("도구 승인 알림", err, tone = NoticeTone.DANGER)
@@ -185,7 +185,7 @@ fun SessionToolApprovalsSection(
                 ToolApprovalRiskLevel.UNKNOWN,
                 -> StatusTone.FAILED
             }
-            DsCard(Modifier.testTag("tool-approval-${approval.approvalId}")) {
+            DsCard(Modifier.hidesScrollToEnd(true).testTag("tool-approval-${approval.approvalId}")) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -263,7 +263,7 @@ fun SessionToolApprovalsSection(
                         },
                     )
                 } else {
-                    DangerActionButton(
+                    SecondaryActionButton(
                         label = "거절 실행",
                         onClick = {
                             pendingDecision = null
@@ -315,7 +315,7 @@ fun GlobalToolApprovalsSection(
             }
         }
         noticeMessage?.let { msg ->
-            NoticeBox("처리 결과", msg, emphasized = false)
+            NoticeBox("처리 결과", msg)
         }
         errorMessage?.let { err ->
             NoticeBox("도구 승인 알림", err, tone = NoticeTone.DANGER)

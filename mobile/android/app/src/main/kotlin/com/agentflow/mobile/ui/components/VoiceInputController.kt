@@ -730,7 +730,7 @@ internal fun VoiceMicButton(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(CircleShape)
-                    .background(tokens.ember.copy(alpha = 0.22f), CircleShape),
+                    .background(tokens.s3, CircleShape),
             )
         }
         Box(
@@ -876,19 +876,14 @@ internal fun VoiceStatusBanner(
             return@AnimatedVisibility
         }
         val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
-        val borderColor = if (state.isErrorTone) {
-            tokens.failed.copy(alpha = 0.42f)
-        } else {
-            tokens.line2
-        }
-        val accentColor = if (state.isErrorTone) tokens.failed else tokens.ember
+        val accentColor = if (state.isErrorTone) tokens.failed else tokens.fg3
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("composer-voice-banner")
                 .clip(cardShape)
                 .background(tokens.s1, cardShape)
-                .border(AgentFlowBorder.hairline, borderColor, cardShape)
+                .border(AgentFlowBorder.hairline, tokens.line, cardShape)
                 .padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s1_5u, top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s2u),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {

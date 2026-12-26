@@ -24,8 +24,8 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
@@ -104,13 +104,13 @@ private fun ExampleSettings(authority: PersonalAuthority, grant: PersonalGrant) 
                 value = authority.exampleText,
                 onValueChange = { authority.typeExample(grant, it) },
                 label = { Text("민감한 정보를 빼고 답장 예문을 입력하세요") },
-                enabled = authority.writable,
+                enabled = authority.typable,
                 modifier = Modifier.fillMaxWidth(),
             )
             authority.exampleNotice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
         }
         if (settings.count > 0) {
-            DangerActionButton(
+            SecondaryActionButton(
                 "모두 삭제하고 철회",
                 {
                     val spec = NaraAlertSpec(
@@ -118,7 +118,6 @@ private fun ExampleSettings(authority: PersonalAuthority, grant: PersonalGrant) 
                         body = "삭제하면 이 예문은 모든 기기에서 제거됩니다.",
                         confirmLabel = "모두 삭제하고 철회",
                         cancelLabel = "취소",
-                        destructive = true,
                         onConfirm = { authority.revokeExamples(grant) },
                     )
                     if (sheetController != null) {
@@ -137,7 +136,6 @@ private fun ExampleSettings(authority: PersonalAuthority, grant: PersonalGrant) 
             body = "삭제하면 이 예문은 모든 기기에서 제거됩니다.",
             confirmLabel = "모두 삭제하고 철회",
             cancelLabel = "취소",
-            destructive = true,
             onConfirm = {
                 confirming = false
                 authority.revokeExamples(grant)

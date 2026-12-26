@@ -441,71 +441,37 @@ internal fun UnifiedChatComposer(
             onEdit(prompt)
         }
         if (activeFollowup != null) {
-            val safeIndex = selectedFollowupIndex.mod(followupSuggestions.size)
             val sendImmediately = followupsSendOnClick && onSendFollowup != null
-            Row(
+            val followupShape = RoundedCornerShape(AgentFlowRadius.md)
+            Box(
                 modifier = Modifier
                     .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
                     .fillMaxWidth()
-                    .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u)
-                    .testTag("composer-followup-bar"),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (followupSuggestions.size > 1) {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = AgentFlowComponentSize.controlMd)
-                            .widthIn(min = AgentFlowComponentSize.controlMd)
-                            .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .background(tokens.s2)
-                            .testTag("composer-followup-cycle")
-                            .semantics {
-                                contentDescription = "추천 문구 ${safeIndex + 1}/${followupSuggestions.size}, 다음 문구 보기"
-                            }
-                            .clickable(role = Role.Button) {
-                                selectedFollowupIndex = (safeIndex + 1) % followupSuggestions.size
-                            }
-                            .padding(horizontal = AgentFlowSpacing.s3u),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "${safeIndex + 1}/${followupSuggestions.size}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.fg3,
-                        )
+                    .heightIn(min = AgentFlowComponentSize.controlMd)
+                    .clip(followupShape)
+                    .background(tokens.s2, followupShape)
+                    .testTag("composer-followup-bar")
+                    .clickable(role = Role.Button) {
+                        if (sendImmediately) {
+                            onSendFollowup(activeFollowup.prompt)
+                        } else {
+                            insertFollowupText(activeFollowup.prompt)
+                            runCatching { inputFocusRequester.requestFocus() }
+                        }
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .heightIn(min = AgentFlowComponentSize.controlMd)
-                        .widthIn(min = AgentFlowComponentSize.controlMd)
-                        .clip(RoundedCornerShape(AgentFlowRadius.md))
-                        .background(tokens.s2)
-                        .testTag("composer-followup-insert")
-                        .semantics {
-                            contentDescription = if (sendImmediately) {
-                                "추천 문구 바로 보내기: ${activeFollowup.prompt}"
-                            } else {
-                                "추천 문구 입력창에 넣기: ${activeFollowup.prompt}"
-                            }
-                        }
-                        .clickable(role = Role.Button) {
-                            if (sendImmediately) {
-                                onSendFollowup(activeFollowup.prompt)
-                            } else {
-                                insertFollowupText(activeFollowup.prompt)
-                            }
-                        }
-                        .padding(horizontal = AgentFlowSpacing.s3_5u),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (sendImmediately) "보내기" else "넣기",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = tokens.fg,
-                    )
-                }
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    text = activeFollowup.prompt,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics {
+                        contentDescription = "${if (sendImmediately) "보내기" else "넣기"}: ${activeFollowup.prompt}"
+                    },
+                )
             }
         }
         Column(
@@ -536,9 +502,9 @@ internal fun UnifiedChatComposer(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(
-                            start = AgentFlowSpacing.s3u,
-                            end = AgentFlowSpacing.s3u,
-                            top = AgentFlowSpacing.s1u,
+                            start = AgentFlowSpacing.s4u,
+                            end = AgentFlowSpacing.s4u,
+                            top = AgentFlowSpacing.s3u,
                         ),
                 ) {
                     headerContextSlot()
@@ -549,9 +515,9 @@ internal fun UnifiedChatComposer(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(
-                            start = AgentFlowSpacing.s3u,
-                            end = AgentFlowSpacing.s3u,
-                            top = AgentFlowSpacing.s1u,
+                            start = AgentFlowSpacing.s4u,
+                            end = AgentFlowSpacing.s4u,
+                            top = AgentFlowSpacing.s2u,
                         ),
                 ) {
                     recallContextSlot()
@@ -625,7 +591,7 @@ internal fun UnifiedChatComposer(
                         ) {
                             if (value.isEmpty()) {
                                 Text(
-                                    text = activeFollowup?.displayText ?: placeholder,
+                                    text = placeholder,
                                     style = draftStyle.copy(
                                         lineHeight = AgentFlowLegacyTypeScale.lh24,
                                         lineHeightStyle = LineHeightStyle(
@@ -633,14 +599,9 @@ internal fun UnifiedChatComposer(
                                             trim = LineHeightStyle.Trim.None,
                                         ),
                                     ),
-                                    color = if (activeFollowup != null) tokens.fg4 else tokens.fg2,
+                                    color = tokens.fg2,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = if (activeFollowup != null) {
-                                        Modifier.testTag("composer-followup-hint")
-                                    } else {
-                                        Modifier
-                                    },
                                 )
                             }
                             BasicTextField(
@@ -874,7 +835,7 @@ internal fun UnifiedChatComposer(
                                             disabled()
                                         }
                                         ComposerPrimaryActionMode.SEND_DISABLED -> Modifier.semantics(mergeDescendants = true) {
-                                            contentDescription = if (enabled) "보내기, 입력 필요" else "보내기"
+                                            contentDescription = if (enabled && value.isBlank()) "보내기, 입력 필요" else "보내기"
                                             disabled()
                                         }
                                     },
