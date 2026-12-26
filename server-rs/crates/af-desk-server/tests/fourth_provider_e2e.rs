@@ -760,3 +760,206 @@ fn fourth_provider_parity_across_pm_mcp_grade_d_and_pm_swarm_db() {
         assert_eq!(created.pinned_provider, provider);
     }
 }
+
+#[tokio::test]
+async fn fourth_provider_emits_all_web_unblock_descriptor_fields_with_safe_defaults() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "descriptor-fields");
+    let srv = install.boot().await;
+
+    let (snap_st, snapshot) = call(srv.port(), Method::GET, "/api/snapshot", Value::Null).await;
+    assert_eq!(snap_st, StatusCode::OK);
+    let snap_providers = snapshot["providers"]
+        .as_array()
+        .expect("snapshot providers");
+
+    let (prov_st, prov_body) = call(srv.port(), Method::GET, "/api/providers", Value::Null).await;
+    assert_eq!(prov_st, StatusCode::OK);
+    let api_providers = prov_body["providers"].as_array().expect("api providers");
+
+    let (setup_st, setup_body) =
+        call(srv.port(), Method::GET, "/api/setup/status", Value::Null).await;
+    assert_eq!(setup_st, StatusCode::OK);
+    let checks = setup_body["checks"].as_array().expect("setup checks");
+
+    let (bot_st, bot_body) = call(
+        srv.port(),
+        Method::POST,
+        "/api/bots",
+        json!({ "displayName": "Descriptor Bot", "slug": "descriptor-bot" }),
+    )
+    .await;
+    assert_eq!(bot_st, StatusCode::CREATED, "{bot_body}");
+    let bot_id = bot_body["botId"]
+        .as_str()
+        .or_else(|| bot_body["bot"]["botId"].as_str())
+        .expect("botId");
+    let (models_st, models_body) = call(
+        srv.port(),
+        Method::GET,
+        &format!("/api/bots/{bot_id}/chat-models"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(models_st, StatusCode::OK, "{models_body}");
+    let models = models_body["models"].as_array().expect("chat models");
+    let synthetic_model = models
+        .iter()
+        .find(|m| m["provider"] == NEW.id())
+        .expect("synthetic chat model");
+    assert_eq!(synthetic_model["supportsBoxing"], false);
+    assert_eq!(synthetic_model["supportsHorizontal"], false);
+
+    for provider in SupportedProvider::ALL {
+        let desc = provider.descriptor();
+        let reg = provider.provider_id().registration();
+        let dto = snap_providers
+            .iter()
+            .find(|p| p["id"] == desc.id)
+            .expect("snapshot provider dto");
+        assert_eq!(dto["botBindingHarness"], reg.bot_binding_harness);
+        assert_eq!(dto["skillsDir"], json!(desc.skills.user_dir));
+        assert_eq!(dto["projectSkillsDir"], json!(desc.skills.project_dir));
+        assert_eq!(dto["subagentDir"], json!(desc.skills.subagent_dir));
+        assert_eq!(dto["subagentFormat"], json!(desc.skills.subagent_format));
+        assert_eq!(dto["capabilities"]["mcpSse"], desc.capabilities.mcp_sse);
+
+        let listed = api_providers
+            .iter()
+            .find(|p| p["id"] == desc.id)
+            .expect("api provider entry");
+        assert_eq!(listed["botBindingHarness"], reg.bot_binding_harness);
+        assert_eq!(listed["skillsDir"], json!(desc.skills.user_dir));
+        assert_eq!(listed["projectSkillsDir"], json!(desc.skills.project_dir));
+        assert_eq!(listed["subagentDir"], json!(desc.skills.subagent_dir));
+        assert_eq!(listed["subagentFormat"], json!(desc.skills.subagent_format));
+        assert_eq!(listed["mcpSse"], desc.capabilities.mcp_sse);
+
+        let check = checks
+            .iter()
+            .find(|c| c["id"] == desc.id)
+            .expect("setup check");
+        assert_eq!(check["sdkRequired"], desc.setup.sdk_required);
+    }
+
+    for fourth in [NEW, SupportedProvider::SyntheticLocal] {
+        let dto = snap_providers
+            .iter()
+            .find(|p| p["id"] == fourth.id())
+            .expect("fourth snapshot provider");
+        assert_eq!(dto["botBindingHarness"], fourth.id());
+        assert_eq!(dto["skillsDir"], Value::Null);
+        assert_eq!(dto["projectSkillsDir"], Value::Null);
+        assert_eq!(dto["subagentDir"], Value::Null);
+        assert_eq!(dto["subagentFormat"], "none");
+        assert_eq!(dto["capabilities"]["mcpSse"], false);
+
+        let check = checks
+            .iter()
+            .find(|c| c["id"] == fourth.id())
+            .expect("fourth setup check");
+        assert_eq!(check["sdkRequired"], false);
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[tokio::test]
+async fn d20_s3_synthetic_n_accounts_and_fail_closed_login() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "d20-s3-syn");
+    let srv = install.boot().await;
+    let local = SupportedProvider::SyntheticLocal;
+
+    for idx in 1..=3 {
+        let id = format!("acc-syn-{idx}");
+        let (st, created) = call(
+            srv.port(),
+            Method::POST,
+            "/api/provider-accounts",
+            json!({
+                "id": id,
+                "providerKind": NEW.id(),
+                "label": format!("Synthetic #{idx}"),
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}"),
+                "enabled": true
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st_list, list_body) = call(
+        srv.port(),
+        Method::GET,
+        "/api/provider-accounts",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_body}");
+    let syn_count = list_body["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .filter(|row| row["account"]["providerKind"] == NEW.id())
+        .count();
+    assert!(
+        syn_count >= 3,
+        "expected >=3 synthetic accounts, got {syn_count}"
+    );
+    let caps_by_provider = list_body["accountCapabilitiesByProvider"]
+        .as_object()
+        .expect("accountCapabilitiesByProvider");
+    for provider in [NEW, local] {
+        let wire_caps: af_protocol::ProviderAccountCapabilities =
+            serde_json::from_value(caps_by_provider[provider.id()].clone()).expect("caps");
+        assert_eq!(wire_caps, provider.account_capabilities());
+        assert!(!wire_caps.isolated_multi_profile);
+    }
+
+    let (st_syn_start, syn_start) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/acc-syn-1/login-command",
+        json!({"action": "start", "requestId": "d20-s3-syn-start"}),
+    )
+    .await;
+    assert_eq!(st_syn_start, StatusCode::CONFLICT, "{syn_start}");
+    assert_eq!(
+        syn_start["error"]["code"], "login_unsupported",
+        "{syn_start}"
+    );
+
+    let (st_loc, loc_created) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts",
+        json!({
+            "id": "acc-syn-local-1",
+            "providerKind": local.id(),
+            "label": "Synthetic Local #1",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-syn-local-1",
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(st_loc, StatusCode::CREATED, "{loc_created}");
+    let (st_loc_start, loc_start) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/acc-syn-local-1/login-command",
+        json!({"action": "start", "requestId": "d20-s3-syn-local-start"}),
+    )
+    .await;
+    assert_eq!(st_loc_start, StatusCode::CONFLICT, "{loc_start}");
+    assert_eq!(
+        loc_start["error"]["code"], "login_unsupported",
+        "{loc_start}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}

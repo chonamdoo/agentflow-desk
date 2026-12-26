@@ -10,6 +10,7 @@ import AppKit
 public struct EvidenceListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.providerDirectory) private var providers
     private let board: BoardStore
     private let projects: ProjectsStore?
     private let connection: ConnectionStore
@@ -408,7 +409,7 @@ public struct EvidenceListView: View {
                                                 }
                                                 KindTag("대화")
                                                 if let provider = session.provider {
-                                                    KindTag(ComposerModelFormatters.providerDisplayName(provider))
+                                                    KindTag(ComposerModelFormatters.providerDisplayName(provider, providers: providers))
                                                 }
                                                 if let model = session.model {
                                                     KindTag(model)

@@ -285,6 +285,9 @@ export const SnapshotProviderCapabilities = z.looseObject({
 });
 export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
 
+export const SubagentFormat = z.enum(["markdown_frontmatter", "toml", "none"]);
+export type SubagentFormat = z.infer<typeof SubagentFormat>;
+
 export const SnapshotProviderDescriptor = z.looseObject({
   id: z.string().min(1),
   displayName: z.string().optional(),
@@ -295,6 +298,10 @@ export const SnapshotProviderDescriptor = z.looseObject({
   loginCommand: z.string().nullish(),
   cliSyncSupported: z.boolean().optional(),
   minUsageIntervalSecs: z.number().int().nonnegative().optional(),
+  skillsDir: z.string().nullish(),
+  projectSkillsDir: z.string().nullish(),
+  subagentDir: z.string().nullish(),
+  subagentFormat: SubagentFormat.optional(),
   capabilities: SnapshotProviderCapabilities.optional(),
 });
 export type SnapshotProviderDescriptor = z.infer<typeof SnapshotProviderDescriptor>;
@@ -396,6 +403,16 @@ export const BotEventMessage = z.object({
 });
 export type BotEventMessage = z.infer<typeof BotEventMessage>;
 
+export const WorkTasksEventMessage = z.object({
+  type: z.literal("work_tasks"),
+  action: z.literal("updated"),
+  projectId: Id,
+  sessionId: Id,
+  revision: z.string(),
+  at: Timestamp,
+});
+export type WorkTasksEventMessage = z.infer<typeof WorkTasksEventMessage>;
+
 export const ServerToClientMessage = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("hello"),
@@ -434,6 +451,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
     afInboxVersion: AfInboxVersion.optional(),
   }),
   BotEventMessage,
+  WorkTasksEventMessage,
   z.object({ type: z.literal("pong"), id: z.string() }),
   z.object({ type: z.literal("error"), error: ErrorInfo }),
 ]);
