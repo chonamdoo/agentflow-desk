@@ -113,16 +113,19 @@ struct ProjectStartPanel: View {
                 } else if state.materialsLoadingProjectIds.contains(projectId) {
                     ProgressView("최근 자료 불러오는 중")
                 } else if state.materialsErrorByProjectId[projectId] != nil {
-                    Button(action: reload) {
-                        Text("최근 자료 다시 불러오기")
-                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
+                    NaraNote(
+                        message: "최근 자료를 불러오지 못했어요",
+                        tone: .failed,
+                        actionTitle: "다시 불러오기",
+                        onAction: reload
+                    )
                 } else {
-                    Button(action: onBrowseMaterials) {
-                        Text("자료 찾아보기")
-                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                            .contentShape(Rectangle())
+                    NaraRow(
+                        title: "자료 찾아보기",
+                        action: onBrowseMaterials
+                    ) {
+                        Image(systemName: "folder")
+                            .foregroundStyle(palette.fg3)
                     }
                 }
             }

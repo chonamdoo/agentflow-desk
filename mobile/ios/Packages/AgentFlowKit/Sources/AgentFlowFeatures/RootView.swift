@@ -88,6 +88,16 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(
+            \.projectWorkspaceContext,
+            ProjectWorkspaceContext(
+                notifications: stores.notifications.state.items,
+                readNotificationIds: stores.notifications.state.readIds,
+                lastReadAt: stores.notifications.state.lastReadAt,
+                approvals: stores.inbox.state.approvals,
+                estopActive: stores.halt.state.estop.active
+            )
+        )
         .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
