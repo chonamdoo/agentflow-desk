@@ -9755,11 +9755,11 @@ pub fn spawn_session_turn_with_provenance(
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
                 };
-                let retry_zero_side_effects = evidence_sink
+                let should_retry = evidence_sink
                     .lock()
                     .ok()
-                    .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-                if !retry_zero_side_effects || !is_transient_retryable_turn_error(err) {
+                    .is_some_and(|ev| should_auto_retry_transient_turn_error(&ev, err));
+                if !should_retry {
                     break;
                 }
                 let sleep_cancelled = tokio::select! {
@@ -10874,6 +10874,13 @@ pub(crate) fn should_retry_session_not_found(
         && !cancelled
         && !estop_active
         && attempt == 0
+}
+
+fn should_auto_retry_transient_turn_error(
+    evidence: &TurnExecutionEvidence,
+    err: &CliTurnError,
+) -> bool {
+    evidence.is_side_effect_free() && is_transient_retryable_turn_error(err)
 }
 
 fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
@@ -17928,6 +17935,74 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         };
         assert_eq!(real.map(acp_retried), [true, true]);
         assert!(!acp_retried(path));
+    }
+
+    #[test]
+    fn transient_auto_retry_blocks_unparsed_tool_or_block_events() {
+        let mut ev = crate::providers::TurnExecutionEvidence::for_turn(false);
+        ev.unknown_tool_or_block_count = 1;
+        assert_eq!(ev.tool_use_count, 0);
+        assert_eq!(ev.output_text_bytes, 0);
+        let err = super::CliTurnError::new("service_unavailable", "503 Service Unavailable");
+        assert!(!super::should_auto_retry_transient_turn_error(&ev, &err));
+    }
+
+    #[test]
+    fn transient_auto_retry_blocks_permission_requests() {
+        let mut ev = crate::providers::TurnExecutionEvidence::for_turn(false);
+        ev.permission_requests = 1;
+        assert_eq!(ev.tool_use_count, 0);
+        assert_eq!(ev.output_text_bytes, 0);
+        let err = super::CliTurnError::new("overloaded", "API Error: 529 upstream error");
+        assert!(!super::should_auto_retry_transient_turn_error(&ev, &err));
+    }
+
+    #[test]
+    fn transient_auto_retry_allows_clean_zero_effect_and_blocks_side_effects() {
+        let transient = super::CliTurnError::new("service_unavailable", "503 Service Unavailable");
+        let non_transient = super::CliTurnError::new("auth_required", "unauthorized");
+
+        let clean = crate::providers::TurnExecutionEvidence::for_turn(false);
+        assert!(super::should_auto_retry_transient_turn_error(
+            &clean, &transient
+        ));
+        assert!(super::should_auto_retry_transient_turn_error(
+            &crate::providers::TurnExecutionEvidence::for_turn(true),
+            &transient
+        ));
+        assert!(!super::should_auto_retry_transient_turn_error(
+            &clean,
+            &non_transient
+        ));
+
+        let mut with_tool = clean.clone();
+        with_tool.tool_use_count = 1;
+        assert!(!super::should_auto_retry_transient_turn_error(
+            &with_tool, &transient
+        ));
+
+        let mut with_output = clean.clone();
+        with_output.output_text_bytes = 1;
+        assert!(!super::should_auto_retry_transient_turn_error(
+            &with_output,
+            &transient
+        ));
+
+        for mutate in [
+            (|ev: &mut crate::providers::TurnExecutionEvidence| ev.usage.input_tokens = 1)
+                as fn(&mut crate::providers::TurnExecutionEvidence),
+            |ev| ev.usage.output_tokens = 1,
+            |ev| ev.usage.cache_read_tokens = 1,
+            |ev| ev.usage.cache_write_tokens = 1,
+            |ev| ev.usage.reasoning_tokens = 1,
+        ] {
+            let mut with_usage = clean.clone();
+            mutate(&mut with_usage);
+            assert!(!super::should_auto_retry_transient_turn_error(
+                &with_usage,
+                &transient
+            ));
+        }
     }
 
     #[test]

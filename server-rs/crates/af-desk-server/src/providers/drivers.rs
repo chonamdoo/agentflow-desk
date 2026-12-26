@@ -1454,6 +1454,7 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
                 ) => {
                     evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
                 }
+                Some("error") => {}
                 Some(_) | None => {
                     evidence.unknown_tool_or_block_count =
                         evidence.unknown_tool_or_block_count.saturating_add(1);
@@ -3710,6 +3711,29 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
         assert_eq!(ev.unknown_tool_or_block_count, 0);
         assert_eq!(ev.tool_use_count, 2);
         assert!(ev.output_text_bytes > 0);
+    }
+
+    #[test]
+    fn codex_non_fatal_error_item_stays_side_effect_free_while_unknown_item_blocks() {
+        let mut warning_ev = TurnExecutionEvidence::for_turn(false);
+        let warning_val: Value = serde_json::from_str(
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"Falling back from WebSockets to HTTPS transport"}}"#,
+        )
+        .expect("warning json");
+        observe_codex_value_evidence(&warning_val, &mut warning_ev);
+        assert_eq!(warning_ev.unknown_tool_or_block_count, 0);
+        assert_eq!(warning_ev.tool_use_count, 0);
+        assert_eq!(warning_ev.output_text_bytes, 0);
+        assert!(warning_ev.is_side_effect_free());
+
+        let mut unknown_ev = TurnExecutionEvidence::for_turn(false);
+        let unknown_val: Value = serde_json::from_str(
+            r#"{"type":"item.completed","item":{"id":"u1","type":"future_tool_call"}}"#,
+        )
+        .expect("unknown json");
+        observe_codex_value_evidence(&unknown_val, &mut unknown_ev);
+        assert_eq!(unknown_ev.unknown_tool_or_block_count, 1);
+        assert!(!unknown_ev.is_side_effect_free());
     }
 
     #[test]

@@ -478,3 +478,65 @@ async fn spawn_failure_is_not_retried_for_any_provider() {
     harness.finish().await;
     assert_eq!(observed, expected);
 }
+
+fn write_codex_item_fail_once_cli(dir: &Path, item_line: &str) -> FailOnceCli {
+    fs::create_dir_all(dir).expect("cli dir");
+    let bin = dir.join("fake-codex");
+    let calls = dir.join("calls");
+    let failed = dir.join("failed-once");
+    let item_file = dir.join("item.jsonl");
+    fs::write(&item_file, format!("{item_line}\n")).expect("item jsonl");
+    let script = format!(
+        r#"#!/bin/sh
+case " $* " in *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi ;; esac
+echo 1 >> '{calls}'
+if [ ! -f '{failed}' ]; then
+  : > '{failed}'
+  printf '%s\n' '{{"type":"thread.started","thread_id":"codex-th-1"}}'
+  cat '{item_file}'
+  printf '%s\n' '{{"type":"turn.failed","error":{{"message":"503 Service Unavailable"}}}}'
+  exit 1
+fi
+printf '%s\n' '{{"type":"thread.started","thread_id":"codex-th-1"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"recovered"}}}}'
+exit 0
+"#,
+        calls = calls.display(),
+        failed = failed.display(),
+        item_file = item_file.display(),
+    );
+    write_executable(&bin, &script);
+    FailOnceCli { bin, calls }
+}
+
+#[tokio::test]
+async fn codex_non_fatal_error_item_allows_transient_auto_retry() {
+    let harness = Harness::start("codex-error-item", SHORT_RETRY_DELAY).await;
+    let cli = write_codex_item_fail_once_cli(
+        &harness.root.join("codex-warning"),
+        r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"Falling back from WebSockets to HTTPS transport"}}"#,
+    );
+    let turn = harness
+        .run_turn(SupportedProvider::Codex, cli.bin.clone())
+        .await;
+    let launches = cli.launches();
+    harness.finish().await;
+    assert_eq!(turn.status, "completed");
+    assert_eq!(launches, 2);
+}
+
+#[tokio::test]
+async fn codex_unknown_item_type_blocks_transient_auto_retry() {
+    let harness = Harness::start("codex-unknown-item", SHORT_RETRY_DELAY).await;
+    let cli = write_codex_item_fail_once_cli(
+        &harness.root.join("codex-unknown"),
+        r#"{"type":"item.completed","item":{"id":"u1","type":"future_tool_call"}}"#,
+    );
+    let turn = harness
+        .run_turn(SupportedProvider::Codex, cli.bin.clone())
+        .await;
+    let launches = cli.launches();
+    harness.finish().await;
+    assert_eq!(turn.status, "failed");
+    assert_eq!(launches, 1);
+}
