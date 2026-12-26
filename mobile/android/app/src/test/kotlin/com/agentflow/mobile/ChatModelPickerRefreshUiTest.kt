@@ -9,9 +9,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -161,11 +166,149 @@ class ChatModelPickerRefreshUiTest {
     }
 
     @Test
+    fun closeAndReopenDuringRefreshCancelsInFlightAndReloadsCleanly() {
+        val gate = CompletableDeferred<List<Pair<String, String?>>>()
+        val loadCount = AtomicInteger(0)
+        val refreshCount = AtomicInteger(0)
+
+        compose.setContent {
+            AgentFlowTheme {
+                CompositionLocalProvider(LocalProviderDirectory provides unseenDirectory) {
+                    ChatModelPicker(
+                        threadId = "s-reopen",
+                        selected = null,
+                        enabled = true,
+                        onLoad = {
+                            loadCount.incrementAndGet()
+                            Result.success(listOf(initialModel))
+                        },
+                        onSelect = {},
+                        onRefreshModels = { _, _ ->
+                            refreshCount.incrementAndGet()
+                            gate.await()
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("기본 모델").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Nova 1").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, loadCount.get())
+
+        compose.onNodeWithTag("model-picker-refresh-all")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("불러오는 중…").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, refreshCount.get())
+
+        compose.onNodeWithContentDescription("닫기")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("model-picker-refresh-all").fetchSemanticsNodes().isEmpty()
+        }
+
+        compose.onNodeWithContentDescription("모델 선택", substring = true).performClick()
+        compose.waitUntil(5_000) {
+            loadCount.get() == 2 &&
+                compose.onAllNodesWithText("Nova 1").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("model-picker-refresh-all").assertIsEnabled()
+
+        gate.complete(listOf("노바 로컬" to "취소 전 오류"))
+        compose.waitForIdle()
+        assertEquals(2, loadCount.get())
+        assertTrue(
+            compose.onAllNodesWithText("노바 로컬 모델 목록을 다시 불러오지 못했어요 · 취소 전 오류")
+                .fetchSemanticsNodes()
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun selectionChangedDuringRefreshIsNotOverwrittenByStaleSelection() {
+        val modelA = ChatModelOption(
+            accountId = "host:nova-local",
+            provider = "nova-local",
+            model = "nova-1",
+            label = "Nova 1",
+            providerLabel = "노바 로컬",
+            efforts = listOf("low", "high"),
+            effort = "low",
+        )
+        val modelB = ChatModelOption(
+            accountId = "host:nova-local",
+            provider = "nova-local",
+            model = "nova-2",
+            label = "Nova 2",
+            providerLabel = "노바 로컬",
+            efforts = listOf("medium", "high"),
+            effort = "high",
+        )
+        val refreshedModelB = modelB.copy(efforts = listOf("medium"), effort = null)
+        val gate = CompletableDeferred<List<Pair<String, String?>>>()
+        val loadCount = AtomicInteger(0)
+        var selectedState by mutableStateOf<ChatModelOption?>(modelA)
+        val selections = mutableListOf<ChatModelOption?>()
+
+        compose.setContent {
+            AgentFlowTheme {
+                CompositionLocalProvider(LocalProviderDirectory provides unseenDirectory) {
+                    ChatModelPicker(
+                        threadId = "s-stale",
+                        selected = selectedState,
+                        enabled = true,
+                        onLoad = {
+                            if (loadCount.incrementAndGet() == 1) {
+                                Result.success(listOf(modelA, modelB))
+                            } else {
+                                Result.success(listOf(modelA, refreshedModelB))
+                            }
+                        },
+                        onSelect = { next ->
+                            selections += next
+                            selectedState = next
+                        },
+                        onRefreshModels = { _, _ -> gate.await() },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Nova 1").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Nova 2").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("model-picker-refresh-all")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("불러오는 중…").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        compose.runOnIdle { selectedState = modelB }
+        compose.waitForIdle()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithContentDescription("Nova 2", substring = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.runOnIdle { gate.complete(emptyList()) }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("노바 로컬 모델 목록을 다시 불러왔어요.")
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        assertEquals(listOf(modelB.copy(efforts = listOf("medium"), effort = null, clearEffort = true)), selections)
+        assertEquals("nova-2", selectedState?.model)
+    }
+
+    @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
     fun captureRefreshModelsScreenshotsAt320dp() {
-        val dirProp = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
-        val outDir = File(dirProp).apply { mkdirs() }
+        val dirProp = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() }
+        val outDir = dirProp?.let { File(it).apply { mkdirs() } }
         var darkTheme by mutableStateOf(false)
         val twoProviders = ProviderDirectory(
             persistentListOf(
@@ -191,6 +334,7 @@ class ChatModelPickerRefreshUiTest {
         )
 
         fun saveSheetPng(fileName: String) {
+            val targetDir = outDir ?: return
             compose.waitForIdle()
             val decor = requireNotNull(ShadowDialog.getLatestDialog()?.window?.decorView)
             val width = decor.width.takeIf { it > 0 } ?: decor.measuredWidth
@@ -206,7 +350,7 @@ class ChatModelPickerRefreshUiTest {
             val drawH = decor.height.coerceAtLeast(1)
             val bitmap = Bitmap.createBitmap(drawW, drawH, Bitmap.Config.ARGB_8888)
             decor.draw(Canvas(bitmap))
-            FileOutputStream(File(outDir, fileName)).use { stream ->
+            FileOutputStream(File(targetDir, fileName)).use { stream ->
                 assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
             }
         }
@@ -229,10 +373,15 @@ class ChatModelPickerRefreshUiTest {
         compose.waitUntil(5_000) {
             compose.onAllNodesWithText("모든 모델 다시 불러오기").fetchSemanticsNodes().isNotEmpty()
         }
+        compose.onNodeWithTag("model-picker-refresh-all").assertIsDisplayed()
+        compose.onAllNodesWithText("Alpha 1", substring = true).onFirst().assertIsDisplayed()
+        compose.onNodeWithText("Beta 1").assertIsDisplayed()
         saveSheetPng("model-picker-refresh-light-320.png")
 
         compose.runOnIdle { darkTheme = true }
         compose.waitForIdle()
+        compose.onNodeWithTag("model-picker-refresh-all").assertIsDisplayed()
+        compose.onNodeWithText("모든 모델 다시 불러오기").assertIsDisplayed()
         saveSheetPng("model-picker-refresh-dark-320.png")
     }
 }

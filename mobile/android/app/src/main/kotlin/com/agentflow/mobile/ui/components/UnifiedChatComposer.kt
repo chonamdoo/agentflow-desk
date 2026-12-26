@@ -149,6 +149,7 @@ internal fun UnifiedChatComposer(
     modelEnabled: Boolean = !isSending && modelTargetId.isNotBlank(),
     onLoadModels: (suspend (String) -> Result<List<ChatModelOption>>)? = null,
     onSelectModel: ((ChatModelOption?) -> Unit)? = null,
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     voiceController: VoiceInputController? = null,
     voiceContext: List<String?> = emptyList(),
     voiceReply: com.agentflow.mobile.core.model.RoomReplyTarget? = null,
@@ -772,6 +773,7 @@ internal fun UnifiedChatComposer(
                                     enabled = modelEnabled,
                                     onLoad = onLoadModels,
                                     onSelect = onSelectModel,
+                                    onRefreshModels = onRefreshModels,
                                     modifier = Modifier
                                         .weight(1f, fill = false)
                                         .testTag("composer-model-picker"),

@@ -35,7 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,7 +60,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProviderDirectory
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 
 internal fun formatProviderDisplayName(
     provider: String,
@@ -169,8 +169,10 @@ internal fun ChatModelPicker(
     var open by remember(threadId) { mutableStateOf(false) }
     var effortSheetOpen by remember(threadId) { mutableStateOf(false) }
     var reloadNonce by remember(threadId) { mutableIntStateOf(0) }
-    var refreshing by remember(threadId) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val latestSelected by rememberUpdatedState(selected)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+    val latestOnLoad by rememberUpdatedState(onLoad)
+    val latestOnRefreshModels by rememberUpdatedState(onRefreshModels)
     val snackbar = remember(threadId) { SnackbarHostState() }
     val chipEnabled = enabled && threadId.isNotBlank()
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
@@ -228,15 +230,64 @@ internal fun ChatModelPicker(
 
     if (open) {
         var result by remember(threadId) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
+        var refreshing by remember(threadId) { mutableStateOf(false) }
+        var refreshNonce by remember(threadId) { mutableIntStateOf(0) }
+        var refreshRequest by remember(threadId) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
         LaunchedEffect(threadId, reloadNonce) {
-            if (refreshing) return@LaunchedEffect
             result = null
-            val loaded = onLoad(threadId)
+            val loaded = latestOnLoad(threadId)
+            ensureActive()
             result = loaded
             val choices = loaded.getOrNull()
             if (choices != null) {
-                reconcileSelectedModelWithCatalog(selected, choices)?.let(onSelect)
+                reconcileSelectedModelWithCatalog(latestSelected, choices)?.let(latestOnSelect)
             }
+        }
+        LaunchedEffect(threadId, refreshNonce) {
+            val request = refreshRequest ?: return@LaunchedEffect
+            val refreshFn = latestOnRefreshModels ?: run {
+                refreshing = false
+                refreshRequest = null
+                return@LaunchedEffect
+            }
+            val (refreshIds, refreshNames) = request
+            refreshing = true
+            val outcome = try {
+                val failures = refreshFn(refreshIds, refreshNames)
+                ensureActive()
+                val reloadError = if (failures.size < refreshIds.size) {
+                    val reloaded = latestOnLoad(threadId)
+                    ensureActive()
+                    if (reloaded.isSuccess) {
+                        result = reloaded
+                        reloaded.getOrNull()?.let { list ->
+                            reconcileSelectedModelWithCatalog(latestSelected, list)?.let(latestOnSelect)
+                        }
+                        null
+                    } else {
+                        reloaded.exceptionOrNull()?.message?.trim()?.ifEmpty { null }
+                    }
+                } else {
+                    null
+                }
+                when {
+                    failures.isNotEmpty() -> {
+                        val names = failures.joinToString(", ") { it.first }
+                        val reason = failures.firstNotNullOfOrNull { it.second }
+                        val base = "$names 모델 목록을 다시 불러오지 못했어요"
+                        (if (reason != null) "$base · $reason" else base) to SnackbarTone.ERROR
+                    }
+                    reloadError != null -> "모델 목록을 다시 불러오지 못했어요 · $reloadError" to SnackbarTone.ERROR
+                    refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
+                    else -> "모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
+                }
+            } finally {
+                refreshing = false
+                refreshRequest = null
+            }
+            ensureActive()
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showAgentFlowSnackbar(message = outcome.first, tone = outcome.second)
         }
         AgentFlowModalBottomSheet(onDismissRequest = { open = false }) {
             Column(
@@ -262,7 +313,7 @@ internal fun ChatModelPicker(
                         }
                     }
                     val refreshIds = refreshNames.keys.toList()
-                    val refreshEnabled = enabled && !refreshing && currentResult != null
+                    val refreshEnabled = enabled && !refreshing && refreshRequest == null && currentResult != null
                     if (refreshIds.isNotEmpty()) {
                         val refreshLabel = when {
                             refreshing -> "불러오는 중…"
@@ -275,40 +326,10 @@ internal fun ChatModelPicker(
                                 .heightIn(min = AgentFlowComponentSize.composerButton)
                                 .testTag("model-picker-refresh-all")
                                 .clickable(enabled = refreshEnabled, role = Role.Button) {
-                                    if (refreshing) return@clickable
+                                    if (refreshing || refreshRequest != null) return@clickable
                                     refreshing = true
-                                    scope.launch {
-                                        val (message, tone) = try {
-                                            val failures = onRefreshModels(refreshIds, refreshNames)
-                                            val reloadError = if (failures.size < refreshIds.size) {
-                                                val reloaded = onLoad(threadId)
-                                                if (reloaded.isSuccess) {
-                                                    result = reloaded
-                                                    reloaded.getOrNull()?.let { list ->
-                                                        reconcileSelectedModelWithCatalog(selected, list)?.let(onSelect)
-                                                    }
-                                                    null
-                                                } else {
-                                                    reloaded.exceptionOrNull()?.message?.trim()?.ifEmpty { null }
-                                                }
-                                            } else null
-                                            when {
-                                                failures.isNotEmpty() -> {
-                                                    val names = failures.joinToString(", ") { it.first }
-                                                    val reason = failures.firstNotNullOfOrNull { it.second }
-                                                    val base = "$names 모델 목록을 다시 불러오지 못했어요"
-                                                    (if (reason != null) "$base · $reason" else base) to SnackbarTone.ERROR
-                                                }
-                                                reloadError != null -> "모델 목록을 다시 불러오지 못했어요 · $reloadError" to SnackbarTone.ERROR
-                                                refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
-                                                else -> "모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
-                                            }
-                                        } finally {
-                                            refreshing = false
-                                        }
-                                        snackbar.currentSnackbarData?.dismiss()
-                                        snackbar.showAgentFlowSnackbar(message = message, tone = tone)
-                                    }
+                                    refreshRequest = refreshIds to refreshNames
+                                    refreshNonce += 1
                                 }
                                 .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
