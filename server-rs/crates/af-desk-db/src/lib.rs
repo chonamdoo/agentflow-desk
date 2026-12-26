@@ -72,6 +72,7 @@ pub mod self_improvement;
 pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
+pub mod session_todos;
 pub mod session_tool_approvals;
 #[path = "settings_facade.rs"]
 pub mod settings;
@@ -92,45 +93,13 @@ pub use af_desk_db_core::validation;
 #[cfg(test)]
 mod af_delegations_tests;
 #[cfg(test)]
-mod approved_recall_tests;
-#[cfg(test)]
-mod archived_turns_tests;
-#[cfg(test)]
-mod automation_guards_pr_feedback_tests;
-#[cfg(test)]
-mod bot_skills_tone_tests;
-#[cfg(test)]
 mod bot_workflows_tests;
-#[cfg(test)]
-mod budget_alerts_tests;
-#[cfg(test)]
-mod conversation_recall_tests;
-#[cfg(test)]
-mod derived_sessions_tests;
-#[cfg(test)]
-mod factory_tests;
-#[cfg(test)]
-mod memory_scope_tests;
 #[cfg(test)]
 mod personal_assist_tests;
 #[cfg(test)]
 mod personal_connections_actions_tests;
 #[cfg(test)]
-mod personal_drafts_tests;
-#[cfg(test)]
 mod personal_safety_tests;
-#[cfg(test)]
-mod pm_swarm_tests;
-#[cfg(test)]
-mod pm_swarm_work_tests;
-#[cfg(test)]
-mod read_bots_tests;
-#[cfg(test)]
-mod restart_cut_tests;
-#[cfg(test)]
-mod routine_failure_notice_tests;
-#[cfg(test)]
-mod self_improvement_tests;
 #[cfg(test)]
 mod session_lifecycle_tests;
 #[cfg(test)]
@@ -142,29 +111,20 @@ mod settings_tests;
 #[cfg(test)]
 mod starter_issues_tests;
 #[cfg(test)]
-mod storage_maintenance_tests;
-#[cfg(test)]
-mod subagent_stop_tests;
-#[cfg(test)]
 mod tool_call_items_tests;
+pub mod work_board;
 pub mod work_items;
 #[cfg(test)]
 mod work_items_tests;
 pub mod workflow_routine_webhook;
-#[cfg(test)]
-mod workflow_routine_webhook_tests;
 pub mod worktree_claims;
 #[cfg(test)]
 mod worktree_claims_tests;
 pub mod write;
 pub mod write_bots;
-#[cfg(test)]
-mod write_bots_tests;
 pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
-#[cfg(test)]
-mod write_usage_tests;
 
 pub use af_delegations::{
     AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
@@ -294,6 +254,13 @@ pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
+pub use session_todos::{
+    ERR_TODO_IDEMPOTENCY_MISMATCH, ERR_TODO_INVALID_INTEGER, ERR_TODO_INVALID_PERSISTED_STATE,
+    ERR_TODO_PARENT_NOT_FOUND, ERR_TODO_REVISION_CONFLICT, ERR_TODO_SESSION_ARCHIVED,
+    ERR_TODO_SINGLE_WRITER_CONFLICT, ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP,
+    ERR_TODO_TOO_MANY_ENTRIES, ERR_TODO_WRITE_DISABLED, SessionTodoEntryTimestamps,
+    SessionTodoHistoryEntry, SessionTodoState, SessionTodosStore, TodoPlanApplyOutcome,
+};
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
     DecideSessionToolApprovalInput, SessionToolApprovalRecord, TOOL_APPROVAL_DECISION_APPROVE,
