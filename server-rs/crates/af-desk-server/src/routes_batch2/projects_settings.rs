@@ -61,6 +61,9 @@ pub async fn handle(
         if let Some(resp) = validate_project_bool_fields(&body, ctx) {
             return Some(resp);
         }
+        if let Some(resp) = validate_project_github_field(&body, ctx) {
+            return Some(resp);
+        }
         let has_source = body.get("source").is_some();
         let mut normalized = match prepare_create_project_body(&body, ctx.data_dir, ctx).await {
             Ok(v) => v,
@@ -1030,6 +1033,35 @@ fn validate_project_bool_fields(
         }
     }
     None
+}
+
+fn validate_project_github_field(
+    body: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let val = body.get("github")?;
+    if val.is_null() {
+        return None;
+    }
+    let valid = val.as_object().is_some_and(|map| {
+        ["owner", "repo", "remoteUrl", "defaultBranch"]
+            .iter()
+            .all(|key| {
+                map.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+    });
+    if valid {
+        return None;
+    }
+    Some(json_error_opts(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "Field 'github' must be an object with non-empty owner, repo, remoteUrl, and defaultBranch strings",
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
 }
 
 fn is_slug_segment(seg: &str) -> bool {

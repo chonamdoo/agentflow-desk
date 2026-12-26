@@ -23,7 +23,9 @@ import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,7 +111,8 @@ class QaAndHostViewModel @Inject constructor(
     private var hostStatusGeneration = 0L
     private var nodesGeneration = 0L
     private var requestsGeneration = 0L
-    private var detailGeneration = 0L
+    private var detailJob: Job? = null
+    private var detailGeneration: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -124,6 +127,10 @@ class QaAndHostViewModel @Inject constructor(
                 nodesGeneration += 1
                 requestsGeneration += 1
                 detailGeneration += 1
+                if (resetTransient) {
+                    detailJob?.cancel()
+                    detailJob = null
+                }
                 mutableState.value = mutableState.value.copy(
                     activeScope = scope,
                     artifactImages = if (resetTransient) emptyMap() else mutableState.value.artifactImages,
@@ -139,6 +146,9 @@ class QaAndHostViewModel @Inject constructor(
                         fetchDetail(requestId = anchor.requestId, preferredAttempt = anchor.attempt)
                     }
                 } else {
+                    detailGeneration += 1L
+                    detailJob?.cancel()
+                    detailJob = null
                     mutableState.value = mutableState.value.copy(
                         hostStatus = null,
                         requests = Loadable.Idle,
@@ -385,11 +395,15 @@ class QaAndHostViewModel @Inject constructor(
 
     private fun fetchDetail(requestId: String, preferredAttempt: Int?) {
         val pGen = profileGeneration
+        val expectedHost = hostRepository.activeProfile.value
         val gen = ++detailGeneration
-        viewModelScope.launch {
+        detailJob?.cancel()
+        detailJob = viewModelScope.launch {
             qaRepository.getRequest(requestId)
                 .onSuccess { req ->
-                    if (pGen != profileGeneration || gen != detailGeneration) return@onSuccess
+                    if (pGen != profileGeneration || gen != detailGeneration || hostRepository.activeProfile.value != expectedHost) {
+                        return@onSuccess
+                    }
                     val resolvedAttempt = preferredAttempt
                         ?.takeIf { n -> req.attemptNumbers().contains(n) }
                         ?: req.attemptNumbers().maxOrNull()
@@ -407,7 +421,10 @@ class QaAndHostViewModel @Inject constructor(
                     )
                 }
                 .onFailure { error ->
-                    if (pGen != profileGeneration || gen != detailGeneration) return@onFailure
+                    if (error is CancellationException) throw error
+                    if (pGen != profileGeneration || gen != detailGeneration || hostRepository.activeProfile.value != expectedHost) {
+                        return@onFailure
+                    }
                     mutableState.value = mutableState.value.copy(
                         detail = Loadable.Failed(error.message ?: "QA 요청 상세를 불러오지 못했습니다"),
                     )

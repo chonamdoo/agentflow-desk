@@ -659,7 +659,14 @@ if (command === "review") {
   const errors = approvals.some((count) => count < 2)
     ? [{ code: "V10", message: "min_approvals must be at least 2" }]
     : [];
-  output({ ok: errors.length === 0, errors });
+  const expanded = {
+    nodes: [
+      { name: "work", kind: "agent_step" },
+      { name: "done", kind: "done", params: { disposition: "pr" } },
+    ],
+    edges: [],
+  };
+  output(errors.length === 0 ? { ok: true, expanded, errors } : { ok: false, errors });
   if (errors.length > 0) process.exitCode = 1;
 } else if (command === "start") {
   start(readBoard());

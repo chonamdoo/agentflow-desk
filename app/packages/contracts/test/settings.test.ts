@@ -336,6 +336,20 @@ describe("Settings.af.workflowDefaults", () => {
           "core-stage1": { provider: "claude", model: "  opus  ", effort: "high" },
           "fast-flow": { provider: "codex", model: null, effort: "max" },
           bugfix: { provider: "codex", model: "default", effort: "medium" },
+          "agy-flow": {
+            provider: "agy",
+            model: "gemini-2.5-pro",
+            effort: "high",
+            steps: {
+              plan: { provider: "agy", model: "gemini-2.5-flash", effort: "medium" },
+              review: { provider: "future-provider-x", model: null, effort: "high" },
+            },
+          },
+          "future-flow": {
+            provider: "future-provider-x",
+            model: "fx-model-1",
+            effort: "low",
+          },
         },
       },
     });
@@ -343,11 +357,32 @@ describe("Settings.af.workflowDefaults", () => {
       "core-stage1": { provider: "claude", model: "opus", effort: "high" },
       "fast-flow": { provider: "codex", model: null, effort: null },
       bugfix: { provider: "codex", model: null, effort: null },
+      "agy-flow": {
+        provider: "agy",
+        model: "gemini-2.5-pro",
+        effort: "high",
+        steps: {
+          plan: { provider: "agy", model: "gemini-2.5-flash", effort: "medium" },
+          review: { provider: "future-provider-x", model: null, effort: null },
+        },
+      },
+      "future-flow": {
+        provider: "future-provider-x",
+        model: "fx-model-1",
+        effort: "low",
+      },
     });
     expect(Settings.parse(JSON.parse(JSON.stringify(full)))).toEqual(full);
 
     expect(AfWorkflowModelDefault.safeParse({ model: "   " }).success).toBe(false);
-    expect(AfWorkflowModelDefault.safeParse({ provider: "other" }).success).toBe(false);
+    for (const invalidProvider of ["Not A Provider", "", "UPPER", "1abc", "a_b", "a".repeat(41)]) {
+      expect(AfWorkflowModelDefault.safeParse({ provider: invalidProvider }).success).toBe(false);
+      expect(
+        AfWorkflowModelDefault.safeParse({
+          steps: { plan: { provider: invalidProvider } },
+        }).success,
+      ).toBe(false);
+    }
   });
 });
 

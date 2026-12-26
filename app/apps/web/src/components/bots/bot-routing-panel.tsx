@@ -47,9 +47,6 @@ import {
 } from "./bot-routing-errors";
 
 const BINDING_HARNESS_OPTIONS: readonly HarnessId[] = [
-  "claude-code",
-  "codex",
-  "agy",
   "ollama",
   "lmstudio",
   "acp",

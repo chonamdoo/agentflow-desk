@@ -399,8 +399,8 @@ class QaAndHostViewModelTest {
             }
             override suspend fun getRequest(requestId: String): Result<QaRequest> {
                 detailCall += 1
-                return when (detailCall) {
-                    1 -> firstDetail.await()
+                return when (requestId) {
+                    "req-old" -> firstDetail.await()
                     else -> secondDetail.await()
                 }
             }
@@ -430,6 +430,7 @@ class QaAndHostViewModelTest {
         vm.refreshHostStatus()
         vm.loadRequests()
         vm.openDetail("run_old", "req-old", attempt = 1, platform = QaPlatform.ANDROID)
+        runCurrent()
         vm.openDetail("run_new", "req-new", attempt = 2, platform = QaPlatform.IOS)
         runCurrent()
 
