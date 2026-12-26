@@ -886,7 +886,9 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Search> {
                     if (activeHost != null && snapshot != null && realtimeConnected) {
                         key(activeHost.id) {
-                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession)
+                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession) { id, name, item ->
+                                push(AppDestination.ProjectSession(id, name, item))
+                            }
                         }
                     } else {
                         androidx.compose.foundation.layout.Column {
@@ -1016,13 +1018,14 @@ fun AgentFlowAppShell(
                             project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project to it }
                         }
                     }
-                    LaunchedEffect(key.sessionId) {
+                    LaunchedEffect(key.sessionId, key.focusItemId) {
                         val existingSession = projectSessionViewModel.state.value.session
                             ?.takeIf { projectSessionViewModel.state.value.sessionId == key.sessionId }
                         projectSessionViewModel.openSession(
                             sessionId = key.sessionId,
                             projectName = cachedMatch?.first?.name ?: key.projectName,
                             cachedSession = cachedMatch?.second ?: existingSession,
+                            focusItemId = key.focusItemId,
                         )
                     }
                     FollowSessionToolApprovals(
@@ -1035,7 +1038,7 @@ fun AgentFlowAppShell(
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
-                                Lifecycle.Event.ON_START -> projectSessionViewModel.setVisible(key.sessionId, true)
+                                Lifecycle.Event.ON_START -> projectSessionViewModel.setVisible(key.sessionId, true, key.focusItemId)
                                 Lifecycle.Event.ON_STOP -> projectSessionViewModel.setVisible(key.sessionId, false)
                                 else -> Unit
                             }
@@ -1064,6 +1067,7 @@ fun AgentFlowAppShell(
                         authExpired = homeState.authExpired,
                         isOffline = sessionOffline,
                         sessionSynced = sessionSynced,
+                        focusItemId = key.focusItemId,
                         onEditInput = projectSessionViewModel::editInput,
                         onAddAttachment = projectSessionViewModel::addAttachment,
                         onRemoveAttachment = projectSessionViewModel::removeAttachment,
