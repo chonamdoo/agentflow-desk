@@ -1888,6 +1888,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
                 queuedMessages: detail.queuedMessages
@@ -1905,6 +1906,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: true,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
                 queuedMessages: detail.queuedMessages
@@ -1917,6 +1919,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
+                activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
                 queuedMessages: detail.queuedMessages

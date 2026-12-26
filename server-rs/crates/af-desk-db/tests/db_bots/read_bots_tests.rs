@@ -2,12 +2,12 @@
 mod bot_archive_tests {
     use serde_json::json;
 
-    use crate::DeskDb;
+    use af_desk_db::DeskDb;
 
     #[test]
     fn list_bots_excludes_archived_by_default_and_preserves_archived_lookups() {
-        let db =
-            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
         db.create_bot(&json!({
             "botId": "bot-active",
             "slug": "bot-active",
@@ -68,8 +68,8 @@ mod bot_archive_tests {
 
     #[test]
     fn primary_runtime_subscription_check_uses_registered_providers() {
-        let db =
-            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
         db.create_bot(&json!({
             "botId": "bot-sub-reg",
             "slug": "bot-sub-reg",
@@ -99,7 +99,7 @@ mod bot_archive_tests {
                         conn,
                         &[],
                         "bot-sub-reg",
-                        crate::settings::is_provider_disabled,
+                        af_desk_db::settings::is_provider_disabled,
                     )?,
                     "registered provider {pid} with verified api_key must not require subscription"
                 );
@@ -126,7 +126,7 @@ mod bot_archive_tests {
                 conn,
                 &[],
                 "bot-sub-reg",
-                crate::settings::is_provider_disabled,
+                af_desk_db::settings::is_provider_disabled,
             )?);
             Ok(())
         })

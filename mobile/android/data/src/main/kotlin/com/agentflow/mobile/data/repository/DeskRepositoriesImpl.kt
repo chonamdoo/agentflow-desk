@@ -235,6 +235,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     orchestratorSessionId = snapBody.roleSessions?.orchestrator,
                     hostMode = HostMode.fromWire(snapBody.hostMode),
                     projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                    followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
+                    followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }

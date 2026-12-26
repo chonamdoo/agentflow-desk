@@ -527,6 +527,38 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
     public let queuedMessages: [QueuedMessageDTO]?
+    public let activeTodoPlan: ActiveTodoPlan?
+
+    private enum CodingKeys: String, CodingKey {
+        case session
+        case items
+        case queuedMessages
+        case activeTodoPlan
+    }
+
+    public init(
+        session: SnapshotResponseDTO.SessionDTO?,
+        items: [SessionItemDTO]?,
+        queuedMessages: [QueuedMessageDTO]?,
+        activeTodoPlan: ActiveTodoPlan? = nil
+    ) {
+        self.session = session
+        self.items = items
+        self.queuedMessages = queuedMessages
+        self.activeTodoPlan = activeTodoPlan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.session = try container.decodeIfPresent(SnapshotResponseDTO.SessionDTO.self, forKey: .session)
+        self.items = try container.decodeIfPresent([SessionItemDTO].self, forKey: .items)
+        self.queuedMessages = try container.decodeIfPresent([QueuedMessageDTO].self, forKey: .queuedMessages)
+        do {
+            self.activeTodoPlan = try container.decodeIfPresent(ActiveTodoPlan.self, forKey: .activeTodoPlan)
+        } catch {
+            self.activeTodoPlan = nil
+        }
+    }
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -539,7 +571,12 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items, queuedMessages: queuedMessages)
+        return SessionDetailResponseDTO(
+            session: session,
+            items: items,
+            queuedMessages: queuedMessages,
+            activeTodoPlan: activeTodoPlan
+        )
     }
 }
 
@@ -2035,6 +2072,7 @@ extension DtoMapper {
             session: session,
             messages: messages,
             reportedTodoLists: reportedTodoLists,
+            activeTodoPlan: dto.activeTodoPlan,
             observedSubagents: observedSubagents,
             userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
             queuedMessages: queuedMessages

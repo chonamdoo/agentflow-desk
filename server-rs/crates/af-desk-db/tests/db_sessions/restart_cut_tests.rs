@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
 
-use crate::DeskDb;
-use crate::test_support::migrations_dir;
-use crate::write_sessions::{TurnOrigin, repair_orphaned_running_turns_on_conn};
-use crate::write_usage::UsageInitiatorKind;
+use af_desk_db::DeskDb;
+use af_desk_db::test_support::migrations_dir;
+use af_desk_db::write_sessions::{TurnOrigin, repair_orphaned_running_turns_on_conn};
+use af_desk_db::write_usage::UsageInitiatorKind;
 
 fn chat() -> (DeskDb, String) {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");

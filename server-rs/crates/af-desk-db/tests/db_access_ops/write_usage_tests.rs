@@ -2,12 +2,12 @@
 mod tests {
     use std::path::PathBuf;
 
-    use crate::migrate::{DbError, DeskDb};
-    use crate::write_usage::*;
+    use af_desk_db::migrate::{DbError, DeskDb};
+    use af_desk_db::write_usage::*;
     use rusqlite::params;
 
     fn migrations_dir() -> PathBuf {
-        crate::test_support::migrations_dir()
+        af_desk_db::test_support::migrations_dir()
     }
 
     fn insert_test_provider_account(

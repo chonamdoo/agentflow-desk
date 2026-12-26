@@ -2964,6 +2964,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var session: ProjectSessionSummary?
     public var messages: [ProjectSessionMessage]
     public var reportedTodoLists: [SessionReportedTodoList]
+    public var activeTodoPlan: ActiveTodoPlan? = nil
     public var observedSubagents: [SessionObservedSubagent]
     public var subagentStopPhases: [String: SubagentStopPhase]
     public var expiredSubagentControlIds: Set<String>
@@ -3012,6 +3013,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         session: ProjectSessionSummary? = nil,
         messages: [ProjectSessionMessage] = [],
         reportedTodoLists: [SessionReportedTodoList] = [],
+        activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         expiredSubagentControlIds: Set<String> = [],
@@ -3052,6 +3054,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.session = session
         self.messages = messages
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
         self.subagentStopPhases = subagentStopPhases
         self.expiredSubagentControlIds = expiredSubagentControlIds
@@ -3286,6 +3289,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
+                next.activeTodoPlan = nil
                 next.observedSubagents = []
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
@@ -3395,6 +3399,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.messages = detail.messages
             next.reportedTodoLists = detail.reportedTodoLists
+            next.activeTodoPlan = detail.activeTodoPlan
             next.replaceQuestions(with: detail.userQuestions)
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
             if next.session?.isActiveTurn == true {

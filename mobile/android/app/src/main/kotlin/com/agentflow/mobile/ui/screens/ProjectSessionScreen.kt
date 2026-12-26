@@ -164,6 +164,9 @@ fun ProjectSessionScreen(
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
+    followupsEnabled: Boolean = true,
+    followupsSendOnClick: Boolean = false,
+    onSendFollowup: ((String) -> Unit)? = null,
     liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
     liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -699,6 +702,31 @@ fun ProjectSessionScreen(
                 }
                 else -> null
             }
+            val lastMessageHasDecisionCard = state.messages.lastOrNull()?.genuiBlocks
+                ?.any { block ->
+                    val allowed = block as? com.agentflow.mobile.core.model.GenUiGateResult.Allowed
+                        ?: return@any false
+                    allowed.isOpen && (
+                        allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.FORM ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.SELECT_LIST ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.TOGGLE_GROUP
+                        )
+                } == true
+            val hasBlockingQuestionOrChoice = state.messages.any { it.userQuestion?.isPending == true } ||
+                (state.canSubmitChoice && lastMessageHasDecisionCard)
+            val visibleFollowups = if (
+                followupsEnabled &&
+                session?.isArchived != true &&
+                !isTurnActive &&
+                !composerBusy &&
+                !hasBlockingQuestionOrChoice &&
+                state.attachments.isEmpty() &&
+                state.inputText.isEmpty()
+            ) {
+                state.followups
+            } else {
+                null
+            }
             liveSurfaceChipSlot?.invoke()
             UnifiedChatComposer(
                 value = state.inputText,
@@ -724,6 +752,10 @@ fun ProjectSessionScreen(
                 errorBanner = starterNoticeBanner,
                 focusRequester = composerFocusRequester,
                 cursorToEndRevision = state.starter.cursorToEndRevision,
+                followupSuggestions = visibleFollowups?.suggestions.orEmpty(),
+                followupItemId = visibleFollowups?.itemId.orEmpty(),
+                followupsSendOnClick = followupsSendOnClick,
+                onSendFollowup = onSendFollowup,
                 headerContextSlot = {
                     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                         val recipientLabel = state.projectName.takeIf { it.isNotBlank() } ?: session?.title

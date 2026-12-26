@@ -1,16 +1,16 @@
-use crate::migrate::DeskDb;
+use af_desk_db::migrate::DeskDb;
 use af_desk_db_core::DbError;
 use chrono::Utc;
 use rusqlite::params;
 use serde_json::json;
 
-use crate::subagent_stop::*;
+use af_desk_db::subagent_stop::*;
 
 fn seed_active_subagent(db: &DeskDb, item_id: &str, child_id: &str) -> String {
     let (session, _) = db
         .create_session(
             &json!({"provider": "claude", "role": "worker"}),
-            crate::UsageInitiatorKind::Owner,
+            af_desk_db::UsageInitiatorKind::Owner,
         )
         .expect("create session");
     let session_id = session.id;
@@ -50,7 +50,8 @@ fn seed_active_subagent(db: &DeskDb, item_id: &str, child_id: &str) -> String {
 
 #[test]
 fn subagent_stop_persists_once_per_generation_and_reconciles_to_unknown_on_boot() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     let s1 = seed_active_subagent(&db, "item-1", "child-1");
     let s2 = seed_active_subagent(&db, "item-2", "child-2");
 
@@ -133,7 +134,8 @@ fn subagent_stop_persists_once_per_generation_and_reconciles_to_unknown_on_boot(
 
 #[test]
 fn subagent_stop_insert_rejects_missing_and_terminal_items() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     let s1 = seed_active_subagent(&db, "item-term", "child-term");
 
     let missing = db.insert_subagent_stop_in_flight(InsertSubagentStopParams {

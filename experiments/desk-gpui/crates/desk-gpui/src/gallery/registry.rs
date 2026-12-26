@@ -422,6 +422,24 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, LongText, Blocked, Busy],
     },
+    NaraProjects => {
+        key: "nara.projects",
+        entries: fixtures::nara_projects_bots_rooms::PROJECTS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraBots => {
+        key: "nara.bots",
+        entries: fixtures::nara_projects_bots_rooms::BOTS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraRooms => {
+        key: "nara.rooms",
+        entries: fixtures::nara_projects_bots_rooms::ROOMS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

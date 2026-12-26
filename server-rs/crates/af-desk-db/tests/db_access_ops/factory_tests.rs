@@ -2,13 +2,13 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb};
 use af_factory_core::{ItemEvent, StageData, next as next_factory_item_state};
 use rusqlite::params;
 use serde_json::Value;
 
 fn migrations_dir() -> PathBuf {
-    crate::test_support::migrations_dir()
+    af_desk_db::test_support::migrations_dir()
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn migration_moves_legacy_session_permission_from_autonomy_mode_without_fail_ope
     assert_eq!(migrated.autonomy.as_deref(), Some("read_only"));
     assert_eq!(migrated.autonomy_mode, "assisted");
 
-    let resolved = crate::settings::resolve_session_body_with_enabled_provider(
+    let resolved = af_desk_db::settings::resolve_session_body_with_enabled_provider(
         &reopened,
         &dir,
         "worker",
