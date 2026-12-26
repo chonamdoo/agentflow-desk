@@ -275,7 +275,7 @@ TEST|server-rs/Cargo.toml|af-desk-db-bots|flags:--lib
 TEST|server-rs/Cargo.toml|af-desk-db-usage|flags:--lib
 TEST|server-rs/Cargo.toml|af-desk-db-access|flags:--lib
 TEST|server-rs/Cargo.toml|af-desk-db-delivery|flags:--lib
-TEST|server-rs/Cargo.toml|af-desk-db|flags:--lib+--test+all
+TEST|server-rs/Cargo.toml|af-desk-db|flags:--lib+--test+all+--test+db_bots+--test+db_sessions+--test+db_access_ops
 TEST|server-rs/Cargo.toml|af-vault|flags:--test+keychain_file+--test+vault_opt_a
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix+--test+agy_terms_rules_matrix+--test+arch_lint+--test+routing_boundary+--test+rust_module_graph_adapter+--test+secret_prefix_ssot_matrix
@@ -970,7 +970,7 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-factory --lib" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-bots --lib" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-routes --lib" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --lib --test all" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --lib --test all --test db_bots --test db_sessions --test db_access_ops" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-vault --test keychain_file --test vault_opt_a" \
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --bin af-desk-server" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --test j09_fake_cost --test journey_l1_core --test journey_l1_sandbox" \

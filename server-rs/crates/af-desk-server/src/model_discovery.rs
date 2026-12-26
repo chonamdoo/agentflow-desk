@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_desk_db::write::{now_iso, write_json_atomic};
 use af_desk_db::{is_provider_disabled, read_disabled_providers};
+use af_protocol::pm_delegation::OrchestrationCapability;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +22,8 @@ use crate::providers::drivers::{
     build_enriched_path, probe_installed_provider_binary, resolve_account_env_for_spec,
 };
 use crate::providers::{
-    DiscoveryContext, ModelRefreshPolicy, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
+    DiscoveryContext, ModelOrchestrationQuery, ModelRefreshPolicy,
+    ObservedNativeOrchestrationSignal, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
 };
 
 pub use crate::providers::agy::parse_agy_models_output;
@@ -82,6 +84,8 @@ pub struct SubscriptionModel {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    pub supports_boxing: bool,
+    pub supports_horizontal: bool,
 }
 
 /// Result returned by `POST /api/providers/:id/refresh-models`.
@@ -912,6 +916,9 @@ impl ModelDiscoveryCache {
                     .filter(|s| !s.is_empty() && *s != model)
                     .map(ToOwned::to_owned);
                 let is_default = m["isDefault"].as_bool() == Some(true);
+                let supports_visual = provider.supports_visual_decision(model);
+                let supports_boxing = supports_visual && provider.stream_dialect().is_none();
+                let supports_horizontal = supports_visual && provider.stream_dialect().is_some();
                 Some(SubscriptionModel {
                     host_default: account.is_none(),
                     model_alias: alias,
@@ -923,6 +930,8 @@ impl ModelDiscoveryCache {
                     label: format!("{account_label} · {name}"),
                     efforts,
                     default_effort,
+                    supports_boxing,
+                    supports_horizontal,
                 })
             })
             .collect()
@@ -1060,6 +1069,26 @@ impl ModelDiscoveryCache {
     }
 }
 
+pub fn resolve_model_orchestration_for_entry(
+    provider: SupportedProvider,
+    entry: &serde_json::Map<String, Value>,
+    fingerprint_matched: bool,
+    probe_ok: bool,
+) -> OrchestrationCapability {
+    let model_id = non_empty_str(entry.get("id"));
+    let resolved_model_id = non_empty_str(entry.get("resolvedId"));
+    let cli_version = non_empty_str(entry.get("cliVersion"));
+    provider.resolve_model_orchestration(&ModelOrchestrationQuery {
+        model_id,
+        resolved_model_id,
+        cli_version,
+        fingerprint_matched,
+        transport: provider.orchestration_transport(),
+        probe_ok,
+        observed_signal: ObservedNativeOrchestrationSignal::None,
+    })
+}
+
 pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
     for model in &mut models {
         let Some(entry) = model.as_object_mut() else {
@@ -1093,6 +1122,10 @@ pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) ->
             entry.insert("family".to_string(), json!(family));
         }
         entry.insert("visualDecision".to_string(), json!(visual_decision));
+        let orchestration = resolve_model_orchestration_for_entry(provider, entry, true, true);
+        if let Ok(orchestration_json) = serde_json::to_value(orchestration) {
+            entry.insert("orchestration".to_string(), orchestration_json);
+        }
     }
     models
 }
@@ -1997,7 +2030,7 @@ mod tests {
         );
         write_exec(
             &bin_dir.join("agy"),
-            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-neon\\tGemini 4 Neon\\n'\n",
         );
 
         let cache = ModelDiscoveryCache::new_with_env(
@@ -2014,6 +2047,8 @@ mod tests {
         assert_eq!(claude.provider_label, "Claude");
         assert_eq!(claude.efforts, vec!["low", "medium", "high", "max"]);
         assert_eq!(claude.default_effort.as_deref(), Some("medium"));
+        assert!(!claude.supports_boxing);
+        assert!(claude.supports_horizontal);
 
         let codex = models
             .iter()
@@ -2023,6 +2058,8 @@ mod tests {
         assert_eq!(codex.provider_label, "Codex");
         assert_eq!(codex.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(codex.default_effort.as_deref(), Some("high"));
+        assert!(!codex.supports_boxing);
+        assert!(codex.supports_horizontal);
 
         let agy = models
             .iter()
@@ -2032,6 +2069,15 @@ mod tests {
         assert_eq!(agy.provider_label, "Antigravity");
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
+        assert!(!agy.supports_boxing);
+        assert!(!agy.supports_horizontal);
+
+        let agy_neon = models
+            .iter()
+            .find(|m| m.provider == "agy" && m.model == "gemini-4-neon")
+            .expect("agy neon model");
+        assert!(agy_neon.supports_boxing);
+        assert!(!agy_neon.supports_horizontal);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2441,5 +2487,95 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn with_model_traits_populates_authoritative_orchestration_and_overwrites_spoofed_cache() {
+        use crate::providers::SupportedProvider;
+        use af_protocol::pm_delegation::{
+            ModelOrchestrationMode, OrchestrationCapability, OrchestrationEvidenceKind,
+        };
+
+        for provider in SupportedProvider::ALL {
+            let models = super::with_model_traits(
+                provider,
+                vec![
+                    json!({
+                        "id": "default",
+                        "label": "gemini-pro-orchestrator-neon",
+                        "orchestration": {
+                            "mode": "native_swarm",
+                            "evidence": "live_model",
+                            "hostChannelAvailable": true,
+                            "maxChildren": 2,
+                            "maxDepth": 1
+                        }
+                    }),
+                    json!({
+                        "id": "unknown-model-x",
+                        "orchestration": {
+                            "mode": "single_agent_harness_eligible",
+                            "evidence": "verified_descriptor",
+                            "hostChannelAvailable": true,
+                            "maxChildren": 2,
+                            "maxDepth": 1
+                        }
+                    }),
+                ],
+            );
+            for model in models {
+                let parsed: OrchestrationCapability =
+                    serde_json::from_value(model["orchestration"].clone())
+                        .expect("orchestration json");
+                assert_eq!(parsed, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+                assert!(!parsed.allows_native_exclusive());
+                assert!(!parsed.allows_host_exclusive());
+            }
+        }
+
+        let agy_models = super::with_model_traits(
+            SupportedProvider::Agy,
+            vec![
+                json!({ "id": "gemini-pro-orchestrator-neon" }),
+                json!({ "id": "gemini-pro-orchestrator-carbon" }),
+                json!({ "id": "gemini-4-neon", "label": "gemini-pro-orchestrator" }),
+            ],
+        );
+        let neon_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[0]["orchestration"].clone()).expect("neon cap");
+        assert_eq!(neon_cap.mode, ModelOrchestrationMode::Unknown);
+        assert_eq!(neon_cap.evidence, OrchestrationEvidenceKind::Candidate);
+        let carbon_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[1]["orchestration"].clone()).expect("carbon cap");
+        assert_eq!(carbon_cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+        let spoof_label_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[2]["orchestration"].clone()).expect("label cap");
+        assert_eq!(
+            spoof_label_cap,
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
+
+        let entry_obj = json!({ "id": "gemini-pro-orchestrator-neon" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        assert_eq!(
+            super::resolve_model_orchestration_for_entry(
+                SupportedProvider::Agy,
+                &entry_obj,
+                false,
+                true,
+            ),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
+        assert_eq!(
+            super::resolve_model_orchestration_for_entry(
+                SupportedProvider::Agy,
+                &entry_obj,
+                true,
+                false,
+            ),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
     }
 }
