@@ -213,10 +213,15 @@ public enum UserFacingCopy {
         }
     }
 
+    public static let runApprovalNeedsRunScreen = "이 작업은 여기서 승인하거나 거절할 수 없어요. 작업 화면에서 상태를 확인해 주세요."
+    public static let runApprovalHasNoReject = "작업 승인에는 거절 명령이 없어요. 그만두려면 작업 화면에서 작업을 끝내 주세요."
+
     public static func refusalMessageKo(code: String, fallback: String) -> String {
         switch code {
         case "desktop_owner_required", "owner_approval_required":
             return "이 요청은 데스크톱에서 직접 확인해야 합니다."
+        case "action_unavailable":
+            return "작업 상태가 바뀌어 실행하지 않았어요. 새 상태를 확인해 주세요."
         case "biometric_verification_required":
             return "모바일에서 승인하려면 Face ID 확인이 필요합니다."
         case "mobile_readonly", "mobile_scope_denied":

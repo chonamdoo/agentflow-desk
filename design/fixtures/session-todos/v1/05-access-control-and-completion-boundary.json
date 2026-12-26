@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "callerMatrix": [
+    {
+      "caller": "local_owner",
+      "canMutateTodo": true,
+      "canReceiveReadUpdates": true,
+      "note": "Normal session scope resolves by TodoTrackingCapability"
+    },
+    {
+      "caller": "ssh_attach",
+      "canMutateTodo": true,
+      "canReceiveReadUpdates": true,
+      "note": "Normal session scope resolves by TodoTrackingCapability"
+    },
+    {
+      "caller": "mobile_standard",
+      "canMutateTodo": true,
+      "canReceiveReadUpdates": true,
+      "note": "Allowed project sessions only"
+    },
+    {
+      "caller": "mobile_readonly",
+      "canMutateTodo": false,
+      "canReceiveReadUpdates": true,
+      "note": "Disabled writer; receives legitimate read updates only"
+    },
+    {
+      "caller": "work_task_closed",
+      "canMutateTodo": false,
+      "canReceiveReadUpdates": true,
+      "note": "Preserves closed 3-tool scope unless explicitly opened"
+    },
+    {
+      "caller": "read_only_explorer",
+      "canMutateTodo": false,
+      "canReceiveReadUpdates": true,
+      "note": "Preserves existing 3 session_work_items tools only"
+    },
+    {
+      "caller": "bot_or_role_session",
+      "canMutateTodo": false,
+      "canReceiveReadUpdates": true,
+      "note": "Cannot forge human work-item confirmation or run.done"
+    },
+    {
+      "caller": "unattended_reject",
+      "canMutateTodo": false,
+      "canReceiveReadUpdates": false,
+      "note": "Disabled mode; zero mutations"
+    },
+    {
+      "caller": "archived_or_deleted",
+      "canMutateTodo": false,
+      "canReceiveReadUpdates": false,
+      "note": "Disabled mode; zero mutations"
+    }
+  ],
+  "hostHarnessIsolation": {
+    "envFlag": "AFDESK_B_OFF=1",
+    "wireReasonWhenDisabled": "host_harness_disabled",
+    "fallbackToolExposed": false,
+    "nativeModeUnaffected": true
+  },
+  "completionBoundary": {
+    "aiPlanCompletedSynthesizesRunDone": false,
+    "turnEndAutoCompletesSteps": false,
+    "autoCopyToWorkItems": false,
+    "liveTodoStreamWhenOnlyFallbackMcpAvailable": false,
+    "capabilityIdRegisteredInS0": false
+  }
+}
