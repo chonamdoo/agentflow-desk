@@ -265,6 +265,8 @@ class ProjectSessionViewModel internal constructor(
         val submittedText: String,
         val submittedAttachmentIds: Set<String>,
         val preservesDraft: Boolean,
+        val submittedQuoteRefs: Set<QuoteRef> = emptySet(),
+        val submittedExcludeMemoryIds: Set<String> = emptySet(),
     )
 
     private data class PendingCreateFingerprint(
@@ -3035,6 +3037,8 @@ class ProjectSessionViewModel internal constructor(
             submittedText = sentText,
             submittedAttachmentIds = sentAttachmentIds,
             preservesDraft = preservesDraft,
+            submittedQuoteRefs = quoteRefs.toSet(),
+            submittedExcludeMemoryIds = excludeMemoryIds.toSet(),
         )
         loadGeneration += 1L
         mutableState.value = current.copy(
@@ -3113,8 +3117,12 @@ class ProjectSessionViewModel internal constructor(
                                     inputText = remainingText,
                                     attachments = remainingAttachments,
                                     recall = latest.recall.copy(
-                                        attachedQuotes = persistentListOf(),
-                                        excludedMemoryIds = persistentSetOf(),
+                                        attachedQuotes = latest.recall.attachedQuotes
+                                            .filterNot { it.ref in pending.submittedQuoteRefs }
+                                            .toImmutableList(),
+                                        excludedMemoryIds = latest.recall.excludedMemoryIds
+                                            .filterNot { it in pending.submittedExcludeMemoryIds }
+                                            .toImmutableSet(),
                                         sendBlockReason = null,
                                     ),
                                 )
