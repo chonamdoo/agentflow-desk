@@ -706,6 +706,127 @@ pub fn nara_pick(pick: NaraPickMenu, palette: &ThemePalette) -> Div {
     box_div
 }
 
+pub fn nara_pick_with_slot(
+    title: String,
+    pick: NaraPickMenu,
+    focused: bool,
+    header_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut box_div = render_card_shell(palette, focused);
+    if !title.trim().is_empty() || header_slot.is_some() {
+        let mut hdr = div()
+            .w_full()
+            .min_w(px(nara_layout::ZERO_PX))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(title),
+            );
+        if let Some(slot) = header_slot {
+            hdr = hdr.child(div().flex_shrink_0().child(slot));
+        }
+        box_div = box_div.child(hdr);
+    }
+    if !pick.search_placeholder.trim().is_empty() {
+        box_div = box_div.child(
+            div()
+                .w_full()
+                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(icon_svg(
+                    IconName::Search,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.fg3))
+                        .child(pick.search_placeholder),
+                ),
+        );
+    }
+    if pick.state == PartState::Loading {
+        return box_div.child(render_skeleton_bar(palette));
+    }
+    if pick.state == PartState::Failed {
+        return box_div
+            .child(render_part_label(
+                pick.lang
+                    .text("목록을 불러오지 못했어요.", "Failed to load list."),
+                palette,
+            ))
+            .child(render_action_button(
+                pick.lang.text("다시 시도", "Retry"),
+                false,
+                false,
+                palette,
+            ));
+    }
+    if pick.options.is_empty() || pick.state == PartState::Empty {
+        return box_div.child(render_part_label(
+            pick.lang.text("찾는 것이 없어요.", "No matches."),
+            palette,
+        ));
+    }
+    for (label, selected) in pick.options {
+        let row = div()
+            .w_full()
+            .min_w(px(nara_layout::ZERO_PX))
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .child(label),
+            )
+            .children(selected.then(|| {
+                icon_svg(
+                    IconName::Check,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg)),
+                )
+            }));
+        box_div = box_div.child(apply_nara_row_style(
+            row,
+            if selected {
+                RowState::Selected
+            } else {
+                RowState::Normal
+            },
+            palette,
+        ));
+    }
+    box_div
+}
+
 pub struct NaraFormRow {
     pub label: String,
     pub value: String,
@@ -756,6 +877,99 @@ pub fn nara_form(form: NaraFormRow, palette: &ThemePalette) -> Div {
     if let Some(err) = form.error {
         wrap = wrap.child(
             div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.failed))
+                .child(err),
+        );
+    }
+    wrap
+}
+
+pub fn nara_form_with_slot(
+    form: NaraFormRow,
+    focused: bool,
+    value_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut text_col = div()
+        .flex_1()
+        .min_w(px(space::S9U + space::S9U + space::S9U + space::S9U))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S0_5U))
+        .child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .child(form.label),
+        );
+    if let Some(summary) = form.summary_sentence {
+        text_col = text_col.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(summary),
+        );
+    }
+    let trailing = match value_slot {
+        Some(slot) => div()
+            .flex_shrink_0()
+            .max_w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(slot),
+        None => div()
+            .flex_shrink_0()
+            .max_w_full()
+            .whitespace_nowrap()
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .text_color(if form.state == PartState::Offline {
+                rgb(palette.fg4)
+            } else {
+                rgb(palette.fg2)
+            })
+            .child(form.value),
+    };
+    let row = apply_nara_row_style(
+        div()
+            .w_full()
+            .min_w(px(nara_layout::ZERO_PX))
+            .py(px(space::S1_5U))
+            .px(px(space::S1_5U))
+            .rounded(px(radius::SM))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S3U))
+            .child(text_col)
+            .child(trailing),
+        if focused {
+            RowState::Focused
+        } else {
+            RowState::Normal
+        },
+        palette,
+    );
+    let mut wrap = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(row);
+    if let Some(err) = form.error {
+        wrap = wrap.child(
+            div()
+                .px(px(space::S1_5U))
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.failed))
@@ -966,6 +1180,30 @@ mod tests {
                     actions_slot: None,
                 },
                 true,
+                palette,
+            );
+            let _ = nara_form_with_slot(
+                NaraFormRow {
+                    label: "쉬는 대화 미리 압축".into(),
+                    value: String::new(),
+                    error: Some("40부터 90까지의 정수를 넣어 주세요.".into()),
+                    summary_sentence: Some("Claude 대화에만 적용돼요.".into()),
+                    state: PartState::Failed,
+                },
+                true,
+                Some(div().child("50%").into_any_element()),
+                palette,
+            );
+            let _ = nara_pick_with_slot(
+                "표시 언어".into(),
+                NaraPickMenu {
+                    search_placeholder: "언어 검색".into(),
+                    options: vec![("한국어".into(), true), ("English".into(), false)],
+                    state: PartState::Idle,
+                    lang: NaraDisplayLang::Ko,
+                },
+                true,
+                None,
                 palette,
             );
         }
