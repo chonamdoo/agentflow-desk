@@ -512,20 +512,6 @@ pub enum BreakerCause {
 }
 
 impl BreakerCause {
-    pub fn code_id(&self) -> &'static str {
-        match self {
-            Self::AutoMergeRevert { .. } => "B-1",
-            Self::MainCiGreenToRed { .. } => "B-2",
-            Self::FollowupFixRateExceeded { .. } => "B-3",
-            Self::StratifiedFollowupFixRateExceeded { .. } => "B-3",
-            Self::SpotCheckProblemRateExceeded { .. } => "B-4",
-            Self::UnjudgedAutoMerge { .. } => "B-5",
-            Self::NoObservations => "NO-OBS",
-            Self::NonMonotonicGeneration { .. } => "GEN-ORDER",
-            Self::InvalidSnapshotCounts { .. } => "INVALID-COUNTS",
-        }
-    }
-
     pub fn summary(&self) -> String {
         match self {
             Self::AutoMergeRevert {
@@ -604,12 +590,6 @@ pub struct BreakerAck {
 impl BreakerAck {
     pub fn is_valid_human_proof(&self) -> bool {
         self.principal.is_valid_af_human() && !self.record_ref.trim().is_empty()
-    }
-
-    pub fn is_valid_for_trip(&self, tripped_generation: u64, latest_generation: u64) -> bool {
-        self.is_valid_human_proof()
-            && self.ack_generation >= tripped_generation
-            && self.ack_generation <= latest_generation
     }
 }
 

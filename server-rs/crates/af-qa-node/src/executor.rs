@@ -913,11 +913,6 @@ impl AppQaCliExecutor {
             cwd: None,
         }
     }
-
-    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
-        self.cwd = Some(cwd);
-        self
-    }
 }
 
 impl Default for AppQaCliExecutor {
