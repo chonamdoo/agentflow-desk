@@ -533,6 +533,7 @@ public struct AccountFailoverState: Sendable, Equatable {
             errorMessage: errorMessage,
             slices: AccountFailoverProjection.buildSlices(snapshot: snapshot, savingProviders: savingProviders, providerErrors: providerErrors),
             allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
+            multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
             selectedNewChatAccounts: selectedNewChatAccounts
         )
         self.activeFailoverToast = activeFailoverToast
