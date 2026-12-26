@@ -40,6 +40,7 @@ public final class SessionWorkItemsViewModel {
     private var loadGeneration: UInt64 = 0
     private var historyGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
+    private var needsReloadAfterMutation = false
     private var pendingCreateFingerprint: PendingCreateFingerprint?
     private var pendingCreateIdempotencyKey: String?
 
@@ -83,6 +84,10 @@ public final class SessionWorkItemsViewModel {
         repository: (any SessionWorkItemsRepository)?
     ) async {
         let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
+        if isMutating, activeSessionId == sessionId, activeHostId == hostId, activeAuthContextKey == resolvedAuthKey {
+            needsReloadAfterMutation = true
+            return
+        }
         loadGeneration &+= 1
         let gen = loadGeneration
         let switchedContext = activeSessionId != sessionId
@@ -94,6 +99,7 @@ public final class SessionWorkItemsViewModel {
         if switchedContext {
             historyGeneration &+= 1
             mutationGeneration &+= 1
+            needsReloadAfterMutation = false
             items = []
             historyEntries = []
             conflictNotice = nil
@@ -192,16 +198,16 @@ public final class SessionWorkItemsViewModel {
         let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
         guard !isMutating else { return false }
         guard canMutate else {
-            errorMessage = "읽기 전용 연결 또는 제한 상태에서는 작업 항목을 추가할 수 없습니다."
+            errorMessage = "읽기 전용 연결 또는 제한 상태에서는 할 일을 추가할 수 없습니다."
             return false
         }
         guard let repository, let hostId, !hostId.isEmpty else {
-            errorMessage = "연결된 Nara가 없어 작업 항목을 저장할 수 없습니다."
+            errorMessage = "연결된 Nara가 없어 할 일을 저장할 수 없습니다."
             return false
         }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty else {
-            errorMessage = "작업 항목 제목을 입력해 주세요."
+            errorMessage = "할 일 제목을 입력해 주세요."
             return false
         }
 
@@ -260,6 +266,11 @@ public final class SessionWorkItemsViewModel {
             isLoading = false
             items = Self.mergeMonotonicWorkItems(existing: items, incoming: result.workItems)
             isRunDoneTruth = false
+            if needsReloadAfterMutation {
+                needsReloadAfterMutation = false
+                isMutating = false
+                await load(sessionId: sessionId, hostId: hostId, authContextKey: resolvedAuthKey, repository: repository)
+            }
             return true
         } catch {
             guard mutationGeneration == mutGen,
@@ -287,7 +298,7 @@ public final class SessionWorkItemsViewModel {
         let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
         guard !isMutating else { return false }
         guard canMutate else {
-            errorMessage = "읽기 전용 연결 또는 제한 상태에서는 작업 항목 상태를 바꿀 수 없습니다."
+            errorMessage = "읽기 전용 연결 또는 제한 상태에서는 할 일 상태를 바꿀 수 없습니다."
             return false
         }
         if let validationError = SessionWorkItemsPolicy.validateTransition(targetStatus: status, evidenceRef: evidenceRef) {
@@ -295,7 +306,7 @@ public final class SessionWorkItemsViewModel {
             return false
         }
         guard let repository, let hostId, !hostId.isEmpty else {
-            errorMessage = "연결된 Nara가 없어 작업 항목 상태를 바꿀 수 없습니다."
+            errorMessage = "연결된 Nara가 없어 할 일 상태를 바꿀 수 없습니다."
             return false
         }
 
@@ -342,6 +353,11 @@ public final class SessionWorkItemsViewModel {
             isLoading = false
             items = Self.mergeMonotonicWorkItems(existing: items, incoming: result.workItems)
             isRunDoneTruth = false
+            if needsReloadAfterMutation {
+                needsReloadAfterMutation = false
+                isMutating = false
+                await load(sessionId: sessionId, hostId: hostId, authContextKey: resolvedAuthKey, repository: repository)
+            }
             return true
         } catch {
             guard mutationGeneration == mutGen,
@@ -352,6 +368,7 @@ public final class SessionWorkItemsViewModel {
             }
             if SessionWorkItemsPolicy.isStaleRevisionConflict(error) {
                 conflictNotice = SessionWorkItemsPolicy.userFacingError(error)
+                isMutating = false
                 await load(sessionId: sessionId, hostId: hostId, authContextKey: resolvedAuthKey, repository: repository)
             } else {
                 errorMessage = SessionWorkItemsPolicy.userFacingError(error)
@@ -508,18 +525,18 @@ public struct SessionWorkItemsSectionView: View {
                 InlineNotice(
                     tone: .idle,
                     icon: "checkmark.shield",
-                    title: "완료 판정과 분리된 세션 체크리스트",
+                    title: "완료 판정과 분리된 할 일",
                     detail: SessionWorkItemsPolicy.runDoneBoundaryNoticeKo
                 )
 
                 if let conflictNotice = viewModel.conflictNotice {
-                    RefusalNoticeBanner(title: "구버전 충돌", detail: conflictNotice) {
+                    RefusalNoticeBanner(title: "할 일 충돌", detail: conflictNotice) {
                         viewModel.conflictNotice = nil
                     }
                 }
 
                 if let errorMessage = viewModel.errorMessage {
-                    RefusalNoticeBanner(title: "작업 항목 오류", detail: errorMessage) {
+                    RefusalNoticeBanner(title: "할 일 오류", detail: errorMessage) {
                         viewModel.errorMessage = nil
                     }
                 }
@@ -529,7 +546,7 @@ public struct SessionWorkItemsSectionView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AgentFlowSpace.u2)
                 } else if viewModel.items.isEmpty {
-                    Text("등록된 세션 작업 항목이 없습니다.")
+                    Text("등록된 할 일이 없습니다.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 } else {
@@ -539,7 +556,7 @@ public struct SessionWorkItemsSectionView: View {
                 }
 
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-                    Button("항목 추가") {
+                    Button("할 일 추가") {
                         newTitle = ""
                         newAssignee = ""
                         newConstraint = ""
@@ -564,7 +581,7 @@ public struct SessionWorkItemsSectionView: View {
                     .accessibilityIdentifier("session-work-items-refresh-button")
                 }
                 if !canMutate {
-                    Text("읽기 전용 또는 제한 상태에서는 체크리스트를 조회만 할 수 있습니다.")
+                    Text("읽기 전용 또는 제한 상태에서는 할 일을 보기만 할 수 있습니다.")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg3)
                 }
@@ -598,18 +615,18 @@ public struct SessionWorkItemsSectionView: View {
                 Form {
                     if let errorMessage = viewModel.errorMessage {
                         Section {
-                            RefusalNoticeBanner(title: "작업 항목 오류", detail: errorMessage) {
+                            RefusalNoticeBanner(title: "할 일 오류", detail: errorMessage) {
                                 viewModel.errorMessage = nil
                             }
                         }
                     }
-                    Section("새 작업 항목") {
+                    Section("새 할 일") {
                         TextField("제목", text: $newTitle)
                         TextField("담당자 (선택)", text: $newAssignee)
                         TextField("보존할 원문 제약 (선택)", text: $newConstraint)
                     }
                 }
-                .navigationTitle("체크리스트 추가")
+                .navigationTitle("할 일 추가")
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
@@ -711,7 +728,7 @@ public struct SessionWorkItemsSectionView: View {
                         InlineNotice(
                             tone: .idle,
                             icon: "clock.arrow.circlepath",
-                            title: "작업 항목 변경 이력",
+                            title: "할 일 변경 이력",
                             detail: SessionWorkItemsPolicy.runDoneBoundaryNoticeKo
                         )
                         if viewModel.isLoadingHistory {
@@ -755,7 +772,7 @@ public struct SessionWorkItemsSectionView: View {
                     .padding(AgentFlowSpace.u4)
                 }
                 .screenBackground(palette)
-                .navigationTitle("체크리스트 이력")
+                .navigationTitle("할 일 이력")
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 #endif

@@ -17,6 +17,7 @@ private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
     var failNextCreateError: Error?
     var failNextTransitionError: Error?
     var commitBeforeThrowingCreate = false
+    private(set) var fetchCalls = 0
     private(set) var createCalls = 0
     private(set) var transitionCalls = 0
     private(set) var createIdempotencyKeys: [String] = []
@@ -84,6 +85,7 @@ private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
     }
 
     func fetchWorkItems(sessionId: String) async throws -> SessionWorkItemsSnapshot {
+        fetchCalls += 1
         let snapshotItems = itemsBySession[sessionId] ?? []
         startedSessions.insert(sessionId)
         if let waiter = startWaiters.removeValue(forKey: sessionId) {
@@ -1110,14 +1112,6 @@ final class SessionWorkItemsTests: XCTestCase {
 
     @MainActor
     func testRenderWorkItemsSectionExpandedAtNarrowWidths() async throws {
-        #if canImport(AppKit)
-        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_WORK_ITEMS_DIR"],
-              !outputDir.isEmpty else {
-            return
-        }
-        let fm = FileManager.default
-        try fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
-
         let repo = FakeSessionWorkItemsRepository()
         await repo.seed(sessionId: "sess-1", items: [
             SessionWorkItem(
@@ -1169,22 +1163,36 @@ final class SessionWorkItemsTests: XCTestCase {
         let vm = SessionWorkItemsViewModel()
         await vm.load(sessionId: "sess-1", hostId: "host-a", authContextKey: "host-a:rw", repository: repo)
         XCTAssertEqual(vm.items.count, 3)
+        XCTAssertEqual(vm.items.filter { $0.status.isTerminal }.count, 2)
+        XCTAssertFalse(vm.isRunDoneTruth)
 
-        let configs: [(String, ColorScheme, CGFloat)] = [
-            ("work-items-light-320.png", .light, 320),
-            ("work-items-dark-320.png", .dark, 320),
-            ("work-items-light-375.png", .light, 375),
-            ("work-items-dark-375.png", .dark, 375)
+        #if canImport(AppKit)
+        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_WORK_ITEMS_DIR"],
+              !outputDir.isEmpty else {
+            return
+        }
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let configs: [(String, ColorScheme, CGFloat, Bool)] = [
+            ("work-items-light-320.png", .light, 320, true),
+            ("work-items-dark-320.png", .dark, 320, true),
+            ("work-items-light-375.png", .light, 375, true),
+            ("work-items-dark-375.png", .dark, 375, true),
+            ("work-items-readonly-light-320.png", .light, 320, false),
+            ("work-items-readonly-dark-320.png", .dark, 320, false)
         ]
 
-        for (name, scheme, width) in configs {
+        for (name, scheme, width, canMutate) in configs {
             let palette = AgentFlowPalette.resolved(for: scheme)
+            let authKey = canMutate ? "host-a:rw" : "host-a:ro"
+            let captureVm = SessionWorkItemsViewModel()
+            await captureVm.load(sessionId: "sess-1", hostId: "host-a", authContextKey: authKey, repository: repo)
             let view = SessionWorkItemsSectionView(
                 sessionId: "sess-1",
                 hostId: "host-a",
-                canMutate: true,
+                canMutate: canMutate,
                 initialExpanded: true,
-                initialViewModel: vm
+                initialViewModel: captureVm
             )
             .padding(AgentFlowSpace.u3)
             .frame(width: width)
@@ -1193,7 +1201,7 @@ final class SessionWorkItemsTests: XCTestCase {
             .environment(\.colorScheme, scheme)
 
             let renderer = ImageRenderer(content: view)
-            renderer.proposedSize = .init(width: width, height: nil)
+            renderer.proposedSize = ProposedViewSize(width: width, height: nil)
             renderer.scale = 2
             guard let cgImage = renderer.cgImage else {
                 XCTFail("Failed to render \(name)")
@@ -1207,5 +1215,49 @@ final class SessionWorkItemsTests: XCTestCase {
             try png.write(to: URL(fileURLWithPath: "\(outputDir)/\(name)"))
         }
         #endif
+    }
+
+    @MainActor
+    func testRefreshRequestedDuringMutationReloadsOnceAfterSave() async throws {
+        let repo = FakeSessionWorkItemsRepository()
+        let item = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "저장 중 새로고침",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .open,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        await repo.seed(sessionId: "sess-1", items: [item])
+        let vm = SessionWorkItemsViewModel()
+        await vm.load(sessionId: "sess-1", hostId: "host-a", repository: repo)
+        let fetchesBeforeSave = await repo.fetchCalls
+        await repo.setTransitionDelay(120_000_000)
+
+        async let saveTask: Bool = vm.transitionItem(
+            sessionId: "sess-1",
+            hostId: "host-a",
+            canMutate: true,
+            item: item,
+            to: .inProgress,
+            evidenceRef: nil,
+            repository: repo
+        )
+        await repo.waitForTransitionStart()
+        await vm.load(sessionId: "sess-1", hostId: "host-a", repository: repo)
+        await vm.load(sessionId: "sess-1", hostId: "host-a", repository: repo)
+        let saved = await saveTask
+        XCTAssertTrue(saved)
+        let fetchesAfterSave = await repo.fetchCalls
+        XCTAssertEqual(fetchesAfterSave - fetchesBeforeSave, 1)
+        XCTAssertEqual(vm.items.first?.revision, 2)
+        XCTAssertEqual(vm.items.first?.status, .inProgress)
     }
 }
