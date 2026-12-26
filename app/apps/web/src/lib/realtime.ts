@@ -945,6 +945,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (shouldRefetch) {
             void queryClient.invalidateQueries({ queryKey: ["session"] });
             void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
+            void queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"] });
           }
           break;
         }

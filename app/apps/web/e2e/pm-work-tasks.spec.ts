@@ -241,7 +241,7 @@ test("lists PM work tasks, hides child session from sidebar, pauses/resumes, and
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await darkPanel.getByTestId("pm-work-task-pause-slice-copy").click();
-    await expect(darkPanel.getByTestId("pm-work-task-status-slice-copy")).toHaveText("잠시 멈춤");
+    await expect(darkPanel.getByTestId("pm-work-task-status-slice-copy")).toHaveText("멈춤");
     await darkPanel.getByTestId("pm-work-task-resume-slice-copy").click();
     await expect(darkPanel.getByTestId("pm-work-task-pause-slice-copy")).toBeVisible();
 

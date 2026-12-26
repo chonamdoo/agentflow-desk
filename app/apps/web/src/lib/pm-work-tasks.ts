@@ -50,7 +50,7 @@ const WorkTaskItemSchema = z.object({
   id: z.string().min(1),
   ref: z.string(),
   batchId: z.string(),
-  kind: z.string(),
+  kind: z.string().nullable().optional(),
   title: z.string(),
   status: z.string().min(1),
   reason: z.string().nullable(),
@@ -122,19 +122,46 @@ export interface WorkTaskStatusMeta {
 
 const WORK_TASK_STATUS_META: Readonly<Record<string, WorkTaskStatusMeta>> = {
   not_started: { labelKo: "시작 전", tone: "idle" },
-  waiting: { labelKo: "기다리는 중", tone: "idle" },
-  queued: { labelKo: "대기 중", tone: "idle" },
-  running: { labelKo: "하는 중", tone: "running" },
+  waiting: { labelKo: "대기", tone: "idle" },
+  running: { labelKo: "진행 중", tone: "running" },
   needs_review: { labelKo: "확인 필요", tone: "needs" },
-  paused: { labelKo: "잠시 멈춤", tone: "idle" },
+  paused: { labelKo: "멈춤", tone: "idle" },
   done: { labelKo: "완료", tone: "done" },
   failed: { labelKo: "실패", tone: "failed" },
-  cancelled: { labelKo: "취소됨", tone: "idle" },
-  stopped: { labelKo: "멈춤", tone: "idle" },
 };
 
-export function workTaskStatusMeta(status: string): WorkTaskStatusMeta {
-  return WORK_TASK_STATUS_META[status] ?? { labelKo: "상태 확인 필요", tone: "idle" };
+const KNOWN_WORK_TASK_REASONS = new Set([
+  "plan_not_approved",
+  "dependency",
+  "slot",
+  "host_hold",
+  "result",
+  "question",
+  "send",
+  "send_check",
+  "no_result",
+  "start_unknown",
+  "run_needs_you",
+  "run_blocked",
+  "user",
+  "estop",
+  "server_restarted",
+  "turn_interrupted",
+  "turn_failed",
+  "start_failed",
+  "run_failed",
+  "cancelled",
+  "withdrawn",
+]);
+
+const UNKNOWN_WORK_TASK_META: WorkTaskStatusMeta = { labelKo: "확인 필요", tone: "needs" };
+
+export function workTaskStatusMeta(status: string, reason?: string | null): WorkTaskStatusMeta {
+  if (!Object.hasOwn(WORK_TASK_STATUS_META, status)) return UNKNOWN_WORK_TASK_META;
+  if (reason !== undefined && reason !== null && !KNOWN_WORK_TASK_REASONS.has(reason)) {
+    return UNKNOWN_WORK_TASK_META;
+  }
+  return WORK_TASK_STATUS_META[status] ?? UNKNOWN_WORK_TASK_META;
 }
 
 export function summarizeWorkTasks(tasks: readonly WorkTaskItem[]) {
@@ -142,11 +169,43 @@ export function summarizeWorkTasks(tasks: readonly WorkTaskItem[]) {
   let needsReviewCount = 0;
   let doneCount = 0;
   for (const task of tasks) {
-    if (task.status === "needs_review") needsReviewCount += 1;
-    else if (task.status === "running") activeCount += 1;
-    else if (task.status === "done") doneCount += 1;
+    const meta = workTaskStatusMeta(task.status, task.reason);
+    if (meta.tone === "needs") needsReviewCount += 1;
+    else if (meta.tone === "running") activeCount += 1;
+    else if (meta.tone === "done") doneCount += 1;
   }
   return { total: tasks.length, activeCount, needsReviewCount, doneCount };
+}
+
+const pmAnswerCountSeen = new Map<string, number>();
+
+function pmAnswerSeenStorageKey(pmSessionId: string): string {
+  return `af:pm-answer-seen:${pmSessionId}`;
+}
+
+export function readPmAnswerCountSeen(pmSessionId: string): number | null {
+  const cached = pmAnswerCountSeen.get(pmSessionId);
+  if (cached !== undefined) return cached;
+  try {
+    const raw = globalThis.localStorage?.getItem(pmAnswerSeenStorageKey(pmSessionId));
+    if (raw === null || raw === undefined) return null;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    pmAnswerCountSeen.set(pmSessionId, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function recordPmAnswerCountSeen(pmSessionId: string, answerCount: number): void {
+  const safeCount = Math.max(0, Math.floor(answerCount));
+  pmAnswerCountSeen.set(pmSessionId, safeCount);
+  try {
+    globalThis.localStorage?.setItem(pmAnswerSeenStorageKey(pmSessionId), String(safeCount));
+  } catch {
+    return;
+  }
 }
 
 class PmWorkTaskError extends Error {
@@ -234,6 +293,14 @@ export function resumePmWorkTask(
     WorkTaskMutationResponseSchema,
     { method: "POST" },
   );
+}
+
+export function workTaskReadErrorMessageKo(error: unknown): string {
+  if (error instanceof PmWorkTaskError) {
+    if (error.status === 404) return "이 작업 세션을 찾지 못했어요.";
+    if (error.status === 503) return "작업 세션 기능이 꺼져 있어요.";
+  }
+  return "작업 정보를 불러오지 못했어요. 다시 시도해 주세요.";
 }
 
 export function workTaskErrorMessageKo(error: unknown): string {

@@ -10,11 +10,13 @@ import {
   formatRequestContentSummary,
   pausePmWorkTask,
   pmWorkTasksKeys,
+  recordPmAnswerCountSeen,
   resumePmWorkTask,
   summarizeWorkTasks,
   type WorkTaskItem,
   type WorkTaskTone,
   workTaskErrorMessageKo,
+  workTaskReadErrorMessageKo,
   workTaskStatusMeta,
 } from "@/lib/pm-work-tasks";
 import { cn } from "@/lib/utils";
@@ -56,7 +58,7 @@ function WorkTaskDetailBody({ sessionId, taskId }: { sessionId: string; taskId: 
         role="alert"
         className="text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
       >
-        {workTaskErrorMessageKo(detailQuery.error)}
+        {workTaskReadErrorMessageKo(detailQuery.error)}
       </p>
     );
   }
@@ -89,7 +91,7 @@ function WorkTaskDetailBody({ sessionId, taskId }: { sessionId: string; taskId: 
           <p className="font-medium text-[var(--fg,var(--foreground))]">지난 시도</p>
           <ul className="space-y-1">
             {attempts.map((attempt) => {
-              const meta = workTaskStatusMeta(attempt.status);
+              const meta = workTaskStatusMeta(attempt.status, attempt.reason);
               return (
                 <li
                   key={`${attempt.attempt}-${attempt.sessionId ?? "none"}`}
@@ -126,6 +128,7 @@ function WorkTaskRow({
   locked,
   busyTaskId,
   expanded,
+  onOpenTask,
   onToggleDetail,
   onPause,
   onResume,
@@ -135,11 +138,12 @@ function WorkTaskRow({
   locked: boolean;
   busyTaskId: string | null;
   expanded: boolean;
+  onOpenTask: () => void;
   onToggleDetail: () => void;
   onPause: () => void;
   onResume: () => void;
 }) {
-  const meta = workTaskStatusMeta(task.status);
+  const meta = workTaskStatusMeta(task.status, task.reason);
   const busy = busyTaskId === task.id;
   const disabled = locked || busyTaskId !== null;
 
@@ -219,6 +223,7 @@ function WorkTaskRow({
               to="/sessions/$sessionId"
               params={{ sessionId: task.sessionId }}
               data-testid={`pm-work-task-open-${task.id}`}
+              onClick={onOpenTask}
               className="inline-flex min-h-9 items-center rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg,var(--foreground))] transition-colors hover:border-[var(--line-2,var(--border))] pointer-coarse:min-h-11"
             >
               대화 열기
@@ -286,10 +291,12 @@ function PmWorkTasksPanelEnabled({ sessionId }: { sessionId: string }) {
     },
   });
 
-  if (listQuery.isLoading || listQuery.isError || !listQuery.data) return null;
-  const { tasks } = listQuery.data;
+  if (!listQuery.data) return null;
+  const { tasks, pm } = listQuery.data;
   if (tasks.length === 0) return null;
   const summary = summarizeWorkTasks(tasks);
+  const visibleError =
+    actionError ?? (listQuery.isError ? workTaskReadErrorMessageKo(listQuery.error) : null);
 
   return (
     <section
@@ -316,7 +323,7 @@ function PmWorkTasksPanelEnabled({ sessionId }: { sessionId: string }) {
           </span>
         </button>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[length:var(--t-3xs)] tabular-nums text-[var(--fg2,var(--muted-foreground))]">
-          {summary.activeCount > 0 ? <span>하는 중 {summary.activeCount}</span> : null}
+          {summary.activeCount > 0 ? <span>진행 중 {summary.activeCount}</span> : null}
           {summary.needsReviewCount > 0 ? (
             <span className="font-medium text-[var(--needs,var(--status-waiting))]">
               확인 필요 {summary.needsReviewCount}
@@ -326,13 +333,13 @@ function PmWorkTasksPanelEnabled({ sessionId }: { sessionId: string }) {
         </div>
       </div>
 
-      {actionError ? (
+      {visibleError ? (
         <p
           role="alert"
           data-testid="pm-work-tasks-error"
           className="mt-2 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
         >
-          {actionError}
+          {visibleError}
         </p>
       ) : null}
 
@@ -346,6 +353,7 @@ function PmWorkTasksPanelEnabled({ sessionId }: { sessionId: string }) {
               locked={locked}
               busyTaskId={busyTaskId}
               expanded={expandedTaskId === task.id}
+              onOpenTask={() => recordPmAnswerCountSeen(sessionId, pm.answerCount)}
               onToggleDetail={() =>
                 setExpandedTaskId((prev) => (prev === task.id ? null : task.id))
               }

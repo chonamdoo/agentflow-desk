@@ -2,14 +2,18 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ServerToClientMessage, type Session, type Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import {
   isWorkTaskSession,
+  readPmAnswerCountSeen,
+  recordPmAnswerCountSeen,
+  summarizeWorkTasks,
   WorkTaskDetailResponseSchema,
+  type WorkTaskItem,
   WorkTaskListResponseSchema,
   workTaskStatusMeta,
 } from "@/lib/pm-work-tasks";
@@ -88,13 +92,20 @@ afterEach(() => {
 });
 
 describe("PM work tasks contracts and panel", () => {
-  it("parses canonical fixture list, details, and ws event", () => {
+  it("parses canonical fixture list, details, ws event, and nullable/omitted kind", () => {
     const list = WorkTaskListResponseSchema.parse(FIXTURE.list);
     expect(list.tasks.length).toBeGreaterThan(0);
     for (const detail of Object.values(FIXTURE.details)) {
       const parsed = WorkTaskDetailResponseSchema.parse(detail);
       expect(parsed.task.id.length).toBeGreaterThan(0);
     }
+    const nullableKindList = structuredClone(FIXTURE.list);
+    (nullableKindList.tasks[0] as Record<string, unknown>).kind = null;
+    delete (nullableKindList.tasks[1] as Record<string, unknown>).kind;
+    const parsedNullable = WorkTaskListResponseSchema.parse(nullableKindList);
+    expect(parsedNullable.tasks[0]?.kind).toBeNull();
+    expect(parsedNullable.tasks[1]?.kind).toBeUndefined();
+
     const wsEvent = ServerToClientMessage.parse(FIXTURE.event);
     expect(wsEvent.type).toBe("work_tasks");
     if (wsEvent.type === "work_tasks") {
@@ -102,7 +113,7 @@ describe("PM work tasks contracts and panel", () => {
     }
   });
 
-  it("hides work_task sessions from activeSessions and handles unknown statuses safely", () => {
+  it("hides work_task sessions from activeSessions and maps contract statuses and unknown states/reasons", () => {
     const regular = {
       id: "s-regular",
       projectId: "p-1",
@@ -123,9 +134,39 @@ describe("PM work tasks contracts and panel", () => {
     expect(isWorkTaskSession(child)).toBe(true);
     expect(isWorkTaskSession(regular)).toBe(false);
     expect(activeSessions([regular, child], "p-1").map((s) => s.id)).toEqual(["s-regular"]);
-    expect(workTaskStatusMeta("future_unknown_state")).toEqual({
-      labelKo: "상태 확인 필요",
+    expect(workTaskStatusMeta("waiting", "dependency")).toEqual({
+      labelKo: "대기",
       tone: "idle",
+    });
+    expect(workTaskStatusMeta("running", null)).toEqual({
+      labelKo: "진행 중",
+      tone: "running",
+    });
+    expect(workTaskStatusMeta("paused", "user")).toEqual({
+      labelKo: "멈춤",
+      tone: "idle",
+    });
+    expect(workTaskStatusMeta("future_unknown_state")).toEqual({
+      labelKo: "확인 필요",
+      tone: "needs",
+    });
+    expect(workTaskStatusMeta("running", "future_unknown_reason")).toEqual({
+      labelKo: "확인 필요",
+      tone: "needs",
+    });
+    const baseTask = WorkTaskListResponseSchema.parse(FIXTURE.list).tasks[0] as WorkTaskItem;
+    expect(
+      summarizeWorkTasks([
+        { ...baseTask, status: "running", reason: null },
+        { ...baseTask, id: "t-u1", status: "future_unknown_state", reason: null },
+        { ...baseTask, id: "t-u2", status: "waiting", reason: "future_unknown_reason" },
+        { ...baseTask, id: "t-done", status: "done", reason: null },
+      ]),
+    ).toEqual({
+      total: 4,
+      activeCount: 1,
+      needsReviewCount: 2,
+      doneCount: 1,
     });
   });
 
@@ -201,8 +242,8 @@ describe("PM work tasks contracts and panel", () => {
     });
   });
 
-  it("disables pause and resume controls when viewOnly is active", async () => {
-    useConnectionStore.setState({ viewOnly: true });
+  it("disables pause and resume controls when viewOnly or hostMode lock is active", async () => {
+    useConnectionStore.setState({ viewOnly: true, hostMode: "normal" });
     vi.stubGlobal(
       "fetch",
       vi.fn(
@@ -213,11 +254,86 @@ describe("PM work tasks contracts and panel", () => {
           }),
       ),
     );
-    renderPanel(true);
+    const view = renderPanel(true);
     const pauseBtn = (await screen.findByTestId(
       "pm-work-task-pause-slice-poster",
     )) as HTMLButtonElement;
     expect(pauseBtn.disabled).toBe(true);
+    view.unmount();
+
+    useConnectionStore.setState({ viewOnly: false, hostMode: "boot-hold" });
+    renderPanel(true);
+    const heldPauseBtn = (await screen.findByTestId(
+      "pm-work-task-pause-slice-poster",
+    )) as HTMLButtonElement;
+    expect(heldPauseBtn.disabled).toBe(true);
+  });
+
+  it("keeps cached panel visible on refetch error and uses read error copy", async () => {
+    let listCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/work-tasks/slice-poster")) {
+        return new Response(JSON.stringify({ error: { code: "http_500", message: "boom" } }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      listCalls += 1;
+      if (listCalls === 1) {
+        return new Response(JSON.stringify(FIXTURE.list), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { code: "http_500", message: "boom" } }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const qc = makeQueryClient(true);
+    render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={createMockClient()}>
+          <PmWorkTasksPanel sessionId="session-pm" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("pm-work-task-detail-toggle-slice-poster"));
+    const detailAlert = await screen.findByRole("alert");
+    expect(detailAlert.textContent).toBe("작업 정보를 불러오지 못했어요. 다시 시도해 주세요.");
+
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["pm-work-tasks", "session-pm", "list"] });
+    });
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+    expect((await screen.findByTestId("pm-work-tasks-error")).textContent).toBe(
+      "작업 정보를 불러오지 못했어요. 다시 시도해 주세요.",
+    );
+  });
+
+  it("tracks seen PM answerCount when opening a work task session", async () => {
+    const listBody = structuredClone(FIXTURE.list);
+    (listBody.pm as Record<string, unknown>).answerCount = 4;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(listBody), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+    renderPanel(true, "session-pm-seen");
+    fireEvent.click(await screen.findByTestId("pm-work-task-open-slice-poster"));
+    expect(readPmAnswerCountSeen("session-pm-seen")).toBe(4);
+    recordPmAnswerCountSeen("session-pm-seen", 6);
+    expect(readPmAnswerCountSeen("session-pm-seen")).toBe(6);
   });
 
   it("shows prior attempts only when present and hides them when omitted", async () => {
@@ -228,7 +344,7 @@ describe("PM work tasks contracts and panel", () => {
           attempt: 1,
           sessionId: "session-poster-old",
           status: "failed",
-          reason: "error",
+          reason: "turn_failed",
           startedAt: "2026-12-23T04:00:00Z",
           endedAt: "2026-12-23T04:05:00Z",
         },
