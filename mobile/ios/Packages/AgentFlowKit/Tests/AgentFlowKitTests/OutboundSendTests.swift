@@ -1,4 +1,5 @@
 @testable import AgentFlowData
+import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
@@ -391,7 +392,7 @@ final class OutboundSendTests: XCTestCase {
             guard case .unknown = try await answer(200, body) else { return XCTFail(body) }
         }
         let neverSeen = try await answer(409, #"{"error":{"code":"never_seen_code","message":"The room is closed"}}"#)
-        XCTAssertEqual(neverSeen, .refused(reason: "The room is closed (never_seen_code)"))
+        XCTAssertEqual(neverSeen, .refused(reason: "처리하지 못했습니다 (never_seen_code)."))
         let stopped = try await answer(409, #"{"error":{"code":"bot_not_active","message":"Bot is not active"}}"#)
         XCTAssertEqual(stopped, .refused(reason: "봇이 멈춰 있어 보내지 않았습니다."))
         let html = try await answer(404, "<html>")
@@ -563,6 +564,45 @@ final class OutboundSendTests: XCTestCase {
             XCTAssertLessThanOrEqual(host.fittingSize.width, 320)
             #endif
         }
+        #if canImport(AppKit)
+        if let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_OUTBOUND_SEND_DIR"], !outputDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+            let samplePhases: [OutboundSendPhase] = [
+                .sending,
+                .settled(.sent()),
+                .settled(.notSent(reason: "채널을 찾을 수 없습니다 (channel_not_found).", retryApprovalId: "send-2")),
+                .settled(.unknown(reason: "응답을 확인하지 못했습니다.")),
+                .settled(.unanswered)
+            ]
+            for (name, scheme, width) in [
+                ("outbound-send-light-320.png", ColorScheme.light, CGFloat(320)),
+                ("outbound-send-dark-320.png", ColorScheme.dark, CGFloat(320)),
+                ("outbound-send-light-375.png", ColorScheme.light, CGFloat(375)),
+                ("outbound-send-dark-375.png", ColorScheme.dark, CGFloat(375))
+            ] {
+                let palette = AgentFlowPalette.resolved(for: scheme)
+                let stack = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    ForEach(Array(samplePhases.enumerated()), id: \.offset) { _, phase in
+                        let status = OutboundSendStatus(approval: approval, card: OutboundSendCard(approval: approval, phase: phase))
+                        OutboundSendStatusView(status: status, canAct: true, canCheck: true, onSend: {}, onCheck: {}, onOpenApproval: { _ in })
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(width: width)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(palette.bg)
+                .environment(\.colorScheme, scheme)
+
+                let renderer = ImageRenderer(content: stack)
+                renderer.proposedSize = .init(width: width, height: nil)
+                renderer.scale = 2
+                if let cgImage = renderer.cgImage,
+                   let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: "\(outputDir)/\(name)"))
+                }
+            }
+        }
+        #endif
     }
 }
 

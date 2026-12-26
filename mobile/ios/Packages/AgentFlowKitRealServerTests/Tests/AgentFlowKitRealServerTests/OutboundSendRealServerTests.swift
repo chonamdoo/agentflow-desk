@@ -1,12 +1,28 @@
 @testable import AgentFlowData
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
+import CryptoKit
 import Foundation
 import XCTest
 
 #if os(macOS)
 private struct ApprovingBiometrics: BiometricAuthenticator {
     func authenticate(reason: String) async -> Result<Void, DomainError> { .success(()) }
+}
+
+private struct SoftwareP256Signer: BiometricSigner {
+    let key = P256.Signing.PrivateKey()
+    var isHardwareSecureEnclaveAvailable: Bool { true }
+    func existingPublicKey() -> String? { key.publicKey.derRepresentation.base64EncodedString() }
+    func createKeyIfNeeded() throws -> String { key.publicKey.derRepresentation.base64EncodedString() }
+    func sign(payload: String, reason: String) async -> Result<String, DomainError> {
+        do {
+            let sig = try key.signature(for: Data(payload.utf8))
+            return .success(sig.derRepresentation.base64EncodedString())
+        } catch {
+            return .failure(.biometricFailed(error.localizedDescription))
+        }
+    }
 }
 
 private struct LocalMessenger {
@@ -103,11 +119,12 @@ private struct OwnerDesk {
         try await call(Listed.self, "GET", "/api/bots/approvals?status=\(status)").approvals.map(\.approvalId)
     }
 
-    func pairedToken(_ scope: String) async throws -> String {
+    func pairedToken(_ scope: String, biometricPublicKey: String? = nil) async throws -> String {
         let code = try await call(Pairing.self, "POST", "/api/network/mobile-pair", #"{"allowLoopback":true,"scope":"\#(scope)"}"#).code
+        let keyField = biometricPublicKey.map { #","biometricPublicKey":"\#($0)""# } ?? ""
         return try await call(
             Paired.self, "POST", "/api/auth/pair/exchange",
-            #"{"code":"\#(code)","scope":"\#(scope)","deviceName":"iPhone 2877","platform":"ios"}"#
+            #"{"code":"\#(code)","scope":"\#(scope)","deviceName":"iPhone 2877","platform":"ios"\#(keyField)}"#
         ).sessionToken
     }
 }
@@ -117,13 +134,13 @@ private final class RealPhone {
     let store: InboxStore
     private let access = ApprovalAccess()
 
-    init(baseURL: URL, token: String) async throws {
+    init(baseURL: URL, token: String, signer: any BiometricSigner = RealServerStubSigner()) async throws {
         let api = AgentFlowAPIClient()
         let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
         let host = RemoteHostProfile(id: baseURL.absoluteString, label: "Outbound send", baseURL: baseURL, scope: .standard)
         try await profiles.saveProfile(host, bearerToken: token)
         _ = try await profiles.selectProfile(id: host.id)
-        let repository = LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: RealServerStubSigner())
+        let repository = LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: signer)
         let sender = LiveOutboundSendRepository(apiClient: api, profileStore: profiles)
         let resolve = ResolveApprovalUseCase(repository: repository, biometrics: ApprovingBiometrics())
         let access = self.access
@@ -212,7 +229,9 @@ final class OutboundSendRealServerTests: XCTestCase {
     func testAnApprovalSendsOneMessageAndTheServerKeepsIt() async throws {
         try await withDesk { desk, messenger, botId in
             let id = try await desk.ask("hello-team", botId: botId)
-            let phone = try await RealPhone(baseURL: desk.baseURL, token: try await desk.pairedToken("mobile:standard"))
+            let signer = SoftwareP256Signer()
+            let token = try await desk.pairedToken("mobile:standard", biometricPublicKey: signer.existingPublicKey())
+            let phone = try await RealPhone(baseURL: desk.baseURL, token: token, signer: signer)
             try await phone.approve(id)
             guard case .sent? = phone.store.state.outboundSends[id]?.result else {
                 return XCTFail("\(String(describing: phone.store.state.outboundSends[id])) \(phone.store.state.refusals)")
@@ -230,7 +249,9 @@ final class OutboundSendRealServerTests: XCTestCase {
         try await withDesk { desk, messenger, botId in
             try messenger.reply(LocalMessenger.refused)
             let id = try await desk.ask("refused-once", botId: botId)
-            let phone = try await RealPhone(baseURL: desk.baseURL, token: try await desk.pairedToken("mobile:standard"))
+            let signer = SoftwareP256Signer()
+            let token = try await desk.pairedToken("mobile:standard", biometricPublicKey: signer.existingPublicKey())
+            let phone = try await RealPhone(baseURL: desk.baseURL, token: token, signer: signer)
             try await phone.approve(id)
             let retryId = try XCTUnwrap(phone.store.state.outboundSends[id]?.retryApprovalId, "\(phone.store.state.outboundSends)")
             XCTAssertTrue(try phone.status(id).notice.detail.contains("channel_not_found"))
@@ -251,7 +272,9 @@ final class OutboundSendRealServerTests: XCTestCase {
         try await withDesk { desk, messenger, botId in
             try messenger.reply(LocalMessenger.timeout)
             let id = try await desk.ask("lost-on-the-way", botId: botId)
-            let phone = try await RealPhone(baseURL: desk.baseURL, token: try await desk.pairedToken("mobile:standard"))
+            let signer = SoftwareP256Signer()
+            let token = try await desk.pairedToken("mobile:standard", biometricPublicKey: signer.existingPublicKey())
+            let phone = try await RealPhone(baseURL: desk.baseURL, token: token, signer: signer)
             try await phone.approve(id)
             guard case .unknown? = phone.store.state.outboundSends[id]?.result else {
                 return XCTFail("\(String(describing: phone.store.state.outboundSends[id])) \(phone.store.state.refusals)")
