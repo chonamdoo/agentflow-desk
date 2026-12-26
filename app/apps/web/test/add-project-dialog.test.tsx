@@ -428,7 +428,7 @@ describe("ProjectSourcePicker", () => {
       </ClientProvider>,
     );
 
-    const folderInput = await screen.findByLabelText("Folder path");
+    const folderInput = await screen.findByLabelText("폴더 경로");
     fireEvent.change(folderInput, { target: { value: "/work/repo" } });
     const form = folderInput.closest("form");
     if (!form) throw new Error("Expected form element");
@@ -497,7 +497,7 @@ describe("ProjectSourcePicker", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog.className).toContain("grid-cols-1");
 
-    const folderInput = await screen.findByLabelText("Folder path");
+    const folderInput = await screen.findByLabelText("폴더 경로");
     fireEvent.change(folderInput, { target: { value: longPath } });
     const form = folderInput.closest("form");
     if (!form) throw new Error("Expected form element");
@@ -612,6 +612,102 @@ describe("ProjectSourcePicker", () => {
       resolveSnapshot(projectedSnapshot);
     });
     await waitFor(() => expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id));
+  });
+
+  it.each([
+    ["git_not_found", "no git", "Git"],
+    ["af_failed", "af project-add failed (exit 1): add failed", "add failed"],
+    ["offline", "오프라인 상태입니다.", "오프라인"],
+  ])(
+    "says why an empty project failed with %s after the dialog was closed",
+    async (code, message, shown) => {
+      let fail: (error: Error) => void = () => undefined;
+      const client: CodeDenClient = {
+        ...createMockClient(),
+        kind: "http",
+        createEmptyProject: () =>
+          new Promise<never>((_, reject) => {
+            fail = reject;
+          }),
+      };
+      act(() => {
+        useLocaleStore.getState().setLanguage("ko");
+        useUiStore.getState().setAddProjectOpen(true);
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ClientProvider client={client}>
+            <AddProjectDialog />
+          </ClientProvider>
+        </QueryClientProvider>,
+      );
+      fireEvent.change(await screen.findByTestId("empty-project-name-input"), {
+        target: { value: "notes" },
+      });
+      fireEvent.click(screen.getByTestId("create-empty-project-submit"));
+      await screen.findByText("만드는 중…");
+      act(() => useUiStore.getState().setAddProjectOpen(false));
+      await waitFor(() => expect(screen.queryByTestId("create-empty-project-submit")).toBeNull());
+      await act(async () => fail(new ApiRequestError(503, code, message)));
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(toast.error).mock.calls[0]?.[1]?.description).toContain(shown);
+    },
+  );
+
+  it("includes both title and reason in the toast when a classified failure arrives after closing the dialog", async () => {
+    let fail: (error: Error) => void = () => undefined;
+    const client: CodeDenClient = {
+      ...createMockClient(),
+      kind: "http",
+      afOp: vi.fn(
+        () =>
+          new Promise<never>((_, reject) => {
+            fail = reject;
+          }),
+      ),
+      listDirectory: vi.fn(async () => ({
+        path: "/work",
+        parent: null,
+        home: "/work",
+        roots: [],
+        truncated: false,
+        entries: [{ name: "repo", path: "/work/repo", hidden: false, isGitRepo: true }],
+      })),
+    };
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useUiStore.getState().setAddProjectOpen(true);
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <AddProjectDialog />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    const folderInput = await screen.findByLabelText("폴더 경로");
+    fireEvent.change(folderInput, { target: { value: "/work/repo" } });
+    const form = folderInput.closest("form");
+    if (!form) throw new Error("Expected form element");
+    fireEvent.submit(form);
+    const submitBtn = screen.getByTestId("add-project-submit");
+    await waitFor(() => expect((submitBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(client.afOp).toHaveBeenCalledTimes(1));
+    act(() => useUiStore.getState().setAddProjectOpen(false));
+    await waitFor(() => expect(screen.queryByTestId("add-project-submit")).toBeNull());
+    await act(async () =>
+      fail(new ApiRequestError(502, "tools_lock_missing", "Missing tools.lock.json")),
+    );
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    const description = vi.mocked(toast.error).mock.calls[0]?.[1]?.description;
+    expect(description).toContain("AgentFlow 실행 설정(tools.lock.json)이 없습니다");
+    expect(description).toContain(
+      "터미널에서 아래 명령으로 tools.lock.json을 생성하거나 AF_BIN 환경 변수를 설정한 뒤 다시 시도해 주세요.",
+    );
+    expect(description).toContain("af tools resolve");
   });
 
   it("maps empty project errors to Korean guidance, keeps the typed name, and reveals an existing project on conflict", async () => {

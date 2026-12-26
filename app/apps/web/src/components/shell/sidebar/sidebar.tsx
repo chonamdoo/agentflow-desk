@@ -109,7 +109,7 @@ function SectionCollapseButton({
       aria-expanded={!collapsed}
       aria-label={ariaLabel}
       data-testid={testId}
-      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
     >
       {collapsed ? (
         <ChevronRight className="size-3 shrink-0" />
@@ -259,7 +259,7 @@ export function Sidebar({
 
       <SidebarFilter filter={filter} setFilter={setFilter} />
       <nav
-        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)] [--wash:var(--tile-bg)] [--on-wash:var(--tile-fg)]"
+        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)]"
         data-testid="sidebar-tree-root"
       >
         <WorkspaceLinks totalConfirmCount={totalConfirmCount} />
@@ -323,7 +323,8 @@ export function Sidebar({
             {compact && (
               <button
                 type="button"
-                className={cn(rowBase, "text-[length:var(--t-ui)] text-[var(--e810-accent)]")}
+                data-sidebar-row=""
+                className={cn(rowBase, "text-[length:var(--t-ui)]")}
                 aria-expanded={showProjects}
                 onClick={() => setShowProjects((open) => !open)}
               >
@@ -336,8 +337,9 @@ export function Sidebar({
             {data && data.projects.length === 0 && (
               <button
                 type="button"
+                data-sidebar-row=""
                 onClick={() => openAddProject(true)}
-                className={cn(rowBase, "text-muted-foreground")}
+                className={rowBase}
               >
                 <FolderPlus className="size-4" /> {t("nav.addFirstProject")}
               </button>

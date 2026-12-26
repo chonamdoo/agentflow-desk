@@ -411,14 +411,14 @@ if [ ! -x "/root/.cargo/bin/cargo" ]; then
 fi
 export PATH="/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export CARGO_TARGET_DIR=/var/cache/afdesk/target
-export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+export CARGO_PROFILE_DIST_LTO=false CARGO_PROFILE_DIST_CODEGEN_UNITS=16
 rustup toolchain install "$RUST_VERSION" --profile minimal >/dev/null
 
-cargo +"$RUST_VERSION" build --release --locked --manifest-path "$WORK/desk/server-rs/Cargo.toml" \
+cargo +"$RUST_VERSION" build --profile dist --locked --manifest-path "$WORK/desk/server-rs/Cargo.toml" \
   -p af-desk-server --bin af-desk-server --bin af-desk-host
 RELEASE_BUNDLE_SHA=$(python3 -I "$WORK/vm/afdesk-release.py" pack \
-  --server "$CARGO_TARGET_DIR/release/af-desk-server" \
-  --host-cli "$CARGO_TARGET_DIR/release/af-desk-host" \
+  --server "$CARGO_TARGET_DIR/dist/af-desk-server" \
+  --host-cli "$CARGO_TARGET_DIR/dist/af-desk-host" \
   --migrations "$WORK/desk/server-rs/crates/af-desk-db/migrations" \
   --version "$RELEASE_VERSION" --git-sha "$RELEASE_SHA" --build-number "$BUILD_NUMBER" \
   --tree "$WORK/release" --bundle "$WORK/release.tar.gz")

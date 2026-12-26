@@ -51,6 +51,7 @@ function RunDetailLine({ run, name }: { run: AutomationRun; name: string }) {
 }
 
 function RunActionCell({ run, onCancel }: { run: AutomationRun; onCancel: () => void }) {
+  const { t } = useI18n();
   if (run.status === "queued") {
     return (
       <Button
@@ -59,7 +60,7 @@ function RunActionCell({ run, onCancel }: { run: AutomationRun; onCancel: () => 
         className="t-3xs text-[var(--ember)] hover:text-[var(--ember)]"
         onClick={onCancel}
       >
-        <X /> Cancel
+        <X /> {t("ambient.cancel")}
       </Button>
     );
   }

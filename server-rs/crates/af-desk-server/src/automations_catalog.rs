@@ -4,7 +4,7 @@ use crate::automation_engine::{
     slugify, validate_trigger_spec,
 };
 use crate::features::read_api::registry::Registry;
-use crate::mobile_project_scope::retain_automations;
+pub use crate::mobile_project_scope::retain_automations;
 use crate::schedule::ParsedCron;
 use af_desk_db::models::AutomationRecord;
 use af_desk_db::{DbError, DeskDb, read_automations_enabled, read_settings_json};
@@ -389,7 +389,7 @@ fn scheduled_work_key(auto: &AutomationRecord) -> String {
     format!("automation:{fallback_slug}")
 }
 
-pub(crate) fn list_upcoming_runs(
+pub fn list_upcoming_runs(
     db: &DeskDb,
     data_dir: &Path,
     project_id_filter: Option<&str>,
@@ -405,7 +405,7 @@ pub(crate) fn list_upcoming_runs(
     upcoming_for_automations(db, &automations, project_id_filter, aliases, scope, limit)
 }
 
-pub(crate) fn upcoming_for_automations(
+pub fn upcoming_for_automations(
     db: &DeskDb,
     automations: &[AutomationRecord],
     project_id_filter: Option<&str>,

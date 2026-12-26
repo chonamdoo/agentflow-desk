@@ -1,3 +1,4 @@
+import type { LimitResume } from "@codeden/contracts";
 import {
   byStart,
   hasEarlierTurns,
@@ -53,11 +54,27 @@ function hasSubagentControlChange(have: TranscriptState, next: TranscriptState):
   return false;
 }
 
+function sameLimitResume(
+  a: LimitResume | null | undefined,
+  b: LimitResume | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.state === b.state &&
+    a.failedTurnId === b.failedTurnId &&
+    (a.resumeAt ?? null) === (b.resumeAt ?? null) &&
+    (a.reason ?? null) === (b.reason ?? null)
+  );
+}
+
 export function coversTranscript(have: TranscriptState, next: TranscriptState): boolean {
   const coverage = compareCoverage(have, next);
   if (
     have.seq === next.seq &&
-    (hasNewerTerminalTransition(have, next) || hasSubagentControlChange(have, next))
+    (hasNewerTerminalTransition(have, next) ||
+      hasSubagentControlChange(have, next) ||
+      !sameLimitResume(have.limitResume, next.limitResume))
   ) {
     return false;
   }
@@ -161,6 +178,7 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
       ),
     };
   }
+  const limitResume = newer.limitResume !== undefined ? newer.limitResume : older.limitResume;
   return {
     ...newer,
     rootThreadId: newer.rootThreadId ?? older.rootThreadId,
@@ -172,6 +190,7 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
     model: newer.model ?? older.model,
     earlierTurns: back.earlierTurns,
     hasMoreTurns: back.hasMoreTurns,
+    ...(limitResume !== undefined ? { limitResume } : {}),
   };
 }
 

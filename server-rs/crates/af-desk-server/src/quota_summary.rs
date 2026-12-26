@@ -10,14 +10,14 @@ use serde::Serialize;
 use crate::account_auth_runtime::{UsageCacheKey, UsagePolicySnapshot, UsageQueryCache};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WindowScopeMeta {
+pub struct WindowScopeMeta {
     pub auth_generation: i64,
     pub observation_source: RateLimitObservationSource,
     pub observed_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DetailedQuotaSummary {
+pub struct DetailedQuotaSummary {
     pub limiting: LimitingWindowSummary,
     pub status: &'static str,
     pub state: &'static str,
@@ -31,7 +31,7 @@ pub(crate) struct DetailedQuotaSummary {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EnrichedRateLimitWindow {
+pub struct EnrichedRateLimitWindow {
     #[serde(flatten)]
     pub window: RateLimitWindowRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,7 +58,7 @@ pub(crate) fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-pub(crate) fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) -> Option<String> {
+pub fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut best: Option<(DateTime<Utc>, &str)> = None;
     for raw in resets {
         let Some(dt) = parse_rfc3339_utc(raw) else {
@@ -75,12 +75,12 @@ pub(crate) fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) 
     best.map(|(_, raw)| raw.to_owned())
 }
 
-type WindowMetaAndGenerations = (
+pub type WindowMetaAndGenerations = (
     HashMap<(String, String, String), WindowScopeMeta>,
     HashMap<String, (String, i64)>,
 );
 
-pub(crate) fn load_active_window_meta_and_generations(
+pub fn load_active_window_meta_and_generations(
     db: &DeskDb,
 ) -> Result<WindowMetaAndGenerations, af_desk_db::DbError> {
     let mut meta = HashMap::new();
@@ -150,7 +150,7 @@ pub(crate) fn load_active_window_meta_and_generations(
     Ok((meta, generations))
 }
 
-pub(crate) fn peek_usage_snapshot(
+pub fn peek_usage_snapshot(
     cache: &UsageQueryCache,
     data_dir: &Path,
     provider: &str,
@@ -179,7 +179,7 @@ pub(crate) fn window_meta_lookup<'a>(
     meta.get(&key)
 }
 
-pub(crate) fn enrich_windows(
+pub fn enrich_windows(
     windows: Vec<RateLimitWindowRecord>,
     meta: &HashMap<(String, String, String), WindowScopeMeta>,
 ) -> Vec<EnrichedRateLimitWindow> {
@@ -256,7 +256,7 @@ pub(crate) fn summarize_rate_limit_windows(
     summarize_windows_with_optional_meta(windows, None, now, None, None).limiting
 }
 
-pub(crate) fn normalize_fallback_status(raw: Option<&str>) -> &'static str {
+pub fn normalize_fallback_status(raw: Option<&str>) -> &'static str {
     match raw {
         Some("ok") => "ok",
         Some("warning") => "warning",
@@ -269,7 +269,7 @@ pub(crate) fn normalize_fallback_status(raw: Option<&str>) -> &'static str {
     }
 }
 
-pub(crate) fn summarize_windows_with_optional_meta(
+pub fn summarize_windows_with_optional_meta(
     windows: &[RateLimitWindowRecord],
     meta: Option<&HashMap<(String, String, String), WindowScopeMeta>>,
     now: DateTime<Utc>,

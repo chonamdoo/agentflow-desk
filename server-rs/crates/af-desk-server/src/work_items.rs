@@ -21,16 +21,16 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::event_hub::sync_db_events_and_notify;
-use crate::features::realtime::mcp_endpoint::McpCaller;
+use crate::http_primitives::RouteRequest;
+use crate::http_primitives::run_db;
+use crate::mcp_caller::McpCaller;
 use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
-use crate::self_improvement::report_mcp::ReportMcpServer;
 use crate::session_runner::CliUsageSnapshot;
+use crate::session_state::SessionRuntimeState;
 
 /// Environment variable disabling Class B work-item auto-reinjection while keeping Class A API/DB/UI active.
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -43,26 +43,15 @@ pub const AUTO_COMPACT_MIN_PREV_TOKENS: i64 = 10_000;
 /// Percentage ceiling (`current * 100 <= previous * 65`) used to detect a >= 35% context drop.
 pub const AUTO_COMPACT_DROP_PERCENT_CEILING: i64 = 65;
 
-/// MCP tool name for listing work items attached to a session.
-pub const MCP_TOOL_WORK_ITEMS_LIST: &str = "desk.session.work_items.list";
-/// MCP tool name for creating or updating a session work item.
-pub const MCP_TOOL_WORK_ITEMS_UPSERT: &str = "desk.session.work_items.upsert";
-/// MCP tool name for transitioning a session work item's status with completion evidence.
-pub const MCP_TOOL_WORK_ITEMS_TRANSITION: &str = "desk.session.work_items.transition";
-/// Canonical MCP server name exposed to general session turns for session-scoped work items.
-pub const SESSION_WORK_ITEMS_MCP_SERVER_NAME: &str = "afdesk_work_items";
-/// Environment variable name carrying the per-turn bearer token for Codex without exposing it in argv.
-pub const SESSION_WORK_ITEMS_TOKEN_ENV_VAR: &str = "AFDESK_WORK_ITEMS_TOKEN";
+pub use crate::mcp_contract::{
+    MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION, MCP_TOOL_WORK_ITEMS_UPSERT,
+    SESSION_WORK_ITEMS_MCP_SERVER_NAME, SESSION_WORK_ITEMS_MCP_TOOLS,
+    SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
+};
 /// Temporary `0600` Claude `--mcp-config` filename prefix for session-scoped work items.
 pub const SESSION_WORK_ITEMS_MCP_FILE_PREFIX: &str = "afdesk-work-items-mcp";
 /// Canonical `mcp_tokens.role` issued for per-turn session-scoped work-item MCP access.
 pub const MCP_ROLE_SESSION_WORK_ITEMS: &str = "session_work_items";
-/// Closed set of work-item MCP tools exposed to session-scoped tokens.
-pub const SESSION_WORK_ITEMS_MCP_TOOLS: [&str; 3] = [
-    MCP_TOOL_WORK_ITEMS_LIST,
-    MCP_TOOL_WORK_ITEMS_UPSERT,
-    MCP_TOOL_WORK_ITEMS_TRANSITION,
-];
 /// Deterministic error code returned when a scoped MCP token requests a different session's work items.
 pub const ERR_MCP_SESSION_SCOPE_MISMATCH: &str = "mcp_session_scope_mismatch";
 
@@ -71,6 +60,12 @@ pub fn is_mcp_work_items_tool(tool: &str) -> bool {
     SESSION_WORK_ITEMS_MCP_TOOLS.contains(&tool)
 }
 
+pub type ReportServerGuard = Box<dyn std::any::Any + Send + Sync>;
+
+pub type ReportServerFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<(String, ReportServerGuard)>> + Send>,
+>;
+
 /// Active per-turn session-scoped work-items MCP credentials and optional Claude config file guard.
 pub struct ActiveSessionWorkItemsMcp {
     db: Arc<DeskDb>,
@@ -78,7 +73,7 @@ pub struct ActiveSessionWorkItemsMcp {
     revoked: bool,
     pub attachment: SessionWorkItemsMcpAttachment,
     _claude_config_guard: Option<TempMcpConfigFile>,
-    _report_server: Option<ReportMcpServer>,
+    _report_server: Option<ReportServerGuard>,
 }
 
 impl ActiveSessionWorkItemsMcp {
@@ -103,34 +98,7 @@ impl Drop for ActiveSessionWorkItemsMcp {
     }
 }
 
-/// Removes stale `<file_prefix>-*.json` temporary config files left in `<data_dir>/tmp`.
-pub fn cleanup_stale_tmp_mcp_files_with_prefix(data_dir: &Path, file_prefix: &str) -> usize {
-    let tmp_dir = data_dir.join("tmp");
-    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
-        return 0;
-    };
-    let prefix = format!("{file_prefix}-");
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
-        if std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
+pub use crate::mcp_http::cleanup_stale_tmp_mcp_files_with_prefix;
 
 /// Removes stale `afdesk-work-items-mcp-*.json` temporary config files left in `<data_dir>/tmp`.
 pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
@@ -148,7 +116,7 @@ fn random_session_mcp_token() -> std::io::Result<String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SessionMcpScope {
+pub enum SessionMcpScope {
     WorkItems,
     Report,
     WorkItemsAndReport,
@@ -173,7 +141,7 @@ impl SessionMcpScope {
         Self::resolve(work_items, unattended)
     }
 
-    pub(crate) fn resolve(work_items: bool, unattended: bool) -> Option<Self> {
+    pub fn resolve(work_items: bool, unattended: bool) -> Option<Self> {
         match (
             work_items,
             unattended && !crate::mcp_schema_compat::is_class_b_off(),
@@ -185,7 +153,7 @@ impl SessionMcpScope {
         }
     }
 
-    pub(crate) fn from_role(role: &str) -> Option<Self> {
+    pub fn from_role(role: &str) -> Option<Self> {
         [
             Self::WorkItems,
             Self::Report,
@@ -205,14 +173,14 @@ impl SessionMcpScope {
         }
     }
 
-    pub(crate) fn tools(self) -> Vec<&'static str> {
+    pub fn tools(self) -> Vec<&'static str> {
         let mut names = match self {
             Self::Report => Vec::new(),
-            Self::WorkTask => crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.to_vec(),
+            Self::WorkTask => crate::mcp_contract::SESSION_WORK_TASK_MCP_TOOLS.to_vec(),
             Self::WorkItems | Self::WorkItemsAndReport => SESSION_WORK_ITEMS_MCP_TOOLS.to_vec(),
         };
         if self != Self::WorkItems && !crate::mcp_schema_compat::is_class_b_off() {
-            names.push(crate::self_improvement::REPORT_HARNESS_ISSUE);
+            names.push(crate::harness_issue_tool::REPORT_HARNESS_ISSUE);
         }
         names
     }
@@ -222,7 +190,7 @@ impl SessionMcpScope {
 pub(crate) async fn maybe_prepare_session_work_items_mcp(
     db: &Arc<DeskDb>,
     data_dir: &Path,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     session_id: &str,
     project_id: Option<&str>,
     provider: SupportedProvider,
@@ -235,15 +203,11 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     let token = random_session_mcp_token().ok()?;
     let (url, server_name, report_server) = match scope {
         SessionMcpScope::Report => {
-            let server = ReportMcpServer::start(
-                Arc::clone(db),
-                Arc::clone(state),
-                Arc::clone(state.report_mcp_host.as_ref()?),
-                &token,
-            )
-            .await
-            .ok()?;
-            (server.url.clone(), "afdesk_harness", Some(server))
+            let host = Arc::clone(state.report_mcp_host.as_ref()?);
+            let (url, server) = host
+                .start_report_server(Arc::clone(db), token.clone())
+                .await?;
+            (url, "afdesk_harness", Some(server))
         }
         SessionMcpScope::WorkItems
         | SessionMcpScope::WorkItemsAndReport
@@ -1173,9 +1137,8 @@ pub async fn handle_session_work_items_route(
     method: &Method,
     sid: String,
     action: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
     if action == "work-items" {
         if *method == Method::GET {
             let sid_read = sid.clone();
@@ -1192,7 +1155,7 @@ pub async fn handle_session_work_items_route(
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             });
         }
         if *method == Method::POST {
@@ -1202,11 +1165,11 @@ pub async fn handle_session_work_items_route(
             };
             let batch_idempotency_key = match parse_batch_idempotency_key(&body) {
                 Ok(k) => k,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(ctx.db_error(err)),
             };
             let payload = match parse_upsert_work_items_payload(&body) {
                 Ok(parsed) => parsed,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(ctx.db_error(err)),
             };
             match payload {
                 UpsertWorkItemsPayload::Single(input) => {
@@ -1244,7 +1207,7 @@ pub async fn handle_session_work_items_route(
                                 ctx.skip_csp,
                             )
                         }
-                        Err(err) => db_error_response(err, &b1),
+                        Err(err) => ctx.db_error(err),
                     });
                 }
                 UpsertWorkItemsPayload::Batch(inputs) => {
@@ -1294,7 +1257,7 @@ pub async fn handle_session_work_items_route(
                                 ctx.skip_csp,
                             )
                         }
-                        Err(err) => db_error_response(err, &b1),
+                        Err(err) => ctx.db_error(err),
                     });
                 }
             }
@@ -1320,7 +1283,7 @@ pub async fn handle_session_work_items_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         });
     }
 
@@ -1353,7 +1316,7 @@ pub async fn handle_session_work_items_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         });
     }
 
@@ -1368,7 +1331,7 @@ pub async fn handle_session_work_items_route(
         };
         let input = match parse_transition_work_item_input(&body) {
             Ok(inp) => inp,
-            Err(err) => return Some(db_error_response(err, &b1)),
+            Err(err) => return Some(ctx.db_error(err)),
         };
         let sid_write = sid.clone();
         let iid = crate::auth::try_decode_uri_component(raw_item_id);
@@ -1398,7 +1361,7 @@ pub async fn handle_session_work_items_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         });
     }
 
@@ -2463,7 +2426,11 @@ mod tests {
             )
             .expect("create session");
 
-        let state = std::sync::Arc::new(super::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         let none_when_no_listener = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
@@ -2884,7 +2851,7 @@ mod tests {
 
         use af_desk_db::{UpsertSessionWorkItemInput, WORK_ITEM_STATUS_VERIFIED_DONE};
 
-        use crate::features::realtime::mcp_endpoint::McpCaller;
+        use crate::mcp_caller::McpCaller;
 
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
         let (sess, _) = db

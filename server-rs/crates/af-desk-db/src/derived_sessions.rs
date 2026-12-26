@@ -242,7 +242,7 @@ impl DeskDb {
                     }
                 }
                 conn.query_row(
-                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
+                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason
                      FROM turns
                      WHERE session_id = ?1 AND thread_id = ?2
                      ORDER BY started_at DESC, rowid DESC

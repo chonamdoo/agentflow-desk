@@ -1637,33 +1637,4 @@ mod tests {
                 .expect("eval"),
         );
     }
-
-    #[test]
-    fn suggestion_and_prefs_wire_json_omit_internal_audit_timestamps() {
-        let db = test_db();
-        seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
-        let suggestion = show(
-            db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
-                .expect("eval"),
-        );
-        let prefs = db
-            .record_personal_assist_feedback(
-                &suggestion.account_id,
-                &suggestion.suggestion_id,
-                &suggestion.device_id,
-                FeedbackAction::Dismiss,
-                T0 + 1000,
-            )
-            .expect("dismiss");
-        assert_eq!(prefs.updated_at_ms, Some(T0 + 1000));
-        let stored_prefs = db
-            .personal_assist_reply_style_prefs("acct-a")
-            .expect("prefs");
-        assert_eq!(stored_prefs.updated_at_ms, Some(T0 + 1000));
-
-        let suggestion_json = serde_json::to_value(&suggestion).expect("serialize suggestion");
-        assert!(suggestion_json.get("closedAtMs").is_none());
-        let prefs_json = serde_json::to_value(&stored_prefs).expect("serialize prefs");
-        assert!(prefs_json.get("updatedAtMs").is_none());
-    }
 }

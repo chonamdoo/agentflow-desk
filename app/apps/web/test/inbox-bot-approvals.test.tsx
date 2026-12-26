@@ -422,3 +422,20 @@ it("denies a skill script card once and behaves the same for an unseen provider 
   ]);
   expect(calls[0]?.body).toMatchObject({ approvalId: "apr-unseen-1", action: "deny" });
 });
+
+it.each([
+  ["ko", "검증 세부 정보", "만료 2099-01-01T00:00:00.000Z"],
+  ["en", "Verification details", "Expires 2099-01-01T00:00:00.000Z"],
+] as const)(
+  "renders verification details and expiry labels from i18n on both card layouts (%s)",
+  (language, summaryLabel, expiryLabel) => {
+    useLocaleStore.setState({ language });
+    renderWithClient(<Approvals cards={[skillScriptCard("apr-i18n-1"), card("legacy-i18n-1")]} />);
+    const scriptCard = screen.getByTestId("bot-card-apr:apr-i18n-1");
+    const legacyCard = screen.getByTestId("bot-card-legacy-i18n-1");
+    expect(within(scriptCard).getByText(summaryLabel)).toBeTruthy();
+    expect(within(scriptCard).getByText(`2 · ${expiryLabel}`)).toBeTruthy();
+    expect(within(legacyCard).getByText(summaryLabel)).toBeTruthy();
+    expect(within(legacyCard).getByText(`1 · ${expiryLabel}`)).toBeTruthy();
+  },
+);

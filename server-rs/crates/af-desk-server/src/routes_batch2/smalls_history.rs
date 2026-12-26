@@ -13,16 +13,16 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::approved_recall::recall_scope_unverified;
-use crate::model_discovery::read_json_line_matching;
+pub use crate::model_discovery::read_json_line_matching;
 use crate::providers::SupportedProvider;
-use crate::providers::codex::initialize_codex_metadata;
+pub use crate::providers::codex::initialize_codex_metadata;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::smalls::{
     CODEX_RPC_TIMEOUT, apply_probe_command_env, b2_db_err, b2_err, b2_ok, b2_probe_env,
     write_jsonrpc_line,
 };
 use crate::routes_batch2::{Batch2Context, parse_json_body};
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const PROVIDER_HISTORY_MAX_ROWS: usize = 500;
 const CODEX_HISTORY_LIST_PAGE: usize = 200;

@@ -10,42 +10,42 @@ mod unix_pty_registry {
 
     use tokio::sync::{Notify, mpsc, oneshot};
 
-    pub(crate) const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
+    pub const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
     pub(crate) const MAX_CONCURRENT_PTY_SESSIONS: usize = 64;
-    pub(crate) const CLIENT_EVENT_QUEUE_CAP: usize = 1024;
+    pub const CLIENT_EVENT_QUEUE_CAP: usize = 1024;
     const SHUTDOWN_REAP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
     const REAP_TERM_GRACE: Duration = Duration::from_millis(150);
     const REAP_POLL_INTERVAL: Duration = Duration::from_millis(20);
     const DEFAULT_DETACHED_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
     const DEFAULT_EXITED_RETENTION_TTL: Duration = Duration::from_secs(60);
 
-    pub(crate) enum PtySessionCommand {
+    pub enum PtySessionCommand {
         Input { bytes: Vec<u8>, client_id: u64 },
         Resize { cols: u16, rows: u16 },
         Kill { reply: oneshot::Sender<Option<i32>> },
         Shutdown { reply: oneshot::Sender<()> },
     }
 
-    pub(crate) enum PtyOutboundEvent {
+    pub enum PtyOutboundEvent {
         Output(String),
         Error(String),
         Exited(Option<i32>),
         Replaced,
     }
 
-    pub(crate) struct AttachedClient {
-        pub(crate) id: u64,
-        pub(crate) tx: mpsc::Sender<PtyOutboundEvent>,
+    pub struct AttachedClient {
+        pub id: u64,
+        pub tx: mpsc::Sender<PtyOutboundEvent>,
     }
 
-    pub(crate) struct ScrollbackBuffer {
+    pub struct ScrollbackBuffer {
         chunks: VecDeque<String>,
         total_bytes: usize,
         max_bytes: usize,
     }
 
     impl ScrollbackBuffer {
-        pub(crate) fn new(max_bytes: usize) -> Self {
+        pub fn new(max_bytes: usize) -> Self {
             Self {
                 chunks: VecDeque::new(),
                 total_bytes: 0,
@@ -53,7 +53,7 @@ mod unix_pty_registry {
             }
         }
 
-        pub(crate) fn push(&mut self, text: &str) {
+        pub fn push(&mut self, text: &str) {
             if text.is_empty() || self.max_bytes == 0 {
                 return;
             }
@@ -91,7 +91,7 @@ mod unix_pty_registry {
             }
         }
 
-        pub(crate) fn snapshot(&self) -> String {
+        pub fn snapshot(&self) -> String {
             let mut out = String::with_capacity(self.total_bytes);
             for chunk in &self.chunks {
                 out.push_str(chunk);
@@ -110,24 +110,24 @@ mod unix_pty_registry {
         idx
     }
 
-    pub(crate) struct PtySessionSharedState {
-        pub(crate) scrollback: ScrollbackBuffer,
-        pub(crate) cols: u16,
-        pub(crate) rows: u16,
-        pub(crate) active_client: Option<AttachedClient>,
-        pub(crate) detached_at: Option<tokio::time::Instant>,
-        pub(crate) exited: bool,
-        pub(crate) exit_code: Option<i32>,
-        pub(crate) exited_at: Option<tokio::time::Instant>,
+    pub struct PtySessionSharedState {
+        pub scrollback: ScrollbackBuffer,
+        pub cols: u16,
+        pub rows: u16,
+        pub active_client: Option<AttachedClient>,
+        pub detached_at: Option<tokio::time::Instant>,
+        pub exited: bool,
+        pub exit_code: Option<i32>,
+        pub exited_at: Option<tokio::time::Instant>,
     }
 
-    pub(crate) struct ManagedPtyEntry {
-        pub(crate) pid: u32,
-        pub(crate) session_id: Option<String>,
-        pub(crate) cmd_tx: mpsc::Sender<PtySessionCommand>,
-        pub(crate) state: Arc<Mutex<PtySessionSharedState>>,
-        pub(crate) detach_notify: Arc<Notify>,
-        pub(crate) task: tokio::task::JoinHandle<()>,
+    pub struct ManagedPtyEntry {
+        pub pid: u32,
+        pub session_id: Option<String>,
+        pub cmd_tx: mpsc::Sender<PtySessionCommand>,
+        pub state: Arc<Mutex<PtySessionSharedState>>,
+        pub detach_notify: Arc<Notify>,
+        pub task: tokio::task::JoinHandle<()>,
     }
 
     #[derive(Clone)]
@@ -156,18 +156,18 @@ mod unix_pty_registry {
         shutting_down: bool,
     }
 
-    pub(crate) struct PtyLaunchGuard {
+    pub struct PtyLaunchGuard {
         registry: Arc<PtySessionRegistry>,
         launch_id: u64,
         working_dir: WorkingDir,
     }
 
     impl PtyLaunchGuard {
-        pub(crate) fn cwd(&self) -> &Path {
+        pub fn cwd(&self) -> &Path {
             &self.working_dir.canonical
         }
 
-        pub(crate) fn register(
+        pub fn register(
             &self,
             pty_id: String,
             entry: ManagedPtyEntry,
@@ -198,7 +198,7 @@ mod unix_pty_registry {
         !entry.state.lock().is_ok_and(|state| state.exited)
     }
 
-    pub(crate) enum AttachOutcome {
+    pub enum AttachOutcome {
         Live {
             pid: u32,
             cols: u16,
@@ -222,7 +222,7 @@ mod unix_pty_registry {
         inner: Mutex<RegistryInner>,
         next_client_id: AtomicU64,
         next_launch_id: AtomicU64,
-        pub(crate) detached_idle_ttl: Duration,
+        pub detached_idle_ttl: Duration,
         exited_retention_ttl: Duration,
     }
 
@@ -237,10 +237,7 @@ mod unix_pty_registry {
             Self::with_ttls(DEFAULT_DETACHED_IDLE_TTL, DEFAULT_EXITED_RETENTION_TTL)
         }
 
-        pub(crate) fn with_ttls(
-            detached_idle_ttl: Duration,
-            exited_retention_ttl: Duration,
-        ) -> Self {
+        pub fn with_ttls(detached_idle_ttl: Duration, exited_retention_ttl: Duration) -> Self {
             Self {
                 inner: Mutex::new(RegistryInner {
                     sessions: HashMap::new(),
@@ -255,7 +252,7 @@ mod unix_pty_registry {
             }
         }
 
-        pub(crate) fn alloc_client_id(&self) -> u64 {
+        pub fn alloc_client_id(&self) -> u64 {
             self.next_client_id.fetch_add(1, Ordering::Relaxed)
         }
 
@@ -291,7 +288,7 @@ mod unix_pty_registry {
             Ok(())
         }
 
-        pub(crate) fn begin_launch(
+        pub fn begin_launch(
             self: &Arc<Self>,
             session_id: Option<String>,
             cwd: &Path,
@@ -328,7 +325,7 @@ mod unix_pty_registry {
             Ok(guard)
         }
 
-        pub(crate) fn insert_entry(
+        pub fn insert_entry(
             &self,
             pty_id: String,
             entry: ManagedPtyEntry,
@@ -347,7 +344,7 @@ mod unix_pty_registry {
             Ok(())
         }
 
-        pub(crate) fn attach(
+        pub fn attach(
             &self,
             pty_id: &str,
             requested_cols: Option<u16>,
@@ -462,7 +459,7 @@ mod unix_pty_registry {
             }
         }
 
-        pub(crate) fn detach(&self, pty_id: &str, client_id: u64) {
+        pub fn detach(&self, pty_id: &str, client_id: u64) {
             let notify = {
                 let Ok(inner) = self.inner.lock() else {
                     return;
@@ -486,14 +483,14 @@ mod unix_pty_registry {
             }
         }
 
-        pub(crate) fn remove_from_map(&self, pty_id: &str) -> Option<ManagedPtyEntry> {
+        pub fn remove_from_map(&self, pty_id: &str) -> Option<ManagedPtyEntry> {
             self.inner
                 .lock()
                 .ok()
                 .and_then(|mut inner| inner.sessions.remove(pty_id))
         }
 
-        pub(crate) async fn terminate_entries(entries: Vec<ManagedPtyEntry>) {
+        pub async fn terminate_entries(entries: Vec<ManagedPtyEntry>) {
             if entries.is_empty() {
                 return;
             }
@@ -619,7 +616,7 @@ mod unix_pty_registry {
         false
     }
 
-    pub(crate) fn is_pid_running(pid: u32) -> bool {
+    pub fn is_pid_running(pid: u32) -> bool {
         let target = pid.to_string();
         for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
             match std::process::Command::new(kill_bin)
@@ -640,7 +637,7 @@ mod unix_pty_registry {
         false
     }
 
-    pub(crate) fn collect_pty_targets(root_pid: u32, tty: Option<&str>) -> (Vec<u32>, Vec<u32>) {
+    pub fn collect_pty_targets(root_pid: u32, tty: Option<&str>) -> (Vec<u32>, Vec<u32>) {
         let self_pid = std::process::id();
         let mut all_procs: Vec<(u32, u32, u32)> = Vec::new();
         let mut self_pgid: Option<u32> = None;
@@ -721,7 +718,7 @@ mod unix_pty_registry {
         )
     }
 
-    pub(crate) fn signal_targets(pids: &[u32], pgids: &[u32], signal: &str) {
+    pub fn signal_targets(pids: &[u32], pgids: &[u32], signal: &str) {
         let sig_arg = format!("-{signal}");
         for &pgid in pgids {
             let _ = run_kill_cmd(&sig_arg, &format!("-{pgid}"));
@@ -731,7 +728,7 @@ mod unix_pty_registry {
         }
     }
 
-    pub(crate) fn terminate_pty_tree_blocking(root_pid: u32, tty: Option<&str>) {
+    pub fn terminate_pty_tree_blocking(root_pid: u32, tty: Option<&str>) {
         let (pids, pgids) = collect_pty_targets(root_pid, tty);
         if pids.is_empty() && pgids.is_empty() {
             return;
@@ -756,7 +753,7 @@ mod unix_pty_registry {
         }
     }
 
-    pub(crate) async fn terminate_pty_tree_async(
+    pub async fn terminate_pty_tree_async(
         root_pid: u32,
         tty: Option<&str>,
         seed_pids: &[u32],
@@ -802,14 +799,14 @@ mod unix_pty_registry {
 pub use unix_pty_registry::PtySessionRegistry;
 
 #[cfg(unix)]
-pub(crate) use unix_pty_registry::{
+pub use unix_pty_registry::{
     AttachOutcome, AttachedClient, CLIENT_EVENT_QUEUE_CAP, MAX_SCROLLBACK_BYTES, ManagedPtyEntry,
     PtyOutboundEvent, PtySessionCommand, PtySessionSharedState, ScrollbackBuffer,
     collect_pty_targets, signal_targets, terminate_pty_tree_async, terminate_pty_tree_blocking,
 };
 
-#[cfg(all(unix, test))]
-pub(crate) use unix_pty_registry::is_pid_running;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use unix_pty_registry::is_pid_running;
 
 #[cfg(not(unix))]
 #[derive(Default)]
@@ -855,7 +852,7 @@ mod tests {
     }
 
     impl Folders {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-pty-launch-{}", uuid::Uuid::new_v4()));
             let folders = Self {
                 worktree: root.join("wt"),

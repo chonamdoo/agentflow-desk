@@ -359,7 +359,7 @@ pub(super) async fn handle(
     method: &Method,
     pid: &str,
 ) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "owner_approval_required",
@@ -425,7 +425,7 @@ pub(super) async fn handle(
     }
 }
 
-pub(crate) fn spawn(
+pub fn spawn(
     db: Arc<DeskDb>,
     dir: PathBuf,
     models: Arc<ModelDiscoveryCache>,

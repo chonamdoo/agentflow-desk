@@ -1,6 +1,7 @@
 import {
   ArchiveSessionResponse,
   ConflictRecord,
+  DeleteSessionResponse,
   GithubConnection,
   GithubIssueDetails,
   GithubIssuesResponse,
@@ -14,6 +15,7 @@ import {
   RemoveSessionWorktreeRequest,
   RemoveSessionWorktreeResponse,
   ResolveConflictResponse,
+  type RoleMessageRequestInit,
   RoleMessageResponse,
   RoleSessionResponse,
   Session,
@@ -23,6 +25,7 @@ import {
   WorktreeRemovalTarget,
 } from "@codeden/contracts";
 import { z } from "zod";
+import { resolveClientMessageId } from "@/lib/client-message-id";
 import { resolveHomeProjectChoiceSurface } from "../home-project-choice";
 import type { CodeDenClient } from "./client";
 import type {
@@ -334,9 +337,15 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
     },
     ensure: (role, projectId) =>
       post(rolePath(role, projectId), {}, (v) => RoleSessionResponse.parse(v).session),
-    send: (role, projectId, input, whenBusy = "queue") =>
-      post(`${rolePath(role, projectId)}/messages`, { input, whenBusy }, (v) =>
-        RoleMessageResponse.parse(v),
+    send: (role, projectId, input, whenBusy = "queue", opts) =>
+      post(
+        `${rolePath(role, projectId)}/messages`,
+        {
+          input,
+          whenBusy,
+          clientMessageId: resolveClientMessageId(opts?.clientMessageId),
+        } satisfies RoleMessageRequestInit,
+        (v) => RoleMessageResponse.parse(v),
       ),
     sendHomeProjectRequest: (req) => sendHomeProjectRequest(http, req),
     confirmHomeProjectRequest: (bindingId, req) => confirmHomeProjectRequest(http, bindingId, req),
@@ -364,7 +373,7 @@ export function httpGithubApi(http: Fetcher): GithubApi {
     sync: (id) => post(`${project(id)}/sync`, {}, (v) => GithubSyncStatus.parse(v)),
     pr: (prId) => get(`/prs/${enc(prId)}`, (v) => GithubPrDetails.parse(v)),
     prDiff: (prId) => get(`/prs/${enc(prId)}/diff`, (v) => GithubPrDiff.parse(v)),
-    merge: (prId, req = {}) =>
+    merge: (prId, req) =>
       post(`/prs/${enc(prId)}/merge`, req, (v) => MergePrResponse.parse(v)),
     session: (id) => get(`/sessions/${enc(id)}/github`, (v) => SessionGithubResponse.parse(v)),
   };
@@ -376,6 +385,7 @@ type SessionAndConflictApi = Pick<
   | "setSessionAccount"
   | "archiveSession"
   | "unarchiveSession"
+  | "deleteSession"
   | "getSessionWorktreeRemoval"
   | "removeSessionWorktree"
   | "listConflicts"
@@ -421,6 +431,8 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
     unarchiveSession: (id) =>
       http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => UnarchiveSessionResponse.parse(v)),
+    deleteSession: (id) =>
+      http.call("DELETE", `/sessions/${enc(id)}`, undefined, (v) => DeleteSessionResponse.parse(v)),
     getSessionWorktreeRemoval: (id) =>
       http.get(`/sessions/${enc(id)}/worktree-removal`, (v) => WorktreeRemovalTarget.parse(v)),
     removeSessionWorktree: (id, request) =>

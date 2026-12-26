@@ -80,7 +80,7 @@ test.describe("project-add tools.lock.json remediation", () => {
 
       const origin = new URL(server.launchUrl).origin;
       const dialog = await openAddProjectDialog(page, server);
-      const folderInput = dialog.getByLabel("Folder path");
+      const folderInput = dialog.getByLabel(/^(Folder path|폴더 경로)$/);
       await folderInput.fill(server.repo);
       await folderInput.press("Enter");
       await dialog.getByTestId("add-project-submit").click();
@@ -110,7 +110,7 @@ test.describe("project-add tools.lock.json remediation", () => {
       installProjectionWritingAfStub(server);
       const origin = new URL(server.launchUrl).origin;
       const dialog = await openAddProjectDialog(page, server);
-      const folderInput = dialog.getByLabel("Folder path");
+      const folderInput = dialog.getByLabel(/^(Folder path|폴더 경로)$/);
       await folderInput.fill(server.repo);
       await folderInput.press("Enter");
       await dialog.getByTestId("add-project-submit").click();
@@ -163,6 +163,43 @@ test.describe("project-add tools.lock.json remediation", () => {
       await expect(errorAlert).toHaveAttribute("data-error-code", "project_folder_exists");
       await expect(nameInput).toHaveValue("empty-notes");
       await expect(reopen.getByTestId("empty-project-open-existing")).toBeVisible();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("tells why an empty project failed after the dialog was closed", async ({ page }) => {
+    test.setTimeout(120_000);
+    const server = await startE2eServer({ useAfStub: true, env: buildSanitizedEnv });
+    try {
+      const started = join(server.home, "add-started");
+      const release = join(server.home, "add-release");
+      const root = JSON.stringify({ resolved: server.afStateDir });
+      writeFileSync(
+        server.afBin,
+        `#!/bin/sh
+if [ "$1" = "state-root" ]; then printf '%s\\n' '${root}'; exit 0; fi
+if [ "$1 $2" = "project add" ]; then
+  : > '${started}'
+  n=0
+  while [ ! -f '${release}' ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n + 1)); done
+  echo 'add failed' >&2
+  exit 1
+fi
+printf '{"ok":true}\\n'
+`,
+        { mode: 0o755 },
+      );
+      const dialog = await openAddProjectDialog(page, server);
+      await dialog.getByTestId("empty-project-name-input").fill("closed-notes");
+      await dialog.getByTestId("create-empty-project-submit").click();
+      await expect.poll(() => existsSync(started)).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+      writeFileSync(release, "");
+      const toast = page.locator("[data-sonner-toast]").first();
+      await expect(toast).toContainText(/Couldn't add the project|프로젝트를 추가하지 못했습니다/);
+      await expect(toast).toContainText("add failed");
     } finally {
       await server.stop();
     }

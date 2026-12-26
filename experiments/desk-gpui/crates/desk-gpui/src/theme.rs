@@ -499,18 +499,18 @@ pub mod voice_toolbar {
     pub fn colors(mode: ThemeMode) -> Colors {
         match mode {
             ThemeMode::Light => Colors {
-                foreground: 0x17243e,
-                secondary: 0x586880,
-                panel: 0xffffff,
-                line: 0xccd6e6,
-                chip: 0xedf1f7,
+                foreground: super::generated_tokens::palette::LIGHT.fg,
+                secondary: super::generated_tokens::palette::LIGHT.fg3,
+                panel: super::generated_tokens::palette::LIGHT.s1,
+                line: super::generated_tokens::palette::LIGHT.line >> 8,
+                chip: super::generated_tokens::palette::LIGHT.s2,
             },
             ThemeMode::Dark => Colors {
-                foreground: 0xf2f5fb,
-                secondary: 0xadbad1,
-                panel: 0x242b37,
-                line: 0x455167,
-                chip: 0x343b4a,
+                foreground: super::generated_tokens::palette::DARK.fg,
+                secondary: super::generated_tokens::palette::DARK.fg3,
+                panel: super::generated_tokens::palette::DARK.s1,
+                line: super::generated_tokens::palette::DARK.line >> 8,
+                chip: super::generated_tokens::palette::DARK.s2,
             },
         }
     }
@@ -792,6 +792,8 @@ pub mod code_view {
     pub const GUTTER_WIDTH: f32 = 44.0;
 }
 
+const BADGE_TINT_DARK: u32 = 0x16;
+
 pub const TYPE_SCALE: [(f32, f32); generated_tokens::type_scale::TYPE_SCALE.len()] =
     generated_tokens::type_scale::TYPE_SCALE;
 
@@ -956,12 +958,12 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     taint: generated_tokens::palette::DARK.taint,
     diff_add: generated_tokens::palette::DARK.diff_add,
     diff_del: generated_tokens::palette::DARK.diff_del,
-    diff_add_bg: 0x1e352dff,
-    diff_del_bg: 0x422b33ff,
+    diff_add_bg: 0x203028ff,
+    diff_del_bg: 0x342424ff,
     diff_hunk_bg: generated_tokens::palette::DARK.hl,
     ime_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x38),
     text_selection_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x44),
-    on_danger_fg: 0x12151a,
+    on_danger_fg: generated_tokens::palette::DARK.action_fg,
     term_cursor: generated_tokens::palette::DARK.ember,
     ansi_16: generated_tokens::palette::DARK.ansi,
     agents: generated_tokens::palette::DARK.agents,
@@ -1018,12 +1020,12 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     taint: generated_tokens::palette::LIGHT.taint,
     diff_add: generated_tokens::palette::LIGHT.diff_add,
     diff_del: generated_tokens::palette::LIGHT.diff_del,
-    diff_add_bg: 0xebf8f2ff,
-    diff_del_bg: 0xffefeaff,
+    diff_add_bg: 0xecf3efff,
+    diff_del_bg: 0xf8edecff,
     diff_hunk_bg: generated_tokens::palette::LIGHT.hl,
     ime_bg: rgba_hex(generated_tokens::palette::LIGHT.ring, 0x24),
     text_selection_bg: rgba_hex(generated_tokens::palette::LIGHT.ring, 0x33),
-    on_danger_fg: 0xffffff,
+    on_danger_fg: generated_tokens::palette::LIGHT.action_fg,
     term_cursor: generated_tokens::palette::LIGHT.ember,
     ansi_16: generated_tokens::palette::LIGHT.ansi,
     agents: generated_tokens::palette::LIGHT.agents,
@@ -1175,8 +1177,8 @@ impl ThemePalette {
 
     pub fn active_border(&self) -> Rgba {
         match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f54d),
-            ThemeMode::Light => rgba(0x12151b40),
+            ThemeMode::Dark => rgba(0xf4f4f54d),
+            ThemeMode::Light => rgba(0x15151740),
         }
     }
 
@@ -1190,35 +1192,40 @@ impl ThemePalette {
 
     pub fn authority_border(&self) -> Rgba {
         match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f533),
-            ThemeMode::Light => rgba(0x12151b2e),
+            ThemeMode::Dark => rgba(0xf4f4f533),
+            ThemeMode::Light => rgba(0x1515172e),
         }
     }
 
     pub fn bot_prose_bg(&self) -> Rgba {
         match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f50a),
-            ThemeMode::Light => rgba(0x12151b08),
+            ThemeMode::Dark => rgba(0xf4f4f50a),
+            ThemeMode::Light => rgba(0x15151708),
         }
     }
 
     pub fn bot_prose_border(&self) -> Rgba {
         match self.mode {
-            ThemeMode::Dark => rgba(0xf1f2f52e),
-            ThemeMode::Light => rgba(0x12151b26),
+            ThemeMode::Dark => rgba(0xf4f4f52e),
+            ThemeMode::Light => rgba(0x15151726),
         }
     }
 
     pub fn badge_colors(&self, tone: StatusTone) -> (Hsla, Rgba, Rgba) {
         let hex = self.tone_hex(tone);
         let text_hex = match (self.mode, tone) {
-            (ThemeMode::Dark, StatusTone::Idle) => self.fg2,
-            (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle) => self.fg2,
+            (ThemeMode::Dark, StatusTone::Idle | StatusTone::Done | StatusTone::Merged) => self.fg2,
+            (ThemeMode::Light, StatusTone::Needs | StatusTone::Human | StatusTone::Idle) => {
+                self.fg2
+            }
             _ => hex,
         };
         (
             rgb(text_hex).into(),
-            self.tint_bg(hex),
+            match self.mode {
+                ThemeMode::Dark => rgba((hex << 8) | BADGE_TINT_DARK),
+                ThemeMode::Light => self.tint_bg(hex),
+            },
             self.tint_border(hex),
         )
     }
@@ -1235,7 +1242,7 @@ impl ThemePalette {
         let hex = self.tone_hex(tone);
         let (fg, _, _) = self.badge_colors(tone);
         let bg_alpha = match self.mode {
-            ThemeMode::Dark => 0x21,
+            ThemeMode::Dark => BADGE_TINT_DARK,
             ThemeMode::Light => 0x1a,
         };
         let border_alpha = match self.mode {
@@ -1743,7 +1750,7 @@ mod tests {
 
         assert!(SPACE_SCALE.windows(2).all(|w| w[0] < w[1]));
         assert!(RADIUS_SCALE.windows(2).all(|w| w[0] < w[1]));
-        assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
     #[test]

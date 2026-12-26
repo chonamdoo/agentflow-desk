@@ -1,4 +1,3 @@
-import type { Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -18,10 +17,15 @@ import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-
 import { useI18n } from "@/lib/i18n";
 import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useProject, useSession, useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { focusParentAfterSheet, keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
+import {
+  focusParentAfterSheet,
+  keepOpenOnToast,
+  rememberSheetOpener,
+  useToggleRightPanel,
+} from "@/lib/side-chat";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
   RIGHT,
@@ -30,7 +34,7 @@ import {
   useLayoutStore,
 } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
-import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
+import { AmbientStatusFooter, AmbientTopBar, UnifiedHeaderProvider } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
@@ -45,10 +49,10 @@ import { StopAllDialog } from "./stop-all-dialog";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
 
-function useFirstRunRedirect(data: Snapshot | undefined) {
+function useFirstRunRedirect() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const pending = data ? !isSetupCompleted(data.settings) : false;
+  const pending = useSnapshotData((s) => !isSetupCompleted(s.settings), false);
   useEffect(() => {
     if (pending && (pathname === "/" || pathname === "/home")) void navigate({ to: "/setup" });
   }, [pending, pathname, navigate]);
@@ -80,9 +84,9 @@ function InitialConnection() {
 }
 
 export function AppShell() {
-  const { data, isLoading, failureCount, errorUpdatedAt } = useSnapshot();
+  const { isLoading, failureCount, errorUpdatedAt } = useSnapshot();
   const offline = useClientDisconnected();
-  useFirstRunRedirect(data);
+  useFirstRunRedirect();
   const waiting = isLoading && failureCount === 0 && errorUpdatedAt === 0 && !offline;
   const [entered, setEntered] = useState(!waiting);
   if (!waiting && !entered) setEntered(true);
@@ -181,9 +185,16 @@ function Workspace() {
   const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
   const panel =
     sideChatParentId && (hasWorkbench || hasSideChat || hasChild) ? sideChatParentId : null;
+  const sideChatFallback =
+    panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 
+  const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
+  const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
+    setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
+  }, []);
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
+  const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
 
   return (
     <div
@@ -219,7 +230,7 @@ function Workspace() {
       <div className="flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
-          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--paper)]"
         >
           <div className="flex min-h-0 flex-1 flex-col">
             {pmProject ? (
@@ -243,7 +254,7 @@ function Workspace() {
                   </Link>
                 </Button>
               </div>
-            ) : shellChrome.isPhone || isSettingsRoute ? null : (
+            ) : shellChrome.isPhone || isSettingsRoute || hasUnifiedThreadHeader ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
             <HostDisconnectBanner />
@@ -252,7 +263,9 @@ function Workspace() {
             <AfHoldBanner globalOnly />
             <AfUnregisteredScopesBanner />
             <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <Outlet />
+              <UnifiedHeaderProvider onCountChange={handleUnifiedHeaderCount}>
+                <Outlet />
+              </UnifiedHeaderProvider>
             </div>
             {effectiveBottomChrome === "desktop-footer" ? (
               pmProject ? null : (
@@ -276,7 +289,8 @@ function Workspace() {
             <SheetContent
               side="right"
               showCloseButton={false}
-              onCloseAutoFocus={focusParentAfterSheet}
+              onOpenAutoFocus={rememberSheetOpener}
+              onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
               className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
               data-testid="right-sheet"
               onInteractOutside={keepOpenOnToast}

@@ -1,6 +1,7 @@
 import { githubPrId } from "@codeden/contracts";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
 import { createMockClient } from "@/lib/api/mock";
@@ -87,4 +88,38 @@ it("passes headSha and resolves the inbox item on merge, and blocks merge on vie
     ((await screen.findByRole("button", { name: "Merge" })) as HTMLButtonElement).disabled,
   ).toBe(true);
   expect(screen.getByTestId("inbox-merge-blocked-reason").textContent?.length).toBeGreaterThan(0);
+});
+
+it("blocks merge in inbox when the PR headSha is missing or blank", async () => {
+  const user = userEvent.setup();
+  const baseClient = createMockClient();
+  const item = (await baseClient.getSnapshot()).inbox.find((entry) => entry.kind === "pr_review");
+  if (!item?.projectId || !item.pr) {
+    throw new Error("Expected a PR review item");
+  }
+  const prId = githubPrId(item.projectId, item.pr.number);
+  const prDetail = await baseClient.github.pr(prId);
+  const merge = vi.fn(async () => ({ merged: true, sha: "merged-sha-1" }));
+  const resolveInbox = vi.fn(async () => ({ ...item, status: "resolved" as const }));
+  const client = {
+    ...baseClient,
+    github: {
+      ...baseClient.github,
+      pr: vi.fn(async () => ({ ...prDetail, headSha: "   " })),
+      merge,
+    },
+    resolveInbox,
+  };
+
+  const toastError = vi.spyOn(toast, "error");
+  renderWithClient(<InboxEntry item={item} />, client, { withRouter: true });
+  await user.click(await screen.findByRole("button", { name: "Merge" }));
+  await waitFor(() =>
+    expect(toastError).toHaveBeenCalledWith("Couldn't merge", {
+      description: "Couldn't verify the pull request head commit",
+    }),
+  );
+  expect(client.github.pr).toHaveBeenCalledWith(prId);
+  expect(merge).not.toHaveBeenCalled();
+  expect(resolveInbox).not.toHaveBeenCalled();
 });
