@@ -27,10 +27,6 @@ test("a Telegram connection's receive switch saves through the server", async ({
     const row = page.getByTestId("telegram-receive-tg-journey");
     const toggle = page.getByTestId("telegram-receive-switch-tg-journey");
     await expect(row).toBeVisible();
-    await expect(toggle).toHaveAttribute("aria-checked", "false");
-    await expect(row.getByText("보내기만")).toBeVisible();
-
-    await toggle.click();
     await expect(toggle).toHaveAttribute("aria-checked", "true");
     await expect.poll(stored).toBe(true);
     await expect(row.getByText("보내기만")).toHaveCount(0);
@@ -40,6 +36,12 @@ test("a Telegram connection's receive switch saves through the server", async ({
     await expect(toggle).toHaveAttribute("aria-checked", "false");
     await expect.poll(stored).toBe(false);
     await expect(row.getByText("보내기만")).toBeVisible();
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-checked", "true");
+    await expect.poll(stored).toBe(true);
+    await expect(row.getByText("보내기만")).toHaveCount(0);
+    await expect(row.getByText("받는 중", { exact: true })).toHaveCount(0);
   } finally {
     await server.stop();
   }
