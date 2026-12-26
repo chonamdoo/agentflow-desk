@@ -7,6 +7,7 @@ import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import type { AutomationRunsQuery } from "./api/automations-api";
 import { t } from "./i18n";
+import { scheduleCalendarKey } from "./schedule-calendar";
 
 /** Query keys of the automations views; all start with `automations`. */
 export const automationKeys = {
@@ -27,12 +28,27 @@ const AUTOMATION_EVENTS = new Set<string>([
   "project.updated",
 ]);
 
+const SCHEDULE_CALENDAR_EVENTS = new Set<string>([
+  "schedule.updated",
+  "bot.routine.created",
+  "bot.routine.updated",
+  "bot.routine.deleted",
+  "bot.routine.wake_claimed",
+]);
+
 export function isAutomationEvent(type: string): boolean {
   return type.startsWith("automation.") || AUTOMATION_EVENTS.has(type);
 }
 
+export function isScheduleCalendarEvent(type: string): boolean {
+  return SCHEDULE_CALENDAR_EVENTS.has(type);
+}
+
 /** Refetch automation views when definitions, schedule state or runs change (§10). */
 export function invalidateAutomations(queryClient: QueryClient, env: { type: string }): void {
+  if (isScheduleCalendarEvent(env.type)) {
+    void queryClient.invalidateQueries({ queryKey: scheduleCalendarKey() });
+  }
   if (!isAutomationEvent(env.type)) return;
   void queryClient.invalidateQueries({ queryKey: automationKeys.all });
   // The PM digest and Now / Next include the next scheduled runs.

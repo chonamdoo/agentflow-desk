@@ -64,6 +64,7 @@ pub struct SessionRuntimeState {
     pub automation_admission: Mutex<()>,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub cli_clear_drain_waiters: Mutex<HashSet<String>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub session_auto_retry_delays: Mutex<Option<Vec<Duration>>>,
@@ -98,6 +99,7 @@ impl SessionRuntimeState {
             automation_admission: Mutex::default(),
             active_turns: Mutex::default(),
             session_locks: Mutex::default(),
+            cli_clear_drain_waiters: Mutex::default(),
             shutdown_rx: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             session_auto_retry_delays: Mutex::default(),

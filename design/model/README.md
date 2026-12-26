@@ -663,6 +663,16 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. #2568이 `branch_ci`를 `commit_runs`로 바꾸고 감시와 정지를 연결해 새 파일 3개와 심볼 9개를 `coverage.tsv`에 더했다. #2569가 되돌리기 초안의 생성, 확인, 관측을 연결해 새 파일 3개와 심볼 13개를 더하고 `handle_watch_needs_human`을 `change_failed_watch`로 바꿨다. #2570이 배포 결과와 상태 확인 주소 읽기를 연결해 새 파일 3개와 심볼 9개를 더했다. `sync_commit`은 #2570 병합 뒤에 갱신한다. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
 | `server_release_model` | `b4035f3b2` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. |
 
+## D22 대표 PM 자율 위임·Class B 격리 형식 검증 (Option A)
+
+| 호스트 모델 | D22 하위 모듈 | 출력 스냅샷 | 탐색 규모 | 기준 설계 | 도달 가능성 | 변이 검출 |
+|---|---|---|---|---|---|---|
+| `abort_model` | `abort_model/d22_orchestration.rs` | `output.txt` | 상태 `965`, 전이 `2,028` | 반례 `0`, 순환 `0` | `6 / 6` | `12 / 12` (`D22A1`–`D22A9`, `L_D22A`) |
+| `gates_model` | `gates_model/d22_gates.rs` | `gates_output.txt` | 상태 `254`, 전이 `465` | 반례 `0`, 순환 `0` | `5 / 5` | `10 / 10` (`D22G1`–`D22G7`) |
+| `policy_model` | `policy_model/d22_policy.rs` | `policy_output.txt` | 입력 `368,640` | 반례 `0` | — | `12 / 12`, 성질 `8 / 8` (`D22P1`–`D22P8`) |
+| `swarm_board_model` | `swarm_board_model/d22_board.rs` | `swarm_board_output.txt` | 상태 `840`, 전이 `3,338` | 반례 `0`, 순환 `0` | `6 / 6` | `9 / 9` (`D22S1`–`D22S7`) |
+| `pm_work_tasks_model` | `pm_work_tasks_model/d22_work_tasks.rs` | `pm_work_tasks_output.txt` | 상태 `1,541`, 전이 `3,711` | 반례 `0`, 순환 `0` | `6 / 6` | `10 / 10` (`D22W1`–`D22W9`) |
+
 ## Rust 모델(pstack) 작성·유지 절차
 
 1. **실제 코드 먼저 확인**: 새 모델을 만들거나 기존 모델을 고칠 때는 추정하지 않고 대응하는 실제 Rust 파일·함수·분기 조건을 먼저 읽는다.

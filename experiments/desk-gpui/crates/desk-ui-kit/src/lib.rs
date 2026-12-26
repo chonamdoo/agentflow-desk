@@ -2,9 +2,10 @@
 
 pub mod bot_avatars;
 pub mod icons;
+pub mod nara;
 pub mod theme;
 
-pub use theme::{generated_spacing, generated_tokens};
+pub use theme::{generated_spacing, generated_tokens, nara_layout};
 
 pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> &str {
     if max_chars == 0 {

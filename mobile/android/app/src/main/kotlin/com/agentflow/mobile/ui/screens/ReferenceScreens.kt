@@ -29,7 +29,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -42,6 +41,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -118,7 +118,7 @@ private fun CapabilityRow(label: String, trailing: String?, allowed: Boolean, ac
             if (allowed) DsIcons.Check else DsIcons.Close,
             null,
             tint = if (allowed) (if (accent) tokens.done else tokens.fg3) else tokens.failed,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
         )
         Text(label, style = MaterialTheme.typography.bodyLarge, color = tokens.fg, modifier = Modifier.weight(1f))
         if (trailing != null) {
@@ -171,7 +171,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.badges() {
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    StatusGlyphIcon(glyph = state.glyph, color = tokens.fg2, size = 14.dp)
+                    StatusGlyphIcon(glyph = state.glyph, color = tokens.fg2, size = AgentFlowSpacing.s3_5u)
                     Text(state.labelKo, style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
                 }
             }
@@ -211,7 +211,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.buttons() {
                         code.code.toString(),
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         color = tokens.accessibleToneTextColor(code.tone),
-                        modifier = Modifier.width(28.dp),
+                        modifier = Modifier.width(AgentFlowSpacing.s7u - AgentFlowSpacing.s1u),
                     )
                     Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
                 }
@@ -240,11 +240,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.characters() {
         ) {
             BotCharacterState.entries.forEach { state ->
                 Column(
-                    modifier = Modifier.width(96.dp),
+                    modifier = Modifier.width(AgentFlowSpacing.s9u + AgentFlowSpacing.s6u),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
-                    BotAvatar(seed = "reference-${state.name}", state = state, size = 64.dp, ground = AgentFlowTokens.colors.bg)
+                    BotAvatar(seed = "reference-${state.name}", state = state, size = AgentFlowSpacing.s8u + AgentFlowSpacing.s4u, ground = AgentFlowTokens.colors.bg)
                     Text(state.labelKo, style = MaterialTheme.typography.labelMedium, color = AgentFlowTokens.colors.fg2)
                 }
             }
@@ -254,7 +254,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.characters() {
     item {
         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
             BotCharacterState.entries.forEach { state ->
-                BotAvatar(seed = "reference-${state.name}", state = state, size = 16.dp, ground = AgentFlowTokens.colors.bg)
+                BotAvatar(seed = "reference-${state.name}", state = state, size = AgentFlowSpacing.s4u, ground = AgentFlowTokens.colors.bg)
             }
         }
     }
@@ -324,7 +324,7 @@ private fun Swatches(items: List<Pair<String, Color>>) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 Box(
                     Modifier
-                        .size(48.dp)
+                        .size(AgentFlowSpacing.s8u)
                         .background(color, RoundedCornerShape(AgentFlowRadius.md))
                         .border(AgentFlowBorder.hairline, tokens.line2, RoundedCornerShape(AgentFlowRadius.md)),
                 )

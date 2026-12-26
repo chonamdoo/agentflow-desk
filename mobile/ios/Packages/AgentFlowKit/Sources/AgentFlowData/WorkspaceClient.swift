@@ -603,4 +603,57 @@ extension WorkspaceClient {
             )
         }
     }
+
+    package struct IdleCompactionSettings: Sendable, Equatable {
+        package static let defaultMinUsedPercent = 50
+        package static let minUsedPercentRange = 40...90
+
+        package let enabled: Bool
+        package let minUsedPercent: Int
+
+        package init(enabled: Bool, minUsedPercent: Int) {
+            self.enabled = enabled
+            self.minUsedPercent = minUsedPercent
+        }
+    }
+
+    package func fetchIdleCompactionSettings() async throws -> IdleCompactionSettings? {
+        try await execute { context in
+            let dto: DeskSettingsDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/settings",
+                bearerToken: context.token
+            )
+            guard let compaction = dto.compaction,
+                  let enabled = compaction.idleCompactEnabled,
+                  let minUsed = compaction.idleCompactMinUsedPercent else {
+                return nil
+            }
+            return IdleCompactionSettings(enabled: enabled, minUsedPercent: minUsed)
+        }
+    }
+
+    package func updateIdleCompactionSettings(
+        enabled: Bool,
+        minUsedPercent: Int
+    ) async throws -> IdleCompactionSettings {
+        guard IdleCompactionSettings.minUsedPercentRange.contains(minUsedPercent) else {
+            throw DomainError.invalidInput("기준 사용량은 40%에서 90% 사이 정수여야 합니다.")
+        }
+        return try await execute(write: true) { context in
+            let body = IdleCompactionPatchRequestDTO(enabled: enabled, minUsedPercent: minUsedPercent)
+            let dto: DeskSettingsDTO = try await api.patch(
+                baseURL: context.profile.baseURL,
+                path: "/api/settings",
+                body: body,
+                bearerToken: context.token
+            )
+            guard let compaction = dto.compaction,
+                  let savedEnabled = compaction.idleCompactEnabled,
+                  let savedMinUsed = compaction.idleCompactMinUsedPercent else {
+                throw Self.mismatch
+            }
+            return IdleCompactionSettings(enabled: savedEnabled, minUsedPercent: savedMinUsed)
+        }
+    }
 }

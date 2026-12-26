@@ -457,6 +457,90 @@ async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscript
     let _ = fs::remove_dir_all(&install.root);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn fourth_provider_orphan_cli_is_reaped_on_restart() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use af_desk_db::session_cli_processes::RecordSessionCliProcessInput;
+    use af_qa_node::process_identity::{
+        capture_verified_cli_process_identity, is_process_group_alive,
+    };
+
+    let install = Install::existing_before_the_provider_was_registered(NEW, "orphan-cli");
+    let srv = install.boot().await;
+    let snap = install
+        .first_turn(srv.port(), NEW.id())
+        .await
+        .expect("first turn");
+    let sid = snap["session"]["id"].as_str().expect("sid").to_string();
+    srv.shutdown().await;
+
+    let db = install.open_db();
+    assert!(
+        db.list_session_cli_processes(Some(&sid))
+            .expect("list after clean turn")
+            .is_empty()
+    );
+    let mut matching_child = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 30"])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn matching fourth cli");
+    let matching_pid = matching_child.id().expect("matching pid");
+
+    let cap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let ident = loop {
+        if let Some(ident) = capture_verified_cli_process_identity(matching_pid)
+            && ident.start_time.is_some()
+            && ident.boot_id.is_some()
+        {
+            break ident;
+        }
+        assert!(
+            tokio::time::Instant::now() < cap_deadline,
+            "timed out capturing matching identity"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    db.record_session_cli_process(&RecordSessionCliProcessInput {
+        session_id: &sid,
+        turn_id: "orphan-matching",
+        cli_pid: ident.pid,
+        cli_pgid: ident.pgid,
+        cli_start_time: ident.start_time.as_deref(),
+        cli_boot_id: ident.boot_id.as_deref(),
+    })
+    .expect("record matching");
+    drop(db);
+
+    let reap_waiter = tokio::spawn(async move {
+        let _ = matching_child.wait().await;
+    });
+    let srv = install.boot().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), reap_waiter).await;
+
+    assert!(
+        !is_process_group_alive(matching_pid),
+        "matching orphan CLI for fourth provider must be reaped on restart"
+    );
+    let (st, ok_msg) = call(
+        srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        json!({ "text": "next fourth turn" }),
+    )
+    .await;
+    assert!(st.is_success(), "{st} {ok_msg}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
+
 #[tokio::test]
 async fn fourth_provider_refuses_history_preview_and_uses_registry_label_in_usage_report() {
     assert!(!NEW.descriptor().capabilities.history_hide);
@@ -512,4 +596,167 @@ async fn fourth_provider_refuses_history_preview_and_uses_registry_label_in_usag
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
+}
+
+#[tokio::test]
+async fn a_fourth_provider_and_agy_save_as_workflow_defaults_and_steps() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "workflow-default");
+    let srv = install.boot().await;
+
+    for provider in SupportedProvider::ALL {
+        let (status, body) = call(
+            srv.port(),
+            Method::PATCH,
+            "/api/settings",
+            json!({
+                "af": {
+                    "workflowDefaults": {
+                        "custom-flow": {
+                            "provider": provider.id(),
+                            "model": "model-1",
+                            "effort": "high",
+                            "steps": {
+                                "plan": { "provider": provider.id(), "model": "model-plan" }
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}: {body}", provider.id());
+        assert_eq!(
+            body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+            json!(provider.id())
+        );
+        assert_eq!(
+            body["af"]["workflowDefaults"]["custom-flow"]["steps"]["plan"]["provider"],
+            json!(provider.id())
+        );
+
+        let (get_st, get_body) = call(srv.port(), Method::GET, "/api/settings", Value::Null).await;
+        assert_eq!(get_st, StatusCode::OK, "{get_body}");
+        assert_eq!(
+            get_body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+            json!(provider.id())
+        );
+        assert_eq!(
+            get_body["af"]["workflowDefaults"]["custom-flow"]["steps"]["plan"]["provider"],
+            json!(provider.id())
+        );
+
+        for alias in provider.provider_id().registration().aliases {
+            let (alias_st, alias_body) = call(
+                srv.port(),
+                Method::PATCH,
+                "/api/settings",
+                json!({
+                    "af": {
+                        "workflowDefaults": {
+                            "custom-flow": {
+                                "provider": alias,
+                                "steps": { "plan": { "provider": alias } }
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(alias_st, StatusCode::OK, "{alias}: {alias_body}");
+            assert_eq!(
+                alias_body["af"]["workflowDefaults"]["custom-flow"]["provider"],
+                json!(provider.id())
+            );
+            assert_eq!(
+                alias_body["af"]["workflowDefaults"]["custom-flow"]["steps"]["plan"]["provider"],
+                json!(provider.id())
+            );
+        }
+    }
+
+    for invalid in ["never-registered", "", " ", "../evil"] {
+        let (bad_st, bad_body) = call(
+            srv.port(),
+            Method::PATCH,
+            "/api/settings",
+            json!({
+                "af": {
+                    "workflowDefaults": {
+                        "custom-flow": { "provider": invalid }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{invalid}: {bad_body}");
+        assert_eq!(bad_body["error"]["code"], "invalid_settings_patch");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[test]
+fn fourth_provider_parity_across_pm_mcp_grade_d_and_pm_swarm_db() {
+    use af_desk_db::{NewPmSwarmSlice, SliceMode, SliceProvenance};
+    use af_desk_server::features::af_cli::grade_d_model_preset::{
+        GradeDExecResolution, GradeDModelSpec, build_grade_d_exec_args_with_passthrough,
+    };
+    use af_desk_server::orchestration::pm_mcp::{PM_TOOL_START_SESSION, pm_tool_definitions};
+
+    let start_tool = pm_tool_definitions()
+        .into_iter()
+        .find(|d| d["name"] == PM_TOOL_START_SESSION)
+        .expect("start_session definition");
+    let enum_values: Vec<&str> = start_tool["inputSchema"]["properties"]["provider"]["enum"]
+        .as_array()
+        .expect("provider enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(enum_values.contains(&NEW.id()), "{enum_values:?}");
+    assert!(
+        !enum_values.contains(&SupportedProvider::SyntheticLocal.id()),
+        "{enum_values:?}"
+    );
+    assert!(
+        !enum_values.contains(&SupportedProvider::Agy.id()),
+        "{enum_values:?}"
+    );
+
+    let spec = GradeDModelSpec {
+        provider: NEW.id().to_string(),
+        model: "synthetic-1".to_string(),
+        effort: None,
+    };
+    let GradeDExecResolution::Pinned(exec) =
+        build_grade_d_exec_args_with_passthrough(&spec, false).expect("pin fourth provider")
+    else {
+        panic!("expected Pinned");
+    };
+    assert_eq!(exec.raw_args, vec!["--model", "synthetic-1"]);
+
+    let db = af_desk_db::DeskDb::open_in_memory(None).expect("open db");
+    for (idx, provider) in ["claude", "codex", "agy", NEW.id(), "acme-coder"]
+        .into_iter()
+        .enumerate()
+    {
+        let created = db
+            .create_pm_swarm_slice(NewPmSwarmSlice {
+                slice_id: format!("fourth-slice-{idx}"),
+                project_id: "proj-fourth".to_string(),
+                mode: SliceMode::Single,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[\"src/\"]".to_string(),
+                plan_id: None,
+                plan_sha: None,
+                authorized_estop_epoch: 0,
+                request_id: format!("fourth-req-{idx}"),
+                pinned_provider: provider.to_string(),
+                pinned_model: "model-1".to_string(),
+                pinned_effort: None,
+            })
+            .unwrap_or_else(|err| panic!("expected {provider} accepted: {err:?}"));
+        assert_eq!(created.pinned_provider, provider);
+    }
 }

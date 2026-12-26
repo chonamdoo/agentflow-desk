@@ -165,80 +165,7 @@ fn push_recorded_provider_turn_id(counts: &mut SessionCompactionCounts, turn_id:
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionModeKind {
-    Code,
-    General,
-    Ideation,
-    Doc,
-}
-
-impl SessionModeKind {
-    pub const ALL: [Self; 4] = [Self::Code, Self::General, Self::Ideation, Self::Doc];
-
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "code" => Some(Self::Code),
-            "general" => Some(Self::General),
-            "ideation" => Some(Self::Ideation),
-            "doc" => Some(Self::Doc),
-            _ => None,
-        }
-    }
-
-    pub const fn as_wire_str(self) -> &'static str {
-        match self {
-            Self::Code => "code",
-            Self::General => "general",
-            Self::Ideation => "ideation",
-            Self::Doc => "doc",
-        }
-    }
-
-    pub const fn is_everyday(self) -> bool {
-        matches!(self, Self::General | Self::Ideation | Self::Doc)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EverydayLens {
-    FreeBrainstorm,
-    DevilsAdvocate,
-    Decision2x2,
-    WritingPlanning,
-    LifeCareerOps,
-}
-
-impl EverydayLens {
-    pub const ALL: [Self; 5] = [
-        Self::FreeBrainstorm,
-        Self::DevilsAdvocate,
-        Self::Decision2x2,
-        Self::WritingPlanning,
-        Self::LifeCareerOps,
-    ];
-
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "free_brainstorm" => Some(Self::FreeBrainstorm),
-            "devils_advocate" => Some(Self::DevilsAdvocate),
-            "decision_2x2" => Some(Self::Decision2x2),
-            "writing_planning" => Some(Self::WritingPlanning),
-            "life_career_ops" => Some(Self::LifeCareerOps),
-            _ => None,
-        }
-    }
-
-    pub const fn as_wire_str(self) -> &'static str {
-        match self {
-            Self::FreeBrainstorm => "free_brainstorm",
-            Self::DevilsAdvocate => "devils_advocate",
-            Self::Decision2x2 => "decision_2x2",
-            Self::WritingPlanning => "writing_planning",
-            Self::LifeCareerOps => "life_career_ops",
-        }
-    }
-}
+pub use af_desk_db_sessions::session_read::{EverydayLens, SessionModeKind};
 
 fn raw_session_mode_value<'a>(
     input: &'a Value,
@@ -526,18 +453,12 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
     )
 }
 
-pub(crate) fn normalize_worktree_path_key(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let stripped = trimmed.trim_end_matches(['/', '\\']);
-    if stripped.is_empty() {
-        Some("/".to_string())
-    } else {
-        Some(stripped.to_string())
-    }
-}
+pub(crate) use af_desk_db_sessions::tool_call_items::finalize_aborted_subagents_on_conn;
+pub use af_desk_db_sessions::worktree_claims::worktree_path_covers_cwd;
+pub(crate) use af_desk_db_sessions::worktree_claims::{
+    has_open_pull_request, has_parent_dir_component, normalize_worktree_path_key,
+    project_path_covers_cwd,
+};
 
 fn worktree_path_matches_with_symlink_aliases(
     candidate: &str,
@@ -566,69 +487,6 @@ fn worktree_path_matches_with_symlink_aliases(
     std::fs::canonicalize(candidate_path).is_ok_and(|cc| cc == canon_target)
 }
 
-fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
-            std::path::Component::RootDir => out.push(comp.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() && !out.is_absolute() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            std::path::Component::Normal(seg) => out.push(seg),
-        }
-    }
-    (!out.as_os_str().is_empty()).then_some(out)
-}
-
-pub(crate) fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return Some(canon);
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cur) {
-            let mut out = canon;
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return Some(out);
-        }
-        let name = cur.file_name()?;
-        tail.push(name.to_os_string());
-        cur = cur.parent()?;
-    }
-}
-
-pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
-    let (Some(lex_base), Some(lex_candidate)) = (
-        normalize_lexical_path(base),
-        normalize_lexical_path(candidate),
-    ) else {
-        return false;
-    };
-    if lex_candidate == lex_base || lex_candidate.starts_with(&lex_base) {
-        return true;
-    }
-    match (
-        resolve_existing_prefix_canonical(&lex_base),
-        resolve_existing_prefix_canonical(&lex_candidate),
-    ) {
-        (Some(canon_base), Some(canon_candidate)) => {
-            canon_candidate == canon_base || canon_candidate.starts_with(&canon_base)
-        }
-        _ => false,
-    }
-}
-
 impl DeskDb {
     pub fn project_id_covering_path(&self, candidate: &str) -> Result<Option<String>, DbError> {
         let folders = self.with_conn(|conn| {
@@ -648,27 +506,6 @@ impl DeskDb {
             .max_by_key(|(_, folder)| Path::new(folder).components().count())
             .map(|(project_id, _)| project_id))
     }
-}
-
-pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
-    let (Some(ka), Some(kb)) = (
-        normalize_worktree_path_key(a),
-        normalize_worktree_path_key(b),
-    ) else {
-        return false;
-    };
-    if ka == kb {
-        return true;
-    }
-    match (std::fs::canonicalize(&ka), std::fs::canonicalize(&kb)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-fn has_parent_dir_component(path: &std::path::Path) -> bool {
-    path.components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 fn resolve_subdir_within_worktree(wt: &str, candidate_cwd: &str) -> Option<String> {
@@ -721,26 +558,6 @@ fn resolve_subdir_within_worktree(wt: &str, candidate_cwd: &str) -> Option<Strin
             .to_string_lossy()
             .to_string(),
     )
-}
-
-pub fn worktree_path_covers_cwd(worktree: &str, cwd: &str) -> bool {
-    if worktree_paths_match(worktree, cwd) {
-        return true;
-    }
-    let (Some(kwt), Some(kc)) = (
-        normalize_worktree_path_key(worktree),
-        normalize_worktree_path_key(cwd),
-    ) else {
-        return false;
-    };
-    let cwd_path = std::path::Path::new(&kc);
-    if !has_parent_dir_component(cwd_path) && cwd_path.starts_with(std::path::Path::new(&kwt)) {
-        return true;
-    }
-    match (std::fs::canonicalize(&kwt), std::fs::canonicalize(&kc)) {
-        (Ok(canon_wt), Ok(canon_cwd)) => canon_cwd.starts_with(&canon_wt),
-        _ => false,
-    }
 }
 
 /// Returns `true` when a stored session `cwd` is blank or the relative `"."` placeholder that should defer to the session's project path.
@@ -1498,6 +1315,7 @@ impl DeskDb {
         self.with_write_tx(|tx| {
             queued_owner_item_on_tx(tx, sid, turn_id)?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
+            crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
             interrupt_running_turn_on_tx(tx, sid, &now_iso(), TURN_STOP_REASON_SYSTEM_INTERRUPTED)?;
             Ok(())
         })?;
@@ -1608,57 +1426,6 @@ pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize,
            AND NOT {SESSION_OPEN_INBOX_EXISTS_SQL}"
     );
     conn.execute(&sql, [])
-}
-
-pub(crate) fn finalize_aborted_subagents_sql(scoped: bool) -> String {
-    let scope = if scoped {
-        "AND items.session_id = ?2"
-    } else {
-        ""
-    };
-    format!(
-        "UPDATE items
-         SET status = parent.child_status, data = json_set(data, '$.status', parent.child_status), updated_at = ?1
-         FROM (
-             SELECT session_id AS sid, id AS tid,
-                    CASE status WHEN 'failed' THEN 'failed' ELSE 'cancelled' END AS child_status
-             FROM turns WHERE status IN ('failed', 'interrupted')
-         ) AS parent
-         WHERE items.session_id = parent.sid AND items.turn_id = parent.tid
-           AND items.kind = 'subagent' AND items.status = 'in_progress' AND json_valid(items.data)
-           {scope}
-         RETURNING session_id, thread_id, turn_id, data"
-    )
-}
-
-pub(crate) fn finalize_aborted_subagents_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    now: &str,
-) -> Result<(), DbError> {
-    let mut statement = conn.prepare(&finalize_aborted_subagents_sql(session_id.is_some()))?;
-    let mut rows = statement.query(rusqlite::params_from_iter(
-        std::iter::once(now).chain(session_id),
-    ))?;
-    while let Some(row) = rows.next()? {
-        let sid: String = row.get(0)?;
-        let thread_id: String = row.get(1)?;
-        let turn_id: String = row.get(2)?;
-        let item: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        append_event_on_conn(
-            conn,
-            Some(&sid),
-            "agent.item.completed",
-            &json!({
-                "type": "item.completed",
-                "sessionId": sid,
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "item": item
-            }),
-        )?;
-    }
-    cancel_open_tool_calls_on_conn(conn, session_id, now)
 }
 
 const SERVER_RESTARTED_ERROR: &str =
@@ -1878,48 +1645,7 @@ fn find_turn_by_client_message_id_on_conn(
     .map_err(DbError::from)
 }
 
-pub fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
-    match raw {
-        Value::Null => None,
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| {
-                json!({
-                    "sessionId": trimmed,
-                    "checkpoint": Value::Null,
-                    "kind": "fork",
-                })
-            })
-        }
-        Value::Object(obj) => {
-            let session_id = obj
-                .get("sessionId")
-                .or_else(|| obj.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let mut normalized = obj.clone();
-            normalized.insert("sessionId".to_string(), Value::String(session_id));
-            normalized.remove("session_id");
-            if !normalized.contains_key("checkpoint") {
-                normalized.insert("checkpoint".to_string(), Value::Null);
-            }
-            if let Some(started_by) = normalized.get("startedBy").cloned() {
-                if started_by.is_null() {
-                    normalized.remove("startedBy");
-                } else {
-                    normalized.insert(
-                        "startedBy".to_string(),
-                        normalize_started_by_value(&started_by),
-                    );
-                }
-            }
-            Some(Value::Object(normalized))
-        }
-        _ => None,
-    }
-}
+pub use af_desk_db_sessions::session_read::normalize_forked_from_value;
 
 fn apply_session_compaction_fields(
     map: &mut serde_json::Map<String, Value>,
@@ -2559,17 +2285,6 @@ pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, 
        AND (?2 IS NULL OR (s.updated_at, s.id) > (?2, ?3)) \
      ORDER BY s.updated_at ASC, s.id ASC \
      LIMIT 200";
-
-pub(crate) fn has_open_pull_request(raw: Option<&str>) -> bool {
-    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|pr| {
-            pr.get("state")
-                .or_else(|| pr.get("prState"))
-                .and_then(Value::as_str)
-                .unwrap_or("open")
-                .eq_ignore_ascii_case("open")
-        })
-}
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn mark_session_worktree_removed_on_conn(
@@ -3528,6 +3243,9 @@ impl DeskDb {
                 }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
                     ensure_session_worktree_available_on_conn(tx, &sid)?;
+                    crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(
+                        tx, &sid,
+                    )?;
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
                 let thread_id = payload
@@ -4261,6 +3979,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, &sid)?;
                 let changed = tx.execute(
                     "UPDATE turns SET status = 'running' \
                      WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
@@ -4534,7 +4253,8 @@ impl DeskDb {
                         "sessionId": sid,
                         "threadId": tid,
                         "turnId": trid,
-                        "item": item_json
+                        "itemId": item_id,
+                        "bodyOmitted": true
                     }),
                 )?;
                 append_event_on_conn(
@@ -4603,9 +4323,19 @@ impl DeskDb {
             )?;
             if inserted != 0 {
                 upsert_item_search_on_conn(tx, session_id, &id, "assistant_message", &item)?;
-                append_event_on_conn(tx, Some(session_id), "agent.item.completed", &json!({
-                    "type": "item.completed", "sessionId":session_id, "threadId":thread_id, "turnId":turn_id, "item":item,
-                }))?;
+                append_event_on_conn(
+                    tx,
+                    Some(session_id),
+                    "agent.item.completed",
+                    &json!({
+                        "type": "item.completed",
+                        "sessionId": session_id,
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": id,
+                        "bodyOmitted": true,
+                    }),
+                )?;
             }
             Ok(())
         }))
@@ -5251,6 +4981,7 @@ impl DeskDb {
                         message: format!("Session {sid} is archived"),
                     });
                 }
+                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, &sid)?;
                 let active_turn_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM turns

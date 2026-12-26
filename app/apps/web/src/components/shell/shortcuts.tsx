@@ -97,7 +97,7 @@ export function ShortcutList() {
             <div className="mb-1.5 font-mono text-3xs font-semibold tracking-[0.085em] text-muted-foreground uppercase">
               {t(`shortcuts.group.${g}`)}
             </div>
-            <div className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+            <div className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl)]">
               {SHORTCUTS.filter((s) => s.group === g).map((s) => (
                 <div
                   key={s.id}

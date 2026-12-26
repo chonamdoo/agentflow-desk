@@ -104,7 +104,7 @@ replace() {
 
 mutate() {
     case "$1" in
-        estop) replace 'server-rs/crates/af-desk-db/src/bot_workflows.rs' 'if let Some(reason) = af_protocol::policy::stop_decision(&stop) {' 'if false && af_protocol::policy::stop_decision(&stop).is_some() { let reason = af_protocol::policy::PolicyDenyReason::EstopActive;' ;;
+        estop) replace 'server-rs/crates/af-desk-db-bots/src/bot_workflows.rs' 'if let Some(reason) = af_protocol::policy::stop_decision(&stop) {' 'if false && af_protocol::policy::stop_decision(&stop).is_some() { let reason = af_protocol::policy::PolicyDenyReason::EstopActive;' ;;
         policy-estop) replace "$policy" '        input.estop,' '        false,' ;;
         session-estop) replace "$src/policy_shadow.rs" 'Ok((active, _, _)) => active,
         Err(_) => true,' 'Ok((_, _, _)) => false,
@@ -113,7 +113,7 @@ mutate() {
         room-estop) replace "$src/room_runner.rs" 'if let Err(reason) = stop_res {' 'if let Err(reason) = stop_res.or_else(|reason| if reason == af_protocol::policy::PolicyDenyReason::EstopActive { Ok(()) } else { Err(reason) }) {' ;;
         mobile-scope) replace "$src/auth.rs" '|| matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")' '|| matches_path_prefix(path, "/api/network")' ;;
-        disabled-provider) replace 'server-rs/crates/af-desk-db/src/settings.rs' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool { if !id.is_empty() || !disabled.is_empty() { return false; }' ;;
+        disabled-provider) replace 'server-rs/crates/af-desk-db-base/src/settings.rs' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool { if !id.is_empty() || !disabled.is_empty() { return false; }' ;;
         mobile-release)
             replace "$src/routes_batch3/mobile_parity.rs" 'if mobile_device_id.is_none() && is_owner_approval_actor(ctx.actor) {
         let res = run_db(ctx.db, move |db| db.set_estop(false))' 'if mobile_device_id.is_some() || is_owner_approval_actor(ctx.actor) {

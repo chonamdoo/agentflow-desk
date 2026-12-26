@@ -25,8 +25,9 @@ import {
   FactoryStartThrottle,
   FactoryStatus,
   FactoryTuning,
+  FactoryWorkerRefusal,
   FactoryWorkItem,
-  fromServerLimitNames,
+  fromServerLimitsPayload,
   GitHubPrRef,
   type GlobalKillSwitchRequest,
   GlobalKillSwitchResponse,
@@ -37,6 +38,7 @@ import {
   type KillSwitchRequestInit,
   KillSwitchResponse,
   type PipelineStep,
+  PostMergeState,
   ProjectStopSetting,
   type PutVisionRequest,
   PutVisionResponse,
@@ -50,6 +52,7 @@ import {
   type SpotCheckEntry,
   specHeld,
   spotCheckShare,
+  stripBudgetUsd,
   Timestamp,
   VisionResponse,
   WorkType,
@@ -174,6 +177,7 @@ export class FactoryNotConnectedError extends Error {
   constructor(
     reason: string,
     readonly startThrottle: FactoryStartThrottle | null = null,
+    readonly workerRefusal: FactoryWorkerRefusal | null = null,
   ) {
     super(`Factory worker not attached: ${reason}`);
     this.name = "FactoryNotConnectedError";
@@ -206,7 +210,7 @@ function factoryWip(openPrs: number, { maxOpenPrs }: FactoryLimits) {
 }
 
 function adaptFactoryLimits(raw: unknown): FactoryLimits {
-  const parsed = FactoryLimits.safeParse(fromServerLimitNames(raw));
+  const parsed = FactoryLimits.safeParse(fromServerLimitsPayload(raw));
   return parsed.success ? parsed.data : FactoryLimits.parse({});
 }
 
@@ -274,6 +278,12 @@ function rustStopReason(data: Record<string, unknown>): string | null {
   if (data.stage === "failed" && data.aborted_by_human === true) return "aborted_by_human";
   const code = data.stage === "failed" ? data.code : data.reason;
   return typeof code === "string" && code.length > 0 ? code : null;
+}
+
+function parseOptionalPostMerge(raw: unknown): PostMergeState | null {
+  if (!isRecord(raw)) return null;
+  const parsed = PostMergeState.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
 function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
@@ -354,6 +364,7 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
         : rustStopReason(dataObj),
     note: typeof stateObj.note === "string" ? stateObj.note : null,
     specApproval: specState,
+    postMerge: parseOptionalPostMerge(stateObj.postMerge),
     updatedAt: parseOptionalTimestamp(entry.updatedAt) ?? new Date().toISOString(),
   });
   return parsed.success ? parsed.data : null;
@@ -378,6 +389,7 @@ export function adaptFactoryItemResponse(raw: unknown): AdaptedFactoryItemRespon
             ...raw.item,
             stage: mapRustItemStage(raw.item.stage),
             specApproval: adaptSpecApproval(raw.item.specApproval, raw.updatedAt),
+            postMerge: parseOptionalPostMerge(raw.item.postMerge),
           },
         }
       : raw,
@@ -406,6 +418,7 @@ export function adaptFactoryItemResponse(raw: unknown): AdaptedFactoryItemRespon
       runId: typeof run === "string" ? run : null,
       spotCheck: spotCheck.success ? spotCheck.data : null,
       followUps: followUps.success ? followUps.data : [],
+      postMerge: parseOptionalPostMerge(state.postMerge),
       pr,
       builderSessionId: null,
       builderProvider: null,
@@ -495,6 +508,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   if (!spendParsed.success) return null;
   const spendToday = spendParsed.data;
   const startThrottle = FactoryStartThrottle.nullable().parse(v.startThrottle ?? null);
+  const workerRefusal = FactoryWorkerRefusal.nullable().parse(v.workerRefusal ?? null);
   const consecutiveFailures =
     typeof innerLoop?.consecutiveFailures === "number" &&
     Number.isInteger(innerLoop.consecutiveFailures) &&
@@ -554,6 +568,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     spotChecks,
     spendToday,
     startThrottle,
+    workerRefusal,
     mergesToday,
     consecutiveFailures,
     activeSessions: inProgress.filter((w) => w.stage === "building").length,
@@ -578,6 +593,7 @@ function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boole
     throw new FactoryNotConnectedError(
       reason,
       FactoryStartThrottle.nullable().parse(v.startThrottle ?? null),
+      FactoryWorkerRefusal.nullable().parse(v.workerRefusal ?? null),
     );
   }
   const adapted = adaptAttachedFactoryProjectState(v);
@@ -595,7 +611,7 @@ const serverLimits = z.looseObject({
 const savedMode = SetAutonomyModeResponse.pick({ projectId: true, mode: true }).extend({
   ok: z.literal(true),
   autonomyMode: AutonomyMode,
-  factoryLimits: serverLimits.transform(fromServerLimitNames).pipe(FactoryLimits).nullable(),
+  factoryLimits: serverLimits.transform(fromServerLimitsPayload).pipe(FactoryLimits).nullable(),
 });
 
 function parseSavedMode(value: unknown): SetAutonomyModeResponse {
@@ -686,6 +702,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
             ...req,
             limits: {
               ...limits,
+              dailyBudget: stripBudgetUsd(limits.dailyBudget),
+              itemBudget: stripBudgetUsd(limits.itemBudget),
               dailyBudgetUsd: limits.dailyBudget?.usd,
               itemBudgetUsd: limits.itemBudget?.usd,
               maxConcurrentBuilds: limits.maxConcurrentSessions,

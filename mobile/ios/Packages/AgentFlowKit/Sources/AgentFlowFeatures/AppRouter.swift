@@ -322,9 +322,7 @@ public final class AppRouter {
         if case .projectSession(let projectId, let sessionId, _, _) = route {
             if !projectId.isEmpty {
                 recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
-                if pendingColdStartSession?.sessionId == sessionId {
-                    pendingColdStartSession = nil
-                }
+                pendingColdStartSession = nil
             } else if let activeHostId, !activeHostId.isEmpty {
                 pendingColdStartSession = (hostId: activeHostId, sessionId: sessionId)
             }
@@ -335,7 +333,10 @@ public final class AppRouter {
     func replace(_ expected: AppRoute, with route: AppRoute) {
         guard self[keyPath: selectedPath].last == expected else { return }
         if case .projectSession(let projectId, let sessionId, _, _) = route {
-            recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+            if !projectId.isEmpty {
+                recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+                pendingColdStartSession = nil
+            }
         }
         let index = self[keyPath: selectedPath].count - 1
         self[keyPath: selectedPath][index] = route
@@ -427,10 +428,12 @@ public final class AppRouter {
         linkNotice = nil
         if needsDevice {
             linkNotice = "이 휴대폰에서 열 링크인지 확인하지 못했습니다. 연결 상태를 확인한 뒤 다시 열어 주세요."
+            markStartupRestoreHandled(for: profile.id)
             return
         }
         guard link.isAddressed(to: profile, deviceId: currentDeviceId) else {
             linkNotice = "지금 연결된 컴퓨터의 링크가 아닙니다. 설정에서 해당 컴퓨터로 전환한 뒤 다시 열어 주세요."
+            markStartupRestoreHandled(for: profile.id)
             return
         }
         isPairingPresented = false

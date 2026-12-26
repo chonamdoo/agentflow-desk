@@ -1,4 +1,5 @@
 import type { ProviderAccountWithStatus, Snapshot } from "@codeden/contracts";
+import type { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotHelpersPanel } from "@/components/bots/bot-helpers-panel";
@@ -91,11 +92,15 @@ async function openPanel(
     disabled = [],
     providers,
     candidates,
+    getSnapshot,
+    onQueryClient,
   }: {
     extra?: readonly { id: string; authState?: string }[];
     disabled?: string[];
     providers?: Snapshot["providers"];
     candidates?: () => Promise<{ provider: string; model: string; account: string }[]>;
+    getSnapshot?: () => Promise<Snapshot>;
+    onQueryClient?: (qc: QueryClient) => void;
   } = {},
 ) {
   const base = createMockClient();
@@ -135,7 +140,7 @@ async function openPanel(
   };
   const client = {
     ...base,
-    getSnapshot: async () => next,
+    getSnapshot: getSnapshot ?? (async () => next),
     providerAccounts: { ...base.providerAccounts, list: async () => list },
     sessionPolicy: {
       candidates:
@@ -157,7 +162,11 @@ async function openPanel(
     },
   } as unknown as typeof base;
   const onSaved = vi.fn();
-  renderWithClient(<BotHelpersPanel botId="bot-1" readOnly={readOnly} onSaved={onSaved} />, client);
+  const { queryClient } = renderWithClient(
+    <BotHelpersPanel botId="bot-1" readOnly={readOnly} onSaved={onSaved} />,
+    client,
+  );
+  onQueryClient?.(queryClient);
   const panel = screen.getByTestId("bot-helpers-panel") as HTMLDetailsElement;
   panel.open = true;
   fireEvent(panel, new Event("toggle"));
@@ -297,7 +306,7 @@ describe("bot helpers", () => {
       .map((item) => item.textContent);
   };
 
-  it("warns about no provider while the server's provider list is empty", async () => {
+  it("locks helper pickers and offers no accounts while the server's provider list is empty", async () => {
     serveBot({
       ...SAVED,
       subAgents: [
@@ -306,14 +315,20 @@ describe("bot helpers", () => {
       ],
     });
     await openPanel([true, true], false, {
-      extra: [keyed("u1", { providerKind: "unrunnable", defaultModel: "u-1" })],
+      extra: [
+        keyed("u1", { providerKind: "unrunnable", defaultModel: "u-1" }),
+        keyed("one", { providerKind: "ollama", authMode: "local_none", defaultModel: "o-1" }),
+      ],
       providers: [],
+      candidates: async () => [grant("one", "o-1", "ollama"), grant("acct-2", "model-b", "beta")],
     });
     const list = await screen.findByTestId("bot-helpers-list");
     expect(within(list).queryByText(/cannot check this provider|off or removed/)).toBeNull();
-    const names = await optionNames();
-    expect(names).toContain("Local model");
-    expect(names.filter((name) => name?.startsWith("Studio"))).toEqual([]);
+    expect(within(list).getByRole("status").textContent).toContain("Loading providers");
+    const addPicker = within(screen.getByTestId("bot-helpers-add")).getByRole(
+      "button",
+    ) as HTMLButtonElement;
+    expect(addPicker.disabled).toBe(true);
   });
 
   it("does not offer a provider the server cannot run, and says it cannot check the saved helper", async () => {
@@ -428,16 +443,54 @@ describe("bot helpers", () => {
     expect(await optionNames()).toEqual(["Studio one · acme-2"]);
   });
 
-  it("offers no registered account before the server's provider list arrives", async () => {
+  it("shows an error and retries when loading the provider snapshot fails", async () => {
     serveBot({ ...SAVED, subAgents: [] });
+    const base = createMockClient();
+    const snap = await base.getSnapshot();
+    const next: Snapshot = {
+      ...snap,
+      providers: [descriptor("alpha", true), descriptor("beta", true)],
+    };
+    let calls = 0;
     await openPanel([true, true], false, {
-      extra: [
-        keyed("one", { providerKind: "ollama", authMode: "local_none", defaultModel: "o-1" }),
-      ],
-      providers: [],
-      candidates: async () => [grant("one", "o-1", "ollama"), grant("acct-2", "model-b", "beta")],
+      getSnapshot: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("snapshot down");
+        return next;
+      },
     });
-    expect(await optionNames()).toEqual(["Work · model-b"]);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not load the provider list.");
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    await screen.findByTestId("bot-helpers-list");
+    expect(calls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("keeps showing helpers when a background snapshot refetch fails after data loaded", async () => {
+    serveBot({ ...SAVED, subAgents: [] });
+    const base = createMockClient();
+    const snap = await base.getSnapshot();
+    const next: Snapshot = {
+      ...snap,
+      providers: [descriptor("alpha", true), descriptor("beta", true)],
+    };
+    let calls = 0;
+    let qc: QueryClient | undefined;
+    await openPanel([true, true], false, {
+      getSnapshot: async () => {
+        calls += 1;
+        if (calls >= 2) throw new Error("background refresh failed");
+        return next;
+      },
+      onQueryClient: (client) => {
+        qc = client;
+      },
+    });
+    await screen.findByTestId("bot-helpers-list");
+    await qc?.refetchQueries({ queryKey: ["snapshot"] });
+    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(2));
+    expect(screen.getByTestId("bot-helpers-list")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("leaves out listed models of a provider that cannot run or is switched off", async () => {

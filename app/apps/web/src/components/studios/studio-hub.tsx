@@ -372,7 +372,7 @@ export function StudioHub({
                 className={cn(
                   "rounded-full px-3.5 py-1 text-xs font-medium transition-colors",
                   selected
-                    ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                    ? "bg-[var(--s2,var(--card))] text-foreground shadow-[var(--lift-1)]"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -489,7 +489,7 @@ export function StudioHub({
                   <article
                     key={studio.id}
                     data-testid={`studio-card-${studio.id}`}
-                    className="group flex flex-col overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))] transition-shadow hover:shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]"
+                    className="group flex flex-col overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1)] transition-shadow hover:shadow-[var(--lift-2)]"
                   >
                     <button
                       type="button"
@@ -564,7 +564,7 @@ export function StudioHub({
           data-testid="studio-recipes-tab"
           className="flex flex-col gap-4"
         >
-          <div className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+          <div className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1)]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Bot className="size-4 text-[var(--ember,var(--primary))]" />
@@ -655,7 +655,7 @@ export function StudioHub({
                 <article
                   key={recipe.id}
                   data-testid={`recipe-card-${recipe.id}`}
-                  className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+                  className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1)]"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -833,7 +833,7 @@ export function StudioHub({
           data-testid="studio-hq-tab"
           className="grid gap-3 sm:grid-cols-4"
         >
-          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1)]">
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               운영 스튜디오
             </p>
@@ -841,7 +841,7 @@ export function StudioHub({
               {counts.all}
             </p>
           </div>
-          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1)]">
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               진행 중 스튜디오
             </p>
@@ -849,7 +849,7 @@ export function StudioHub({
               {counts.active}
             </p>
           </div>
-          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1)]">
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               봇 레시피
             </p>
@@ -857,7 +857,7 @@ export function StudioHub({
               {recipes.length}
             </p>
           </div>
-          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1)]">
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               확인 대기 산출물
             </p>

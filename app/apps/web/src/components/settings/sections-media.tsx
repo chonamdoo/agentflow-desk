@@ -75,7 +75,7 @@ export function NotificationSettings() {
           {CATEGORIES.map((c) => (
             <div
               key={c.id}
-              className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+              className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[var(--lift-1)]"
             >
               <div className="min-w-0">
                 <div className="text-[13px] font-medium">{t(c.labelKey)}</div>

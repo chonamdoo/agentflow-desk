@@ -392,6 +392,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       setAttaching(false);
       setMdMode("preview");
       setFocus(null);
+      useLayoutStore.setState((s) =>
+        s.selectedFile && s.selectedFile.sessionId !== sessionId ? { selectedFile: null } : s,
+      );
     }
     if (openFileRequest && openFileRequest.seq !== lastHandledFileSeqRef.current) {
       lastHandledFileSeqRef.current = openFileRequest.seq;

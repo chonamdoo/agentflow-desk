@@ -4,10 +4,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,15 +13,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.DeviceOverview
@@ -43,6 +41,7 @@ fun DevicesSection(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
     var confirmRevoke by rememberSaveable { mutableStateOf(false) }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         SectionLabel("이 데스크톱에 연결된 기기")
@@ -60,7 +59,25 @@ fun DevicesSection(
                 }
                 overview.devices.forEach { device -> DeviceCard(device, nowMs) }
                 if (overview.devices.any { it.isCurrent }) {
-                    SecondaryActionButton("이 기기 연결 해제", { confirmRevoke = true }, Modifier.fillMaxWidth())
+                    SecondaryActionButton(
+                        "이 기기 연결 해제",
+                        {
+                            val spec = NaraAlertSpec(
+                                title = "이 기기의 연결을 해제할까요?",
+                                body = "호스트가 이 기기의 세션을 끊습니다. 다시 연결하려면 새 QR이 필요합니다.",
+                                confirmLabel = "연결 해제",
+                                cancelLabel = "취소",
+                                destructive = true,
+                                onConfirm = onRevokeCurrent,
+                            )
+                            if (sheetController != null) {
+                                sheetController.openAlert(spec)
+                            } else {
+                                confirmRevoke = true
+                            }
+                        },
+                        Modifier.fillMaxWidth(),
+                    )
                 }
                 Text(
                     "다른 기기를 해제하는 일은 데스크톱에서 합니다. " +
@@ -72,12 +89,22 @@ fun DevicesSection(
         }
     }
     if (confirmRevoke) {
-        AlertDialog(
-            onDismissRequest = { confirmRevoke = false },
-            title = { Text("이 기기의 연결을 해제할까요?") },
-            text = { Text("호스트가 이 기기의 세션을 끊습니다. 다시 연결하려면 새 QR이 필요합니다.") },
-            confirmButton = { TextButton({ confirmRevoke = false; onRevokeCurrent() }) { Text("연결 해제") } },
-            dismissButton = { TextButton({ confirmRevoke = false }) { Text("취소") } },
+        val spec = NaraAlertSpec(
+            title = "이 기기의 연결을 해제할까요?",
+            body = "호스트가 이 기기의 세션을 끊습니다. 다시 연결하려면 새 QR이 필요합니다.",
+            confirmLabel = "연결 해제",
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                confirmRevoke = false
+                onRevokeCurrent()
+            },
+            onDismiss = { confirmRevoke = false },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = spec.onConfirm,
+            onDismiss = spec.onDismiss,
         )
     }
 }

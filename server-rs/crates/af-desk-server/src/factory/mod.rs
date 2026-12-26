@@ -281,12 +281,16 @@ pub async fn handle_with_headers(
                             public_id(aliases, digest, "/digest/projectId");
                         }
                     }
-                    let start_throttle = v
-                        .pointer("/loop/loop/startThrottle")
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let loop_field = |field: &str| {
+                        v.pointer(&format!("/loop/loop/{field}"))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    let start_throttle = loop_field("startThrottle");
+                    let worker_refusal = loop_field("workerRefusal");
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert("startThrottle".to_string(), start_throttle);
+                        obj.insert("workerRefusal".to_string(), worker_refusal);
                         match ctx.state.factory_supervisor() {
                             Some(sup) => {
                                 if let Some(live) = sup.live_worker_status_for_project(&project_id)
@@ -600,6 +604,10 @@ async fn handle_project_autonomy_put(
         .factory_supervisor()
         .map(|sup| sup.clock_now())
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let held_notices = match ctx.state.factory_supervisor() {
+        Some(sup) if !requires_autonomous_gate => Some(sup.hold_worker_notices(&project_id).await),
+        _ => None,
+    };
     let res = run_db(ctx.db, move |db| {
         db.set_project_factory_mode_and_sampling_at(
             &project_id,
@@ -614,10 +622,13 @@ async fn handle_project_autonomy_put(
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
-                if requires_autonomous_gate {
-                    sup.notify_project(&pid_notify);
-                } else {
-                    sup.stop_project_task(&pid_notify);
+                match held_notices {
+                    Some(held) => {
+                        if let Err(err) = sup.retire_manual_project(&pid_notify, held).await {
+                            eprintln!("factory worker notices stay open for {pid_notify}: {err}");
+                        }
+                    }
+                    None => sup.notify_project(&pid_notify),
                 }
             }
             project_response(aliases, ctx, StatusCode::OK, v)

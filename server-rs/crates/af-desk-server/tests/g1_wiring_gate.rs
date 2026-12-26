@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_adr_lint::wiring_inventory::{
-    ClientGuardInventory, ClientHttpCall, analyze_sources_guard_inventory, collect_all_repo_calls,
-    collect_repo_guard_inventory,
+    ClientGuardInventory, ClientHttpCall, analyze_sources_guard_inventory,
+    collect_repo_calls_and_guard_inventory,
 };
 use af_desk_server::capability::{match_route, rows};
 use af_desk_server::config::{Config, HostMode};
@@ -1510,8 +1510,9 @@ async fn verify_home_project_request_wiring(
 #[tokio::test]
 async fn g1_client_server_wiring_and_capability_gate() {
     let root = repo_root();
-    let calls: Vec<_> = collect_all_repo_calls(&root)
-        .expect("collect repo HTTP calls")
+    let (raw_calls, guard_inv) = collect_repo_calls_and_guard_inventory(&root)
+        .expect("collect repo HTTP calls and guard inventory");
+    let calls: Vec<_> = raw_calls
         .into_iter()
         .flat_map(|call| {
             let batch_path = "/api/projects/{param}/swarm/batches/{param}";
@@ -1589,8 +1590,6 @@ async fn g1_client_server_wiring_and_capability_gate() {
     ] {
         assert!(web_calls.contains(&required), "missing web {required:?}");
     }
-
-    let guard_inv = collect_repo_guard_inventory(&root).expect("collect repo guard inventory");
 
     let harness = GateHarness::start().await;
     let snap_resp = send_probe(harness.port(), "GET", "/api/snapshot")

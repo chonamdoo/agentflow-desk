@@ -155,10 +155,10 @@ $WebDistDir = Join-Path $AppDir "apps\web\dist"
 
 if (-not $SkipBuild) {
     Write-Host "Building release desk-gpui.exe..."
-    Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--release", "--manifest-path", $ManifestPath)
+    Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--release", "--manifest-path", $ManifestPath) -WorkingDirectory $RepoRoot
 
     Write-Host "Building dist af-desk-server.exe..."
-    Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--profile", "dist", "--manifest-path", $ServerManifestPath, "--offline", "--locked")
+    Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--profile", "dist", "--manifest-path", $ServerManifestPath, "--offline", "--locked") -WorkingDirectory $RepoRoot
 
     if ((-not (Test-Path -LiteralPath $WebDistDir -PathType Container)) -and
         (Test-Path -LiteralPath (Join-Path $AppDir "node_modules")) -and

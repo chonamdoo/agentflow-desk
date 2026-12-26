@@ -512,4 +512,88 @@ class ProjectSessionSubagentViewModelAndUiTest {
         assertEquals(false, vm.state.value.subagents.items.single().controllable)
         vm.closeSession("sess-1")
     }
+
+    @Test
+    fun viewModelKeepsSubagentControlIdAndInFlightStopAcrossSameConnectionResync() = runTest(testDispatcher) {
+        val child1 = SubagentItem(
+            itemId = "sub-1",
+            sessionId = "sess-1",
+            childThreadId = "c1",
+            title = "자식 1",
+            status = SubagentStatus.IN_PROGRESS,
+            controllable = true,
+            controlId = "ctrl-1",
+        )
+        val child2 = SubagentItem(
+            itemId = "sub-2",
+            sessionId = "sess-1",
+            childThreadId = "c2",
+            title = "자식 2",
+            status = SubagentStatus.IN_PROGRESS,
+            controllable = true,
+            controlId = "ctrl-2",
+        )
+        var loadCalls = 0
+        val pendingStop = CompletableDeferred<Result<SubagentStopResult>>()
+        val stopCalls = mutableListOf<Pair<String, String>>()
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCalls += 1
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "부모", status = "running"),
+                        subagents = persistentListOf(child1, child2),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                Result.success("queued")
+
+            override suspend fun stopSubagent(sessionId: String, itemId: String, controlId: String): Result<SubagentStopResult> {
+                stopCalls += itemId to controlId
+                return if (itemId == "sub-1") {
+                    pendingStop.await()
+                } else {
+                    Result.success(SubagentStopResult(SubagentStopOutcomeStatus.REQUESTED))
+                }
+            }
+        }
+        val rt = FakeRealtimeRepo()
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            realtimeRepository = rt,
+            hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+        )
+
+        vm.openSession("sess-1", "proj")
+        runCurrent()
+        assertEquals(1, loadCalls)
+        assertEquals("ctrl-2", vm.state.value.subagents.items.first { it.itemId == "sub-2" }.controlId)
+
+        vm.stopSubagent("sub-1")
+        runCurrent()
+        assertTrue("sub-1" in vm.state.value.subagents.stoppingItemIds)
+
+        rt.events.emit(DeskRealtimeEvent.Reconnected("projection_updated", 2_000L, sameConnection = true))
+        runCurrent()
+
+        assertEquals(2, loadCalls)
+        val reloadedChild2 = vm.state.value.subagents.items.first { it.itemId == "sub-2" }
+        assertEquals("ctrl-2", reloadedChild2.controlId)
+        assertEquals(true, reloadedChild2.controllable)
+        assertTrue("sub-1" in vm.state.value.subagents.stoppingItemIds)
+        assertTrue("sub-1" !in vm.state.value.subagents.stopUnknownItemIds)
+        assertNull(vm.state.value.subagents.noticesByItemId["sub-1"])
+
+        pendingStop.complete(Result.success(SubagentStopResult(SubagentStopOutcomeStatus.REQUESTED)))
+        runCurrent()
+        assertTrue("sub-1" in vm.state.value.subagents.stopRequestedItemIds)
+
+        vm.stopSubagent("sub-2")
+        runCurrent()
+        assertEquals(listOf("sub-1" to "ctrl-1", "sub-2" to "ctrl-2"), stopCalls)
+        assertTrue("sub-2" in vm.state.value.subagents.stopRequestedItemIds)
+        vm.closeSession("sess-1")
+    }
 }

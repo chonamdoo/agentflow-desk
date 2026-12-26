@@ -530,12 +530,108 @@ pub struct LiveProgressStreamConfig {
     pub initial_todos: Vec<NormalizedTodoEntry>,
 }
 
+pub type CliProcessTrackFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+pub trait TrackedCliProcessGuard: Send {
+    fn clear_if_gone(self: Box<Self>) -> CliProcessTrackFuture<bool>;
+}
+
+pub trait CliProcessRecorder: Send + Sync {
+    fn record_spawned(
+        &self,
+        child_pid: u32,
+    ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>>;
+}
+
+#[derive(Clone)]
+pub struct CliProcessTracker {
+    recorder: Arc<dyn CliProcessRecorder>,
+    clear_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl CliProcessTracker {
+    pub fn new(recorder: Arc<dyn CliProcessRecorder>) -> Self {
+        Self {
+            recorder,
+            clear_flag: None,
+        }
+    }
+
+    pub(crate) fn with_clear_flag(&self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            recorder: Arc::clone(&self.recorder),
+            clear_flag: Some(flag),
+        }
+    }
+
+    pub async fn record_spawned(
+        &self,
+        child_pid: Option<u32>,
+    ) -> Result<TrackedCliProcess, CliTurnError> {
+        let Some(pid) = child_pid else {
+            if let Some(flag) = &self.clear_flag {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+            return Err(CliTurnError::new(
+                "cli_tracking_failed",
+                "Spawned CLI process has no PID.",
+            ));
+        };
+        let flag = self.clear_flag.clone();
+        match self.recorder.record_spawned(pid).await {
+            Ok(guard) => Ok(TrackedCliProcess {
+                guard,
+                clear_flag: flag,
+            }),
+            Err(err) => {
+                if let Some(flag) = &flag {
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+pub struct TrackedCliProcess {
+    guard: Box<dyn TrackedCliProcessGuard>,
+    clear_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl TrackedCliProcess {
+    pub async fn clear_if_gone(self) -> bool {
+        let cleared = self.guard.clear_if_gone().await;
+        if let Some(flag) = self.clear_flag {
+            flag.store(cleared, std::sync::atomic::Ordering::Release);
+        }
+        cleared
+    }
+}
+
+pub(crate) async fn record_spawned_cli_process(
+    tracker: Option<&CliProcessTracker>,
+    child_pid: Option<u32>,
+) -> Result<Option<TrackedCliProcess>, CliTurnError> {
+    let Some(tracker) = tracker else {
+        return Ok(None);
+    };
+    tracker.record_spawned(child_pid).await.map(Some)
+}
+
+pub(crate) async fn clear_spawned_cli_process_if_gone(tracked: Option<TrackedCliProcess>) -> bool {
+    match tracked {
+        Some(proc) => proc.clear_if_gone().await,
+        None => true,
+    }
+}
+
 pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
     pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub cli_process_tracker: Option<CliProcessTracker>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -578,6 +674,7 @@ pub struct TurnExecutionControl {
     pub live_progress: Option<LiveProgressStreamConfig>,
     pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
     pub chat_id: Option<String>,
+    pub cli_process_tracker: Option<CliProcessTracker>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -602,6 +699,7 @@ where
             live_progress,
             subagent_control: None,
             chat_id: None,
+            cli_process_tracker: None,
         },
         on_progress,
     )
@@ -646,6 +744,7 @@ where
         live_progress,
         subagent_control,
         chat_id,
+        cli_process_tracker,
     } = exec_control;
     match transport {
         TurnTransport::OneShotCli {
@@ -663,6 +762,11 @@ where
             let retry_evidence = evidence_sink.clone();
             let retry_approval = tool_approval.clone();
             let retry_live_progress = live_progress.clone();
+            let retry_cli_process_tracker = cli_process_tracker.clone();
+            let first_cleared = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let first_tracker = cli_process_tracker
+                .as_ref()
+                .map(|tracker| tracker.with_clear_flag(Arc::clone(&first_cleared)));
             let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
@@ -675,6 +779,7 @@ where
                     tool_approval,
                     live_progress,
                     subagent_control,
+                    cli_process_tracker: first_tracker,
                 },
                 &mut on_progress,
             )
@@ -685,6 +790,7 @@ where
                     .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0)
             });
             if let Err(ref err) = first
+                && first_cleared.load(std::sync::atomic::Ordering::Acquire)
                 && *dialect == StreamDialect::CodexJsonl
                 && zero_side_effects
                 && let Some(resume_tok) = extract_codex_resume_token(&spawn.args)
@@ -719,6 +825,7 @@ where
                             tool_approval: retry_approval,
                             live_progress: retry_live_progress,
                             subagent_control: None,
+                            cli_process_tracker: retry_cli_process_tracker,
                         },
                         &mut on_progress,
                     )
@@ -747,6 +854,7 @@ where
                     clear_inherited_env: cli.clear_inherited_env,
                     auth_records,
                     chat_id,
+                    cli_process_tracker,
                 },
                 on_progress,
             )
@@ -813,6 +921,7 @@ where
             tool_approval: None,
             live_progress: None,
             subagent_control: None,
+            cli_process_tracker: None,
         },
         on_progress,
     )
@@ -833,6 +942,7 @@ where
 {
     let evidence_sink = control.evidence_sink.take();
     let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
+    let cli_process_tracker = control.cli_process_tracker.take();
     let mut cmd = cli.command_from_spec(spawn);
     if let Some(context) = &mut control.tool_approval {
         context.execution_cwd = cmd
@@ -872,6 +982,20 @@ where
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let tracked_process =
+        match record_spawned_cli_process(cli_process_tracker.as_ref(), child_pgid).await {
+            Ok(tracked) => tracked,
+            Err(err) => {
+                let wait_limit = reap_grace + Duration::from_secs(1);
+                tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                    #[cfg(not(unix))]
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+                });
+                pgid_guard.disarm();
+                return Err(err);
+            }
+        };
     let timeout = turn_timeout_duration();
     let inactivity_timeout = inactivity_timeout_duration().min(timeout);
     let startup_timeout = match startup_timeout_policy {
@@ -918,12 +1042,16 @@ where
     } = match collected {
         Ok(Ok(ChildCollectOutcome::Completed(output))) => {
             pgid_guard.disarm();
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             output
         }
         Ok(Ok(ChildCollectOutcome::Cancelled { usage })) => {
             #[cfg(not(unix))]
             let _ = child.start_kill();
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             pgid_guard.disarm();
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
             cli_err.usage = usage
                 .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()))
@@ -936,6 +1064,7 @@ where
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             });
             pgid_guard.disarm();
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err =
                 if err.kind() == ErrorKind::TimedOut && err.to_string() == "cli_startup_timeout" {
                     CliTurnError::new(
@@ -967,6 +1096,7 @@ where
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             });
             pgid_guard.disarm();
+            let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err = CliTurnError::new(
                 "turn_timeout",
                 format!("Turn timed out after {}s", timeout.as_secs()),
@@ -1042,6 +1172,7 @@ where
             tool_approval: None,
             live_progress: None,
             subagent_control: None,
+            cli_process_tracker: None,
         },
         on_progress,
     )
@@ -1454,6 +1585,7 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
                 ) => {
                     evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
                 }
+                Some("error") => {}
                 Some(_) | None => {
                     evidence.unknown_tool_or_block_count =
                         evidence.unknown_tool_or_block_count.saturating_add(1);
@@ -2875,6 +3007,7 @@ where
             tool_approval: None,
             live_progress: None,
             subagent_control: None,
+            cli_process_tracker: None,
         },
         None,
         on_progress,
@@ -3186,6 +3319,7 @@ where
                                 stdin_alive_guard.mark_dead();
                             }
                         }
+                        let is_first_output = !saw_output;
                         saw_output = true;
                         startup_deadline = None;
                         if exit_status.is_none() && !cancelled {
@@ -3193,7 +3327,11 @@ where
                         }
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-                        } else if !cancelled && (tracker.take_activity_changed() || last_progress.elapsed() >= stdout_throttle) {
+                        } else if !cancelled
+                            && (is_first_output
+                                || tracker.take_activity_changed()
+                                || last_progress.elapsed() >= stdout_throttle)
+                        {
                             on_progress(CliProgressSignal {
                                 heartbeat: false,
                                 has_output: true,
@@ -3710,6 +3848,29 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
         assert_eq!(ev.unknown_tool_or_block_count, 0);
         assert_eq!(ev.tool_use_count, 2);
         assert!(ev.output_text_bytes > 0);
+    }
+
+    #[test]
+    fn codex_non_fatal_error_item_stays_side_effect_free_while_unknown_item_blocks() {
+        let mut warning_ev = TurnExecutionEvidence::for_turn(false);
+        let warning_val: Value = serde_json::from_str(
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"Falling back from WebSockets to HTTPS transport"}}"#,
+        )
+        .expect("warning json");
+        observe_codex_value_evidence(&warning_val, &mut warning_ev);
+        assert_eq!(warning_ev.unknown_tool_or_block_count, 0);
+        assert_eq!(warning_ev.tool_use_count, 0);
+        assert_eq!(warning_ev.output_text_bytes, 0);
+        assert!(warning_ev.is_side_effect_free());
+
+        let mut unknown_ev = TurnExecutionEvidence::for_turn(false);
+        let unknown_val: Value = serde_json::from_str(
+            r#"{"type":"item.completed","item":{"id":"u1","type":"future_tool_call"}}"#,
+        )
+        .expect("unknown json");
+        observe_codex_value_evidence(&unknown_val, &mut unknown_ev);
+        assert_eq!(unknown_ev.unknown_tool_or_block_count, 1);
+        assert!(!unknown_ev.is_side_effect_free());
     }
 
     #[test]
@@ -4442,6 +4603,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -4522,6 +4684,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -4580,6 +4743,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -4603,5 +4767,72 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             .expect("sink must preserve assistant usage");
         assert_eq!(sink_usage.input_tokens, 4400);
         assert_eq!(sink_usage.output_tokens, 20);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_output_bypasses_stdout_throttle_window() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-first-output-bypass-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bin = dir.join("fake-fast-output");
+        let script = r#"#!/bin/sh
+sleep 0.02
+printf '%s\n' '{"type":"thread.started","thread_id":"th-fast-1"}'
+sleep 0.25
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"#;
+        std::fs::write(&bin, script).expect("write fake cli");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cli");
+
+        let cli = test_cli_for_script(bin, dir.clone());
+        let spec = empty_process_spec();
+        let started = std::time::Instant::now();
+        let mut first_output_at: Option<std::time::Duration> = None;
+        let mut signals = Vec::new();
+        let res = run_one_shot_with_evidence_and_approval(
+            &cli,
+            &spec,
+            StreamDialect::CodexJsonl,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "codex",
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+            },
+            OneShotControlOptions {
+                evidence_sink: None,
+                interactive_control: None,
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+                cli_process_tracker: None,
+            },
+            |signal| {
+                signals.push(signal);
+                if signal.has_output && first_output_at.is_none() {
+                    first_output_at = Some(started.elapsed());
+                }
+            },
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if let Err(err) = res {
+            panic!("unexpected error: {} ({})", err.code, err.message);
+        }
+        assert!(signals.iter().any(|s| s.has_output && !s.heartbeat));
+        let first_elapsed = first_output_at.expect("first output signal must fire");
+        assert!(
+            first_elapsed < Duration::from_millis(500),
+            "expected immediate first output inside throttle window, got {first_elapsed:?}"
+        );
     }
 }

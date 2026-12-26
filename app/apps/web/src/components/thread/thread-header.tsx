@@ -57,6 +57,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
+import { isWorkSession } from "@/lib/session-filter";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
@@ -83,7 +84,7 @@ function Chip({
     <span
       title={title}
       className={cn(
-        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] [&_svg]:size-3",
+        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_1px_0_var(--hl)] [&_svg]:size-3",
         className,
       )}
     >
@@ -211,7 +212,7 @@ export function ThreadHeader({
       )}
     >
       <MobileNavButton className="ml-0" />
-      {session.role === "agent" ? (
+      {isWorkSession(session) ? (
         <StatusDot status={session.status} />
       ) : (
         <RoleBadge role={session.role} short />

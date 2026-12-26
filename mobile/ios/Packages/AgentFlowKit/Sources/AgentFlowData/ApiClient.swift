@@ -190,6 +190,7 @@ public final class AgentFlowAPIClient: Sendable {
         bearerToken: String? = nil,
         accept: String,
         classifyApprovalRead: Bool = false,
+        classifySessionRead: Bool = false,
         cachePolicy: URLRequest.CachePolicy? = nil
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         var request = try buildRequest(
@@ -202,7 +203,11 @@ public final class AgentFlowAPIClient: Sendable {
             cachePolicy: cachePolicy
         )
         request.setValue(accept, forHTTPHeaderField: "Accept")
-        return try await sendRaw(request, classifyApprovalRead: classifyApprovalRead)
+        return try await sendRaw(
+            request,
+            classifyApprovalRead: classifyApprovalRead,
+            classifySessionRead: classifySessionRead
+        )
     }
 
     public func post<Body: Encodable & Sendable, Response: Decodable & Sendable>(
@@ -416,6 +421,7 @@ public final class AgentFlowAPIClient: Sendable {
         _ request: URLRequest,
         classifyRoomRefusal: Bool = false,
         classifyApprovalRead: Bool = false,
+        classifySessionRead: Bool = false,
         classifyRecall: Bool = false,
         classifyRecallSend: Bool = false,
         classifyReplyStyle: Bool = false,
@@ -484,6 +490,26 @@ public final class AgentFlowAPIClient: Sendable {
                status: http.statusCode, code: refusedCode, message: envelope?.error?.message
            ) {
             throw refusal
+        }
+
+        if classifySessionRead, !sessionAuthFailure,
+           let normalizedCode = refusedCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           normalizedCode.isEmpty || !Self.authLossForbiddenCodes.contains(normalizedCode),
+           http.statusCode == 403 || http.statusCode == 404 {
+            throw SessionAccessDeniedError(
+                statusCode: http.statusCode,
+                code: normalizedCode.isEmpty ? nil : normalizedCode,
+                message: envelope?.error?.message ?? "HTTP \(http.statusCode)"
+            )
+        }
+        if classifySessionRead, !sessionAuthFailure,
+           refusedCode == nil,
+           http.statusCode == 403 || http.statusCode == 404 {
+            throw SessionAccessDeniedError(
+                statusCode: http.statusCode,
+                code: nil,
+                message: envelope?.error?.message ?? "HTTP \(http.statusCode)"
+            )
         }
 
         if http.statusCode == 401 {

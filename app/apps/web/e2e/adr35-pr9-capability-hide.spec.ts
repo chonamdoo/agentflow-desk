@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
+import { buildSkillZip } from "./support/skill-zip";
 
 const AVAILABLE_CAPABILITY_IDS = [
   "bots.workflow_handoff_steps",
@@ -20,6 +21,8 @@ const DISABLED_CAPABILITY_IDS = [
   "af.effort_max",
   "af.unverified_start_models",
 ] as const;
+
+const PINNED_SKILL_ID = "pr9-verify-skill";
 
 async function api<T>(server: E2eServer, page: Page, method: string, path: string, body?: unknown) {
   const res = await page.request.fetch(`${server.url}/api${path}`, {
@@ -170,6 +173,23 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
         },
       ],
     });
+    const skillZip = buildSkillZip([
+      {
+        path: `${PINNED_SKILL_ID}/SKILL.md`,
+        content: `---\nname: ${PINNED_SKILL_ID}\nversion: 1.0.0\ndescription: Verify workflow skills section\n---\n# PR9 Verify Skill\n`,
+      },
+    ]);
+    await api(server, page, "POST", `/bots/${encodeURIComponent(pr9BotId)}/skills/import`, {
+      zipBase64: skillZip.toString("base64"),
+      fileName: `${PINNED_SKILL_ID}.zip`,
+    });
+    const botSkills = await api<{
+      skills?: Array<{ skillId?: string; name?: string; pinnedBy?: string }>;
+    }>(server, page, "GET", `/bots/${encodeURIComponent(pr9BotId)}/skills`);
+    expect(botSkills.skills).toHaveLength(1);
+    expect(botSkills.skills?.[0]?.skillId).toBe(PINNED_SKILL_ID);
+    expect(botSkills.skills?.[0]?.name).toBe(PINNED_SKILL_ID);
+    expect(botSkills.skills?.[0]?.pinnedBy).toBe("owner");
 
     await test.step("Settings shows the prFeedback row, the utility section and its picker and command palette entries", async () => {
       await page.goto(`${server.url}/settings/general`);
@@ -260,6 +280,11 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
       expect(stepKinds).toContain("delegate_af");
       await expect(inspector.getByTestId("workflow-trigger-section")).toBeVisible();
       await expect(inspector.getByTestId("workflow-skills-section")).toBeVisible();
+      await expect(
+        inspector
+          .getByTestId("workflow-skills-section")
+          .getByRole("button", { name: PINNED_SKILL_ID, exact: true }),
+      ).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-bots-workflow.png"),

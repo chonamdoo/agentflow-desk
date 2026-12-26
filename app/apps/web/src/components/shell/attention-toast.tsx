@@ -32,7 +32,7 @@ export function AttentionToast(props: AttentionToastProps) {
     <div
       data-testid="attention-toast"
       data-item-id={item.id}
-      className="w-(--width) rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[var(--s3,var(--popover))] p-3 text-popover-foreground shadow-[var(--lift-3,0_16px_40px_-12px_oklch(0_0_0/55%)),inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+      className="w-(--width) rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[var(--s3,var(--popover))] p-3 text-popover-foreground shadow-[var(--lift-3)]"
     >
       <div className="flex items-start gap-3">
         <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]">

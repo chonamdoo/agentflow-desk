@@ -477,4 +477,8 @@ test("a provider that cannot run read-only is shown but not pickable, and a save
   await expect(item).toContainText("이 제공자는 읽기 전용을 보장할 수 없어요.");
   await item.scrollIntoViewIfNeeded();
   await page.screenshot({ path: test.info().outputPath("helpers-read-only.png") });
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 320, height: 844 });
+  await expect(panel).toBeVisible();
+  expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
 });
