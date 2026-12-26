@@ -1,4 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
@@ -27,7 +29,26 @@ function saveShotPath(filename: string, fallback: (name: string) => string): str
   return fallback(filename);
 }
 
-test("nara rstack header width, dock width alignment, overview scroll fade, and responsive overflow", async ({
+let site: Server;
+let siteUrl = "";
+
+test.beforeAll(async () => {
+  site = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(
+      "<!doctype html><title>Nara Live PiP</title><body style='margin:0;height:100vh;background:#1d4ed8'><h1 style='color:white;font:40px sans-serif;padding:40px'>Live Browser Frame</h1></body>",
+    );
+  });
+  await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+  const { port } = site.address() as AddressInfo;
+  siteUrl = `http://127.0.0.1:${port}/`;
+});
+
+test.afterAll(async () => {
+  await new Promise<void>((resolve) => site.close(() => resolve()));
+});
+
+test("nara rstack header width, dock width alignment, live browser pip flow, and responsive overflow", async ({
   page,
 }, info) => {
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
@@ -52,7 +73,7 @@ test("nara rstack header width, dock width alignment, overview scroll fade, and 
   const created = await api<{ sessionId: string }>(page, "POST", "/sessions", {
     projectId,
     role: "agent",
-    provider: "codex",
+    provider: "claude",
     purpose: "Nara rstack 및 dock 검증",
     workKey: `task:nara-rstack-${Date.now()}`,
   });
@@ -122,57 +143,108 @@ test("nara rstack header width, dock width alignment, overview scroll fade, and 
   });
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.getByRole("button", { name: "Close panel" }).click();
+  await api(page, "POST", `/sessions/${created.sessionId}/browser/open`, { url: siteUrl });
+  await api(page, "POST", `/sessions/${created.sessionId}/browser/navigate`, { url: siteUrl });
+  await expect(page.getByTestId("browser-panel")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-has-frame", "1", {
+    timeout: 30_000,
+  });
+
+  const pinPip = page.getByTestId("nara-pin-pip");
+  await expect(pinPip).toBeVisible();
+  await pinPip.click();
 
   const rstack = page.getByTestId("nara-rstack");
   const overview = page.getByTestId("nara-overview-card");
+  const pip = page.getByTestId("nara-pip");
   await expect(rstack).toBeVisible();
   await expect(overview).toBeVisible();
+  await expect(pip).toBeVisible();
 
-  const headerAndStack = await page.evaluate(() => {
+  const pipImg = page.locator('[data-testid="nara-pip-body"] img');
+  await expect(pipImg).toBeVisible();
+  const imgSrc = await pipImg.getAttribute("src");
+  expect(imgSrc?.startsWith("data:image/")).toBe(true);
+
+  const stackCheck = await page.evaluate(() => {
     const header = document.querySelector('[data-chat-header="true"]');
     const actions = document.querySelector('[data-testid="ambient-actions"]');
     const ov = document.querySelector('[data-testid="nara-overview-card"]');
-    if (!header || !actions || !ov) return null;
+    const p = document.querySelector('[data-testid="nara-pip"]');
+    if (!header || !actions || !ov || !p) return null;
     const h = header.getBoundingClientRect();
     const a = actions.getBoundingClientRect();
     const o = ov.getBoundingClientRect();
+    const pr = p.getBoundingClientRect();
     return {
       headerRight: h.right,
       headerBottom: h.bottom,
       actionsRight: a.right,
       overviewTop: o.top,
+      overviewBottom: o.bottom,
+      pipTop: pr.top,
       innerWidth: window.innerWidth,
     };
   });
-  expect(headerAndStack).toBeTruthy();
-  if (headerAndStack) {
-    expect(headerAndStack.headerRight, "chat header spans full width").toBeGreaterThanOrEqual(
-      headerAndStack.innerWidth - 1,
+  expect(stackCheck).toBeTruthy();
+  if (stackCheck) {
+    expect(stackCheck.headerRight, "chat header spans full width").toBeGreaterThanOrEqual(
+      stackCheck.innerWidth - 1,
     );
-    expect(headerAndStack.headerRight, "chat header does not overflow").toBeLessThanOrEqual(
-      headerAndStack.innerWidth + 1,
+    expect(stackCheck.headerRight, "chat header does not overflow").toBeLessThanOrEqual(
+      stackCheck.innerWidth + 1,
     );
-    expect(headerAndStack.actionsRight, "header actions stay inside viewport").toBeLessThanOrEqual(
-      headerAndStack.innerWidth,
+    expect(stackCheck.actionsRight, "header actions stay inside viewport").toBeLessThanOrEqual(
+      stackCheck.innerWidth,
     );
-    expect(headerAndStack.overviewTop, "overview starts below header").toBeGreaterThanOrEqual(
-      headerAndStack.headerBottom - 1,
+    expect(stackCheck.overviewTop, "overview starts below header").toBeGreaterThanOrEqual(
+      stackCheck.headerBottom - 1,
+    );
+    expect(stackCheck.overviewBottom, "overview and pip do not overlap").toBeLessThanOrEqual(
+      stackCheck.pipTop + 0.5,
     );
   }
 
-  for (const theme of ["dark", "light"] as const) {
-    await page.evaluate((nextTheme) => {
-      document.documentElement.classList.toggle("dark", nextTheme === "dark");
-      document.documentElement.setAttribute("data-theme", nextTheme);
-    }, theme);
-    await page.waitForTimeout(220);
-    await page.screenshot({
-      path: saveShotPath(`nara-rstack-1440-${theme}.png`, (n) => info.outputPath(n)),
-      animations: "disabled",
-    });
-  }
+  await page.evaluate(() => {
+    document.documentElement.classList.add("dark");
+    document.documentElement.setAttribute("data-theme", "dark");
+  });
+  await page.waitForTimeout(220);
+  await page.screenshot({
+    path: saveShotPath("nara-pip-live-1440-dark.png", (n) => info.outputPath(n)),
+    animations: "disabled",
+  });
 
+  await page.evaluate(() => {
+    document.documentElement.classList.remove("dark");
+    document.documentElement.setAttribute("data-theme", "light");
+  });
+  await page.waitForTimeout(220);
+  await page.screenshot({
+    path: saveShotPath("nara-rstack-1440-light.png", (n) => info.outputPath(n)),
+    animations: "disabled",
+  });
+
+  await page.getByTestId("nara-pip-toggle").click();
+  await expect(pip).toHaveAttribute("data-pip-collapsed", "true");
+  const collapsedHeight = (await pip.boundingBox())?.height ?? 0;
+  expect(collapsedHeight).toBeGreaterThanOrEqual(44);
+  expect(collapsedHeight).toBeLessThanOrEqual(52);
+
+  await page.evaluate(() => {
+    document.documentElement.classList.add("dark");
+    document.documentElement.setAttribute("data-theme", "dark");
+  });
+  await page.setViewportSize({ width: 1100, height: 844 });
+  await expect(pip).toBeHidden();
+  const strip = page.getByTestId("nara-pip-strip");
+  await expect(strip).toBeVisible();
+  await strip.click();
+  await expect(page.getByTestId("browser-panel")).toBeVisible({ timeout: 15_000 });
+  await expect(pip).toHaveCount(0);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole("button", { name: "Close panel" }).click();
   await page.getByTestId("nara-overview-toggle-changes").click();
   await expect(page.getByText("nara-check-7.txt")).toBeVisible();
   await page.setViewportSize({ width: 1440, height: 380 });
@@ -184,20 +256,14 @@ test("nara rstack header width, dock width alignment, overview scroll fade, and 
   });
   await page.waitForTimeout(100);
   await expect(scrollEl).toHaveAttribute("data-fade-up", "true");
-
   await page.getByTestId("nara-overview-toggle-changes").click();
   await expect(page.getByText("nara-check-7.txt")).toHaveCount(0);
 
-  await page.evaluate(() => {
-    document.documentElement.classList.add("dark");
-    document.documentElement.setAttribute("data-theme", "dark");
-  });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(220);
-  const overflow390 = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
-  );
-  expect(overflow390).toBeLessThanOrEqual(0);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+  ).toBeLessThanOrEqual(0);
   await page.screenshot({
     path: saveShotPath("nara-390-dark.png", (n) => info.outputPath(n)),
     animations: "disabled",
@@ -205,10 +271,9 @@ test("nara rstack header width, dock width alignment, overview scroll fade, and 
 
   await page.setViewportSize({ width: 320, height: 844 });
   await page.waitForTimeout(220);
-  const overflow320 = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
-  );
-  expect(overflow320).toBeLessThanOrEqual(0);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+  ).toBeLessThanOrEqual(0);
   await page.screenshot({
     path: saveShotPath("nara-320-dark.png", (n) => info.outputPath(n)),
     animations: "disabled",

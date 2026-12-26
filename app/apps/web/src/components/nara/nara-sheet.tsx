@@ -1,6 +1,16 @@
 import { X } from "lucide-react";
-import { createContext, type ReactNode, useCallback, useContext, useId, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { cn } from "@/lib/utils";
+
+const openDialogStack: string[] = [];
 
 interface NaraSheetGuardValue {
   activeSheetId: string | null;
@@ -57,34 +67,43 @@ export function useNaraSheetGuard(open: boolean, id: string, bypass = false) {
 }
 
 function useDialogBehavior(
+  id: string,
   onClose: () => void,
   bindRef?: (node: HTMLElement | null) => (() => void) | undefined,
 ) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const bindRefRef = useRef(bindRef);
+  bindRefRef.current = bindRef;
+
   return useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
       const previous =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const releaseGuard = bindRef?.(node);
+      const releaseGuard = bindRefRef.current?.(node);
+      openDialogStack.push(id);
       const firstFocusable = node.querySelector<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
       );
       (firstFocusable ?? node).focus();
       const onKeyDown = (event: KeyboardEvent) => {
         if (event.isComposing) return;
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && openDialogStack.at(-1) === id) {
           event.stopPropagation();
-          onClose();
+          onCloseRef.current();
         }
       };
       window.addEventListener("keydown", onKeyDown);
       return () => {
         window.removeEventListener("keydown", onKeyDown);
+        const idx = openDialogStack.lastIndexOf(id);
+        if (idx >= 0) openDialogStack.splice(idx, 1);
         releaseGuard?.();
         if (previous?.isConnected) previous.focus();
       };
     },
-    [bindRef, onClose],
+    [id],
   );
 }
 
@@ -109,7 +128,7 @@ export function NaraSheet({
 }) {
   const id = useId();
   const { blocked, bindRef } = useNaraSheetGuard(open, id);
-  const sheetRef = useDialogBehavior(onClose, bindRef);
+  const sheetRef = useDialogBehavior(id, onClose, bindRef);
 
   if (!open || blocked) return null;
 
@@ -211,7 +230,7 @@ export function NaraAlert({
 }) {
   const id = useId();
   const { blocked, bindRef } = useNaraSheetGuard(open, id, allowOverSheet);
-  const dialogRef = useDialogBehavior(onClose, bindRef);
+  const dialogRef = useDialogBehavior(id, onClose, bindRef);
   const cappedActions = actions.slice(0, 2);
 
   if (!open || blocked) return null;

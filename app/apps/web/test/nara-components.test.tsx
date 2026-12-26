@@ -40,7 +40,8 @@ describe("nara common components", () => {
     expect(screen.getByTestId("nara-head-overflow")).toBeTruthy();
   });
 
-  it("blocks nested sheets, allows alert over sheet, supports Escape and focus restore", () => {
+  it("blocks nested sheets, allows alert over sheet, keeps focus across inline rerenders, and pops only top dialog on Escape", () => {
+    const onCloseSheet = vi.fn();
     const onCloseAlert = vi.fn();
     const opener = document.createElement("button");
     opener.textContent = "열기";
@@ -49,8 +50,8 @@ describe("nara common components", () => {
 
     const { rerender } = render(
       <NaraSheetGuardProvider>
-        <NaraSheet open title="바깥 시트" onClose={vi.fn()}>
-          <p>첫 번째</p>
+        <NaraSheet open title="바깥 시트" onClose={() => onCloseSheet()}>
+          <input aria-label="시트 입력칸" type="text" />
         </NaraSheet>
         <NaraOverlayScreen open title="겹치는 시트" onClose={vi.fn()}>
           <p>두 번째</p>
@@ -59,7 +60,7 @@ describe("nara common components", () => {
           open
           allowOverSheet
           title="확인"
-          onClose={onCloseAlert}
+          onClose={() => onCloseAlert()}
           actions={[
             { label: "취소", onSelect: vi.fn() },
             { label: "계속", primary: true, onSelect: vi.fn() },
@@ -77,6 +78,30 @@ describe("nara common components", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onCloseAlert).toHaveBeenCalledTimes(1);
+    expect(onCloseSheet).not.toHaveBeenCalled();
+
+    rerender(
+      <NaraSheetGuardProvider>
+        <NaraSheet open title="바깥 시트" onClose={() => onCloseSheet()}>
+          <input aria-label="시트 입력칸" type="text" />
+        </NaraSheet>
+      </NaraSheetGuardProvider>,
+    );
+    const input = screen.getByRole("textbox", { name: "시트 입력칸" });
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    rerender(
+      <NaraSheetGuardProvider>
+        <NaraSheet open title="바깥 시트" onClose={() => onCloseSheet()}>
+          <input aria-label="시트 입력칸" type="text" />
+        </NaraSheet>
+      </NaraSheetGuardProvider>,
+    );
+    expect(document.activeElement).toBe(input);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onCloseSheet).toHaveBeenCalledTimes(1);
 
     rerender(
       <NaraSheetGuardProvider>
