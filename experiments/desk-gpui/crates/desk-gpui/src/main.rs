@@ -1782,6 +1782,7 @@ pub(crate) struct SessionModelMeta {
     pub(crate) branch: Option<String>,
     pub(crate) worktree_path: Option<String>,
     pub(crate) status: String,
+    pub(crate) archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2709,6 +2710,10 @@ pub struct DeskApp {
     diff_loaded_scheduled: bool,
     pending_diff_loaded: Option<(usize, usize)>,
     pub(crate) active_session_id: Option<String>,
+    last_session_path: Option<std::path::PathBuf>,
+    pending_startup_restore_session_id: Option<String>,
+    startup_restore_applied: bool,
+    preserved_session_id: Option<String>,
     active_bot_id: Option<String>,
     bots_count: usize,
     bot_roster_snapshot_at: Option<Instant>,
@@ -3665,6 +3670,7 @@ impl DeskApp {
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let provider_registry_for_send = provider_registry_slot.clone();
         let backend_for_interrupt = backend.clone();
+        let moved_chat_tx = backend.ui_tx.clone();
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let backend_for_work_items = backend.clone();
@@ -3801,6 +3807,7 @@ impl DeskApp {
                             if let Some((target_label, req)) = routed {
                                 let _ = backend_for_send.ui_tx.try_send(
                                     BackendMsg::HomeProjectRequestStarted {
+                                        request: intent.id,
                                         target_label: target_label.clone(),
                                         content: req.content.clone(),
                                     },
@@ -3892,6 +3899,9 @@ impl DeskApp {
                 },
             );
             pane.home_mode_active = home_mode_active_slot.clone();
+            pane.set_on_open_moved_chat(Arc::new(move |sid| {
+                let _ = moved_chat_tx.try_send(BackendMsg::SelectSession(sid));
+            }));
             pane.set_recovery_handlers(
                 Arc::new(move |sid| {
                     backend_for_recovery.resume_session_recovery(sid);
@@ -5480,6 +5490,16 @@ impl DeskApp {
         let initial_generation = backend.connection_generation();
         backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
+        let last_session_path = resolve_last_session_path(args.home.as_deref());
+        let pending_startup_restore_session_id = if args.session_id.is_some() {
+            None
+        } else {
+            last_session_path
+                .as_deref()
+                .and_then(load_last_active_session)
+        };
+        let startup_restore_applied =
+            args.session_id.is_some() || pending_startup_restore_session_id.is_none();
         let owner_window = window.window_handle();
         let question_tab_entry_subscription =
             cx.observe_keystrokes(move |this, event, window, cx| {
@@ -5740,6 +5760,10 @@ impl DeskApp {
             diff_loaded_scheduled: false,
             pending_diff_loaded: None,
             active_session_id: args.session_id.clone(),
+            last_session_path,
+            pending_startup_restore_session_id,
+            startup_restore_applied,
+            preserved_session_id: None,
             active_bot_id: None,
             bots_count: 0,
             bot_roster_snapshot_at: None,
@@ -6000,6 +6024,9 @@ impl DeskApp {
         self.pending_target_suggestion = None;
         self.checkpoint_thread_draft(cx);
         self.hide_new_session_modal(cx);
+        self.pending_startup_restore_session_id = None;
+        self.startup_restore_applied = true;
+        self.preserved_session_id = None;
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
         self.sync_swarm_active_project(target_pid.clone());
@@ -6338,12 +6365,20 @@ impl DeskApp {
             if let Some(next_sid) = next_for_view {
                 self.active_session_id = Some(next_sid.clone());
                 *session_slot.lock().expect("sid") = Some(next_sid.clone());
+                self.pending_startup_restore_session_id = None;
+                self.startup_restore_applied = true;
+                self.preserved_session_id = None;
+                self.persist_last_active_session(&next_sid);
                 self.load_session_surfaces(&next_sid, cx);
             } else if self.center_mode == CenterMode::Project {
+                self.preserved_session_id = None;
+                self.clear_persisted_last_active_session();
                 self.right_panel.set_diff_open(false);
                 self.enter_workspace_empty(session_slot, cx);
                 return;
             } else {
+                self.preserved_session_id = None;
+                self.clear_persisted_last_active_session();
                 self.clear_active_session_surfaces(session_slot, cx);
             }
         } else if self.active_session_id.is_none()
@@ -8204,9 +8239,15 @@ impl DeskApp {
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
         self.checkpoint_thread_draft(cx);
+        self.pending_startup_restore_session_id = None;
+        self.startup_restore_applied = true;
+        self.preserved_session_id = None;
         self.center_mode = CenterMode::Home;
         self.last_workspace_mode = CenterMode::Home;
         self.activate_home_session(session_slot, cx);
+        if self.orchestrator_session_id.is_none() {
+            self.clear_persisted_last_active_session();
+        }
         self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot(cx);
         self.sync_status_bar_usage(false);
@@ -8225,6 +8266,7 @@ impl DeskApp {
             self.active_session_id = Some(sid.clone());
             *session_slot.lock().expect("sid") = Some(sid.clone());
             self.initial_session_loaded = true;
+            self.persist_last_active_session(&sid);
             self.load_session_surfaces(&sid, cx);
         } else {
             self.clear_active_session_surfaces(session_slot, cx);
@@ -9623,7 +9665,8 @@ impl DeskApp {
                 if !self.state_revision_guard.accept_at_least(stamp) {
                     return;
                 }
-                let mode_verified = self.backend.draft_connection_scope(connection).is_some();
+                let listed_by = self.backend.draft_connection_scope(connection);
+                let mode_verified = listed_by.is_some();
                 let has_snapshot = state.snapshot.is_some();
                 let bind = mode_verified
                     && has_snapshot
@@ -9632,7 +9675,7 @@ impl DeskApp {
                 if bind {
                     self.bind_snapshot_connection(connection, cx);
                 }
-                self.apply_desk_state(*state, session_slot, cx);
+                self.apply_desk_state(*state, listed_by, session_slot, cx);
                 if has_snapshot && mode_verified {
                     self.apply_verified_draft_scope(connection, true, cx);
                 }
@@ -9648,7 +9691,7 @@ impl DeskApp {
                     return;
                 }
                 let has_snapshot = state.snapshot.is_some();
-                self.apply_desk_state(*state, session_slot, cx);
+                self.apply_desk_state(*state, None, session_slot, cx);
                 if has_snapshot {
                     self.apply_verified_draft_scope(generation, true, cx);
                 }
@@ -9942,10 +9985,15 @@ impl DeskApp {
                             self.active_session_id = Some(sid.clone());
                             *session_slot.lock().expect("sid") = Some(sid.clone());
                             self.initial_session_loaded = true;
+                            self.pending_startup_restore_session_id = None;
+                            self.startup_restore_applied = true;
+                            self.preserved_session_id = None;
+                            self.persist_last_active_session(&sid);
                             self.pending_thread_focus = true;
                             self.load_session_surfaces(&sid, cx);
                         } else {
                             self.orchestrator_session_id = None;
+                            self.preserved_session_id = None;
                             self.clear_active_session_surfaces(session_slot, cx);
                         }
                         self.sync_sidebar_projects(cx);
@@ -10089,9 +10137,12 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HomeProjectRequestStarted {
+                request,
                 target_label,
                 content,
             } => {
+                self.thread_pane
+                    .update(cx, |pane, _| pane.sent_elsewhere(request));
                 self.home_project_request_state
                     .begin_send(target_label, content);
                 cx.notify();
@@ -10410,6 +10461,9 @@ impl DeskApp {
                         .find(|p| p.id == project_id)
                         .map(|p| p.name.clone());
                     self.new_task_draft_mode = true;
+                    self.pending_startup_restore_session_id = None;
+                    self.startup_restore_applied = true;
+                    self.preserved_session_id = None;
                     self.active_session_id = None;
                     *session_slot.lock().expect("sid") = None;
                     *self.draft_project_slot.lock().expect("draft_project") =
@@ -10445,6 +10499,10 @@ impl DeskApp {
                             let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                             self.active_session_id = Some(sid.clone());
                             *session_slot.lock().expect("sid") = Some(sid.clone());
+                            self.pending_startup_restore_session_id = None;
+                            self.startup_restore_applied = true;
+                            self.preserved_session_id = None;
+                            self.persist_last_active_session(&sid);
                             if changed {
                                 self.load_session_surfaces(&sid, cx);
                             } else if force_reload_if_same {
@@ -10454,6 +10512,9 @@ impl DeskApp {
                         }
                         ProjectSelectionTarget::OpenNewTaskDraft { project_name } => {
                             self.new_task_draft_mode = true;
+                            self.pending_startup_restore_session_id = None;
+                            self.startup_restore_applied = true;
+                            self.preserved_session_id = None;
                             self.active_session_id = None;
                             *session_slot.lock().expect("sid") = None;
                             *self.draft_project_slot.lock().expect("draft_project") =
@@ -10474,6 +10535,8 @@ impl DeskApp {
                             self.clear_thread_questions();
                         }
                         ProjectSelectionTarget::ShowTasksPrTab => {
+                            self.pending_startup_restore_session_id = None;
+                            self.startup_restore_applied = true;
                             self.project_tab = ProjectTab::TasksPr;
                         }
                     }
@@ -11203,6 +11266,14 @@ impl DeskApp {
                     Ok(sid) => (sid, Ok(())),
                     Err(failure) => (None, Err(failure)),
                 };
+                if let Some(to) = &created
+                    && let Some(moved) = self
+                        .thread_pane
+                        .update(cx, |pane, cx| pane.finish_moved_send(request, to, cx))
+                {
+                    self.follow_moved_chat(moved, to.clone(), generation, cx);
+                    return;
+                }
                 let sent = status.is_ok();
                 let active = self
                     .thread_pane
@@ -11250,6 +11321,16 @@ impl DeskApp {
                         self.active_session_id = Some(sid.clone());
                         self.initial_session_loaded = true;
                         *session_slot.lock().expect("sid") = Some(sid.clone());
+                        self.pending_startup_restore_session_id = None;
+                        self.startup_restore_applied = true;
+                        self.preserved_session_id = if self.active_project_id.is_none()
+                            && self.orchestrator_session_id.as_deref() != Some(sid.as_str())
+                        {
+                            Some(sid.clone())
+                        } else {
+                            None
+                        };
+                        self.persist_last_active_session(&sid);
                         self.settle_thread_draft_owner(
                             Some(project_home_starters::DraftTargetKey::Session(sid.clone())),
                             cx,
@@ -11812,12 +11893,23 @@ impl DeskApp {
                                     branch: None,
                                     worktree_path: None,
                                     status: "starting".to_string(),
+                                    archived: false,
                                 },
                             );
                         }
                     }
                     self.active_session_id = Some(session_id.clone());
                     *session_slot.lock().expect("sid") = Some(session_id.clone());
+                    self.pending_startup_restore_session_id = None;
+                    self.startup_restore_applied = true;
+                    self.preserved_session_id = if self.active_project_id.is_none()
+                        && self.orchestrator_session_id.as_deref() != Some(session_id.as_str())
+                    {
+                        Some(session_id.clone())
+                    } else {
+                        None
+                    };
+                    self.persist_last_active_session(&session_id);
                     self.center_mode = if self.active_project_id.is_some() {
                         CenterMode::Project
                     } else {
@@ -12756,6 +12848,7 @@ impl DeskApp {
                     && self.bots_count == 0
                     && self.bots_pane.read(cx).active_room_id().is_none()
                 {
+                    self.preserved_session_id = None;
                     self.center_mode = CenterMode::Home;
                     self.last_workspace_mode = CenterMode::Home;
                     self.activate_home_session(session_slot, cx);
@@ -12818,6 +12911,7 @@ impl DeskApp {
                         matched_active_bot_id,
                         self.bots_pane.read(cx).active_room_id(),
                     ) {
+                        self.preserved_session_id = None;
                         self.center_mode = CenterMode::Home;
                         self.last_workspace_mode = CenterMode::Home;
                         self.activate_home_session(session_slot, cx);
@@ -15142,6 +15236,10 @@ impl DeskApp {
                     {
                         self.active_session_id = Some(next_sid.clone());
                         *session_slot.lock().expect("sid") = Some(next_sid.clone());
+                        self.pending_startup_restore_session_id = None;
+                        self.startup_restore_applied = true;
+                        self.preserved_session_id = None;
+                        self.persist_last_active_session(&next_sid);
                         self.load_session_surfaces(&next_sid, cx);
                         self.sync_sidebar_projects(cx);
                         self.sync_thread_pending_approvals(cx);
@@ -15229,6 +15327,7 @@ impl DeskApp {
                                 {
                                     self.active_session_id = Some(session_id.clone());
                                     *session_slot.lock().expect("sid") = Some(session_id.clone());
+                                    self.persist_last_active_session(&session_id);
                                     self.load_session_surfaces(&session_id, cx);
                                 }
                             }
@@ -15291,6 +15390,12 @@ impl DeskApp {
                             pane.sessions
                                 .retain(|s| s.project_id.as_deref() != Some(project_id.as_str()));
                         });
+                        if matched_active_project || active_session_in_project {
+                            self.clear_persisted_last_active_session();
+                        }
+                        if active_session_in_project {
+                            self.preserved_session_id = None;
+                        }
                         if enter_empty {
                             self.enter_workspace_empty(session_slot, cx);
                         } else {
@@ -15777,6 +15882,7 @@ impl DeskApp {
     fn apply_desk_state(
         &mut self,
         state: DeskState,
+        listed_by: Option<Arc<str>>,
         session_slot: &Arc<Mutex<Option<String>>>,
         cx: &mut Context<Self>,
     ) {
@@ -15957,6 +16063,10 @@ impl DeskApp {
                         branch: s.branch.clone(),
                         worktree_path: s.worktree_path.clone(),
                         status: format!("{:?}", s.status).to_lowercase(),
+                        archived: s
+                            .archived_at
+                            .as_deref()
+                            .is_some_and(|v| !v.trim().is_empty()),
                     },
                 );
                 if is_session_hidden_from_workspace(
@@ -16647,8 +16757,22 @@ impl DeskApp {
             });
         }
 
+        self.thread_pane.update(cx, |pane, _| {
+            if let Some(snap) = &state.snapshot {
+                let held = snap.sessions.iter().map(|s| s.id.as_str());
+                pane.note_held(listed_by.as_ref(), held);
+            }
+            pane.note_listed(
+                listed_by.as_ref(),
+                state
+                    .snapshot
+                    .as_ref()
+                    .map(|_| sessions.iter().map(|s| s.id.as_str())),
+            )
+        });
         if let Some(active_sid) = self.active_session_id.clone()
             && !sessions.iter().any(|s| s.id == active_sid)
+            && !self.thread_pane.read(cx).awaits_listing(&active_sid)
             && !self
                 .thread_pane
                 .read(cx)
@@ -16672,6 +16796,12 @@ impl DeskApp {
             if let Some(sid) = next_sid {
                 self.active_session_id = Some(sid.clone());
                 *session_slot.lock().expect("sid") = Some(sid.clone());
+                if self.preserved_session_id.as_deref() == Some(active_sid.as_str()) {
+                    self.preserved_session_id = None;
+                }
+                if state.snapshot.is_some() {
+                    self.persist_last_active_session(&sid);
+                }
                 self.load_session_surfaces(&sid, cx);
             } else if resolve_empty_project_session_fallback(
                 self.center_mode,
@@ -16679,9 +16809,66 @@ impl DeskApp {
                 None,
             ) == EmptyProjectSessionFallback::EnterWorkspaceEmpty
             {
+                if self.preserved_session_id.as_deref() == Some(active_sid.as_str()) {
+                    self.preserved_session_id = None;
+                }
                 self.enter_workspace_empty(session_slot, cx);
             } else {
+                if self.preserved_session_id.as_deref() == Some(active_sid.as_str()) {
+                    self.preserved_session_id = None;
+                }
                 self.clear_active_session_surfaces(session_slot, cx);
+            }
+        }
+
+        if !self.startup_restore_applied
+            && let Some(snap) = state.snapshot.as_ref()
+            && let Some(target_sid) = self.pending_startup_restore_session_id.take()
+        {
+            self.startup_restore_applied = true;
+            if let Some(target_project_id) = resolve_restorable_startup_session(
+                &snap.sessions,
+                &self.projects,
+                &self.archived_project_ids,
+                &self.pending_archiving_session_ids,
+                &target_sid,
+            ) {
+                self.new_task_draft_mode = false;
+                *self.draft_project_slot.lock().expect("draft_project") = None;
+                *self.draft_model_slot.lock().expect("draft_model") = None;
+                self.active_session_id = Some(target_sid.clone());
+                *session_slot.lock().expect("sid") = Some(target_sid.clone());
+                self.initial_session_loaded = true;
+                match target_project_id {
+                    Some(pid) => {
+                        self.active_project_id = Some(pid.clone());
+                        self.sync_swarm_active_project(Some(pid.clone()));
+                        self.sync_self_improvement_project_scope();
+                        self.preserved_session_id = None;
+                        self.last_workspace_mode = CenterMode::Project;
+                        if self.center_mode == CenterMode::Home {
+                            self.center_mode = CenterMode::Project;
+                            self.project_tab = ProjectTab::Chat;
+                        }
+                        self.task_pane.update(cx, |pane, _| {
+                            pane.collapsed_projects.remove(&pid);
+                        });
+                    }
+                    None => {
+                        self.preserved_session_id = if self.orchestrator_session_id.as_deref()
+                            != Some(target_sid.as_str())
+                        {
+                            Some(target_sid.clone())
+                        } else {
+                            None
+                        };
+                        self.last_workspace_mode = CenterMode::Home;
+                    }
+                }
+                self.sync_swarm_submit_guard();
+                self.load_session_surfaces(&target_sid, cx);
+            } else {
+                self.clear_persisted_last_active_session();
             }
         }
 
@@ -16689,13 +16876,19 @@ impl DeskApp {
             .args
             .session_id
             .as_deref()
-            .is_some_and(|cli_sid| self.active_session_id.as_deref() == Some(cli_sid));
+            .is_some_and(|cli_sid| self.active_session_id.as_deref() == Some(cli_sid))
+            || self
+                .preserved_session_id
+                .as_deref()
+                .is_some_and(|sid| self.active_session_id.as_deref() == Some(sid));
 
         if self.center_mode == CenterMode::Home
             && !self.new_task_draft_mode
             && !preserve_cli_session
         {
-            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
+            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref()
+                && !self.home_chat_moved_here(cx)
+            {
                 if let Some(orch_sid) = self.orchestrator_session_id.clone() {
                     self.active_session_id = Some(orch_sid.clone());
                     *session_slot.lock().expect("sid") = Some(orch_sid.clone());
@@ -19666,7 +19859,39 @@ impl DeskApp {
         )
     }
 
+    fn is_session_or_project_archived_for_persist(&self, sid: &str) -> bool {
+        if self.pending_archiving_session_ids.contains(sid) {
+            return true;
+        }
+        if let Some(meta) = self.sessions_meta.get(sid) {
+            return session_meta_blocks_persist(meta, &self.archived_project_ids);
+        }
+        false
+    }
+
+    fn persist_last_active_session(&self, sid: &str) {
+        let Some(path) = self.last_session_path.as_deref() else {
+            return;
+        };
+        let trimmed = sid.trim();
+        if trimmed.is_empty() || self.is_session_or_project_archived_for_persist(trimmed) {
+            return;
+        }
+        let _ = save_last_active_session_atomic(path, Some(trimmed));
+    }
+
+    fn clear_persisted_last_active_session(&self) {
+        let Some(path) = self.last_session_path.as_deref() else {
+            return;
+        };
+        let _ = save_last_active_session_atomic(path, None);
+    }
+
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
+        self.select_session_inner(sid, true, cx);
+    }
+
+    fn select_session_inner(&mut self, sid: String, persist: bool, cx: &mut Context<Self>) {
         self.hide_new_session_modal(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
@@ -19678,23 +19903,28 @@ impl DeskApp {
         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
         self.active_session_id = Some(sid.clone());
         *self.session_slot.lock().expect("sid") = Some(sid.clone());
+        self.pending_startup_restore_session_id = None;
+        self.startup_restore_applied = true;
         if changed {
             self.load_session_surfaces(&sid, cx);
         } else {
             let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
             self.backend.request_thread(sid.clone(), t_gen);
         }
-        if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
-            self.center_mode = CenterMode::Home;
-            self.last_workspace_mode = CenterMode::Home;
-        } else if let Some(proj_id) = self
+        let should_persist = persist && !self.is_session_or_project_archived_for_persist(&sid);
+        let session_project_id = self
             .task_pane
             .read(cx)
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .and_then(|s| s.project_id.clone())
-        {
+            .and_then(|s| s.project_id.clone());
+        if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
+            self.preserved_session_id = None;
+            self.center_mode = CenterMode::Home;
+            self.last_workspace_mode = CenterMode::Home;
+        } else if let Some(proj_id) = session_project_id {
+            self.preserved_session_id = None;
             self.active_project_id = Some(proj_id.clone());
             self.sync_swarm_active_project(Some(proj_id.clone()));
             self.sync_self_improvement_project_scope();
@@ -19705,21 +19935,27 @@ impl DeskApp {
             self.task_pane.update(cx, |pane, _| {
                 pane.collapsed_projects.remove(&proj_id);
             });
-        } else if matches!(
-            self.center_mode,
-            CenterMode::Setup
-                | CenterMode::WorkspaceEmpty
-                | CenterMode::Confirm
-                | CenterMode::Bots
-                | CenterMode::Connections
-                | CenterMode::AgentConfig
-                | CenterMode::Schedule
-                | CenterMode::HealthStudio
-                | CenterMode::Reports
-                | CenterMode::Settings
-        ) {
-            self.center_mode = CenterMode::Home;
-            self.last_workspace_mode = CenterMode::Home;
+        } else {
+            self.preserved_session_id = should_persist.then(|| sid.clone());
+            if matches!(
+                self.center_mode,
+                CenterMode::Setup
+                    | CenterMode::WorkspaceEmpty
+                    | CenterMode::Confirm
+                    | CenterMode::Bots
+                    | CenterMode::Connections
+                    | CenterMode::AgentConfig
+                    | CenterMode::Schedule
+                    | CenterMode::HealthStudio
+                    | CenterMode::Reports
+                    | CenterMode::Settings
+            ) {
+                self.center_mode = CenterMode::Home;
+                self.last_workspace_mode = CenterMode::Home;
+            }
+        }
+        if should_persist {
+            self.persist_last_active_session(&sid);
         }
         self.sync_swarm_submit_guard();
         self.settle_thread_draft_owner(None, cx);
@@ -19737,6 +19973,44 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn follow_moved_chat(
+        &mut self,
+        moved: thread_pane::moved_chat::MovedSend,
+        to: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if moved
+            .intent
+            .is_none_or(|intent| intent.generation != generation)
+        {
+            return;
+        }
+        if moved.stop {
+            self.backend.interrupt_session(to.clone());
+        }
+        if self.is_session_or_project_archived_for_persist(&to) {
+            let scope = self.backend.draft_connection_scope(generation);
+            self.thread_pane.update(cx, |pane, _| {
+                pane.note_held(scope.as_ref(), [to.as_str()].into_iter());
+            });
+            return;
+        }
+        if self.active_session_id.as_deref() == Some(moved.from.as_ref())
+            && !self.show_new_session_modal
+            && self.is_workflow_chat()
+        {
+            self.select_session(to, cx);
+        }
+    }
+
+    fn home_chat_moved_here(&self, cx: &App) -> bool {
+        self.orchestrator_session_id
+            .as_deref()
+            .zip(self.active_session_id.as_deref())
+            .is_some_and(|(home, here)| self.thread_pane.read(cx).chat_leads_to(home, here))
+    }
+
     fn view_archived_session(&mut self, pid: &str, sid: &str, cx: &mut Context<Self>) {
         if self.center_mode == CenterMode::Project
             && self.active_project_id.as_deref() == Some(pid)
@@ -19744,7 +20018,7 @@ impl DeskApp {
         {
             self.search_return_focus = None;
             self.project_tab = ProjectTab::Chat;
-            self.select_session(sid.to_owned(), cx);
+            self.select_session_inner(sid.to_owned(), false, cx);
             self.thread_pane.update(cx, |pane, cx| {
                 pane.archive_project_id = Some(pid.to_owned());
                 pane.session_archived = true;
@@ -25915,6 +26189,169 @@ fn resolve_af_start_close_navigation(
     }
 }
 
+const LAST_ACTIVE_SESSION_FILE: &str = "last-active-session.json";
+const DESK_STATE_DIR_ENV: &str = "AGENTFLOW_DESK_STATE_DIR";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct LastActiveSessionRecord {
+    session_id: String,
+}
+
+fn non_empty_trimmed_os_path(raw: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let value = raw?;
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(trimmed));
+    }
+    Some(std::path::PathBuf::from(value))
+}
+
+static LAST_SESSION_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn session_meta_blocks_persist(
+    meta: &SessionModelMeta,
+    archived_project_ids: &HashSet<String>,
+) -> bool {
+    meta.archived
+        || meta
+            .project_id
+            .as_deref()
+            .is_some_and(|pid| archived_project_ids.contains(pid))
+}
+
+fn resolve_last_session_path_from(
+    state_dir_env: Option<&std::ffi::OsStr>,
+    explicit_home: Option<&std::path::Path>,
+    home_env: Option<&std::ffi::OsStr>,
+    allow_default_home: bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(home) = explicit_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(home.join(LAST_ACTIVE_SESSION_FILE));
+    }
+    if let Some(state_dir) = non_empty_trimmed_os_path(state_dir_env) {
+        return Some(state_dir.join(LAST_ACTIVE_SESSION_FILE));
+    }
+    if !allow_default_home {
+        return None;
+    }
+    let user_home = non_empty_trimmed_os_path(home_env)?;
+    Some(
+        user_home
+            .join(".agentflow-desk")
+            .join(LAST_ACTIVE_SESSION_FILE),
+    )
+}
+
+fn resolve_last_session_path(
+    explicit_home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    resolve_last_session_path_from(
+        std::env::var_os(DESK_STATE_DIR_ENV).as_deref(),
+        explicit_home,
+        std::env::var_os("HOME").as_deref(),
+        !cfg!(any(test, feature = "test-support")),
+    )
+}
+
+fn load_last_active_session(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let record = serde_json::from_str::<LastActiveSessionRecord>(&raw).ok()?;
+    let trimmed = record.session_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn save_last_active_session_atomic(
+    path: &std::path::Path,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("last-active-session.json must have a parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let payload = serde_json::to_vec_pretty(&LastActiveSessionRecord {
+        session_id: sid.to_string(),
+    })?;
+    let seq = LAST_SESSION_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".last-active-session.{}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        seq,
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&payload)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn resolve_restorable_startup_session(
+    sessions: &[desk_protocol::Session],
+    active_projects: &[ProjectOverview],
+    archived_project_ids: &HashSet<String>,
+    pending_archiving_session_ids: &HashSet<String>,
+    target_sid: &str,
+) -> Option<Option<String>> {
+    let session = sessions.iter().find(|s| s.id == target_sid)?;
+    if is_session_hidden_from_workspace(
+        session.archived_at.as_deref(),
+        &session.id,
+        pending_archiving_session_ids,
+    ) {
+        return None;
+    }
+    if format!("{:?}", session.status).eq_ignore_ascii_case("archived") {
+        return None;
+    }
+    if let Some(pid) = session.project_id.as_deref() {
+        if archived_project_ids.contains(pid) || !active_projects.iter().any(|p| p.id == pid) {
+            return None;
+        }
+        return Some(Some(pid.to_string()));
+    }
+    Some(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26437,6 +26874,7 @@ mod tests {
                 branch: None,
                 worktree_path: None,
                 status: "idle".to_string(),
+                archived: false,
             },
         );
         sessions_meta.insert(
@@ -26452,6 +26890,7 @@ mod tests {
                 branch: None,
                 worktree_path: None,
                 status: "idle".to_string(),
+                archived: false,
             },
         );
         let preserved_from_thread =
@@ -27768,6 +28207,7 @@ mod tests {
             branch: None,
             worktree_path: None,
             status: "idle".to_string(),
+            archived: false,
         };
         let claude_resolved = resolve_active_session_selection_with_source(
             &registry,
@@ -29965,6 +30405,7 @@ mod tests {
             branch: None,
             worktree_path: None,
             status: "idle".to_string(),
+            archived: false,
         }
     }
 
@@ -31123,5 +31564,197 @@ mod tests {
         prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, true);
         assert!(drafts.draft_for(&key).is_none());
         assert!(drafts.status_notice.is_none());
+    }
+
+    #[test]
+    fn last_session_path_respects_state_dir_explicit_home_and_test_isolation() {
+        use std::ffi::OsStr;
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            resolve_last_session_path_from(
+                Some(OsStr::new("/tmp/state-override")),
+                Some(Path::new("/tmp/explicit-home")),
+                Some(OsStr::new("/tmp/user-home")),
+                true,
+            ),
+            Some(PathBuf::from("/tmp/explicit-home/last-active-session.json"))
+        );
+        assert_eq!(
+            resolve_last_session_path_from(
+                Some(OsStr::new("/tmp/state-override")),
+                Some(Path::new("")),
+                Some(OsStr::new("/tmp/user-home")),
+                true,
+            ),
+            Some(PathBuf::from(
+                "/tmp/state-override/last-active-session.json"
+            ))
+        );
+        assert_eq!(
+            resolve_last_session_path_from(
+                Some(OsStr::new("   ")),
+                None,
+                Some(OsStr::new("/tmp/user-home")),
+                true,
+            ),
+            Some(PathBuf::from(
+                "/tmp/user-home/.agentflow-desk/last-active-session.json"
+            ))
+        );
+        assert_eq!(
+            resolve_last_session_path_from(None, None, Some(OsStr::new("/tmp/user-home")), true),
+            Some(PathBuf::from(
+                "/tmp/user-home/.agentflow-desk/last-active-session.json"
+            ))
+        );
+        assert_eq!(
+            resolve_last_session_path_from(None, None, Some(OsStr::new("/tmp/user-home")), false),
+            None
+        );
+    }
+
+    #[test]
+    fn session_meta_blocks_persist_for_archived_session_or_archived_project() {
+        let mut archived_projects = HashSet::new();
+        archived_projects.insert("p-arch".to_string());
+        let mut meta = pending_test_session_meta("claude");
+        meta.project_id = Some("p-active".to_string());
+        assert!(!session_meta_blocks_persist(&meta, &archived_projects));
+
+        meta.archived = true;
+        assert!(session_meta_blocks_persist(&meta, &archived_projects));
+
+        meta.archived = false;
+        meta.project_id = Some("p-arch".to_string());
+        assert!(session_meta_blocks_persist(&meta, &archived_projects));
+    }
+
+    #[test]
+    fn last_active_session_roundtrips_and_clears_atomically() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/af-i2703-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let path = dir.join(LAST_ACTIVE_SESSION_FILE);
+        save_last_active_session_atomic(&path, Some("sess-123")).expect("save");
+        assert_eq!(load_last_active_session(&path).as_deref(), Some("sess-123"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        save_last_active_session_atomic(&path, None).expect("clear");
+        assert_eq!(load_last_active_session(&path), None);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_restore_excludes_archived_sessions_and_archived_or_missing_projects() {
+        let mk_session = |id: &str, project_id: Option<&str>, archived_at: Option<&str>| {
+            let mut s: desk_protocol::Session = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "role": "pm",
+                "provider": "claude",
+                "status": "idle",
+                "purpose": "test",
+                "cwd": "/tmp",
+                "createdAt": "2026-12-26T00:00:00Z",
+                "updatedAt": "2026-12-26T00:00:00Z",
+                "projectId": project_id,
+                "archivedAt": archived_at,
+            }))
+            .expect("session json");
+            s.id = id.to_string();
+            s
+        };
+        let active_proj = ProjectOverview {
+            id: "p-active".into(),
+            name: "Active".into(),
+            branch: None,
+            is_af_managed: false,
+            held: false,
+            working_count: 0,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            primary_session_id: None,
+            tasks: Vec::new(),
+        };
+        let sessions = vec![
+            mk_session("s-active", Some("p-active"), None),
+            mk_session("s-standalone", None, None),
+            mk_session("s-archived", Some("p-active"), Some("2026-12-26T01:00:00Z")),
+            mk_session("s-in-archived-proj", Some("p-arch"), None),
+            mk_session("s-in-missing-proj", Some("p-gone"), None),
+        ];
+        let mut archived_projects = HashSet::new();
+        archived_projects.insert("p-arch".to_string());
+        let pending_archiving = HashSet::new();
+
+        assert_eq!(
+            resolve_restorable_startup_session(
+                &sessions,
+                &[active_proj.clone()],
+                &archived_projects,
+                &pending_archiving,
+                "s-active",
+            ),
+            Some(Some("p-active".to_string()))
+        );
+        assert_eq!(
+            resolve_restorable_startup_session(
+                &sessions,
+                &[active_proj.clone()],
+                &archived_projects,
+                &pending_archiving,
+                "s-standalone",
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            resolve_restorable_startup_session(
+                &sessions,
+                &[active_proj.clone()],
+                &archived_projects,
+                &pending_archiving,
+                "s-archived",
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_restorable_startup_session(
+                &sessions,
+                &[active_proj.clone()],
+                &archived_projects,
+                &pending_archiving,
+                "s-in-archived-proj",
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_restorable_startup_session(
+                &sessions,
+                &[active_proj],
+                &archived_projects,
+                &pending_archiving,
+                "s-in-missing-proj",
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_restorable_startup_session(
+                &sessions,
+                &[],
+                &archived_projects,
+                &pending_archiving,
+                "s-deleted",
+            ),
+            None
+        );
     }
 }

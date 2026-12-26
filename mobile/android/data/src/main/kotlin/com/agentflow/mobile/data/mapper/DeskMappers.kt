@@ -256,6 +256,10 @@ object DeskMappers {
         attachmentSha256s = dto.attachmentSha256s.toImmutableList(),
         threadId = dto.threadId?.takeIf { it.isNotBlank() },
         payloadSha256 = dto.payloadSha256,
+        wireJson = dto.wire?.toString(),
+        unlistedChannelName = dto.kind.trim().takeIf { name ->
+            name.isNotEmpty() && ExternalConnectorKind.entries.none { it.wire.equals(name, ignoreCase = true) }
+        },
     )
 
     fun mapBrowserCapability(capabilities: List<BotCapabilityDto>): BotBrowserCapabilityState {
@@ -490,6 +494,10 @@ object DeskMappers {
     ): List<BoardCard> {
         val cards = mutableListOf<BoardCard>()
         approvals.forEach { item ->
+            if (item.stoppedRun) {
+                cards += stoppedRunBoardCard(item, nowMs)
+                return@forEach
+            }
             val remainingMin = ((item.expiresAtEpochMs - nowMs) / 60_000L).coerceAtLeast(0)
             val biometric = if (item.descriptor.actionClass.requiresBiometric) " · 지문 인증 필수" else ""
             val waited = if (item.createdAtEpochMs > 0) {
@@ -1245,7 +1253,7 @@ object DeskMappers {
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
                     genuiBlocks = coreBlocks.map { it.result }.toImmutableList(),
-                    renderedFenceIndices = coreBlocks.map { it.fenceIndex }.toImmutableList(),
+                    renderedFenceIndices = coreBlocks.filter { it.stripFence }.map { it.fenceIndex }.toImmutableList(),
                 )
             }
             "error" -> {

@@ -1027,7 +1027,7 @@ export const AnySecretKey = z.union([SecretKey, ProviderSecretKey]);
 export type AnySecretKey = z.infer<typeof AnySecretKey>;
 
 export const SecretsStatus = z.object({
-  backend: z.enum(["keyring", "memory", "file"]),
+  backend: z.union([z.enum(["keyring", "memory", "file"]), z.string()]),
   keys: z.array(z.object({ key: SecretKey, set: z.boolean() })),
   providerKeys: z.array(z.object({ key: ProviderSecretKey, set: z.boolean() })).optional(),
 });

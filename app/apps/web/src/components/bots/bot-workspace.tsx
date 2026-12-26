@@ -7119,6 +7119,7 @@ export function BotWorkspace({
                     botId={activeBot.botId}
                     estopActive={estopActive}
                     bootHold={bootHold}
+                    skillsState={botPinnedSkillsState}
                     availableSkills={availableBotSkills
                       .filter(
                         (sk): sk is BotSlashEntry & { readonly skillId: string } =>

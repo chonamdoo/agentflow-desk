@@ -3,6 +3,7 @@ use super::{
     score, skill_hash,
 };
 use af_desk_db::ProjectRecord;
+use af_protocol::providers::ProviderId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,11 +90,67 @@ fn idle(db: &DeskDb, pid: &str, minutes: u16, now: DateTime<Utc>) -> Outcome<boo
 }
 
 pub(super) fn repeated(db: &DeskDb, pid: &str, provider: Provider) -> Outcome<Option<String>> {
-    db.with_conn(|conn|{
-        let mut stmt=conn.prepare("SELECT t.id,t.status FROM turns t JOIN sessions s ON t.session_id=s.id WHERE s.project_id=?1 AND s.provider=?2 AND s.archived_at IS NULL ORDER BY t.started_at DESC,t.rowid DESC LIMIT 2")?;
-        let rows=stmt.query_map((pid,provider.id()),|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
-        Ok((rows.len()==2 && rows.iter().all(|(_,s)|s=="failed")).then(||digest(&rows)))
-    }).map_err(|_|"storage_error")
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT t.id,t.status FROM turns t JOIN sessions s ON t.session_id=s.id WHERE s.project_id=?1 AND s.provider=?2 AND s.archived_at IS NULL ORDER BY t.started_at DESC,t.rowid DESC LIMIT 2",
+        )?;
+        let rows = stmt
+            .query_map((pid, provider.id()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((rows.len() == 2 && rows.iter().all(|(_, s)| s == "failed")).then(|| digest(&rows)))
+    })
+    .map_err(|_| "storage_error")
+}
+
+pub(super) fn confirmed_failures(
+    db: &DeskDb,
+    pid: &str,
+    provider: Provider,
+) -> Outcome<BTreeMap<String, i64>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT p.id, \
+                    COALESCE(NULLIF(TRIM(json_extract(p.payload_json, '$.failedProvider')), ''), s.provider), \
+                    CASE \
+                        WHEN typeof(json_extract(p.payload_json, '$.reportCount')) = 'integer' \
+                        THEN CAST(json_extract(p.payload_json, '$.reportCount') AS INTEGER) \
+                        ELSE 1 \
+                    END \
+             FROM self_improvement_proposals p \
+             LEFT JOIN sessions s \
+               ON s.id = json_extract(p.payload_json, '$.sourceSessionId') \
+              AND s.project_id = p.project_id \
+             WHERE p.project_id = ?1 \
+               AND p.kind = 'impossible_task' \
+               AND p.status = 'proposed' \
+               AND json_extract(p.payload_json, '$.reasonCategory') IN ('verification_gap', 'real_model_limit') \
+               AND COALESCE(json_extract(p.payload_json, '$.authorId'), '') <> 'system:review_cap' \
+             ORDER BY p.id ASC",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt
+            .query_map((pid,), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw_provider, report_count) in rows {
+            let matched = raw_provider
+                .as_deref()
+                .and_then(ProviderId::resolve)
+                .is_some_and(|resolved| resolved == provider.0);
+            if matched {
+                out.insert(id, report_count.max(1));
+            }
+        }
+        Ok(out)
+    })
+    .map_err(|_| "storage_error")
 }
 
 #[derive(Serialize)]
@@ -304,10 +361,25 @@ fn signals_with(
         {
             signals.models.insert(p, names.clone());
         }
-        if state.config.on_failure
-            && let Some(key) = repeated(db, pid, p)?
-        {
-            signals.failures.insert(p, key);
+        if state.config.on_failure {
+            if let Some(key) = repeated(db, pid, p)? {
+                signals.failures.insert(p, key);
+            }
+            let mut confirmed_map = state
+                .signals
+                .confirmed_failures
+                .get(&p)
+                .cloned()
+                .unwrap_or_default();
+            for (id, count) in confirmed_failures(db, pid, p)? {
+                confirmed_map
+                    .entry(id)
+                    .and_modify(|prev| *prev = (*prev).max(count))
+                    .or_insert(count);
+            }
+            if !confirmed_map.is_empty() {
+                signals.confirmed_failures.insert(p, confirmed_map);
+            }
         }
     }
     Ok(signals)
@@ -502,6 +574,7 @@ fn access_with_mode(
                 && state.has_cli_state()
             {
                 next.failures = state.signals.failures.clone();
+                next.confirmed_failures = state.signals.confirmed_failures.clone();
                 if state.config.enabled {
                     state.observe(next);
                 } else {

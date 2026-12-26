@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
 const env = (name: string) => {
@@ -93,7 +97,9 @@ test("archive a session from the sidebar, find it under archived, unarchive it, 
   });
 
   await test.step("unarchive brings it back to the sidebar", async () => {
-    await page.getByRole("button", { name: `Unarchive ${title}` }).click();
+    await page
+      .getByRole("button", { name: new RegExp(`^(?:Unarchive|보관 해제) ${title}$`) })
+      .click();
     await expect(page.getByText("Session restored to the sidebar")).toBeVisible();
     await expect(row).toBeVisible();
     await expect(page.locator("main").getByText(title)).toHaveCount(0);
@@ -152,4 +158,132 @@ test("archive a session from the sidebar, find it under archived, unarchive it, 
       await otherContext.close();
     }
   });
+});
+
+test("archived Korean list hides unarchive on PM rows, opens archived PM, and keeps 3-button rows within narrow widths", async ({
+  page,
+}) => {
+  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  await api(page, "POST", "/setup/complete");
+  await api(page, "PATCH", "/settings", { appearance: { language: "ko", theme: "light" } });
+  const repo = env("CODEDEN_E2E_REPO");
+  const project = await projectId(page);
+  const evidenceDir = process.env.AF_EVIDENCE_DIR;
+  if (evidenceDir) {
+    mkdirSync(evidenceDir, { recursive: true });
+  }
+
+  const parent = mkdtempSync(join(tmpdir(), "af-e2e-arch-row-"));
+  const worktreePath = join(parent, "wt");
+  const branch = `e2e-arch-row-${Date.now()}`;
+  execFileSync("git", ["worktree", "add", "-b", branch, worktreePath], {
+    cwd: repo,
+    stdio: "pipe",
+  });
+
+  try {
+    const pm = await api<{ session: { id: string } }>(
+      page,
+      "POST",
+      `/orchestration/projects/${encodeURIComponent(project)}/pm`,
+      {},
+    );
+    await api(page, "POST", `/sessions/${pm.session.id}/archive`, {});
+
+    const wtTitle = `보관 워크트리 작업 제목 확인용 긴 이름 ${Date.now()}`;
+    const wt = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+      projectId: project,
+      role: "agent",
+      provider: "codex",
+      purpose: wtTitle,
+      workKey: `task:e2e-arch-wt-${Date.now()}`,
+      worktreePath,
+      owned: true,
+      managed: true,
+      origin: "desk_created",
+      worktreeOrigin: "desk_created",
+    });
+    expect(wt.status).toBe("started");
+    await api(page, "POST", `/sessions/${wt.sessionId}/archive`, { force: true });
+
+    await page.evaluate(() => {
+      localStorage.setItem("codeden.locale", JSON.stringify({ state: { lang: "ko" }, version: 0 }));
+    });
+    const archivedUrl = `${env("CODEDEN_E2E_URL")}/projects/${encodeURIComponent(project)}?tab=work&archived=true`;
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.goto(archivedUrl);
+
+    const pmRow = page.locator(`[data-session-id="${pm.session.id}"]`);
+    const wtRow = page.locator(`[data-session-id="${wt.sessionId}"]`);
+    await expect(pmRow).toBeVisible();
+    await expect(wtRow).toBeVisible();
+
+    await expect(pmRow.getByText("읽기 전용")).toBeVisible();
+    await expect(pmRow.getByRole("link", { name: /^열기 / })).toBeVisible();
+    await expect(pmRow.getByRole("button", { name: /^보관 해제 / })).toHaveCount(0);
+
+    await expect(wtRow.getByTestId(`review-worktree-removal-${wt.sessionId}`)).toBeVisible();
+    await expect(wtRow.getByRole("link", { name: /^열기 / })).toBeVisible();
+    await expect(wtRow.getByRole("button", { name: /^보관 해제 / })).toBeVisible();
+
+    const checkRowLayout = async (width: number) => {
+      await page.setViewportSize({ width, height: 844 });
+      await expect(wtRow).toBeVisible();
+      const metrics = await wtRow.evaluate((el) => {
+        const titleLink = el.querySelector('a[href*="/sessions/"]');
+        const titleWidth = titleLink ? titleLink.getBoundingClientRect().width : 0;
+        const rowOverflow = el.scrollWidth - el.clientWidth;
+        const docOverflow =
+          document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        return { titleWidth, rowOverflow, docOverflow };
+      });
+      expect(metrics.rowOverflow, `row overflow at ${width}px`).toBe(0);
+      expect(metrics.docOverflow, `doc overflow at ${width}px`).toBe(0);
+      expect(metrics.titleWidth, `title width at ${width}px`).toBeGreaterThan(80);
+    };
+
+    await checkRowLayout(320);
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "archived-light-320.png") });
+    }
+    await checkRowLayout(360);
+    await checkRowLayout(390);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "archived-light-1440.png") });
+    }
+
+    await api(page, "PATCH", "/settings", { appearance: { language: "ko", theme: "dark" } });
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.goto(archivedUrl);
+    await expect(wtRow).toBeVisible();
+    await expect(page.locator("html")).toHaveClass(/dark/);
+    await checkRowLayout(320);
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "archived-dark-320.png") });
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "archived-dark-1440.png") });
+    }
+
+    await pmRow.getByRole("link", { name: /^열기 / }).click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${pm.session.id}`));
+  } finally {
+    try {
+      execFileSync("git", ["worktree", "remove", "--force", worktreePath], {
+        cwd: repo,
+        stdio: "pipe",
+      });
+    } catch {}
+    try {
+      execFileSync("git", ["branch", "-D", branch], { cwd: repo, stdio: "pipe" });
+    } catch {}
+    try {
+      rmSync(parent, { recursive: true, force: true });
+    } catch {}
+    await api(page, "PATCH", "/settings", { appearance: { language: "en", theme: "light" } });
+  }
 });

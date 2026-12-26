@@ -40,6 +40,7 @@ export const TurnFileEvidence = z.object({
 export const AssistantGenuiBlock = z.object({
   blockId: z.string(),
   fenceIndex: z.int().nonnegative(),
+  presentation: z.string().optional(),
   block: z.record(z.string(), JsonValue),
   a2ui: z.record(z.string(), JsonValue).optional(),
 });

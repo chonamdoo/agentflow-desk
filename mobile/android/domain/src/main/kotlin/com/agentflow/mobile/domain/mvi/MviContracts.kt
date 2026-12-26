@@ -39,6 +39,8 @@ import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.McpPreviewServer
+import com.agentflow.mobile.core.model.OutboundSendCard
+import com.agentflow.mobile.core.model.OutboundSendResult
 import com.agentflow.mobile.core.model.PairingParseResult
 import com.agentflow.mobile.core.model.PairingSas
 import com.agentflow.mobile.core.model.PairingPayload
@@ -158,6 +160,7 @@ data class InboxUiState(
     val lastOutcome: ApprovalOutcome? = null,
     val rejectDraftById: Map<String, String> = emptyMap(),
     val errorMessage: String? = null,
+    val outboundSends: Map<String, OutboundSendCard> = emptyMap(),
 )
 
 sealed interface InboxUiIntent {
@@ -174,6 +177,10 @@ sealed interface InboxUiIntent {
     data class RequestDecision(val item: BotApprovalItem, val scope: ApprovalScopeChoice) : InboxUiIntent
     data class DecisionCompleted(val outcome: ApprovalOutcome) : InboxUiIntent
     data class DecisionFailed(val approvalId: String, val message: String) : InboxUiIntent
+    data class OutboundSendApproved(val approvalId: String) : InboxUiIntent
+    data class OutboundSendSettled(val approvalId: String, val result: OutboundSendResult) : InboxUiIntent
+    data class CheckOutboundSend(val approvalId: String) : InboxUiIntent
+    data class OpenOutboundSendRetry(val approvalId: String) : InboxUiIntent
 }
 
 sealed interface InboxUiEffect {
@@ -183,6 +190,10 @@ sealed interface InboxUiEffect {
         val scope: ApprovalScopeChoice,
         val rejectionReason: String?,
     ) : InboxUiEffect
+    data class ExecuteOutboundSend(val item: BotApprovalItem, val needsApproval: Boolean) : InboxUiEffect
+    data class CheckOutboundSend(val item: BotApprovalItem) : InboxUiEffect
+    data class OpenApproval(val approvalId: String) : InboxUiEffect
+    data object RefreshApprovals : InboxUiEffect
     data class ShowMessage(
         val message: String,
         val isRefusal: Boolean,
@@ -220,6 +231,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                         isLoading = false,
                         approvals = intent.items,
                         awaitingSnapshotIds = state.awaitingSnapshotIds.intersect(activeIds),
+                        outboundSends = OutboundSendReducer.loaded(state, activeIds),
                         errorMessage = (state.readState as? ApprovalScreenReadState.Error)?.message,
                     ),
                 )
@@ -248,10 +260,15 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
             is InboxUiIntent.UpdateRejectDraft -> Reduction(
                 state.copy(rejectDraftById = state.rejectDraftById + (intent.approvalId to intent.reason)),
             )
+            is InboxUiIntent.OutboundSendApproved -> OutboundSendReducer.approved(state, intent.approvalId)
+            is InboxUiIntent.OutboundSendSettled -> OutboundSendReducer.settled(state, intent.approvalId, intent.result)
+            is InboxUiIntent.CheckOutboundSend -> OutboundSendReducer.checkAgain(state, intent.approvalId)
+            is InboxUiIntent.OpenOutboundSendRetry -> OutboundSendReducer.openRetry(state, intent.approvalId)
             is InboxUiIntent.RequestDecision -> {
                 val approvalId = intent.item.approvalId
                 val actionClass = intent.item.descriptor.actionClass
                 when {
+                    OutboundSendReducer.handles(intent) -> OutboundSendReducer.request(state, intent.item)
                     approvalId in state.pendingApprovalIds ||
                         approvalId in state.awaitingSnapshotIds ||
                         approvalId in state.terminalApprovalIds -> Reduction(state)
@@ -301,6 +318,16 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                         awaitingSnapshotIds = nextAwaiting,
                         terminalApprovalIds = nextTerminal,
                         lastOutcome = intent.outcome,
+                        outboundSends = when {
+                            intent.outcome.accepted -> OutboundSendReducer.without(
+                                state.outboundSends,
+                                setOf(intent.outcome.approvalId),
+                            )
+                            isTerminalConflict && state.outboundSends[intent.outcome.approvalId]
+                                ?.let { !it.approved && !it.isBusy } == true ->
+                                state.outboundSends - intent.outcome.approvalId
+                            else -> state.outboundSends
+                        },
                     ),
                     listOf(
                         InboxUiEffect.ShowMessage(

@@ -278,6 +278,324 @@ fn failure_requires_two_consecutive_failed_turns_from_the_same_provider() {
 }
 
 #[test]
+fn user_confirmed_failures_trigger_evaluation_monotonically_without_false_retriggers() {
+    use af_desk_db::write_sessions::TurnOrigin;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    let pid = db
+        .create_project(&json!({"name":"Confirmed","path":dir}))
+        .unwrap()
+        .0
+        .id;
+    let sid = db
+        .create_session(
+            &json!({"projectId":pid,"title":"CompletedTurn","provider":"claude"}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .unwrap()
+        .0
+        .id;
+    let completed = db
+        .append_session_turn_message(
+            &sid,
+            "messages",
+            &json!({"text":"normal task"}),
+            TurnOrigin::Host,
+        )
+        .unwrap();
+    db.complete_session_turn(
+        &sid,
+        completed["threadId"].as_str().unwrap(),
+        completed["turnId"].as_str().unwrap(),
+        "looks finished",
+        None,
+        None,
+    )
+    .unwrap();
+    let observe =
+        || evaluation_store::confirmed_failures(&db, &pid, Provider(ProviderId::Claude)).unwrap();
+    assert!(observe().is_empty());
+
+    db.record_impossible_task(
+        &pid,
+        "imp-unclear",
+        Some("dedup-unclear"),
+        &json!({
+            "asked": "ambiguous prompt",
+            "wentWrong": "needed clarification",
+            "reasonCategory": "unclear_request",
+            "failedProvider": "claude",
+            "sourceSessionId": sid,
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    db.record_impossible_task(
+        &pid,
+        "imp-review-cap",
+        Some("dedup-review-cap"),
+        &json!({
+            "asked": "auto review cap",
+            "wentWrong": "round cap hit",
+            "reasonCategory": "verification_gap",
+            "failedProvider": "claude",
+            "authorId": "system:review_cap",
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    assert!(observe().is_empty());
+
+    db.record_impossible_task(
+        &pid,
+        "imp-draft",
+        Some("dedup-draft"),
+        &json!({
+            "asked": "unconfirmed draft",
+            "wentWrong": "model limit",
+            "reasonCategory": "real_model_limit",
+            "failedProvider": "claude",
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE self_improvement_proposals SET status = 'draft' WHERE project_id = ?1 AND id = 'imp-draft'",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(observe().is_empty());
+
+    db.record_impossible_task(
+        &pid,
+        "imp-gap-1",
+        Some("dedup-gap-1"),
+        &json!({
+            "asked": "secret raw prompt",
+            "wentWrong": "missed edge case after normal exit",
+            "reasonCategory": "verification_gap",
+            "sourceSessionId": sid,
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-12-26T00:00:00Z' WHERE id = ?1",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let active_after_archive = observe();
+    assert_eq!(active_after_archive.get("imp-gap-1"), Some(&1));
+    assert!(
+        evaluation_store::confirmed_failures(&db, &pid, Provider(ProviderId::Agy))
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut cfg = fixture().config;
+    cfg.idle_minutes = 1;
+    let bundles = || evaluation_store::Bundles {
+        skill: Ok("skill-v1".into()),
+        qa: Ok("qa-v1".into()),
+    };
+    let read =
+        || evaluation_store::access_with(&dir, &db, &pid, Signals::default(), None, false, bundles);
+    let save = |rev, config| {
+        evaluation_store::access_with(
+            &dir,
+            &db,
+            &pid,
+            Signals::default(),
+            Some(Request {
+                revision: rev,
+                action: Action::Save { config },
+            }),
+            false,
+            bundles,
+        )
+    };
+    let tick =
+        || evaluation_store::access_with(&dir, &db, &pid, Signals::default(), None, true, bundles);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    save(0, cfg).unwrap();
+    tick().unwrap();
+    let used_after_enable = read().unwrap()["used"].as_u64().unwrap();
+    assert_eq!(used_after_enable, 1);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE self_improvement_proposals \
+             SET lesson = 'metadata edit', updated_at = '2099-01-01T00:00:00Z' \
+             WHERE project_id = ?1 AND id = 'imp-gap-1'",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    tick().unwrap();
+    assert_eq!(read().unwrap()["used"].as_u64().unwrap(), used_after_enable);
+
+    db.record_impossible_task(
+        &pid,
+        "imp-gap-2",
+        Some("dedup-gap-2"),
+        &json!({
+            "asked": "second confirmed failure",
+            "wentWrong": "wrong result",
+            "reasonCategory": "real_model_limit",
+            "failedProvider": "claude",
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    tick().unwrap();
+    let used_after_second = read().unwrap()["used"].as_u64().unwrap();
+    assert_eq!(used_after_second, used_after_enable + 1);
+    assert_eq!(read().unwrap()["history"][0]["reason"], "failure");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE self_improvement_proposals SET status = 'dismissed' \
+             WHERE project_id = ?1 AND id = 'imp-gap-2'",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    tick().unwrap();
+    assert_eq!(read().unwrap()["used"].as_u64().unwrap(), used_after_second);
+
+    db.record_impossible_task(
+        &pid,
+        "imp-gap-1",
+        Some("dedup-gap-1"),
+        &json!({
+            "asked": "secret raw prompt",
+            "wentWrong": "reproduced again",
+            "reasonCategory": "verification_gap",
+            "sourceSessionId": sid,
+            "provenance": "client",
+        }),
+    )
+    .unwrap();
+    tick().unwrap();
+    let used_after_repeat = read().unwrap()["used"].as_u64().unwrap();
+    assert_eq!(used_after_repeat, used_after_second + 1);
+    assert_eq!(read().unwrap()["history"][0]["reason"], "failure");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET archived_at = NULL, updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..2 {
+        let t = db
+            .append_session_turn_message(
+                &sid,
+                "messages",
+                &json!({"text":"task"}),
+                TurnOrigin::Host,
+            )
+            .unwrap();
+        db.fail_session_turn(
+            &sid,
+            t["threadId"].as_str().unwrap(),
+            t["turnId"].as_str().unwrap(),
+            "turn_timeout",
+            "timeout",
+            None,
+        )
+        .unwrap();
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    tick().unwrap();
+    let used_after_two_failures = read().unwrap()["used"].as_u64().unwrap();
+    assert_eq!(used_after_two_failures, used_after_repeat + 1);
+
+    let ok_turn = db
+        .append_session_turn_message(
+            &sid,
+            "messages",
+            &json!({"text":"recovered"}),
+            TurnOrigin::Host,
+        )
+        .unwrap();
+    db.complete_session_turn(
+        &sid,
+        ok_turn["threadId"].as_str().unwrap(),
+        ok_turn["turnId"].as_str().unwrap(),
+        "ok",
+        None,
+        None,
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    tick().unwrap();
+    assert_eq!(
+        read().unwrap()["used"].as_u64().unwrap(),
+        used_after_two_failures
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE self_improvement_proposals \
+             SET payload_json = json_set(payload_json, '$.reportCount', 'not-an-int') \
+             WHERE project_id = ?1 AND id = 'imp-gap-1'",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(observe().get("imp-gap-1"), Some(&1));
+
+    let mut prev = Signals::default();
+    let mut curr = Signals::default();
+    let mut prev_map = BTreeMap::new();
+    prev_map.insert("imp-gap-1".to_string(), 1);
+    let mut curr_map = BTreeMap::new();
+    curr_map.insert("imp-gap-1".to_string(), 2);
+    prev.confirmed_failures
+        .insert(Provider(ProviderId::Claude), prev_map);
+    curr.confirmed_failures
+        .insert(Provider(ProviderId::Claude), curr_map);
+    assert!(curr.has_new_confirmed_failure(&prev));
+    assert!(!prev.has_new_confirmed_failure(&curr));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn approved_import_reserves_the_final_slot_across_idle_ticks() {
     let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&dir).unwrap();

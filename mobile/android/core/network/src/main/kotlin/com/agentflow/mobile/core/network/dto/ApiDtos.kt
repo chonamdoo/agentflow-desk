@@ -157,6 +157,7 @@ data class BotApprovalDto(
     val expiresAt: JsonPrimitive? = null,
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
     val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
@@ -180,9 +181,18 @@ data class NeedsYouCardDto(
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
     val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
+    val source: String = "",
+    val status: String = "",
+    val actionId: String = "",
+    val actionClass: String = "write_external",
+    val reversible: Boolean = true,
+    val tainted: Boolean = false,
+    val createdAt: JsonPrimitive? = null,
+    val expiresAt: JsonPrimitive? = null,
 )
 
 @Serializable
@@ -641,6 +651,7 @@ data class ProviderDescriptorDto(
     val displayName: String = "",
     val aliases: List<String> = emptyList(),
     val loginCommand: String? = null,
+    val capabilities: ProviderAccountCapabilitiesDto = ProviderAccountCapabilitiesDto(),
 )
 
 @Serializable
@@ -1506,6 +1517,8 @@ data class OutboundSendPreviewDto(
     val attachmentSha256s: List<String> = emptyList(),
     val threadId: String? = null,
     val payloadSha256: String = "",
+    @SerialName(OUTBOUND_SEND_PREVIEW_WIRE_KEY)
+    val wire: JsonObject? = null,
 )
 
 @Serializable

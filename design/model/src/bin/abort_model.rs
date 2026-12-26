@@ -1,3 +1,5 @@
+#[path = "abort_model/d22_orchestration.rs"]
+mod d22_orchestration;
 #[path = "abort_model/subagent.rs"]
 mod subagent;
 #[path = "abort_model/web_stop.rs"]
@@ -4415,6 +4417,8 @@ fn main() -> ExitCode {
     allok &= subagent::check(tr);
     println!();
     allok &= web_stop::check(tr);
+    println!();
+    allok &= d22_orchestration::check(tr);
     println!();
     println!(
         "결과: {}",

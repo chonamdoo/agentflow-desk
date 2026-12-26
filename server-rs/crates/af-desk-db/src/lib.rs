@@ -92,9 +92,19 @@ pub mod tool_schema;
 pub use af_desk_db_core::types;
 pub use af_desk_db_core::validation;
 #[cfg(test)]
+mod approved_recall_tests;
+#[cfg(test)]
+mod archived_turns_tests;
+#[cfg(test)]
 mod budget_alerts_tests;
 #[cfg(test)]
+mod conversation_recall_tests;
+#[cfg(test)]
+mod derived_sessions_tests;
+#[cfg(test)]
 mod factory_tests;
+#[cfg(test)]
+mod memory_scope_tests;
 #[cfg(test)]
 mod personal_assist_tests;
 #[cfg(test)]
@@ -104,16 +114,36 @@ mod personal_drafts_tests;
 #[cfg(test)]
 mod personal_safety_tests;
 #[cfg(test)]
+mod pm_swarm_tests;
+#[cfg(test)]
+mod pm_swarm_work_tests;
+#[cfg(test)]
+mod restart_cut_tests;
+#[cfg(test)]
 mod self_improvement_tests;
+#[cfg(test)]
+mod session_lifecycle_tests;
+#[cfg(test)]
+mod session_purge_tests;
+#[cfg(test)]
+mod session_tool_approvals_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
 mod starter_issues_tests;
 #[cfg(test)]
 mod storage_maintenance_tests;
+#[cfg(test)]
+mod subagent_stop_tests;
+#[cfg(test)]
+mod tool_call_items_tests;
 pub mod work_items;
+#[cfg(test)]
+mod work_items_tests;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;
+#[cfg(test)]
+mod worktree_claims_tests;
 pub mod write;
 pub mod write_bots;
 pub mod write_realtime;

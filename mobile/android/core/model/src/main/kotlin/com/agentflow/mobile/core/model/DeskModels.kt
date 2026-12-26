@@ -172,6 +172,8 @@ data class BotApprovalItem(
     val summary: ApprovalSummary? = null,
     val sendPreview: OutboundSendPreview? = null,
     val skillScript: SkillScriptApproval? = null,
+    val stoppedRun: Boolean = false,
+    val awaitingSend: Boolean = false,
 )
 
 @Serializable
@@ -256,7 +258,12 @@ data class OutboundSendPreview(
     val attachmentSha256s: ImmutableList<String> = persistentListOf(),
     val threadId: String? = null,
     val payloadSha256: String,
-)
+    val wireJson: String? = null,
+    val unlistedChannelName: String? = null,
+) {
+    val channelLabelKo: String
+        get() = unlistedChannelName ?: kind.labelKo
+}
 
 @Immutable
 data class BotRoutineSummary(
@@ -493,6 +500,7 @@ data class ApprovalDecision(
     val policyEpoch: Int = 0,
     /** Approving financial or destructive work needs a server challenge signed by the biometric-bound key before dispatch. */
     val needsBiometricChallenge: Boolean = false,
+    val stoppedRun: StoppedRunTarget? = null,
 )
 
 @Serializable
@@ -502,6 +510,7 @@ data class ApprovalOutcome(
     val exitCode: AfExitCode,
     val awaitingSnapshot: Boolean,
     val detail: String,
+    val errorCode: String? = null,
 )
 
 @Serializable

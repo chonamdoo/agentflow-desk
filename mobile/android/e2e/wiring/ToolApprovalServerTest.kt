@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.sendsNothing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -250,12 +251,14 @@ class ToolApprovalServerTest : WiringServerCase() {
             override suspend fun sign(request: BiometricSignRequest): Result<String> =
                 Result.failure(IllegalStateException("skill script approval does not require biometric"))
         }
+        val approvals = ApprovalRepositoryImpl(hosts, api, noBiometric, ledger)
         val inboxVm = InboxViewModel(
-            ResolveApprovalUseCase(ApprovalRepositoryImpl(hosts, api, noBiometric, ledger)),
+            ResolveApprovalUseCase(approvals),
             feed,
             ledger,
             hosts,
             SessionExpiry(),
+            sendsNothing(approvals),
         )
         var currentItem by mutableStateOf<BotApprovalItem?>(null)
         compose.setContent {
