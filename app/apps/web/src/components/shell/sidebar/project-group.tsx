@@ -348,11 +348,9 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             className={cn(rowClassName, "group/task gap-1 pr-1")}
           >
             <Link
-              to="/projects/$projectId"
-              params={{ projectId }}
-              search={{ tab: "work" }}
+              to="/sessions/$sessionId"
+              params={{ sessionId }}
               title={task.tooltip}
-              data-sidebar-row=""
               data-testid={`sidebar-project-task-${task.id}`}
               data-active={active ? "true" : undefined}
               className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
