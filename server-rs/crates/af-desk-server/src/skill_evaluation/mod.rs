@@ -661,16 +661,14 @@ pub(super) async fn handle(
     let observed = discovery(ctx.model_discovery);
     let allow_get_write =
         ctx.host_state.current_mode() == HostMode::Normal && !is_class_b_disabled();
+    let mode = match request {
+        Some(req) => evaluation_store::AccessMode::Request(req),
+        None => evaluation_store::AccessMode::Read {
+            persist_drift: allow_get_write,
+        },
+    };
     let result = tokio::task::spawn_blocking(move || {
-        evaluation_store::access_for_mode(
-            &dir,
-            &db,
-            &pid,
-            observed,
-            request,
-            false,
-            allow_get_write,
-        )
+        evaluation_store::access_for_mode(&dir, &db, &pid, observed, mode)
     })
     .await
     .unwrap_or(Err("storage_error"));

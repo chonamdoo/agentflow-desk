@@ -2449,21 +2449,53 @@ fn get_drift_preserves_failures_and_respects_read_only_mode() {
     let rev = approved["revision"].as_u64().unwrap();
     let plan_id = approved["planId"].as_str().unwrap().to_owned();
 
-    let masked =
-        evaluation_store::access_for_mode(&dir, &db, &pid, v2.clone(), None, false, false).unwrap();
+    let masked = evaluation_store::access_for_mode(
+        &dir,
+        &db,
+        &pid,
+        v2.clone(),
+        evaluation_store::AccessMode::Read {
+            persist_drift: false,
+        },
+    )
+    .unwrap();
     assert_eq!(masked["revision"], rev);
     assert!(masked["plan"].is_null());
-    let still_open =
-        evaluation_store::access_for_mode(&dir, &db, &pid, v1.clone(), None, false, false).unwrap();
+    let still_open = evaluation_store::access_for_mode(
+        &dir,
+        &db,
+        &pid,
+        v1.clone(),
+        evaluation_store::AccessMode::Read {
+            persist_drift: false,
+        },
+    )
+    .unwrap();
     assert_eq!(still_open["revision"], rev);
     assert_eq!(still_open["planId"], plan_id);
 
-    let retired =
-        evaluation_store::access_for_mode(&dir, &db, &pid, v2, None, false, true).unwrap();
+    let retired = evaluation_store::access_for_mode(
+        &dir,
+        &db,
+        &pid,
+        v2,
+        evaluation_store::AccessMode::Read {
+            persist_drift: true,
+        },
+    )
+    .unwrap();
     assert_eq!(retired["revision"], rev + 1);
     assert!(retired["plan"].is_null());
-    let no_revival =
-        evaluation_store::access_for_mode(&dir, &db, &pid, v1, None, false, true).unwrap();
+    let no_revival = evaluation_store::access_for_mode(
+        &dir,
+        &db,
+        &pid,
+        v1,
+        evaluation_store::AccessMode::Read {
+            persist_drift: true,
+        },
+    )
+    .unwrap();
     assert_eq!(no_revival["revision"], rev + 1);
     assert!(no_revival["plan"].is_null());
 

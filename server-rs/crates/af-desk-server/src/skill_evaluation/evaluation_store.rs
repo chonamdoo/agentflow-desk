@@ -340,6 +340,12 @@ fn view_signals(
     Some(current)
 }
 
+pub(super) enum AccessMode {
+    Automatic,
+    Request(Request),
+    Read { persist_drift: bool },
+}
+
 pub(super) fn access(
     dir: &Path,
     db: &DeskDb,
@@ -348,15 +354,14 @@ pub(super) fn access(
     request: Option<Request>,
     automatic: bool,
 ) -> Outcome<Value> {
-    access_for_mode(
-        dir,
-        db,
-        pid,
-        discovered,
-        request,
-        automatic,
-        !crate::mcp_schema_compat::is_class_b_disabled(),
-    )
+    let mode = match (request, automatic) {
+        (Some(req), _) => AccessMode::Request(req),
+        (None, true) => AccessMode::Automatic,
+        (None, false) => AccessMode::Read {
+            persist_drift: !crate::mcp_schema_compat::is_class_b_disabled(),
+        },
+    };
+    access_for_mode(dir, db, pid, discovered, mode)
 }
 
 pub(super) fn access_for_mode(
@@ -364,23 +369,12 @@ pub(super) fn access_for_mode(
     db: &DeskDb,
     pid: &str,
     discovered: Signals,
-    request: Option<Request>,
-    automatic: bool,
-    allow_get_write: bool,
+    mode: AccessMode,
 ) -> Outcome<Value> {
-    access_with_mode(
-        dir,
-        db,
-        pid,
-        discovered,
-        request,
-        automatic,
-        allow_get_write,
-        || Bundles {
-            skill: skill_hash(),
-            qa: qa_hash(),
-        },
-    )
+    access_with_mode(dir, db, pid, discovered, mode, || Bundles {
+        skill: skill_hash(),
+        qa: qa_hash(),
+    })
 }
 
 #[cfg(test)]
@@ -393,16 +387,14 @@ pub(super) fn access_with(
     automatic: bool,
     bundles: impl FnOnce() -> Bundles,
 ) -> Outcome<Value> {
-    access_with_mode(
-        dir,
-        db,
-        pid,
-        discovered,
-        request,
-        automatic,
-        !crate::mcp_schema_compat::is_class_b_disabled(),
-        bundles,
-    )
+    let mode = match (request, automatic) {
+        (Some(req), _) => AccessMode::Request(req),
+        (None, true) => AccessMode::Automatic,
+        (None, false) => AccessMode::Read {
+            persist_drift: !crate::mcp_schema_compat::is_class_b_disabled(),
+        },
+    };
+    access_with_mode(dir, db, pid, discovered, mode, bundles)
 }
 
 fn access_with_mode(
@@ -410,9 +402,7 @@ fn access_with_mode(
     db: &DeskDb,
     pid: &str,
     discovered: Signals,
-    request: Option<Request>,
-    automatic: bool,
-    allow_get_write: bool,
+    mode: AccessMode,
     bundles: impl FnOnce() -> Bundles,
 ) -> Outcome<Value> {
     let root = dir.join(ROOT);
@@ -420,7 +410,7 @@ fn access_with_mode(
     if project.archived_at.is_some() {
         return Err("project_missing");
     }
-    if project.kill_switch && (request.is_some() || automatic) {
+    if project.kill_switch && !matches!(mode, AccessMode::Read { .. }) {
         return Err("project_paused");
     }
     let _guard = WRITE.lock().map_err(|_| "storage_error")?;
@@ -432,94 +422,101 @@ fn access_with_mode(
     let now = Utc::now();
     state.refresh(now);
     let mut has_current = false;
-    if let Some(req) = request {
-        if state.revision != req.revision {
-            return Err("stale_revision");
-        }
-        let change = matches!(req.action, Action::Save { .. } | Action::Restore {});
-        if change {
-            state.apply(pid, req.action, now)?;
-            if state.config.enabled {
-                let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
-                state.sync_signals(next);
-                has_current = true;
-            } else if let Some(observed) = view_signals(&state, &discovered, settings, bundles()) {
-                state.sync_signals(observed);
-                has_current = true;
-            } else {
-                state.retire_cli();
+    let is_automatic = matches!(mode, AccessMode::Automatic);
+    match mode {
+        AccessMode::Request(req) => {
+            if state.revision != req.revision {
+                return Err("stale_revision");
             }
-        } else {
-            let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
-            if state.config.enabled
-                && let Action::Import { plan_id, .. } = &req.action
-                && let Some(plan) = state.plan.as_ref()
-                && plan.id == *plan_id
-                && plan.project_id == pid
-                && plan.expires_at > now
-                && plan.providers == state.config.providers
-            {
-                if plan.axis == Some(Axis::Cli)
-                    && !next.qa.as_deref().is_some_and(score::valid_hash)
+            let change = matches!(req.action, Action::Save { .. } | Action::Restore {});
+            if change {
+                state.apply(pid, req.action, now)?;
+                if state.config.enabled {
+                    let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
+                    state.sync_signals(next);
+                    has_current = true;
+                } else if let Some(observed) =
+                    view_signals(&state, &discovered, settings, bundles())
                 {
-                    return Err("qa_missing");
+                    state.sync_signals(observed);
+                    has_current = true;
+                } else {
+                    state.retire_cli();
                 }
-                if !state.plan_matches_signals(plan, &next) {
-                    state.observe(next);
-                    state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
-                    save(&root, pid, state)?;
-                    return Err("stale_plan");
-                }
-            }
-            if state.config.enabled
-                && matches!(req.action, Action::ApproveProfile {})
-                && next.settings.is_none()
-            {
-                return Err("storage_error");
-            }
-            state.observe(next);
-            state.apply(pid, req.action, now)?;
-            has_current = true;
-        }
-    } else if automatic {
-        if !state.config.enabled {
-            return Ok(Value::Null);
-        }
-        let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
-        let changed = state.signals != next;
-        let had_plan = state.plan.is_some();
-        state.observe(next);
-        let changed = changed || (had_plan && state.plan.is_none());
-        if let Some(reason) = state.pending
-            && state.has_capacity()
-            && idle(db, pid, state.config.idle_minutes, now)?
-        {
-            state.run(reason, now)?;
-        } else if !changed {
-            return Ok(Value::Null);
-        }
-    } else {
-        let current = view_signals(&state, &discovered, settings, bundles());
-        if allow_get_write
-            && let Some(mut next) = current.clone()
-            && state.signals.cli_context() != next.cli_context()
-            && state.has_cli_state()
-        {
-            next.failures = state.signals.failures.clone();
-            if state.config.enabled {
-                state.observe(next);
             } else {
-                state.sync_signals(next);
+                let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
+                if state.config.enabled
+                    && let Action::Import { plan_id, .. } = &req.action
+                    && let Some(plan) = state.plan.as_ref()
+                    && plan.id == *plan_id
+                    && plan.project_id == pid
+                    && plan.expires_at > now
+                    && plan.providers == state.config.providers
+                {
+                    if plan.axis == Some(Axis::Cli)
+                        && !next.qa.as_deref().is_some_and(score::valid_hash)
+                    {
+                        return Err("qa_missing");
+                    }
+                    if !state.plan_matches_signals(plan, &next) {
+                        state.observe(next);
+                        state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
+                        save(&root, pid, state)?;
+                        return Err("stale_plan");
+                    }
+                }
+                if state.config.enabled
+                    && matches!(req.action, Action::ApproveProfile {})
+                    && next.settings.is_none()
+                {
+                    return Err("storage_error");
+                }
+                state.observe(next);
+                state.apply(pid, req.action, now)?;
+                has_current = true;
             }
-            state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
-            let response = state.response_for(Some(&state.signals), now);
-            save(&root, pid, state)?;
-            return Ok(response);
         }
-        return Ok(state.response_for(current.as_ref(), now));
+        AccessMode::Automatic => {
+            if !state.config.enabled {
+                return Ok(Value::Null);
+            }
+            let next = signals_with(db, pid, &state, &discovered, settings, bundles())?;
+            let changed = state.signals != next;
+            let had_plan = state.plan.is_some();
+            state.observe(next);
+            let changed = changed || (had_plan && state.plan.is_none());
+            if let Some(reason) = state.pending
+                && state.has_capacity()
+                && idle(db, pid, state.config.idle_minutes, now)?
+            {
+                state.run(reason, now)?;
+            } else if !changed {
+                return Ok(Value::Null);
+            }
+        }
+        AccessMode::Read { persist_drift } => {
+            let current = view_signals(&state, &discovered, settings, bundles());
+            if persist_drift
+                && let Some(mut next) = current.clone()
+                && state.signals.cli_context() != next.cli_context()
+                && state.has_cli_state()
+            {
+                next.failures = state.signals.failures.clone();
+                if state.config.enabled {
+                    state.observe(next);
+                } else {
+                    state.sync_signals(next);
+                }
+                state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
+                let response = state.response_for(Some(&state.signals), now);
+                save(&root, pid, state)?;
+                return Ok(response);
+            }
+            return Ok(state.response_for(current.as_ref(), now));
+        }
     }
     state.revision = state.revision.checked_add(1).ok_or("storage_error")?;
-    let result = if automatic {
+    let result = if is_automatic {
         Value::Null
     } else {
         state.response_for(has_current.then_some(&state.signals), now)
