@@ -164,6 +164,8 @@ fun ProjectSessionScreen(
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
+    liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
+    liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -697,6 +699,7 @@ fun ProjectSessionScreen(
                 }
                 else -> null
             }
+            liveSurfaceChipSlot?.invoke()
             UnifiedChatComposer(
                 value = state.inputText,
                 placeholder = "프로젝트 대화에 메시지 보내기",
@@ -815,6 +818,7 @@ fun ProjectSessionScreen(
                 onDismiss = { todoSheetOpen = false },
             )
         }
+        liveSurfaceOverlaySlot?.invoke()
     }
 }
 

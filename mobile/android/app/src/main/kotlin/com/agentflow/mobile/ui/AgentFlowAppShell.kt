@@ -191,6 +191,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -987,6 +988,17 @@ fun AgentFlowAppShell(
                         projectSessionViewModel.toolApprovalChanges,
                         sessionParityViewModel,
                     )
+                    val liveSurfaceState by liveSurfaceViewModel.state.collectAsStateWithLifecycle()
+                    val liveSurfaceFrame by liveSurfaceViewModel.frameBytes.collectAsStateWithLifecycle()
+                    val liveSurfaceAvailable = snapshot?.liveSurfaceAvailable == true
+                    val liveSurfaceContext = androidx.compose.ui.platform.LocalContext.current
+                    LaunchedEffect(key.sessionId, liveSurfaceAvailable, allowEdit) {
+                        liveSurfaceViewModel.attachSession(
+                            sessionId = key.sessionId,
+                            available = liveSurfaceAvailable,
+                            isReadOnly = !allowEdit,
+                        )
+                    }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -999,6 +1011,7 @@ fun AgentFlowAppShell(
                         onDispose {
                             lifecycle.removeObserver(observer)
                             projectSessionViewModel.closeSession(key.sessionId)
+                            liveSurfaceViewModel.detachSession()
                         }
                     }
                     val sessionSynced = projectSessionState.sessionId == key.sessionId
@@ -1077,6 +1090,44 @@ fun AgentFlowAppShell(
                         onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                             { requestId, answers ->
                                 sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                            }
+                        } else {
+                            null
+                        },
+                        liveSurfaceChipSlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceAvailable) {
+                            {
+                                com.agentflow.mobile.ui.components.LiveSurfaceChip(
+                                    state = liveSurfaceState,
+                                    onOpen = { liveSurfaceViewModel.openOverlay() },
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        liveSurfaceOverlaySlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
+                            {
+                                com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
+                                    state = liveSurfaceState,
+                                    frameBytes = liveSurfaceFrame,
+                                    onClose = liveSurfaceViewModel::closeOverlay,
+                                    onSwitchSurface = liveSurfaceViewModel::switchSurface,
+                                    onReconnect = liveSurfaceViewModel::reconnect,
+                                    onClaimControl = liveSurfaceViewModel::claimControl,
+                                    onReleaseControl = liveSurfaceViewModel::releaseControl,
+                                    onTap = liveSurfaceViewModel::sendTap,
+                                    onKey = liveSurfaceViewModel::sendKey,
+                                    onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
+                                    onEditTextDraft = liveSurfaceViewModel::editTextDraft,
+                                    onSubmitText = { liveSurfaceViewModel.submitTextInput() },
+                                    onCaptureScreenshot = {
+                                        val bytes = liveSurfaceFrame
+                                        val saved = bytes != null && bytes.isNotEmpty() && runCatching {
+                                            java.io.File(liveSurfaceContext.cacheDir, "live-surface-capture.png")
+                                                .writeBytes(bytes)
+                                        }.isSuccess
+                                        liveSurfaceViewModel.reportScreenshotResult(saved)
+                                    },
+                                )
                             }
                         } else {
                             null

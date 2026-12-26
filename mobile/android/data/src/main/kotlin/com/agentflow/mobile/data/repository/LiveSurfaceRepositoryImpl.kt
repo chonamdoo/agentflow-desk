@@ -1,0 +1,181 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.LiveSurfaceActionCapabilities
+import com.agentflow.mobile.core.model.LiveSurfaceConstants
+import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
+import com.agentflow.mobile.core.model.LiveSurfaceFrame
+import com.agentflow.mobile.core.model.LiveSurfaceGeometry
+import com.agentflow.mobile.core.model.LiveSurfaceInputAction
+import com.agentflow.mobile.core.model.LiveSurfaceKind
+import com.agentflow.mobile.core.model.LiveSurfaceState
+import com.agentflow.mobile.core.model.LiveSurfaceSummary
+import com.agentflow.mobile.core.model.LiveSurfaceTicket
+import com.agentflow.mobile.core.network.api.LiveSurfaceApi
+import com.agentflow.mobile.core.network.api.LiveSurfaceSummaryDto
+import com.agentflow.mobile.core.network.api.LiveSurfaceTicketResponseDto
+import com.agentflow.mobile.core.network.realtime.LiveSurfaceServerEvent
+import com.agentflow.mobile.core.network.realtime.LiveSurfaceStreamListener
+import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
+import com.agentflow.mobile.domain.repository.LiveSurfaceRepository
+import com.agentflow.mobile.domain.repository.LiveSurfaceStreamSession
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+
+@Singleton
+class LiveSurfaceRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: LiveSurfaceApi,
+    private val wsClient: LiveSurfaceWsClient,
+) : LiveSurfaceRepository {
+
+    override suspend fun listSurfaces(sessionId: String): Result<List<LiveSurfaceSummary>> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.listSurfaces(sessionId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            throw IllegalStateException("실행 화면 목록을 불러오지 못했습니다 (HTTP ${response.code()})")
+        }
+        body.surfaces.map(::mapSummary)
+    }
+
+    override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.issueTicket(surfaceId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            throw IllegalStateException("실행 화면 연결 표를 발급하지 못했습니다 (HTTP ${response.code()})")
+        }
+        mapTicket(body, surfaceId)
+    }
+
+    override fun openStream(
+        ticket: LiveSurfaceTicket,
+        listener: LiveSurfaceEventListener,
+    ): Result<LiveSurfaceStreamSession> {
+        val active = hostRepository.activeProfile.value ?: return Result.failure(HostNotConnectedException())
+        if (ticket.ticketScope != LiveSurfaceConstants.TICKET_SCOPE || ticket.ticket.isBlank()) {
+            return Result.failure(IllegalArgumentException("유효하지 않은 실행 화면 연결 표입니다."))
+        }
+        val handle = wsClient.connect(
+            baseUrl = active.baseUrl,
+            ticket = ticket,
+            listener = object : LiveSurfaceStreamListener {
+                override fun onOpen() = listener.onConnected()
+                override fun onEvent(event: LiveSurfaceServerEvent) {
+                    when (event) {
+                        is LiveSurfaceServerEvent.Ready -> listener.onReady(
+                            surfaceId = event.surfaceId,
+                            state = event.state,
+                            generation = event.generation,
+                            controlEpoch = event.controlEpoch,
+                            controlOwner = event.controlOwner,
+                            canControl = event.canControl,
+                            geometry = event.geometry,
+                        )
+                        is LiveSurfaceServerEvent.StateChanged -> listener.onStateChanged(
+                            surfaceId = event.surfaceId,
+                            state = event.state,
+                            lastFrameAt = event.lastFrameAt,
+                            reasonCode = event.reasonCode,
+                            message = event.message,
+                        )
+                        is LiveSurfaceServerEvent.ControlChanged -> listener.onControlChanged(
+                            surfaceId = event.surfaceId,
+                            controlEpoch = event.controlEpoch,
+                            controlOwner = event.controlOwner,
+                            controlOwnerLabel = event.controlOwnerLabel,
+                            canControl = event.canControl,
+                        )
+                        is LiveSurfaceServerEvent.GeometryChanged -> listener.onGeometryChanged(
+                            surfaceId = event.surfaceId,
+                            geometry = event.geometry,
+                        )
+                        is LiveSurfaceServerEvent.InputAck -> Unit
+                        is LiveSurfaceServerEvent.ErrorEvent -> listener.onError(
+                            code = event.code,
+                            message = event.message,
+                            retryable = event.retryable,
+                        )
+                        is LiveSurfaceServerEvent.Ended -> listener.onEnded(
+                            reasonCode = event.reasonCode,
+                            message = event.message,
+                        )
+                    }
+                }
+                override fun onFrame(frame: LiveSurfaceFrame) = listener.onFrame(frame)
+                override fun onClosed(reason: String?) = listener.onDisconnected(reason)
+                override fun onFailure(error: Throwable) = listener.onDisconnected(error.message)
+            },
+        )
+        return Result.success(
+            object : LiveSurfaceStreamSession {
+                override fun claimControl(expectedEpoch: Long): Boolean = handle.claimControl(expectedEpoch)
+                override fun releaseControl(controlEpoch: Long): Boolean = handle.releaseControl(controlEpoch)
+                override fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): Boolean =
+                    handle.sendInput(controlEpoch, action)
+                override fun close(reason: String) = handle.close(reason)
+            },
+        )
+    }
+
+    private fun mapSummary(dto: LiveSurfaceSummaryDto): LiveSurfaceSummary = LiveSurfaceSummary(
+        surfaceId = dto.surfaceId,
+        sessionId = dto.sessionId,
+        kind = LiveSurfaceKind.fromWire(dto.kind),
+        state = LiveSurfaceState.fromWire(dto.state),
+        displayName = dto.displayName.ifBlank { dto.surfaceId },
+        subtitle = dto.subtitle,
+        actions = LiveSurfaceActionCapabilities(
+            tap = dto.actions.tap,
+            swipe = dto.actions.swipe,
+            unicodeText = dto.actions.unicodeText,
+            home = dto.actions.home,
+            back = dto.actions.back,
+            enter = dto.actions.enter,
+        ),
+        controlEpoch = dto.controlEpoch,
+        controlOwner = LiveSurfaceControlOwner.fromWire(dto.controlOwner),
+        controlOwnerLabel = dto.controlOwnerLabel,
+        canControl = dto.canControl,
+        geometry = dto.geometry?.let { LiveSurfaceGeometry(it.width, it.height, it.rotationDeg) }
+            ?.takeIf { it.isValid },
+        lastFrameAt = dto.lastFrameAt,
+        activeViewers = dto.activeViewers,
+        generation = dto.generation,
+        reasonCode = dto.reasonCode,
+        message = dto.message,
+    )
+
+    private fun mapTicket(dto: LiveSurfaceTicketResponseDto, expectedSurfaceId: String): LiveSurfaceTicket {
+        if (dto.ticketScope != LiveSurfaceConstants.TICKET_SCOPE) {
+            throw IllegalStateException("연결 표 권한 범위가 올바르지 않습니다.")
+        }
+        if (dto.surfaceId != expectedSurfaceId || dto.ticket.isBlank()) {
+            throw IllegalStateException("연결 표 응답이 올바르지 않습니다.")
+        }
+        return LiveSurfaceTicket(
+            surfaceId = dto.surfaceId,
+            ticket = dto.ticket,
+            wsPath = dto.wsPath,
+            expiresAt = dto.expiresAt,
+            ttlSecs = dto.ttlSecs,
+            ticketScope = dto.ticketScope,
+            canControl = dto.canControl,
+        )
+    }
+
+    private inline fun <T> runCatchingSuspend(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+}
