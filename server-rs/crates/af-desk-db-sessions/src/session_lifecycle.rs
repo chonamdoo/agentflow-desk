@@ -196,15 +196,28 @@ fn settle_triage_item_on_conn(
     )
 }
 
-fn build_issue_session_input(
-    project_id: Option<&str>,
+struct IssueSessionArgs<'a> {
+    project_id: Option<&'a str>,
     issue_number: i64,
-    issue_title: &str,
-    issue_val: &Value,
-    body: &Value,
+    issue_title: &'a str,
+    issue_val: &'a Value,
+    body: &'a Value,
     started_by: Value,
-    status: &str,
-) -> Value {
+    status: &'a str,
+    default_provider: &'a str,
+}
+
+fn build_issue_session_input(args: IssueSessionArgs<'_>) -> Value {
+    let IssueSessionArgs {
+        project_id,
+        issue_number,
+        issue_title,
+        issue_val,
+        body,
+        started_by,
+        status,
+        default_provider,
+    } = args;
     let clean_title = issue_title.trim();
     let purpose_label = if clean_title.is_empty() {
         format!("Issue #{issue_number}")
@@ -241,7 +254,7 @@ fn build_issue_session_input(
         Value::String(
             body.get("provider")
                 .and_then(Value::as_str)
-                .unwrap_or("codex")
+                .unwrap_or(default_provider)
                 .to_string(),
         ),
     );
@@ -370,6 +383,7 @@ pub type CreateSessionFn =
 pub struct TriageDeps {
     pub create_session: CreateSessionFn,
     pub get_inbox: fn(&Connection, &str) -> Result<InboxItemRecord, DbError>,
+    pub default_provider: &'static str,
 }
 
 impl SessionsDb<'_> {
@@ -452,15 +466,16 @@ impl SessionsDb<'_> {
                         .get("status")
                         .and_then(Value::as_str)
                         .unwrap_or("running");
-                    let session_input = build_issue_session_input(
-                        Some(pid),
+                    let session_input = build_issue_session_input(IssueSessionArgs {
+                        project_id: Some(pid),
                         issue_number,
-                        title,
-                        &issue_val,
+                        issue_title: title,
+                        issue_val: &issue_val,
                         body,
                         started_by,
                         status,
-                    );
+                        default_provider: deps.default_provider,
+                    });
                     let (session, seq) = (deps.create_session)(tx, &session_input, initiator)?;
                     let session_val = serialize_session_record_value(&session)?;
                     let open_ids = find_open_triage_item_ids(tx, pid, issue_number)?;
@@ -767,15 +782,16 @@ impl SessionsDb<'_> {
                 let is_queue = matches!(conflict_action, Some("queue" | "wait"));
                 let session_status = if is_queue { "queued" } else { "running" };
                 let start_status = if is_queue { "queued" } else { "started" };
-                let session_input = build_issue_session_input(
-                    item.project_id.as_deref(),
+                let session_input = build_issue_session_input(IssueSessionArgs {
+                    project_id: item.project_id.as_deref(),
                     issue_number,
                     issue_title,
-                    &issue_val,
+                    issue_val: &issue_val,
                     body,
-                    json!({ "kind": "user" }),
-                    session_status,
-                );
+                    started_by: json!({ "kind": "user" }),
+                    status: session_status,
+                    default_provider: deps.default_provider,
+                });
                 let (session, _) = (deps.create_session)(tx, &session_input, initiator)?;
                 let session_val = serialize_session_record_value(&session)?;
                 let resolution = if let Some(reason) = force_reason {

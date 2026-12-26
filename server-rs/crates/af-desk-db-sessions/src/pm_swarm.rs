@@ -378,12 +378,6 @@ fn insert_plan_on_conn(
 }
 
 fn validate_new_slice(input: &NewPmSwarmSlice) -> Result<(), DbError> {
-    if !matches!(input.pinned_provider.as_str(), "claude" | "codex") {
-        return Err(DbError::InvalidInput {
-            code: "invalid_pinned_provider",
-            message: "pinned provider must be claude or codex".to_string(),
-        });
-    }
     if serde_json::from_str::<serde_json::Value>(&input.declared_owned_paths_json).is_err() {
         return Err(DbError::InvalidInput {
             code: "invalid_declared_owned_paths",
