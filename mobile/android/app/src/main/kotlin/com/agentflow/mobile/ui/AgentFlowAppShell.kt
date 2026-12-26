@@ -129,7 +129,6 @@ import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.GlobalToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SessionCompactAction
-import com.agentflow.mobile.ui.screens.SessionQueuedMessagesSection
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
@@ -829,10 +828,11 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeHost?.id, realtimeConnected) {
                         if (realtimeConnected) homeViewModel.refresh()
                     }
-                    LaunchedEffect(activeHost, realtimeConnected, snapshot?.generatedAt) {
-                        if (realtimeConnected && activeHost != null) {
+                    val globalToolApprovalsOnline = realtimeConnected && !homeState.isHostOffline && !homeState.authExpired
+                    LaunchedEffect(activeHost, globalToolApprovalsOnline, snapshot?.generatedAt) {
+                        if (globalToolApprovalsOnline && activeHost != null) {
                             sessionParityViewModel.refreshGlobalToolApprovals(activeHost)
-                        } else if (activeHost == null || homeState.authExpired) {
+                        } else if (activeHost == null || homeState.authExpired || homeState.isHostOffline) {
                             sessionParityViewModel.refreshGlobalToolApprovals(null)
                         }
                     }
@@ -857,7 +857,7 @@ fun AgentFlowAppShell(
                         activeScope = actionScope,
                         isResumingHost = qaState.isResumingHost,
                         pendingQaCount = qaState.pendingApprovalCount,
-                        pendingToolApprovalCount = sessionParityState.globalToolApprovals.size,
+                        pendingToolApprovalCount = if (globalToolApprovalsOnline) sessionParityState.globalToolApprovals.size else 0,
                         toolApprovalsSlot = {
                             GlobalToolApprovalsSection(
                                 approvals = sessionParityState.globalToolApprovals,
@@ -1141,30 +1141,6 @@ fun AgentFlowAppShell(
                                         },
                                         offline = sessionOffline,
                                         authExpired = homeState.authExpired,
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            queuedMessagesSlot = if (sessionParityState.sessionId == key.sessionId) {
-                                {
-                                    SessionQueuedMessagesSection(
-                                        messages = sessionParityState.queuedMessages,
-                                        busyIds = sessionParityState.busyQueueIds,
-                                        canEdit = canMutateSession,
-                                        blockedReason = sessionActionBlockedReason,
-                                        noticeMessage = sessionParityState.queueNotice,
-                                        errorMessage = sessionParityState.queueError,
-                                        onSendNow = { messageId ->
-                                            sessionParityViewModel.sendQueuedMessageNow(messageId) {
-                                                projectSessionViewModel.refresh()
-                                            }
-                                        },
-                                        onDelete = { messageId ->
-                                            sessionParityViewModel.deleteQueuedMessage(messageId) {
-                                                projectSessionViewModel.refresh()
-                                            }
-                                        },
                                     )
                                 }
                             } else {

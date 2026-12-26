@@ -172,7 +172,6 @@ fun ProjectSessionScreen(
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
-    queuedMessagesSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
     onCreateSideChat: ((turnId: String?, question: String?) -> Unit)? = null,
@@ -678,7 +677,6 @@ fun ProjectSessionScreen(
             onCancel = queueActions.onCancel,
             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
         )
-        queuedMessagesSlot?.invoke()
         if (lockReason != null) {
             Column(
                 modifier = Modifier

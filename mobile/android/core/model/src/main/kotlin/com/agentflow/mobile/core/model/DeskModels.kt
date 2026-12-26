@@ -953,7 +953,6 @@ data class ProjectSessionMessage(
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
     val turnId: String? = null,
-    val turnStatus: String? = null,
     val turnState: SessionMessageTurnState = SessionMessageTurnState.SENT,
     val hasAttachments: Boolean = false,
     val rawUserText: String? = null,

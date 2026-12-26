@@ -151,13 +151,18 @@ fun BoardScreen(
 
     ScreenList(modifier = modifier) {
         item {
+            val showToolApprovalCount = countsAvailable && !state.isHostOffline && !state.authExpired
             BoardHeader(
                 unreadCount = unreadCount,
                 estopActive = estopActive,
                 onOpenSettings = onOpenSettings,
                 onOpenNotifications = onOpenNotifications,
                 onOpenHalt = onOpenHalt,
-                title = if (countsAvailable && view != null) "확인 ${view.titleCount + pendingToolApprovalCount}" else "확인",
+                title = if (countsAvailable && view != null) {
+                    "확인 ${view.titleCount + if (showToolApprovalCount) pendingToolApprovalCount else 0}"
+                } else {
+                    "확인"
+                },
             )
         }
         item {

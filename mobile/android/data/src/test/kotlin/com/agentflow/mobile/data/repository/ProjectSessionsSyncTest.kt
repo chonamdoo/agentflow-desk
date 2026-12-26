@@ -789,9 +789,7 @@ class ProjectSessionsSyncTest {
             """.trimIndent(),
         )
         val detail = DeskMappers.mapSessionDetail(detailDto, "s-main")
-        assertEquals(listOf("m1", "m3"), detail.messages.map { it.messageId })
-        assertEquals("completed", detail.messages[0].turnStatus)
-        assertEquals("cancelled", detail.messages[1].turnStatus)
+        assertEquals(listOf("m1", "m3", "m2"), detail.messages.map { it.messageId })
         assertEquals(listOf("turn-t-queued"), detail.queuedMessages.map { it.messageId })
     }
 

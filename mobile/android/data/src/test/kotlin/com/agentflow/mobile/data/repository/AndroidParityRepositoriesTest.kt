@@ -639,6 +639,15 @@ class AndroidParityRepositoriesTest {
             val sideReq = server.takeRequest()
             assertEquals("POST /api/sessions/s1/side-chat", "${sideReq.method} ${sideReq.path}")
             assertEquals("""{"question":"이유 알려줘","turnId":"t-9"}""", sideReq.body.readUtf8())
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"fileName":"s1.md","markdown":"# hi","jsonFileName":"s1.json","json":{"schemaVersion":1,"session":{"id":"s1"}}}""",
+                ),
+            )
+            val exported = h.sessionRepo.exportSessionJson(h.host, "s1").getOrThrow()
+            assertEquals("GET /api/sessions/s1/export", server.takeRequest().let { "${it.method} ${it.path}" })
+            assertEquals("""{"schemaVersion":1,"session":{"id":"s1"}}""", exported)
         } finally {
             server.shutdown()
         }

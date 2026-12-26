@@ -222,8 +222,9 @@ internal fun ComposerContextButton(
                             )
                         }
                         compaction.idle?.let { idle ->
+                            val minUsedPart = idle.minUsedPercent?.let { "최소 ${it}%" } ?: "최소 기준 미설정"
                             Text(
-                                "쉬는 시간 압축  최소 ${idle.minUsedPercent}% · 실행 ${idle.idleCompactCount}회" +
+                                "쉬는 시간 압축  $minUsedPart · 실행 ${idle.idleCompactCount}회" +
                                     (idle.blockedReason?.let { " · 보류: $it" } ?: ""),
                                 color = colors.fg3,
                                 style = MaterialTheme.typography.bodySmall,
@@ -234,8 +235,8 @@ internal fun ComposerContextButton(
                         HorizontalDivider(color = colors.line)
                         val initialMode = when (compaction?.source?.lowercase()) {
                             "session_override", "custom" -> "custom"
-                            "provider", "provider_default" -> "provider"
-                            else -> if (compaction?.owner == "provider") "provider" else "inherit"
+                            "provider", "session_provider_delegation" -> "provider"
+                            else -> "inherit"
                         }
                         var selectedMode by remember(state, initialMode) { mutableStateOf(initialMode) }
                         var thresholdInput by remember(state, compaction?.thresholdPercent) {
@@ -314,9 +315,10 @@ private fun compactionOwnerLabel(owner: String?): String = when (owner?.lowercas
 private fun compactionSourceLabel(source: String?): String = when (source?.lowercase()) {
     null -> "미확인"
     "session_override", "custom" -> "이 세션 직접 지정"
-    "global", "user" -> "전역 설정"
-    "provider", "provider_default" -> "프로바이더 기본"
+    "session_provider_delegation" -> "프로바이더에 위임"
+    "global", "user", "user_setting" -> "전역 사용자 설정"
+    "provider", "provider_default" -> "프로바이더 기본 (상속)"
     "default", "role_default" -> "기본 정책"
-    "bot" -> "봇 대화 기본"
+    "desk_bot_threshold", "desk_bot_window", "bot" -> "봇 대화 기본"
     else -> source
 }

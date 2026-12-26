@@ -39,7 +39,6 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
-import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
@@ -278,92 +277,6 @@ fun SessionToolApprovalsSection(
                     label = "취소",
                     onClick = { pendingDecision = null },
                 )
-            },
-        )
-    }
-}
-
-@Composable
-fun SessionQueuedMessagesSection(
-    messages: List<SessionQueuedMessage>,
-    busyIds: Set<String>,
-    canEdit: Boolean,
-    blockedReason: String?,
-    noticeMessage: String?,
-    errorMessage: String?,
-    onSendNow: (String) -> Unit,
-    onDelete: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = AgentFlowTokens.colors
-    var pendingDelete by remember { mutableStateOf<SessionQueuedMessage?>(null) }
-    if (messages.isEmpty() && noticeMessage == null && errorMessage == null) return
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u)
-            .testTag("session-queued-messages-section"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-    ) {
-        if (messages.isNotEmpty()) {
-            SectionLabel("대기 중인 메시지 ${messages.size}개")
-        }
-        noticeMessage?.let { msg ->
-            NoticeBox("대기열 처리", msg, emphasized = false)
-        }
-        errorMessage?.let { err ->
-            NoticeBox("대기 메시지 안내", err, tone = NoticeTone.DANGER)
-        }
-        if (!canEdit && !blockedReason.isNullOrBlank() && messages.isNotEmpty()) {
-            Text(blockedReason, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
-        }
-        messages.forEach { queued ->
-            val busy = queued.id in busyIds
-            val senderLabel = when (queued.sender?.lowercase()) {
-                null, "user", "owner" -> "나"
-                "pm" -> "PM"
-                "orchestrator" -> "홈"
-                else -> queued.sender.orEmpty()
-            }
-            DsCard(Modifier.testTag("queued-message-${queued.id}")) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(senderLabel, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
-                    StatusPill("대기 중", StatusTone.NEEDS)
-                }
-                Text(queued.text, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
-                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    PrimaryActionButton(
-                        label = if (busy) "처리 중…" else "지금 보내기",
-                        onClick = { onSendNow(queued.id) },
-                        enabled = canEdit && !busy,
-                        modifier = Modifier.testTag("queued-send-now-${queued.id}"),
-                    )
-                    SecondaryActionButton(
-                        label = "삭제",
-                        onClick = { pendingDelete = queued },
-                        enabled = canEdit && !busy,
-                        modifier = Modifier.testTag("queued-delete-${queued.id}"),
-                    )
-                }
-            }
-        }
-    }
-    pendingDelete?.takeIf { asked -> messages.any { it.id == asked.id } }?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("이 대기 메시지를 삭제할까요?") },
-            text = { Text(target.text) },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDelete = null
-                    onDelete(target.id)
-                }) { Text("삭제", color = tokens.failed) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("취소") }
             },
         )
     }

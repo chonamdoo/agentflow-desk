@@ -3,9 +3,11 @@ package com.agentflow.mobile
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.SessionCompactReceipt
+import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import kotlinx.coroutines.CompletableDeferred
@@ -121,5 +123,54 @@ class SessionParityViewModelTest {
         vm.compactSession()
         advanceUntilIdle()
         assertEquals(9L, vm.state.value.lastCompactReceipt?.seq)
+    }
+
+    @Test
+    fun queueAndGlobalApprovalErrorsSurviveImmediateRefreshAndExportNotifiesAfterCopy() = runTest {
+        val events = mutableListOf<String>()
+        val repo = object : SessionParityRepository {
+            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+                Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
+            override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> =
+                Result.success(emptyList())
+            override suspend fun listAllToolApprovals(host: HostProfile, status: String?): Result<List<SessionToolApproval>> =
+                Result.success(emptyList())
+            override suspend fun decideToolApproval(host: HostProfile, sessionId: String, approvalId: String, decision: String, actionHash: String, reason: String?, nowEpochMs: Long): Result<SessionToolApproval> =
+                Result.failure(ParityFailureException("already_decided", "이미 처리된 승인입니다."))
+            override suspend fun respondToQuestion(host: HostProfile, sessionId: String, requestId: String, answers: Map<String, List<String>>): Result<Unit> =
+                error("Unexpected respondToQuestion")
+            override suspend fun listQueuedMessages(host: HostProfile, sessionId: String): Result<List<SessionQueuedMessage>> =
+                Result.success(emptyList())
+            override suspend fun sendQueuedMessageNow(host: HostProfile, sessionId: String, messageId: String): Result<List<SessionQueuedMessage>> =
+                Result.failure(ParityFailureException("already_sent", "이미 보낸 말입니다."))
+            override suspend fun deleteQueuedMessage(host: HostProfile, sessionId: String, messageId: String): Result<List<SessionQueuedMessage>> =
+                Result.failure(ParityFailureException("already_sent", "이미 지운 말입니다."))
+            override suspend fun exportSessionJson(host: HostProfile, sessionId: String): Result<String> =
+                Result.success("""{"schemaVersion":1}""")
+        }
+        val vm = SessionParityViewModel(repo)
+        vm.bind(host, "s1")
+        advanceUntilIdle()
+
+        vm.sendQueuedMessageNow("turn-t1")
+        advanceUntilIdle()
+        assertEquals("이미 보낸 말입니다.", vm.state.value.queueError)
+
+        vm.deleteQueuedMessage("turn-t1")
+        advanceUntilIdle()
+        assertEquals("이미 지운 말입니다.", vm.state.value.queueError)
+
+        vm.refreshGlobalToolApprovals(host)
+        advanceUntilIdle()
+        vm.decideGlobalToolApproval(host, approval("a1"), "approve", nowEpochMs = 1_700_000_000_000L)
+        advanceUntilIdle()
+        assertEquals("이미 처리된 승인입니다.", vm.state.value.globalApprovalsError)
+
+        vm.exportSessionJson {
+            events.add("copied:${vm.state.value.answerMenuNotice}")
+        }
+        advanceUntilIdle()
+        assertEquals(listOf("copied:null"), events)
+        assertEquals("대화 JSON을 복사했어요.", vm.state.value.answerMenuNotice)
     }
 }

@@ -83,6 +83,8 @@ class SessionParityViewModel @Inject constructor(
     private val awaitingOutcome = mutableMapOf<String, SessionToolApproval>()
     private var lastQuestionId: String? = null
     private var unshownDecisionError: Pair<String, String>? = null
+    private var unshownQueueError: String? = null
+    private var unshownGlobalApprovalError: String? = null
     private var globalHost: HostProfile? = null
     private var globalGeneration: Long = 0L
     private var globalRefreshJob: Job? = null
@@ -104,6 +106,7 @@ class SessionParityViewModel @Inject constructor(
         awaitingOutcome.clear()
         lastQuestionId = null
         unshownDecisionError = null
+        unshownQueueError = null
         _state.update { current ->
             SessionParityUiState(
                 hostId = host?.id,
@@ -141,11 +144,14 @@ class SessionParityViewModel @Inject constructor(
                 repository.listQueuedMessages(host, sessionId)
                     .onSuccess { items ->
                         if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { it.copy(queuedMessages = items.toImmutableList(), queueError = null) }
+                            val preservedError = unshownQueueError
+                            unshownQueueError = null
+                            _state.update { it.copy(queuedMessages = items.toImmutableList(), queueError = preservedError) }
                         }
                     }
                     .onFailure { err ->
                         if (isCurrent(expectedGen, host, sessionId) && err !is UnsupportedOperationException) {
+                            unshownQueueError = null
                             _state.update { it.copy(queueError = err.message) }
                         }
                     }
@@ -187,7 +193,9 @@ class SessionParityViewModel @Inject constructor(
                     }
                     .onFailure { err ->
                         if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { it.copy(queueError = err.message ?: "대기 메시지를 삭제하지 못했어요.") }
+                            val message = err.message ?: "대기 메시지를 삭제하지 못했어요."
+                            unshownQueueError = message
+                            _state.update { it.copy(queueError = message) }
                             refreshQueue()
                         }
                     }
@@ -229,7 +237,9 @@ class SessionParityViewModel @Inject constructor(
                     }
                     .onFailure { err ->
                         if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { it.copy(queueError = err.message ?: "대기 메시지를 지금 보내지 못했어요.") }
+                            val message = err.message ?: "대기 메시지를 지금 보내지 못했어요."
+                            unshownQueueError = message
+                            _state.update { it.copy(queueError = message) }
                             refreshQueue()
                         }
                     }
@@ -350,8 +360,8 @@ class SessionParityViewModel @Inject constructor(
                 repository.exportSessionJson(host, sessionId)
                     .onSuccess { jsonText ->
                         if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { it.copy(answerMenuNotice = "대화 JSON을 복사했어요.") }
                             onExported(jsonText)
+                            _state.update { it.copy(answerMenuNotice = "대화 JSON을 복사했어요.") }
                         }
                     }
                     .onFailure { err ->
@@ -375,6 +385,7 @@ class SessionParityViewModel @Inject constructor(
         if (host == null) {
             globalHost = null
             globalGeneration++
+            unshownGlobalApprovalError = null
             globalRefreshJob?.cancel()
             _state.update {
                 it.copy(
@@ -389,6 +400,7 @@ class SessionParityViewModel @Inject constructor(
         }
         val hostChanged = globalHost != host
         globalHost = host
+        if (hostChanged) unshownGlobalApprovalError = null
         val expectedGen = if (hostChanged) ++globalGeneration else globalGeneration
         globalRefreshJob?.cancel()
         _state.update {
@@ -404,11 +416,14 @@ class SessionParityViewModel @Inject constructor(
                 repository.listAllToolApprovals(host, "pending")
                     .onSuccess { items ->
                         if (globalHost == host && globalGeneration == expectedGen) {
-                            _state.update { it.copy(globalToolApprovals = items.toImmutableList(), globalApprovalsError = null) }
+                            val preservedError = unshownGlobalApprovalError
+                            unshownGlobalApprovalError = null
+                            _state.update { it.copy(globalToolApprovals = items.toImmutableList(), globalApprovalsError = preservedError) }
                         }
                     }
                     .onFailure { err ->
                         if (globalHost == host && globalGeneration == expectedGen && err !is UnsupportedOperationException) {
+                            unshownGlobalApprovalError = null
                             _state.update { it.copy(globalApprovalsError = err.message ?: "전체 도구 승인을 불러오지 못했어요.") }
                         }
                     }
@@ -460,7 +475,9 @@ class SessionParityViewModel @Inject constructor(
                     }
                 }.onFailure { err ->
                     if (globalHost == host && globalGeneration == expectedGen) {
-                        _state.update { it.copy(globalApprovalsError = err.message ?: "도구 승인 결정을 처리하지 못했어요.") }
+                        val message = err.message ?: "도구 승인 결정을 처리하지 못했어요."
+                        unshownGlobalApprovalError = message
+                        _state.update { it.copy(globalApprovalsError = message) }
                         refreshGlobalToolApprovals(host)
                     }
                 }

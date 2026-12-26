@@ -690,7 +690,9 @@ class SessionParityRepositoryImpl @Inject constructor(
             api.exportSession(binding, cleanSession),
             "대화 JSON을 불러오지 못했습니다",
         )
-        body.toString()
+        val exported = body["json"]
+            ?: throw ParityFailureException("invalid_response", "내보낼 대화 JSON이 없습니다.")
+        exported.toString()
     }
 
     override suspend fun tellPm(
