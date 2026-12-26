@@ -16,7 +16,8 @@ pub mod unicode;
 pub use core_token::core_token_pattern;
 pub use png::{
     INVALID_IMAGE_MARKER, MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImageBlock, PngRejection,
-    VerifiedPngBytes, crc32, decode_strict_base64_bytes, encode_base64, gate_image_block,
+    PngVerifyError, VerifiedPngBytes, crc32, decode_strict_base64_bytes, encode_base64,
+    gate_image_block,
 };
 pub use spans::{
     MarkerStyle, SecretKind, SecretSpan, SpanScan, is_sensitive_key, is_sensitive_key_value,

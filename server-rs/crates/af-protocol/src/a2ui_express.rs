@@ -302,6 +302,10 @@ pub enum A2UiSurfaceIssuer {
 }
 
 impl A2UiSurfaceIssuer {
+    pub fn untrusted_model() -> Self {
+        Self::UntrustedModel
+    }
+
     pub fn host_template(template_id: impl Into<String>) -> Result<Self, A2UiExpressError> {
         let id = template_id.into();
         if has_unsafe_control_or_bidi(&id) || id.chars().any(char::is_control) {
