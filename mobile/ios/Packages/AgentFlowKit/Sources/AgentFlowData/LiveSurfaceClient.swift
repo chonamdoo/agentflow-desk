@@ -213,19 +213,52 @@ public enum LiveSurfaceClientMessageEncoder {
     }
 }
 
+private final class URLSessionLiveSurfaceWebSocketTask: LiveSurfaceWebSocketTask, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+
+    init(task: URLSessionWebSocketTask) {
+        self.task = task
+    }
+
+    func resume() {
+        task.resume()
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        try await task.send(message)
+    }
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        try await task.receive()
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        task.cancel(with: closeCode, reason: reason)
+    }
+}
+
 public final class LiveSurfaceClient: LiveSurfaceClientProtocol, Sendable {
     private let api: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
     private let boundHost: RemoteHostProfile?
+    private let webSocketFactory: @Sendable (URL) -> any LiveSurfaceWebSocketTask
 
     public init(
         api: AgentFlowAPIClient,
         profileStore: RemoteProfileStore,
-        boundHost: RemoteHostProfile? = nil
+        boundHost: RemoteHostProfile? = nil,
+        webSocketFactory: (@Sendable (URL) -> any LiveSurfaceWebSocketTask)? = nil
     ) {
         self.api = api
         self.profileStore = profileStore
         self.boundHost = boundHost
+        self.webSocketFactory = webSocketFactory ?? { url in
+            URLSessionLiveSurfaceWebSocketTask(task: URLSession.shared.webSocketTask(with: url))
+        }
+    }
+
+    public func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask {
+        webSocketFactory(url)
     }
 
     private struct CapabilitiesEnvelope: Decodable {

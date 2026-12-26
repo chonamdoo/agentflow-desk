@@ -88,21 +88,6 @@ public enum LiveSurfaceState: String, Codable, Sendable, Equatable, Hashable {
     public var isTerminal: Bool {
         self == .ended || self == .error
     }
-
-    public func canTransition(to next: LiveSurfaceState) -> Bool {
-        switch self {
-        case .starting:
-            return next == .live || next == .paused || next == .ended || next == .error
-        case .live:
-            return next == .paused || next == .reconnecting || next == .ended || next == .error
-        case .paused:
-            return next == .live || next == .reconnecting || next == .ended || next == .error
-        case .reconnecting:
-            return next == .live || next == .paused || next == .ended || next == .error
-        case .ended, .error, .unknown:
-            return false
-        }
-    }
 }
 
 public enum LiveSurfaceViewerMode: String, Codable, Sendable, Equatable, Hashable {
@@ -402,7 +387,7 @@ public struct LiveSurfaceFrame: Sendable, Equatable {
     }
 }
 
-public struct LiveSurfaceCapabilities: Sendable, Equatable {
+public struct LiveSurfaceCapabilities: Sendable, Equatable, Hashable {
     public let surface: Bool
     public let android: Bool
     public let ios: Bool
@@ -450,13 +435,6 @@ public struct LiveSurfaceCapabilities: Sendable, Equatable {
             chrome: isOpen(LiveSurfaceContract.capLiveChrome),
             remoteControl: isOpen(LiveSurfaceContract.capLiveRemoteControl)
         )
-    }
-}
-
-public enum LiveSurfaceControlFencing {
-    public static func isEpochAccepted(activeEpoch: UInt64, incomingEpoch: UInt64?) -> Bool {
-        guard let incomingEpoch else { return false }
-        return incomingEpoch == activeEpoch
     }
 }
 
@@ -665,4 +643,13 @@ public protocol LiveSurfaceClientProtocol: Sendable {
     func fetchSurface(surfaceId: String) async throws -> LiveSurfaceSummary
     func deleteSurface(surfaceId: String) async throws
     func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse
+    func webSocketURL(surfaceId: String, ticket: String) async -> URL?
+    func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask
+}
+
+public protocol LiveSurfaceWebSocketTask: Sendable {
+    func resume()
+    func send(_ message: URLSessionWebSocketTask.Message) async throws
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
 }

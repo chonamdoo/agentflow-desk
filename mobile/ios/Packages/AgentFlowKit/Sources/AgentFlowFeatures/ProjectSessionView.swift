@@ -3,6 +3,11 @@ import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -26,7 +31,7 @@ public struct ProjectSessionView: View {
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
-    private let liveSurfaceClient: LiveSurfaceClient?
+    private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -48,7 +53,7 @@ public struct ProjectSessionView: View {
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
-        liveSurfaceClient: LiveSurfaceClient? = nil
+        liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -107,6 +112,25 @@ public struct ProjectSessionView: View {
         let sheetId = activeMaterialSheetId ?? Self.materialPickerSheetId
         activeMaterialSheetId = nil
         sheetCoordinator?.dismissSheet(id: sheetId)
+    }
+
+    private func copyLiveSurfaceScreenshot(_ data: Data) {
+        #if os(iOS)
+        guard let image = UIImage(data: data) else {
+            liveSurfaceModel.setCaptureToast("화면을 복사하지 못했어요")
+            return
+        }
+        UIPasteboard.general.image = image
+        liveSurfaceModel.setCaptureToast("화면을 클립보드에 복사했어요")
+        #elseif os(macOS)
+        guard let image = NSImage(data: data) else {
+            liveSurfaceModel.setCaptureToast("화면을 복사하지 못했어요")
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+        liveSurfaceModel.setCaptureToast("화면을 클립보드에 복사했어요")
+        #endif
     }
 
     private func requestStopConfirmation(isTurnInFlight: Bool) {
@@ -342,10 +366,11 @@ public struct ProjectSessionView: View {
                 composerBar(state: state, palette: palette)
             }
         }
-        .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")") {
+        .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")-\(projectsStore?.state.serverCapabilities.liveSurface.surface == true)") {
             await liveSurfaceModel.load(
                 sessionId: sessionId,
                 scope: sessionScope,
+                capabilities: projectsStore?.state.serverCapabilities.liveSurface,
                 client: liveSurfaceClient
             )
         }
@@ -356,7 +381,11 @@ public struct ProjectSessionView: View {
                 set: { if !$0 { liveSurfaceModel.closeOverlay() } }
             )
         ) {
-            LiveSurfaceMirrorView(viewModel: liveSurfaceModel, client: liveSurfaceClient)
+            LiveSurfaceMirrorView(
+                viewModel: liveSurfaceModel,
+                client: liveSurfaceClient,
+                onCaptureScreenshot: copyLiveSurfaceScreenshot
+            )
         }
         #else
         .sheet(
@@ -365,7 +394,11 @@ public struct ProjectSessionView: View {
                 set: { if !$0 { liveSurfaceModel.closeOverlay() } }
             )
         ) {
-            LiveSurfaceMirrorView(viewModel: liveSurfaceModel, client: liveSurfaceClient)
+            LiveSurfaceMirrorView(
+                viewModel: liveSurfaceModel,
+                client: liveSurfaceClient,
+                onCaptureScreenshot: copyLiveSurfaceScreenshot
+            )
         }
         #endif
         .overlay {

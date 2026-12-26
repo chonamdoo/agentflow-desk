@@ -4,6 +4,134 @@
 import Foundation
 import XCTest
 
+private final class MockLiveSurfaceSocket: LiveSurfaceWebSocketTask, @unchecked Sendable {
+    enum Behavior: Sendable {
+        case failSend
+        case failReceive
+        case readyThenFail
+        case hold
+    }
+
+    private let lock = NSLock()
+    private let behavior: Behavior
+    private var sentTexts: [String] = []
+    private var deliveredReady = false
+    private var holdContinuation: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
+
+    init(behavior: Behavior) {
+        self.behavior = behavior
+    }
+
+    var sent: [String] {
+        lock.withLock { sentTexts }
+    }
+
+    func resume() {}
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        if behavior == .failSend {
+            throw URLError(.cannotConnectToHost)
+        }
+        if case .string(let text) = message {
+            lock.withLock { sentTexts.append(text) }
+        }
+    }
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        switch behavior {
+        case .failReceive:
+            throw URLError(.networkConnectionLost)
+        case .readyThenFail:
+            let shouldSend = lock.withLock { () -> Bool in
+                if deliveredReady { return false }
+                deliveredReady = true
+                return true
+            }
+            if shouldSend {
+                return .string(#"{"type":"ready","surfaceId":"surf-1","kind":"android","state":"live","generation":1,"controlEpoch":2,"controlOwner":"user","canControl":true,"actions":{"tap":true,"swipe":true,"unicodeText":true,"home":true,"back":true,"enter":true}}"#)
+            }
+            throw URLError(.networkConnectionLost)
+        case .failSend, .hold:
+            return try await withCheckedThrowingContinuation { cont in
+                lock.withLock { holdContinuation = cont }
+            }
+        }
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let cont = lock.withLock { () -> CheckedContinuation<URLSessionWebSocketTask.Message, Error>? in
+            let current = holdContinuation
+            holdContinuation = nil
+            return current
+        }
+        cont?.resume(throwing: CancellationError())
+    }
+}
+
+private final class MockLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let sockets: [MockLiveSurfaceSocket]
+    private var socketIndex = 0
+    private var fetchCapabilitiesCount = 0
+    private let surface: LiveSurfaceSummary
+
+    init(surface: LiveSurfaceSummary, sockets: [MockLiveSurfaceSocket]) {
+        self.surface = surface
+        self.sockets = sockets
+    }
+
+    var capabilitiesCalls: Int {
+        lock.withLock { fetchCapabilitiesCount }
+    }
+
+    var wsCreatedCount: Int {
+        lock.withLock { socketIndex }
+    }
+
+    func fetchCapabilities() async throws -> LiveSurfaceCapabilities {
+        lock.withLock { fetchCapabilitiesCount += 1 }
+        return LiveSurfaceCapabilities(surface: true, android: true, ios: true, chrome: true, remoteControl: true)
+    }
+
+    func listSurfaces(sessionId: String) async throws -> LiveSurfaceListResponse {
+        LiveSurfaceListResponse(surfaces: [surface], mobileSingleSurfaceEnforced: true)
+    }
+
+    func createSurface(sessionId: String, request: LiveSurfaceCreateRequest) async throws -> LiveSurfaceSummary {
+        surface
+    }
+
+    func fetchSurface(surfaceId: String) async throws -> LiveSurfaceSummary {
+        surface
+    }
+
+    func deleteSurface(surfaceId: String) async throws {}
+
+    func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
+        LiveSurfaceTicketResponse(
+            surfaceId: surfaceId,
+            ticket: "lst_test",
+            wsPath: "/ws/live-surface?surfaceId=\(surfaceId)",
+            expiresAt: "2026-12-26T15:00:00Z",
+            ttlSecs: 30,
+            ticketScope: "live_surface",
+            canControl: true
+        )
+    }
+
+    func webSocketURL(surfaceId: String, ticket: String) async -> URL? {
+        URL(string: "wss://desk.tail.ts.net/ws/live-surface?surfaceId=\(surfaceId)&ticket=\(ticket)")
+    }
+
+    func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask {
+        lock.withLock {
+            let idx = min(socketIndex, max(0, sockets.count - 1))
+            socketIndex += 1
+            return sockets[idx]
+        }
+    }
+}
+
 final class LiveSurfaceTests: XCTestCase {
     private func fixturesDir() -> URL {
         var url = URL(fileURLWithPath: #filePath)
@@ -145,29 +273,8 @@ final class LiveSurfaceTests: XCTestCase {
         )
     }
 
-    func testFixture03TransitionsFencingAndFrameAckBackpressure() throws {
+    func testFixture03FrameAckBackpressureSequence() throws {
         let root = try loadObject("03-states-and-fencing.json")
-        let transitions = try XCTUnwrap(root["transitions"] as? [String: Any])
-        for pair in try XCTUnwrap(transitions["allowed"] as? [[String: String]]) {
-            let from = try XCTUnwrap(LiveSurfaceState(rawValue: try XCTUnwrap(pair["from"])))
-            let to = try XCTUnwrap(LiveSurfaceState(rawValue: try XCTUnwrap(pair["to"])))
-            XCTAssertTrue(from.canTransition(to: to), "\(from) -> \(to)")
-        }
-        for pair in try XCTUnwrap(transitions["rejected"] as? [[String: String]]) {
-            let from = try XCTUnwrap(LiveSurfaceState(rawValue: try XCTUnwrap(pair["from"])))
-            let to = try XCTUnwrap(LiveSurfaceState(rawValue: try XCTUnwrap(pair["to"])))
-            XCTAssertFalse(from.canTransition(to: to), "\(from) -> \(to)")
-        }
-
-        let fencing = try XCTUnwrap(root["controlEpochFencing"] as? [String: Any])
-        let activeEpoch = try XCTUnwrap((fencing["activeEpoch"] as? NSNumber)?.uint64Value)
-        for item in try XCTUnwrap(fencing["cases"] as? [[String: Any]]) {
-            let name = try XCTUnwrap(item["name"] as? String)
-            let incoming = (item["controlEpoch"] as? NSNumber)?.uint64Value
-            let expected = try XCTUnwrap(item["expectedAccepted"] as? Bool)
-            XCTAssertEqual(LiveSurfaceControlFencing.isEpochAccepted(activeEpoch: activeEpoch, incomingEpoch: incoming), expected, name)
-        }
-
         let backpressure = try XCTUnwrap(root["frameAckBackpressure"] as? [String: Any])
         var state = LiveSurfaceFrameAckState()
         for step in try XCTUnwrap(backpressure["sequence"] as? [[String: Any]]) {
@@ -192,17 +299,16 @@ final class LiveSurfaceTests: XCTestCase {
         XCTAssertFalse(disabled.supports(kind: .android))
         XCTAssertFalse(disabled.allowsRemoteControl(kind: .android, scope: .standard))
 
-        let onlySurface = LiveSurfaceCapabilities.from(schema: 1, items: ["live.surface": "available", "live.android": "available"])
-        XCTAssertTrue(onlySurface.supports(kind: .android))
-        XCTAssertFalse(onlySurface.supports(kind: .ios))
-        XCTAssertFalse(onlySurface.allowsRemoteControl(kind: .android, scope: .standard))
-
-        let full = LiveSurfaceCapabilities.from(
+        let phaseB = PhaseBServerCapabilities.resolve(
             schema: 1,
-            items: ["live.surface": "available", "live.android": "available", "live.remote_control": "available"]
+            items: [
+                LiveSurfaceContract.capLiveSurface: .available,
+                LiveSurfaceContract.capLiveAndroid: .available,
+                LiveSurfaceContract.capLiveRemoteControl: .available
+            ]
         )
-        XCTAssertTrue(full.allowsRemoteControl(kind: .android, scope: .standard))
-        XCTAssertFalse(full.allowsRemoteControl(kind: .android, scope: .readonly))
+        XCTAssertTrue(phaseB.liveSurface.allowsRemoteControl(kind: .android, scope: .standard))
+        XCTAssertFalse(phaseB.liveSurface.allowsRemoteControl(kind: .android, scope: .readonly))
 
         let s1 = LiveSurfaceSummary(surfaceId: "1", sessionId: "s", kind: .android, state: .live, displayName: "Pixel 10")
         let s2 = LiveSurfaceSummary(surfaceId: "2", sessionId: "s", kind: .chrome, state: .live, displayName: "Chrome")
@@ -222,5 +328,74 @@ final class LiveSurfaceTests: XCTestCase {
         )
         XCTAssertEqual(LiveSurfaceMirrorCopy.controlStatusTitle(surface: sensitive, isReadonly: false), "인증 화면이 있어 일시 정지됐어요")
         XCTAssertEqual(LiveSurfaceMirrorCopy.controlStatusTitle(surface: s1, isReadonly: true), "보기만 할 수 있어요")
+    }
+
+    @MainActor
+    func testViewModelControlGuardsDraftPreservationAndCachedCapabilities() async {
+        let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: false, chrome: false, remoteControl: true)
+        let agentOwned = LiveSurfaceSummary(
+            surfaceId: "surf-1",
+            sessionId: "s-1",
+            kind: .android,
+            state: .live,
+            displayName: "Pixel 10",
+            controlEpoch: 2,
+            controlOwner: .agent,
+            canControl: true
+        )
+        let socket = MockLiveSurfaceSocket(behavior: .hold)
+        let client = MockLiveSurfaceClient(surface: agentOwned, sockets: [socket])
+        let vm = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: client)
+        XCTAssertEqual(client.capabilitiesCalls, 0)
+        XCTAssertTrue(vm.canDisplayChip)
+
+        vm.sendKey(.home)
+        XCTAssertEqual(vm.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
+        XCTAssertTrue(socket.sent.isEmpty)
+
+        vm.textInputDraft = "유지할 글"
+        let blocked = await vm.submitTextInput()
+        XCTAssertFalse(blocked)
+        XCTAssertEqual(vm.textInputDraft, "유지할 글")
+        vm.disconnect()
+    }
+
+    @MainActor
+    func testViewModelReconnectsAndKeepsDraftWhenSendFails() async {
+        let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: false, chrome: false, remoteControl: true)
+        let userOwned = LiveSurfaceSummary(
+            surfaceId: "surf-1",
+            sessionId: "s-1",
+            kind: .android,
+            state: .live,
+            displayName: "Pixel 10",
+            controlEpoch: 2,
+            controlOwner: .user,
+            canControl: true
+        )
+        let first = MockLiveSurfaceSocket(behavior: .readyThenFail)
+        let second = MockLiveSurfaceSocket(behavior: .hold)
+        let client = MockLiveSurfaceClient(surface: userOwned, sockets: [first, second])
+        let vm = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: client)
+        vm.openOverlay(client: client)
+        for _ in 0..<50 where client.wsCreatedCount < 2 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThanOrEqual(client.wsCreatedCount, 2)
+        vm.disconnect()
+
+        let failSocket = MockLiveSurfaceSocket(behavior: .failSend)
+        let failClient = MockLiveSurfaceClient(surface: userOwned, sockets: [failSocket])
+        vm.openOverlay(client: failClient)
+        try? await Task.sleep(for: .milliseconds(50))
+        vm.textInputDraft = "전송 실패 초안"
+        let sent = await vm.submitTextInput()
+        XCTAssertFalse(sent)
+        XCTAssertEqual(vm.textInputDraft, "전송 실패 초안")
+        vm.disconnect()
     }
 }

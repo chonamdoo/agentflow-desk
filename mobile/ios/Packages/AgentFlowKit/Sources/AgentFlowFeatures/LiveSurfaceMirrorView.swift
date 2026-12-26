@@ -28,14 +28,21 @@ public final class LiveSurfaceMirrorViewModel {
 
     public var textInputDraft = ""
 
+    private let reconnectSleep: @Sendable (Double) async -> Void
     private var activeSessionId: String?
     private var loadGeneration: UInt64 = 0
     private var socketTask: Task<Void, Never>?
-    private var webSocketTask: URLSessionWebSocketTask?
+    private var webSocketTask: (any LiveSurfaceWebSocketTask)?
     private var inputCounter: UInt64 = 0
     private var droppedSinceLastAck: UInt64 = 0
 
-    public init() {}
+    public init(
+        reconnectSleep: @escaping @Sendable (Double) async -> Void = { seconds in
+            try? await Task.sleep(for: .milliseconds(Int((seconds * 1000).rounded())))
+        }
+    ) {
+        self.reconnectSleep = reconnectSleep
+    }
 
     public var activeSurface: LiveSurfaceSummary? {
         if let activeSurfaceId, let found = surfaces.first(where: { $0.surfaceId == activeSurfaceId }) {
@@ -63,9 +70,14 @@ public final class LiveSurfaceMirrorViewModel {
         return capabilities.allowsRemoteControl(kind: surface.kind, scope: sessionScope)
     }
 
+    public func setCaptureToast(_ message: String) {
+        statusToast = message
+    }
+
     public func load(
         sessionId: String,
         scope: MobileScope?,
+        capabilities cachedCapabilities: LiveSurfaceCapabilities? = nil,
         client: (any LiveSurfaceClientProtocol)?
     ) async {
         loadGeneration &+= 1
@@ -80,13 +92,18 @@ public final class LiveSurfaceMirrorViewModel {
             activeSessionId = sessionId
         }
         guard let client else {
-            capabilities = LiveSurfaceCapabilities()
+            capabilities = cachedCapabilities ?? LiveSurfaceCapabilities()
             surfaces = []
             activeSurfaceId = nil
             return
         }
         do {
-            let caps = try await client.fetchCapabilities()
+            let caps: LiveSurfaceCapabilities
+            if let cachedCapabilities {
+                caps = cachedCapabilities
+            } else {
+                caps = try await client.fetchCapabilities()
+            }
             guard loadGeneration == gen, activeSessionId == sessionId else { return }
             capabilities = caps
             guard caps.surface else {
@@ -111,7 +128,7 @@ public final class LiveSurfaceMirrorViewModel {
         }
     }
 
-    public func openOverlay(client: LiveSurfaceClient?) {
+    public func openOverlay(client: (any LiveSurfaceClientProtocol)?) {
         guard canDisplayChip else { return }
         isShowingOverlay = true
         statusToast = nil
@@ -128,7 +145,7 @@ public final class LiveSurfaceMirrorViewModel {
         disconnect()
     }
 
-    public func selectSurface(_ surface: LiveSurfaceSummary, client: LiveSurfaceClient?) {
+    public func selectSurface(_ surface: LiveSurfaceSummary, client: (any LiveSurfaceClientProtocol)?) {
         if activeSurfaceId != surface.surfaceId {
             disconnect()
             activeSurfaceId = surface.surfaceId
@@ -151,7 +168,7 @@ public final class LiveSurfaceMirrorViewModel {
         isConnecting = false
     }
 
-    public func connect(surface: LiveSurfaceSummary, client: LiveSurfaceClient) {
+    public func connect(surface: LiveSurfaceSummary, client: any LiveSurfaceClientProtocol) {
         disconnect()
         let surfaceId = surface.surfaceId
         isConnecting = true
@@ -161,40 +178,67 @@ public final class LiveSurfaceMirrorViewModel {
 
         socketTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                let ticket = try await client.issueTicket(surfaceId: surfaceId)
-                guard !Task.isCancelled else { return }
-                guard let url = await client.webSocketURL(surfaceId: surfaceId, ticket: ticket.ticket) else {
-                    self.isConnecting = false
-                    self.errorMessage = "실행 화면 연결 주소를 확인할 수 없어요."
-                    return
-                }
-                let ws = URLSession.shared.webSocketTask(with: url)
-                self.webSocketTask = ws
-                ws.resume()
-                self.isConnecting = false
-                if let hello = LiveSurfaceClientMessageEncoder.hello(surfaceId: surfaceId) {
-                    try? await ws.send(.string(hello))
-                }
-                if let watch = LiveSurfaceClientMessageEncoder.watch(surfaceId: surfaceId) {
-                    try? await ws.send(.string(watch))
-                }
-                while !Task.isCancelled {
-                    let msg = try await ws.receive()
-                    switch msg {
-                    case .data(let data):
-                        self.handleBinaryFrame(data)
-                    case .string(let text):
-                        self.handleServerEvent(LiveSurfaceEventDecoder.decode(from: Data(text.utf8)))
-                    @unknown default:
-                        break
+            var delaySeconds = 0.5
+            while !Task.isCancelled {
+                do {
+                    let ticket = try await client.issueTicket(surfaceId: surfaceId)
+                    guard !Task.isCancelled else { return }
+                    guard let url = await client.webSocketURL(surfaceId: surfaceId, ticket: ticket.ticket) else {
+                        self.isConnecting = false
+                        self.errorMessage = "실행 화면 연결 주소를 확인할 수 없어요."
+                        self.updateSurfaceState(surfaceId: surfaceId, state: .error)
+                        return
                     }
-                }
-            } catch {
-                if !Task.isCancelled {
+                    let ws = client.makeWebSocket(url: url)
+                    self.webSocketTask = ws
+                    ws.resume()
                     self.isConnecting = false
+                    if let hello = LiveSurfaceClientMessageEncoder.hello(surfaceId: surfaceId) {
+                        try await ws.send(.string(hello))
+                    }
+                    if let watch = LiveSurfaceClientMessageEncoder.watch(surfaceId: surfaceId) {
+                        try await ws.send(.string(watch))
+                    }
+                    var receivedReady = false
+                    while !Task.isCancelled {
+                        let msg = try await ws.receive()
+                        switch msg {
+                        case .data(let data):
+                            self.handleBinaryFrame(data)
+                        case .string(let text):
+                            let event = LiveSurfaceEventDecoder.decode(from: Data(text.utf8))
+                            if case .ready = event {
+                                receivedReady = true
+                                delaySeconds = 0.5
+                            }
+                            self.handleServerEvent(event)
+                            if case .ended(let endedId, _, _, _) = event, endedId == surfaceId {
+                                return
+                            }
+                        @unknown default:
+                            break
+                        }
+                    }
+                    if !receivedReady {
+                        self.updateSurfaceState(surfaceId: surfaceId, state: .reconnecting)
+                    }
+                } catch {
+                    if Task.isCancelled {
+                        return
+                    }
+                    self.webSocketTask?.cancel(with: .goingAway, reason: nil)
+                    self.webSocketTask = nil
+                    self.isConnecting = false
+                    if self.activeSurface?.surfaceId == surfaceId && self.activeSurface?.state == .ended {
+                        return
+                    }
                     self.updateSurfaceState(surfaceId: surfaceId, state: .reconnecting)
                 }
+                if Task.isCancelled {
+                    return
+                }
+                await self.reconnectSleep(delaySeconds)
+                delaySeconds = min(15.0, delaySeconds * 2.0)
             }
         }
     }
@@ -402,6 +446,10 @@ public final class LiveSurfaceMirrorViewModel {
             statusToast = "이 기기에서는 보기만 할 수 있어요"
             return
         }
+        guard surface.controlOwner == .user else {
+            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
+            return
+        }
         if let err = LiveSurfaceInputValidator.validateKey(
             key,
             kind: surface.kind,
@@ -429,6 +477,10 @@ public final class LiveSurfaceMirrorViewModel {
             statusToast = "이 기기에서는 보기만 할 수 있어요"
             return
         }
+        guard activeSurface?.controlOwner == .user else {
+            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
+            return
+        }
         isShowingTextInput = true
     }
 
@@ -436,12 +488,21 @@ public final class LiveSurfaceMirrorViewModel {
         isShowingTextInput = false
     }
 
-    public func submitTextInput(isComposing: Bool = false) {
-        guard let surface = activeSurface else { return }
+    @discardableResult
+    public func submitTextInput(isComposing: Bool = false) async -> Bool {
+        guard let surface = activeSurface else { return false }
+        guard canControlActiveSurface() else {
+            statusToast = "이 기기에서는 보기만 할 수 있어요"
+            return false
+        }
+        guard surface.controlOwner == .user else {
+            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
+            return false
+        }
         let trimmed = textInputDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             statusToast = "넣을 글을 먼저 적어 주세요"
-            return
+            return false
         }
         if let err = LiveSurfaceInputValidator.validateText(
             trimmed,
@@ -458,17 +519,28 @@ public final class LiveSurfaceMirrorViewModel {
             default:
                 statusToast = "이 기기에서는 보기만 할 수 있어요"
             }
-            return
+            return false
+        }
+        guard let ws = webSocketTask else {
+            statusToast = "연결 상태를 확인하고 다시 시도하세요"
+            return false
         }
         inputCounter &+= 1
-        if let text = LiveSurfaceClientMessageEncoder.text(
+        guard let text = LiveSurfaceClientMessageEncoder.text(
             inputId: "inp-\(inputCounter)",
             controlEpoch: surface.controlEpoch,
             value: trimmed
-        ) {
-            sendTextFrame(text)
+        ) else {
+            return false
+        }
+        do {
+            try await ws.send(.string(text))
             textInputDraft = ""
             statusToast = "글자를 넣었어요"
+            return true
+        } catch {
+            statusToast = "글자를 넣지 못했어요"
+            return false
         }
     }
 
@@ -546,12 +618,12 @@ public struct LiveSurfaceMirrorChip: View {
 public struct LiveSurfaceMirrorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable private var viewModel: LiveSurfaceMirrorViewModel
-    private let client: LiveSurfaceClient?
+    private let client: (any LiveSurfaceClientProtocol)?
     private let onCaptureScreenshot: ((Data) -> Void)?
 
     public init(
         viewModel: LiveSurfaceMirrorViewModel,
-        client: LiveSurfaceClient?,
+        client: (any LiveSurfaceClientProtocol)?,
         onCaptureScreenshot: ((Data) -> Void)? = nil
     ) {
         self.viewModel = viewModel
@@ -576,8 +648,8 @@ public struct LiveSurfaceMirrorView: View {
                         label: "닫기",
                         action: { viewModel.closeOverlay() }
                     ),
-                    actions: headActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected),
-                    overflowActions: overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
+                    actions: headActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected || isReconnecting),
+                    overflowActions: overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected || isReconnecting)
                 )
 
                 Divider().overlay(palette.line)
@@ -596,13 +668,13 @@ public struct LiveSurfaceMirrorView: View {
 
                 Spacer(minLength: AgentFlowSpace.u2)
 
-                if viewModel.isShowingTextInput && !isReadonly && !isDisconnected && !surface.isSensitivePaused {
+                if viewModel.isShowingTextInput && !isReadonly && !isDisconnected && !isReconnecting && !surface.isSensitivePaused {
                     textInputBar(surface: surface, palette: palette)
                         .padding(.horizontal, AgentFlowSpace.u4)
                         .padding(.bottom, AgentFlowSpace.u2)
                 }
 
-                controlFooter(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected, palette: palette)
+                controlFooter(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected, isReconnecting: isReconnecting, palette: palette)
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.bottom, AgentFlowSpace.u4)
             }
@@ -649,8 +721,10 @@ public struct LiveSurfaceMirrorView: View {
                 systemImage: "photo",
                 label: "화면 캡처",
                 action: {
-                    if let data = viewModel.latestFrameData {
-                        onCaptureScreenshot?(data)
+                    if let data = viewModel.latestFrameData, let onCaptureScreenshot {
+                        onCaptureScreenshot(data)
+                    } else {
+                        viewModel.setCaptureToast("저장할 화면이 아직 없어요")
                     }
                 }
             )
@@ -705,36 +779,16 @@ public struct LiveSurfaceMirrorView: View {
                         .stroke(palette.line, lineWidth: AgentFlowBorder.hairline)
                 )
 
-            if surface.isSensitivePaused {
-                NaraNote(
-                    message: "인증 화면이 있어 일시 정지됐어요",
-                    reason: "비밀번호·인증 화면은 원격으로 보이지 않아요.",
-                    tone: .neutral
-                )
-                .padding(AgentFlowSpace.u4)
-                .accessibilityIdentifier("live-surface-sensitive-note")
-            } else if isDisconnected {
-                NaraNote(
-                    message: "연결이 끊겼어요",
-                    reason: LiveSurfaceMirrorCopy.controlStatusDetail(surface: surface, isReadonly: isReadonly),
-                    tone: .failed,
-                    actionTitle: "다시 연결",
-                    onAction: {
-                        if let client {
-                            viewModel.connect(surface: surface, client: client)
-                        }
-                    }
-                )
-                .padding(AgentFlowSpace.u4)
-                .accessibilityIdentifier("live-surface-disconnected-note")
-            } else if let data = viewModel.latestFrameData, let image = platformImage(from: data) {
+            if let data = viewModel.latestFrameData, let image = platformImage(from: data) {
                 GeometryReader { proxy in
                     let size = proxy.size
                     image
                         .resizable()
                         .scaledToFit()
                         .frame(width: size.width, height: size.height)
+                        .opacity((isDisconnected || isReconnecting || surface.isSensitivePaused) ? 0.35 : 1.0)
                         .contentShape(Rectangle())
+                        .allowsHitTesting(!isDisconnected && !isReconnecting && !surface.isSensitivePaused)
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onEnded { value in
@@ -752,14 +806,32 @@ public struct LiveSurfaceMirrorView: View {
                         )
                 }
                 .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
-            } else if isReconnecting {
-                VStack(spacing: AgentFlowSpace.u2) {
-                    ProgressView()
-                    Text("다시 연결하는 중")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                }
-            } else {
+            }
+
+            if surface.isSensitivePaused {
+                NaraNote(
+                    message: "인증 화면이 있어 일시 정지됐어요",
+                    reason: "비밀번호·인증 화면은 원격으로 보이지 않아요.",
+                    tone: .neutral
+                )
+                .padding(AgentFlowSpace.u4)
+                .accessibilityIdentifier("live-surface-sensitive-note")
+            } else if isDisconnected || isReconnecting {
+                NaraNote(
+                    message: isDisconnected ? "연결이 끊겼어요" : "다시 연결하는 중",
+                    reason: LiveSurfaceMirrorCopy.controlStatusDetail(surface: surface, isReadonly: isReadonly),
+                    tone: isDisconnected ? .failed : .neutral,
+                    actionTitle: "다시 연결",
+                    actionIdentifier: "live-surface-reconnect-button",
+                    onAction: {
+                        if let client {
+                            viewModel.connect(surface: surface, client: client)
+                        }
+                    }
+                )
+                .padding(AgentFlowSpace.u4)
+                .accessibilityIdentifier("live-surface-disconnected-note")
+            } else if viewModel.latestFrameData == nil {
                 VStack(spacing: AgentFlowSpace.u2) {
                     ProgressView()
                     Text("화면을 불러오는 중")
@@ -785,7 +857,9 @@ public struct LiveSurfaceMirrorView: View {
                 )
                 .accessibilityIdentifier("live-surface-text-input")
             Button("넣기") {
-                viewModel.submitTextInput()
+                Task {
+                    await viewModel.submitTextInput()
+                }
             }
             .buttonStyle(AchromaticPrimaryButtonStyle())
             .accessibilityIdentifier("live-surface-text-submit")
@@ -805,18 +879,24 @@ public struct LiveSurfaceMirrorView: View {
         surface: LiveSurfaceSummary,
         isReadonly: Bool,
         isDisconnected: Bool,
+        isReconnecting: Bool,
         palette: AgentFlowPalette
     ) -> some View {
         let title = LiveSurfaceMirrorCopy.controlStatusTitle(surface: surface, isReadonly: isReadonly)
         let detail = LiveSurfaceMirrorCopy.controlStatusDetail(surface: surface, isReadonly: isReadonly)
-        let showAction = !isReadonly && !isDisconnected && !surface.isSensitivePaused
+        let needsReconnect = isDisconnected || isReconnecting
+        let showControlAction = !needsReconnect && !isReadonly && !surface.isSensitivePaused
         return NaraNote(
             message: title,
             reason: detail,
             tone: isDisconnected ? .failed : .neutral,
-            actionTitle: showAction ? (surface.controlOwner == .user ? "돌려주기" : "넘겨받기") : nil,
-            actionIdentifier: "live-surface-control-toggle",
-            onAction: showAction ? { viewModel.toggleControl() } : nil
+            actionTitle: needsReconnect ? "다시 연결" : (showControlAction ? (surface.controlOwner == .user ? "돌려주기" : "넘겨받기") : nil),
+            actionIdentifier: needsReconnect ? "live-surface-footer-reconnect" : "live-surface-control-toggle",
+            onAction: needsReconnect ? {
+                if let client {
+                    viewModel.connect(surface: surface, client: client)
+                }
+            } : (showControlAction ? { viewModel.toggleControl() } : nil)
         )
         .accessibilityIdentifier("live-surface-control-footer")
     }
