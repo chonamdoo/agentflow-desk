@@ -756,7 +756,10 @@ class ApprovalRepositoryImpl @Inject constructor(
         private const val MAX_REASON_CHARS = 2000
         private val TERMINAL_CONFLICT_CODES = setOf(
             "approval_not_pending",
+            "approval_not_pending_or_expired",
             "approval_already_consumed",
+            "approval_already_consumed_or_mismatched",
+            "approval_epoch_mismatch",
             "ticket_already_consumed",
             "approval_expired",
             "approval_not_found",

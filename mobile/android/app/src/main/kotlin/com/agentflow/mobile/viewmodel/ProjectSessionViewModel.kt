@@ -196,13 +196,19 @@ data class ProjectSessionUiState(
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
 ) {
+    val lastSentMessageIndex: Int
+        get() = messages.indexOfLast { it.turnState.isSent }
+
+    val lastSentMessage: ProjectSessionMessage?
+        get() = messages.lastOrNull { it.turnState.isSent }
+
     val canSubmitChoice: Boolean
         get() = !isSending &&
-            messages.lastOrNull()?.messageId != submittedChoiceMessageId &&
+            lastSentMessage?.messageId != submittedChoiceMessageId &&
             session?.isActiveTurn != true &&
             session?.isArchived != true &&
             liveProgressLabel.isNullOrBlank() &&
-            messages.lastOrNull()?.role == BotChatRole.ASSISTANT
+            lastSentMessage?.role == BotChatRole.ASSISTANT
 }
 
 @HiltViewModel
@@ -1713,6 +1719,7 @@ class ProjectSessionViewModel internal constructor(
                         queueNoticeMessage = cancelNotice,
                     )
                     saveCurrentSessionDraft()
+                    refresh()
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
@@ -3065,7 +3072,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         if (!current.canSubmitChoice) return
         val answer = optionText.trim()
-        val questionId = current.messages.last().messageId
+        val questionId = (current.lastSentMessage ?: return).messageId
         send(
             sentText = answer,
             sentAttachments = persistentListOf(),

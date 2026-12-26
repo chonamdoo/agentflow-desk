@@ -845,4 +845,29 @@ class DeskRealtimeEventParserTest {
             DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L),
         )
     }
+
+    @Test
+    fun parsesBotApprovalLifecycleEvents() {
+        val raw = """
+            {
+              "type": "events",
+              "events": [
+                { "seq": 950, "type": "bot.approval.created", "ts": 1732903000000, "payload": { "approvalId": "apr-1" } },
+                { "seq": 951, "type": "bot.approval.approved", "ts": 1732903001000, "payload": { "approvalId": "apr-1" } },
+                { "seq": 952, "type": "bot.approval.denied", "ts": 1732903002000, "payload": { "approvalId": "apr-2" } },
+                { "seq": 953, "type": "bot.approval.consumed", "ts": 1732903003000, "payload": { "approvalId": "apr-3" } }
+              ]
+            }
+        """.trimIndent()
+
+        assertEquals(
+            listOf(
+                DeskRealtimeEvent.BotApprovalsChanged(1_732_903_000_000L),
+                DeskRealtimeEvent.BotApprovalsChanged(1_732_903_001_000L),
+                DeskRealtimeEvent.BotApprovalsChanged(1_732_903_002_000L),
+                DeskRealtimeEvent.BotApprovalsChanged(1_732_903_003_000L),
+            ),
+            DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L),
+        )
+    }
 }

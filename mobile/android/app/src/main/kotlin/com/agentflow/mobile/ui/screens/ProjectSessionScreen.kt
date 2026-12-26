@@ -73,6 +73,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
@@ -420,8 +421,15 @@ fun ProjectSessionScreen(
                     return@items
                 }
                 SessionMessageRow(
-                    state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    message = state.messages[index],
+                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                        onEditInput(nextInput)
+                    } else {
+                        null
+                    },
                 )
             }
             reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
@@ -826,28 +834,73 @@ fun ProjectSessionScreen(
     }
 }
 
+internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String): String {
+    val trimmedUnsent = unsentText.trim()
+    if (trimmedUnsent.isEmpty()) return existingDraft
+    return if (existingDraft.isBlank()) {
+        trimmedUnsent
+    } else {
+        "${existingDraft.trimEnd()}\n$trimmedUnsent"
+    }
+}
+
 @Composable
-internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: ((String) -> Unit)?) {
+internal fun SessionMessageRow(
+    message: ProjectSessionMessage,
+    onChoiceSubmit: ((String) -> Unit)?,
+    isSessionActive: Boolean = false,
+    onRestoreUnsent: ((String) -> Unit)? = null,
+) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
             val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
-            Row(
+            val isQueued = message.turnState == SessionMessageTurnState.QUEUED
+            val isCancelled = message.turnState == SessionMessageTurnState.CANCELLED
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Box(
                     modifier = Modifier
                         .widthIn(max = AgentFlowComponentSize.composerPanel)
                         .clip(bubbleShape)
-                        .background(tokens.s2, bubbleShape)
+                        .background(if (isQueued || isCancelled) tokens.s1 else tokens.s2, bubbleShape)
                         .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
                         Text(
                             text = message.content,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
+                            color = if (isQueued || isCancelled) tokens.fg2 else tokens.fg,
+                        )
+                    }
+                }
+                if (isQueued) {
+                    Text(
+                        text = if (isSessionActive) "답변이 끝나면 이어서 볼게요" else "아직 보내지 않았어요",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-queued-caption"),
+                    )
+                } else if (isCancelled) {
+                    Text(
+                        text = if (message.hasAttachments) {
+                            "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+                        } else {
+                            "보내지 않은 말이에요."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-cancelled-caption"),
+                    )
+                    val restoreText = message.rawUserText ?: message.content.takeUnless { message.hasAttachments }
+                    if (onRestoreUnsent != null && !restoreText.isNullOrBlank()) {
+                        SecondaryActionButton(
+                            label = "입력창에 넣기",
+                            onClick = { onRestoreUnsent(restoreText) },
+                            modifier = Modifier.testTag("session-msg-restore-button"),
                         )
                     }
                 }

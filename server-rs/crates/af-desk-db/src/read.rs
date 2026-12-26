@@ -2876,7 +2876,11 @@ impl DeskDb {
             finalize_summary(&mut totals, usize::from(turns > 0));
             let context_usage = if let Some((canonical_bot_id, bot_row)) = bot_context {
                 let pref = if table_exists_on_conn(conn, "desk_flags")? {
-                    crate::bot_answer_source::configured_runtime_on_conn(conn, &canonical_bot_id)?
+                    crate::bot_answer_source::configured_runtime_on_conn(
+                        conn,
+                        &canonical_bot_id,
+                        crate::direct_api_binding::bot_runtime_selection_on_conn,
+                    )?
                 } else {
                     None
                 };

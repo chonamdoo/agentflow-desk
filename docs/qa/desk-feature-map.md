@@ -812,6 +812,17 @@
 | 보고서 표 카드 (`nara-inline-report.tsx`) | `testid:nara-report-table` | `presentation: "report.v1"`이고 `role === "table"`이며 `block`이 유효한 1~6열·1~12행 표다. | 가로 스크롤 안전 래퍼(`overflow-x-auto`) 안에서 표를 그려 320px/390px 본문 가로 넘침을 0px로 유지한다. |
 | 보고서 미지원·오류 대체 표 (`nara-inline-report.tsx`) | `testid:nara-report-fallback-table` | `presentation`이 미지원 버전(예: `report.v2`)이거나 `role`이 미지이거나 `dataModel.report` 검증에 실패했지만 `block.kind === "table"`이 유효하다. | 크래시·메시지 유실·빈 박스 없이 본문 위에 일반 표(`"기본 표로 표시"`)와 본문을 안전하게 표시한다. |
 
+### 13.15 병합 뒤 배포 감시 및 되돌리기 PR (`CONTRACTS.md §52`)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 공장 일시 중지 안내 배너 (`factory-panel.tsx`) | `testid:factory-paused-banner` | `globalStopped`, `f.pausedReason`, 또는 `!f.visionExists`가 참이다. | `pausedReason === "regression"`일 때 원문 코드 대신 `"병합 뒤 실패가 확인돼 공장을 멈췄어요..."` 안내 문구를 표시하고 기존 `Resume` 버튼으로 재개한다. 그 외 일시정지 사유는 기존 문구(`Paused: <사유>` / `paused: <사유>`)를 유지한다. |
+| 공장 병합 뒤 감시 목록 (`post-merge-watch.tsx`, `factory-panel.tsx`) | `testid:factory-post-merge-section` | `capabilities.items["factory.regression_watch"].state === "available"`이고 `f.inProgress` 또는 `f.recent` 항목 중 `postMerge` 값이 있는 항목이 1개 이상이다. | 항목별 감시 카드와 항목 상세 링크를 표시한다. 표지가 꺼져 있으면 숨긴다. |
+| 감시 상태 배지 (`post-merge-watch.tsx`, `factory-columns.tsx`) | `testid:factory-post-merge-badge` | `capabilities.items["factory.regression_watch"].state === "available"`이고 최근 병합/되돌리기 항목 행에 `postMerge` 값이 있다. | `watching`→`"감시 중"`, `passed`→`"통과"`, `failed`→`"실패"`, `unknown` 및 미지 값→`"확인 못 함"`을 표시한다. 표지가 꺼져 있으면 숨긴다. |
+| 배포 감시 상세 카드 (`post-merge-watch.tsx`, `factory-item.tsx`) | `testid:factory-post-merge-card` | `capabilities.items["factory.regression_watch"].state === "available"`이고 항목 상세 화면 또는 공장 화면에 `postMerge` 값이 있는 항목이 있다. | 상태 배지(`factory-post-merge-status`), 실패 신호, 시작/기한 시각, 배포 기록 없음 안내, 사람 확인 사유(`factory-post-merge-reason`), 되돌리기 PR 영역(`factory-post-merge-revert`)을 표시한다. 표지가 꺼져 있으면 숨긴다. |
+| 되돌리기 PR 링크·비교 결과 (`post-merge-watch.tsx`) | `testid:factory-post-merge-revert-link`, `testid:factory-post-merge-revert-check` | `postMerge.revert`가 있다. | 안전한 `http(s)` 링크로 되돌리기 PR `#번호`를 열고, `exact`/`pending`/`different`/`conflict`/미지 값 비교 문구를 표시한다. |
+| 배포 감시 설정 영역 (`post-merge-watch.tsx`, `limits-editor.tsx`) | `testid:factory-post-merge-settings`, `testid:factory-post-merge-toggle`, `testid:factory-post-merge-duration`, `testid:factory-post-merge-environments`, `testid:factory-post-merge-health-url`, `testid:factory-post-merge-no-migrations`, `testid:factory-post-merge-migration-paths` | `capabilities.items["factory.regression_watch"].state === "available"`이다. 기본값 `disabled`일 때는 숨긴다. | 켜기 토글·감시 시간(분→`* 60`초)·배포 환경·`https` 서비스 응답 주소·DB 마이그레이션 없음(`migrationPaths: []`) 체크박스 및 경로를 편집하며, 바꾸지 않은 경우나 표지가 꺼진 경우 `limits` 저장 요청에서 `postMergeWatch`를 생략한다. |
+
 ### 13.16 고객 프로젝트 완료 검사 (`#2547`, `CONTRACTS.md` §51.4·§51.5)
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |

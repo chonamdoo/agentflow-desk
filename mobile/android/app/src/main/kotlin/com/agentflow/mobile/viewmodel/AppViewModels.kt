@@ -3597,6 +3597,9 @@ class SettingsViewModel @Inject constructor(
     private val mutableRealtimeEvents = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
     val realtimeEvents: SharedFlow<DeskRealtimeEvent> = mutableRealtimeEvents.asSharedFlow()
 
+    private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
+    val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
+
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
@@ -3632,6 +3635,7 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProvidersUpdated,
                     is DeskRealtimeEvent.SettingsUpdated,
                     -> loadAccountFailover()
+                    is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
                     else -> Unit
                 }
             }
