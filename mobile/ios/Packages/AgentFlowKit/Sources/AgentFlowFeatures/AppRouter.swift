@@ -52,6 +52,11 @@ public enum AppRoute: Hashable, Sendable {
     }
 }
 
+public enum HostStartupRestoreState: Equatable, Sendable {
+    case pending
+    case completed
+}
+
 @MainActor
 @Observable
 public final class AppRouter {
@@ -78,7 +83,9 @@ public final class AppRouter {
         didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
     }
     public let sheetCoordinator = NaraSheetCoordinator()
-    private var startupRestoredHostIds: Set<String> = []
+    private var hostStartupRestoreStates: [String: HostStartupRestoreState] = [:]
+    private var hostProjectsLoaded: Set<String> = []
+    private var pendingColdStartSession: (hostId: String, sessionId: String)?
     private let lastSessionDefaults: UserDefaults
     public var activeHostId: String?
 
@@ -164,6 +171,27 @@ public final class AppRouter {
         return nil
     }
 
+    public func startupRestoreState(for hostId: String?) -> HostStartupRestoreState {
+        guard let hostId, !hostId.isEmpty else { return .completed }
+        return hostStartupRestoreStates[hostId, default: .pending]
+    }
+
+    @discardableResult
+    public func markHostProjectsLoaded(hostId: String?, projects: [ProjectSummary]) -> Bool {
+        guard let hostId, !hostId.isEmpty else { return false }
+        hostProjectsLoaded.insert(hostId)
+        if let pending = pendingColdStartSession, pending.hostId == hostId {
+            for project in projects {
+                if let session = project.sessions.first(where: { $0.id == pending.sessionId && !$0.isArchived && $0.projectId == project.id }) {
+                    recordLastProjectSession(hostId: hostId, projectId: project.id, sessionId: session.id)
+                    pendingColdStartSession = nil
+                    break
+                }
+            }
+        }
+        return openLastProjectSessionIfNeeded(hostId: hostId, projects: projects, didFinishInitialLoad: true)
+    }
+
     @discardableResult
     public func openLastProjectSessionIfNeeded(
         hostId: String?,
@@ -171,35 +199,41 @@ public final class AppRouter {
         didFinishInitialLoad: Bool = false
     ) -> Bool {
         guard let hostId, !hostId.isEmpty,
-              !startupRestoredHostIds.contains(hostId) else {
+              hostStartupRestoreStates[hostId, default: .pending] == .pending else {
             return false
+        }
+        if didFinishInitialLoad {
+            hostProjectsLoaded.insert(hostId)
         }
         guard selectedTab == .home,
               homePath.isEmpty,
               pendingAppLink == nil,
               !isPairingPresented else {
-            startupRestoredHostIds.insert(hostId)
             return false
         }
+        guard hostProjectsLoaded.contains(hostId) else {
+            return false
+        }
+        hostStartupRestoreStates[hostId] = .completed
         guard let route = resolveStartupSession(hostId: hostId, projects: projects) else {
-            if didFinishInitialLoad {
-                startupRestoredHostIds.insert(hostId)
-            }
             return false
         }
-        startupRestoredHostIds.insert(hostId)
         homePath.append(route)
         return true
     }
 
     public func markStartupRestoreHandled(for hostId: String?) {
         guard let hostId, !hostId.isEmpty else { return }
-        startupRestoredHostIds.insert(hostId)
+        hostStartupRestoreStates[hostId] = .completed
     }
 
     public func resetStartupRestore(for hostId: String?) {
         guard let hostId, !hostId.isEmpty else { return }
-        startupRestoredHostIds.remove(hostId)
+        hostStartupRestoreStates[hostId] = .pending
+        hostProjectsLoaded.remove(hostId)
+        if pendingColdStartSession?.hostId != hostId {
+            pendingColdStartSession = nil
+        }
     }
 
     private static func lastSessionKey(hostId: String) -> String {
@@ -286,7 +320,14 @@ public final class AppRouter {
             markStartupRestoreHandled(for: activeHostId)
         }
         if case .projectSession(let projectId, let sessionId, _, _) = route {
-            recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+            if !projectId.isEmpty {
+                recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+                if pendingColdStartSession?.sessionId == sessionId {
+                    pendingColdStartSession = nil
+                }
+            } else if let activeHostId, !activeHostId.isEmpty {
+                pendingColdStartSession = (hostId: activeHostId, sessionId: sessionId)
+            }
         }
         self[keyPath: selectedPath].append(route)
     }

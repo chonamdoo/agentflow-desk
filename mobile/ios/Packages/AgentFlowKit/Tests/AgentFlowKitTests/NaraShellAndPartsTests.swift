@@ -73,7 +73,7 @@ final class NaraShellAndPartsTests: XCTestCase {
         XCTAssertFalse(router.openLastProjectSessionIfNeeded(hostId: "host-a", projects: []))
 
         router.recordLastProjectSession(hostId: "host-a", projectId: "p1", sessionId: "s2")
-        XCTAssertTrue(router.openLastProjectSessionIfNeeded(hostId: "host-a", projects: projects))
+        XCTAssertTrue(router.markHostProjectsLoaded(hostId: "host-a", projects: projects))
         XCTAssertEqual(
             router.homePath.last,
             .projectSession(projectId: "p1", sessionId: "s3", projectName: "Alpha", initialTitle: "최신")
@@ -84,6 +84,8 @@ final class NaraShellAndPartsTests: XCTestCase {
         router.leavePreviousComputer()
         router.activeHostId = "host-b"
         router.resetStartupRestore(for: "host-b")
+        XCTAssertFalse(router.markHostProjectsLoaded(hostId: "host-b", projects: projects))
+        XCTAssertEqual(router.startupRestoreState(for: "host-b"), .pending)
         router.selectedTab = .home
         XCTAssertTrue(router.openLastProjectSessionIfNeeded(hostId: "host-b", projects: projects))
         XCTAssertEqual(

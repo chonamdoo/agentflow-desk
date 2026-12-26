@@ -66,7 +66,6 @@ public struct RootView: View {
     @State private var projectDrawerPresented = false
     @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
-    @State private var sawProjectsLoading = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -337,29 +336,33 @@ public struct RootView: View {
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
         .onChange(of: stores.projects.state.projects, initial: true) { _, projects in
             router.reconcileProjects(Set(projects.map(\.id)))
-            router.openLastProjectSessionIfNeeded(
-                hostId: stores.connection.state.activeProfile?.id,
-                projects: projects,
-                didFinishInitialLoad: sawProjectsLoading && !stores.projects.state.isLoading && stores.projects.state.errorMessage == nil
-            )
-        }
-        .onChange(of: stores.projects.state.isLoading) { wasLoading, isLoading in
-            if isLoading {
-                sawProjectsLoading = true
-            } else if wasLoading, sawProjectsLoading, stores.projects.state.errorMessage == nil {
-                router.openLastProjectSessionIfNeeded(
+            if stores.projects.state.loadedRevision > 0 {
+                router.markHostProjectsLoaded(
                     hostId: stores.connection.state.activeProfile?.id,
-                    projects: stores.projects.state.projects,
-                    didFinishInitialLoad: true
+                    projects: projects
                 )
             }
+        }
+        .onChange(of: stores.projects.state.loadedRevision, initial: true) { _, revision in
+            guard revision > 0 else { return }
+            router.markHostProjectsLoaded(
+                hostId: stores.connection.state.activeProfile?.id,
+                projects: stores.projects.state.projects
+            )
         }
         .onChange(of: router.selectedTab) { _, tab in
             if tab == .home {
                 router.openLastProjectSessionIfNeeded(
                     hostId: stores.connection.state.activeProfile?.id,
-                    projects: stores.projects.state.projects,
-                    didFinishInitialLoad: sawProjectsLoading && !stores.projects.state.isLoading && stores.projects.state.errorMessage == nil
+                    projects: stores.projects.state.projects
+                )
+            }
+        }
+        .onChange(of: router.homePath.isEmpty) { _, isEmpty in
+            if isEmpty, router.selectedTab == .home {
+                router.openLastProjectSessionIfNeeded(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projects: stores.projects.state.projects
                 )
             }
         }
@@ -469,15 +472,12 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { previousProfileId, nextProfileId in
             router.activeHostId = nextProfileId
-            if previousProfileId != nextProfileId {
-                sawProjectsLoading = false
-            }
             if previousProfileId != nil, previousProfileId != nextProfileId {
                 router.leavePreviousComputer()
                 router.resetStartupRestore(for: nextProfileId)
             }
             if previousProfileId != nextProfileId {
-                stores.projects.send(.loaded([]))
+                stores.projects.send(.resetForConnectionChange)
             }
             if nextProfileId != nil, previousProfileId != nextProfileId {
                 stores.projects.send(.load)

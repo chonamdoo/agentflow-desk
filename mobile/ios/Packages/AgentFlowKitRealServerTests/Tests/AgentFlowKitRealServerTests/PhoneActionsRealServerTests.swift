@@ -574,7 +574,11 @@ final class PhoneActionsRealServerTests: XCTestCase {
             let phone = try await pair(server, scope: .standard)
             let (stores, router, window) = openApp(phone)
             defer { closeApp(window) }
-            try await wait("컴퓨터 연결") { stores.bots.state.bots.contains { $0.id == "linked" } && stores.connection.state.hasCheckedDevices }
+            try await wait("컴퓨터 연결") {
+                stores.bots.state.bots.contains { $0.id == "linked" }
+                    && stores.connection.state.hasCheckedDevices
+                    && stores.projects.state.loadedRevision > 0
+            }
             let device = try XCTUnwrap(stores.connection.state.devices.first(where: \.isCurrent)?.id)
 
             let pathBeforeRefusedLink = router.homePath
