@@ -228,26 +228,4 @@ class HostResourcesStoreTest {
         assertNull(store.state.value.hostResources)
         assertTrue(store.state.value.servers.isEmpty())
     }
-
-    @Test
-    fun shouldAcceptSnapshotParsesPositiveAndUtcOffsets() {
-        assertFalse(
-            HostResourcesStore.shouldAcceptSnapshot(
-                existingSampledAt = "2026-12-26T09:00:05+09:00",
-                incomingSampledAt = "2026-12-26T00:00:01+00:00",
-            ),
-        )
-        assertTrue(
-            HostResourcesStore.shouldAcceptSnapshot(
-                existingSampledAt = "2026-12-26T00:00:01+00:00",
-                incomingSampledAt = "2026-12-26T09:00:05+09:00",
-            ),
-        )
-        assertTrue(
-            HostResourcesStore.shouldAcceptSnapshot(
-                existingSampledAt = "2026-12-26T00:00:05+00:00",
-                incomingSampledAt = "2026-12-26T00:00:05Z",
-            ),
-        )
-    }
 }

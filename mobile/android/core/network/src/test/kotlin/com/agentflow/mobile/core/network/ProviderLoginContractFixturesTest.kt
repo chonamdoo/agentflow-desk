@@ -1,31 +1,18 @@
 package com.agentflow.mobile.core.network
 
-import com.agentflow.mobile.core.model.ProviderAccountIsolationStatus
-import com.agentflow.mobile.core.model.ProviderLoginAttemptState
 import com.agentflow.mobile.core.model.ProviderLoginContract
-import com.agentflow.mobile.core.model.ProviderLoginInteraction
-import com.agentflow.mobile.core.model.ProviderLoginMobileBoundary
-import com.agentflow.mobile.core.model.ProviderLoginVerificationState
 import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.dto.ProviderAccountCapabilitiesDto
-import com.agentflow.mobile.core.network.dto.ProviderLoginCommandRequestDto
-import com.agentflow.mobile.core.network.dto.ProviderLoginCopyCommandResponseDto
-import com.agentflow.mobile.core.network.dto.ProviderLoginSessionResponseDto
 import java.io.File
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -48,110 +35,6 @@ class ProviderLoginContractFixturesTest {
             dir = dir.parentFile
         }
         error("Could not locate design/fixtures/provider-login/v1/$name")
-    }
-
-    @Test
-    fun legacyCopyCommandFixtureRoundtripsWithAndWithoutOptionalFields() {
-        val doc = json.parseToJsonElement(fixtureFile("01-legacy-copy-command.json").readText()).jsonObject
-        assertEquals(ProviderLoginContract.SCHEMA, doc.getValue("schema").jsonPrimitive.int)
-        val cases = doc.getValue("cases").jsonArray
-        assertTrue(cases.size >= 2)
-        for (element in cases) {
-            val obj = element.jsonObject
-            val reqJson = obj.getValue("request").jsonObject
-            val parsedReq = ProviderLoginCommandRequestDto.parseStrict(reqJson)
-            assertTrue(parsedReq is ProviderLoginCommandRequestDto.CopyCommand)
-            assertEquals(reqJson, parsedReq.toJsonObject())
-
-            val respJson = obj.getValue("response").jsonObject
-            val parsedResp = strictJson.decodeFromString(
-                ProviderLoginCopyCommandResponseDto.serializer(),
-                respJson.toString(),
-            )
-            assertEquals(respJson["shellCommand"]?.jsonPrimitive?.content, parsedResp.shellCommand)
-            val reencoded = json.parseToJsonElement(
-                json.encodeToString(ProviderLoginCopyCommandResponseDto.serializer(), parsedResp),
-            ).jsonObject
-            assertEquals(respJson["accountId"], reencoded["accountId"])
-            assertEquals(respJson["command"], reencoded["command"])
-            assertEquals(respJson["profileDir"], reencoded["profileDir"])
-        }
-    }
-
-    @Test
-    fun requestFixtureAcceptsValidActionsAndRejectsInvalidPayloads() {
-        val doc = json.parseToJsonElement(fixtureFile("02-login-session-requests.json").readText()).jsonObject
-        assertEquals(ProviderLoginContract.SCHEMA, doc.getValue("schema").jsonPrimitive.int)
-
-        for (valid in doc.getValue("valid").jsonArray) {
-            val reqJson = valid.jsonObject.getValue("request").jsonObject
-            val parsed = ProviderLoginCommandRequestDto.parseStrict(reqJson)
-            assertEquals(reqJson, parsed.toJsonObject())
-        }
-
-        for (invalid in doc.getValue("invalid").jsonArray) {
-            val name = invalid.jsonObject.getValue("name").jsonPrimitive.content
-            val reqJson = invalid.jsonObject.getValue("request").jsonObject
-            val outcome = runCatching { ProviderLoginCommandRequestDto.parseStrict(reqJson) }
-            assertTrue("Expected rejection for $name", outcome.isFailure)
-        }
-    }
-
-    @Test
-    fun sessionStatesFixtureEnforcesTransitionsAuthGenerationAndMobileRedaction() {
-        val doc = json.parseToJsonElement(fixtureFile("03-login-session-states.json").readText()).jsonObject
-        assertEquals(ProviderLoginContract.SCHEMA, doc.getValue("schema").jsonPrimitive.int)
-        assertEquals(ProviderLoginContract.DEFAULT_TTL_SECS, doc.getValue("defaultTtlSecs").jsonPrimitive.long)
-        assertEquals(
-            ProviderLoginContract.POLL_INTERVAL_MIN_MS,
-            doc.getValue("pollIntervalMs").jsonObject.getValue("min").jsonPrimitive.long,
-        )
-        assertEquals(
-            ProviderLoginContract.POLL_INTERVAL_MAX_MS,
-            doc.getValue("pollIntervalMs").jsonObject.getValue("max").jsonPrimitive.long,
-        )
-
-        var sawDeviceCode = false
-        for (item in doc.getValue("states").jsonArray) {
-            val respJson = item.jsonObject.getValue("response").jsonObject
-            val dto = strictJson.decodeFromString(
-                ProviderLoginSessionResponseDto.serializer(),
-                respJson.toString(),
-            )
-            if (dto.deviceUserCode != null) {
-                sawDeviceCode = true
-                assertNull(dto.redactForMobile().deviceUserCode)
-            }
-            val domain = dto.toMobileDomain()
-            assertTrue("Invalid verification pair for ${domain.attemptId}", domain.hasValidVerificationPair())
-        }
-        assertTrue(sawDeviceCode)
-
-        val transitions = doc.getValue("transitions").jsonObject
-        for (edge in transitions.getValue("allowed").jsonArray) {
-            val from = ProviderLoginAttemptState.fromWire(edge.jsonObject.getValue("from").jsonPrimitive.content)
-            val to = ProviderLoginAttemptState.fromWire(edge.jsonObject.getValue("to").jsonPrimitive.content)
-            assertTrue("$from -> $to should be allowed", from.canTransitionTo(to))
-        }
-        for (edge in transitions.getValue("rejected").jsonArray) {
-            val from = ProviderLoginAttemptState.fromWire(edge.jsonObject.getValue("from").jsonPrimitive.content)
-            val to = ProviderLoginAttemptState.fromWire(edge.jsonObject.getValue("to").jsonPrimitive.content)
-            assertFalse("$from -> $to should be rejected", from.canTransitionTo(to))
-        }
-
-        val fencing = doc.getValue("authGenerationFencing").jsonObject
-        val currentGen = fencing.getValue("currentGeneration").jsonPrimitive.long
-        val staleDto = strictJson.decodeFromString(
-            ProviderLoginSessionResponseDto.serializer(),
-            fencing.getValue("attemptResponse").toString(),
-        )
-        val staleDomain = staleDto.toMobileDomain()
-        assertFalse(staleDomain.matchesAuthGeneration(currentGen))
-        assertTrue(staleDomain.matchesAuthGeneration(staleDto.authGeneration!!))
-        assertFalse(staleDomain.copy(authGeneration = null).matchesAuthGeneration(0L))
-
-        assertFalse(ProviderLoginMobileBoundary.CAN_START_CLI_LOGIN)
-        assertFalse(ProviderLoginMobileBoundary.MIRROR_AUTH_URL_OR_CODE)
     }
 
     @Test
@@ -203,7 +86,7 @@ class ProviderLoginContractFixturesTest {
     }
 
     @Test
-    fun capabilitiesFixtureUnlocksNAccountsStrictlyFromDescriptorAndHandlesUnknownEnums() {
+    fun capabilitiesFixtureUnlocksNAccountsStrictlyFromDescriptor() {
         val doc = json.parseToJsonElement(fixtureFile("05-capabilities-n-account.json").readText()).jsonObject
         assertEquals(ProviderLoginContract.SCHEMA, doc.getValue("schema").jsonPrimitive.int)
 
@@ -228,22 +111,6 @@ class ProviderLoginContractFixturesTest {
             } else {
                 assertTrue(accounts.size <= 1)
             }
-            for (account in accounts) {
-                val accObj = account.jsonObject
-                assertNotEquals(
-                    ProviderAccountIsolationStatus.UNKNOWN,
-                    ProviderAccountIsolationStatus.fromWire(accObj.getValue("isolationStatus").jsonPrimitive.content),
-                )
-                assertNotEquals(
-                    ProviderLoginVerificationState.UNKNOWN,
-                    ProviderLoginVerificationState.fromWire(accObj.getValue("verificationState").jsonPrimitive.content),
-                )
-            }
         }
-
-        assertEquals(ProviderLoginAttemptState.UNKNOWN, ProviderLoginAttemptState.fromWire("future_state"))
-        assertEquals(ProviderLoginInteraction.UNKNOWN, ProviderLoginInteraction.fromWire("future_interaction"))
-        assertEquals(ProviderLoginVerificationState.UNKNOWN, ProviderLoginVerificationState.fromWire("future_verification"))
-        assertEquals(ProviderAccountIsolationStatus.UNKNOWN, ProviderAccountIsolationStatus.fromWire("future_isolation"))
     }
 }

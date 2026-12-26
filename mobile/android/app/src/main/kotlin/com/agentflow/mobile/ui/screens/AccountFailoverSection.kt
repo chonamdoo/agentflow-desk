@@ -189,21 +189,19 @@ fun AccountFailoverHeader(
                 Text("연결 문제 확인")
             }
         }
+        val noticeTitle = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "조회 전용"}"
+        val noticeBody = if (!canStartCliLogin) {
+            "${FailoverNoticeCopy.HOST_MANAGED_BODY}\n${ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE} — ${ProviderLoginContract.MOBILE_LOGIN_NOTICE_BODY}"
+        } else {
+            FailoverNoticeCopy.HOST_MANAGED_BODY
+        }
         NoticeBox(
-            title = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "조회 전용"}",
-            body = FailoverNoticeCopy.HOST_MANAGED_BODY,
+            title = noticeTitle,
+            body = noticeBody,
             icon = DsIcons.Info,
             emphasized = false,
+            modifier = if (!canStartCliLogin) Modifier.testTag("mobile-login-boundary-notice") else Modifier,
         )
-        if (!canStartCliLogin) {
-            NoticeBox(
-                title = ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE,
-                body = ProviderLoginContract.MOBILE_LOGIN_NOTICE_BODY,
-                icon = DsIcons.Info,
-                emphasized = false,
-                modifier = Modifier.testTag("mobile-login-boundary-notice"),
-            )
-        }
     }
 }
 
@@ -220,7 +218,7 @@ private fun ProviderConnectedAccountsCard(
     val accounts = slice.allAccounts
     DsCard(modifier = modifier.testTag("connected-accounts-card-${slice.provider.wire}")) {
         val capabilitySubtitle = when {
-            slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 (${accounts.size}) · 호스트에서 로그인·등록"
+            slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 · 호스트에서 로그인·등록"
             slice.accountCapabilities.officialLogin -> "단일 로그인 · 호스트에서 로그인·등록"
             else -> "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가"
         }

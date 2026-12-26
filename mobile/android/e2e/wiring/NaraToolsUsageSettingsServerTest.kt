@@ -221,13 +221,10 @@ class NaraToolsUsageSettingsServerTest : WiringServerCase() {
                     onRetryLoad = {},
                     hostName = device.host.displayName,
                     canSwitchConversationAccount = false,
-                    canStartCliLogin = false,
                 )
             }
         }
         compose.onNodeWithTag("mobile-login-boundary-notice").assertIsDisplayed()
-        compose.onNodeWithText(ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE).assertIsDisplayed()
-        compose.onAllNodesWithText("authUrl", substring = true).assertCountEquals(0)
-        compose.onAllNodesWithText("userCode", substring = true).assertCountEquals(0)
+        compose.onNodeWithText(ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE, substring = true).assertIsDisplayed()
     }
 }

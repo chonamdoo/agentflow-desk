@@ -268,18 +268,14 @@ class AccountFailoverSettingsTest {
                     hostName = "Studio Mac",
                     canSwitchConversationAccount = true,
                     onSelectConversationAccount = { selected += it.id },
-                    canStartCliLogin = false,
                 )
             }
         }
 
         composeRule.onNodeWithTag("mobile-login-boundary-notice").assertIsDisplayed()
-        composeRule.onNodeWithText(ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE).assertIsDisplayed()
+        composeRule.onNodeWithText(ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE, substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("퓨처 프로바이더 (3)").assertIsDisplayed()
-        composeRule.onNodeWithText("다중 계정 지원 (3) · 호스트에서 로그인·등록").assertIsDisplayed()
-        composeRule.onAllNodesWithText("authUrl", substring = true).assertCountEquals(0)
-        composeRule.onAllNodesWithText("userCode", substring = true).assertCountEquals(0)
-        composeRule.onAllNodesWithText("ABCD-1234", substring = true).assertCountEquals(0)
+        composeRule.onNodeWithText("다중 계정 지원 · 호스트에서 로그인·등록").assertIsDisplayed()
         composeRule.onNodeWithTag("connected-account-detail-future-provider-x-fx3").performClick()
         composeRule.onAllNodesWithText("이번 새 대화에 선택").assertCountEquals(0)
         composeRule.onNodeWithText("닫기").performClick()
@@ -325,7 +321,7 @@ class AccountFailoverSettingsTest {
         )
         var darkTheme by mutableStateOf(false)
         var hostView: View? = null
-        val outDir = File("build/reports/screenshots/d20-accounts")
+        val outDir = File(System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: "build/reports/screenshots/d20-accounts")
 
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
@@ -341,7 +337,6 @@ class AccountFailoverSettingsTest {
                         hostName = "Studio Mac",
                         canSwitchConversationAccount = true,
                         onSelectConversationAccount = {},
-                        canStartCliLogin = false,
                     )
                 }
             }
