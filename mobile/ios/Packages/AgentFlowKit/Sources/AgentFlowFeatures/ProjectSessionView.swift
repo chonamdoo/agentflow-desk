@@ -67,6 +67,14 @@ public struct ProjectSessionView: View {
         self.hostResourcesStore = hostResourcesStore
     }
 
+    private var focus: TranscriptFocus?
+
+    func focusing(_ focus: TranscriptFocus) -> ProjectSessionView {
+        var view = self
+        view.focus = focus
+        return view
+    }
+
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
     @State private var workItemsRefreshToken: UInt64 = 0
@@ -164,6 +172,17 @@ public struct ProjectSessionView: View {
     }
 
     public var body: some View {
+        ScrollViewReader { proxy in
+            conversation.modifier(SearchHitScroll(
+                focus: focus,
+                proxy: proxy,
+                isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
+            ))
+        }
+    }
+
+    @ViewBuilder
+    private var conversation: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
         let session = state.session ?? cachedSession
@@ -194,6 +213,7 @@ public struct ProjectSessionView: View {
                     )
                     .accessibilityIdentifier("session-unavailable-banner")
                 }
+                if let focus { SearchHitNotice(focus: focus) }
 
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
@@ -306,7 +326,10 @@ public struct ProjectSessionView: View {
             .padding(.top, AgentFlowSpace.u3)
             .padding(.bottom, AgentFlowSpace.u4)
             #if os(iOS)
-            .background(ChatBottomAnchor(snapToBottomToken: state.nextSendToken))
+            .background(ChatBottomAnchor(
+                snapToBottomToken: state.nextSendToken,
+                isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true
+            ))
             #endif
         }
         .refreshable {
@@ -514,11 +537,13 @@ public struct ProjectSessionView: View {
         ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
             let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
             let isLatest = offset == lastAssistantOffset && !trailingHasUser
+            if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
             messageCard(
                 message,
                 palette: palette,
                 canChoose: isLatest && canCompose && !choiceBlocked
             )
+            .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
         }
         if state.isSending {

@@ -88,6 +88,7 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
                 router.reconcileProjects([])
