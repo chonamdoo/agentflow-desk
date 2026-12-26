@@ -1150,6 +1150,7 @@ object DeskMappers {
                 ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
                 ?.let(ReportedTodoJsonParser::parse)
         }
+        val activeTodoPlan = com.agentflow.mobile.core.model.ActiveTodoPlanParser.parse(dto.activeTodoPlan)
         val queuedMessages = dto.queuedMessages
             .filter { it.id.isNotBlank() }
             .map { q ->
@@ -1172,6 +1173,7 @@ object DeskMappers {
             messages = messages,
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
+            activeTodoPlan = activeTodoPlan,
             queuedMessages = queuedMessages,
         )
     }

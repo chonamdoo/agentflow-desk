@@ -4,6 +4,8 @@ import com.agentflow.mobile.core.model.ActiveTodoPlanParser
 import com.agentflow.mobile.core.model.ReportedTodoStatus
 import com.agentflow.mobile.core.model.WorkItemActor
 import com.agentflow.mobile.core.model.WorkItemConflictCode
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionDto
 import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -32,7 +34,7 @@ class SessionTodosContractFixturesTest {
     }
 
     @Test
-    fun fixture02ActiveTodoPlanParserDistinguishesNullClearDuplicateIdsAndMalformedJson() {
+    fun fixture02ActiveTodoPlanParserDistinguishesClearMalformedOrderAndDuplicateIds() {
         val snapshots = fixture("02-plan-change-and-lifecycle.json").getValue("snapshots").jsonObject
         assertNull(ActiveTodoPlanParser.parse(snapshots.getValue("neverEmitted")))
 
@@ -40,33 +42,64 @@ class SessionTodosContractFixturesTest {
         assertTrue(cleared.isExplicitClear)
         assertTrue(cleared.entries.isEmpty())
 
+        val activeTrueEmpty = requireNotNull(
+            ActiveTodoPlanParser.parse(
+                json.parseToJsonElement(
+                    """{"planId":"p-c","rootThreadId":"t-1","generation":1,"planRevision":2,"active":true,"source":"native_tool","turnId":"turn-1","lastSeq":5,"entries":[]}""",
+                ),
+            ),
+        )
+        assertTrue(activeTrueEmpty.isExplicitClear)
+
+        val onlyMalformedEntry = json.parseToJsonElement(
+            """{"planId":"p-bad","rootThreadId":"t-1","generation":1,"planRevision":2,"active":false,"source":"native_tool","turnId":"turn-1","lastSeq":5,"entries":[{"entryId":"e1","text":"no status"}]}""",
+        )
+        assertNull(ActiveTodoPlanParser.parse(onlyMalformedEntry))
+
         val active = requireNotNull(ActiveTodoPlanParser.parse(snapshots.getValue("activePlan")))
         assertFalse(active.isExplicitClear)
         assertEquals(1, active.completedCount)
         assertEquals(2, active.activeCount)
         assertEquals(listOf("e1", "e2"), active.entries.map { it.entryId })
 
-        val duplicateAndBad = json.parseToJsonElement(
+        val badFirstThenValidSameIdAndReversedPositions = json.parseToJsonElement(
             """{
                 "planId":"p-1","rootThreadId":"t-1","generation":1,"planRevision":2,"active":true,
                 "source":"native_tool","turnId":"turn-1","lastSeq":5,
                 "entries":[
-                    {"entryId":"dup","text":"first","status":"in_progress"},
-                    {"entryId":"dup","text":"second","status":"completed"},
-                    {"entryId":"missing-status","text":"no status"},
-                    {"entryId":"blank-text","text":"   ","status":"pending"},
-                    {"entryId":"future","text":"unknown status","status":"waiting_v9"}
+                    {"entryId":"dup","text":"   ","status":"pending","position":5},
+                    {"entryId":"second","text":"나중 순서","status":"waiting_v9","position":1},
+                    {"entryId":"dup","text":"유효 중복","status":"in_progress","position":0},
+                    {"entryId":"dup","text":"무시될 중복","status":"completed","position":2}
                 ]
             }""",
         )
-        val deduped = requireNotNull(ActiveTodoPlanParser.parse(duplicateAndBad))
-        assertEquals(listOf("dup", "future"), deduped.entries.map { it.entryId })
-        assertEquals("first", deduped.entries.first().text)
-        assertEquals(ReportedTodoStatus.IN_PROGRESS, deduped.entries.first().status)
-        assertEquals(ReportedTodoStatus.UNKNOWN, deduped.entries.last().status)
+        val parsed = requireNotNull(ActiveTodoPlanParser.parse(badFirstThenValidSameIdAndReversedPositions))
+        assertEquals(listOf("dup", "second"), parsed.entries.map { it.entryId })
+        assertEquals("유효 중복", parsed.entries.first().text)
+        assertEquals(ReportedTodoStatus.IN_PROGRESS, parsed.entries.first().status)
+        assertEquals(ReportedTodoStatus.UNKNOWN, parsed.entries.last().status)
 
         assertNull(ActiveTodoPlanParser.parse(json.parseToJsonElement("""{"planId":"broken"}""")))
         assertNull(ActiveTodoPlanParser.parse(json.parseToJsonElement("""[]""")))
+
+        val mapped = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                activeTodoPlan = snapshots.getValue("activePlan"),
+            ),
+            "s1",
+        )
+        assertEquals("plan-active-1", mapped.activeTodoPlan?.planId)
+
+        val isolated = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                activeTodoPlan = json.parseToJsonElement("""{"planId":"broken"}"""),
+            ),
+            "s1",
+        )
+        assertNull(isolated.activeTodoPlan)
     }
 
     @Test

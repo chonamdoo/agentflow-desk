@@ -41,9 +41,10 @@ data class ActiveTodoPlan(
     val turnId: String,
     val lastSeq: Long,
     val entries: ImmutableList<ActiveTodoEntry> = persistentListOf(),
+    val rawEntriesEmpty: Boolean = entries.isEmpty(),
 ) {
     val isExplicitClear: Boolean
-        get() = !active && entries.isEmpty()
+        get() = rawEntriesEmpty && entries.isEmpty()
 
     val completedCount: Int
         get() = entries.count { it.status == ReportedTodoStatus.COMPLETED }
@@ -69,9 +70,9 @@ object ActiveTodoPlanParser {
             for (raw in rawEntries) {
                 val entry = raw as? JsonObject ?: continue
                 val entryId = entry.str("entryId")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-                if (!seenIds.add(entryId)) continue
                 val text = entry.str("text")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                 val rawStatus = entry.str("status") ?: continue
+                if (!seenIds.add(entryId)) continue
                 val position = entry.int("position") ?: size
                 val entryRevision = entry.long("entryRevision") ?: 1L
                 val entrySource = entry.str("source")?.trim()?.takeIf { it.isNotEmpty() } ?: source
@@ -88,7 +89,8 @@ object ActiveTodoPlanParser {
                     ),
                 )
             }
-        }
+        }.sortedBy { it.position }
+        if (rawEntries.isNotEmpty() && entries.isEmpty()) return null
         return ActiveTodoPlan(
             planId = planId,
             rootThreadId = rootThreadId,
@@ -99,6 +101,7 @@ object ActiveTodoPlanParser {
             turnId = turnId,
             lastSeq = lastSeq,
             entries = entries.toImmutableList(),
+            rawEntriesEmpty = rawEntries.isEmpty(),
         )
     }
 }

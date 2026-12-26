@@ -432,7 +432,23 @@ fun ProjectSessionScreen(
                     },
                 )
             }
-            reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            if (state.activeTodoPlan != null) {
+                val outerTurn = when {
+                    session?.isActiveTurn == true -> com.agentflow.mobile.core.model.TodoOuterTurnState.ACTIVE
+                    session?.status?.trim()?.lowercase() == "interrupted" ||
+                        session?.status?.trim()?.lowercase() == "cancelled" ->
+                        com.agentflow.mobile.core.model.TodoOuterTurnState.INTERRUPTED
+                    session != null -> com.agentflow.mobile.core.model.TodoOuterTurnState.COMPLETED
+                    else -> com.agentflow.mobile.core.model.TodoOuterTurnState.ACTIVE
+                }
+                activeTodoPlanItem(
+                    plan = state.activeTodoPlan,
+                    outerTurnState = outerTurn,
+                    onOpenList = { todoSheetOpen = true },
+                )
+            } else {
+                reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            }
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()

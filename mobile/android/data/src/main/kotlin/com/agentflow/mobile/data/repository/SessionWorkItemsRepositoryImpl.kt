@@ -142,14 +142,12 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
                 message = detail ?: "권한이 없어 작업 체크리스트를 수정할 수 없습니다 (HTTP 403)",
             )
         }
-        if (code == 400 && (parsed?.code == "too_many_work_items" || parsed?.code == "work_item_limit_exceeded")) {
+        if (code == 400 && parsed?.code == WorkItemConflictCode.LIMIT_EXCEEDED.wire) {
             throw IllegalStateException("세션 작업 항목 최대 개수(200건)를 초과했습니다 (HTTP 400)")
         }
         if (code == 409) {
             val canonicalConflict = WorkItemConflictCode.fromWire(parsed?.code)?.messageKo
             val conflictMessage = canonicalConflict ?: when (parsed?.code) {
-                "too_many_work_items" ->
-                    "세션 작업 항목 최대 개수(200건)를 초과했습니다 (HTTP 409)"
                 "work_item_terminal_revival_blocked" ->
                     "이미 종결된 항목은 다시 열 수 없습니다 (HTTP 409)"
                 "work_item_unmet_dependencies" ->

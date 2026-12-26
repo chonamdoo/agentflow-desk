@@ -331,13 +331,11 @@ class SessionWorkItemsRepositoryImplTest {
             assertEquals(true, snapshot.workItems[0].pinned)
             assertEquals(true, snapshot.workItems[0].humanProtected)
             assertEquals(WorkItemActor.HUMAN, snapshot.workItems[0].lastEditor)
-            assertTrue(snapshot.workItems[0].isProtectedFromAgent)
             assertEquals(null, snapshot.workItems[1].lastEditor)
-            assertFalse(snapshot.workItems[1].isProtectedFromAgent)
 
             server.enqueue(
                 MockResponse().setResponseCode(400).setBody(
-                    """{"error":{"code":"too_many_work_items","message":"limit reached"}}""",
+                    """{"error":{"code":"work_item_limit_exceeded","message":"limit reached"}}""",
                 ),
             )
             val limitErr = repo.createWorkItem("sess-1", CreateSessionWorkItemRequest(title = "초과")).exceptionOrNull()

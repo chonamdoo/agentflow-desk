@@ -121,39 +121,7 @@ internal fun ActiveTodoPlanCard(
         }
         Column {
             plan.entries.forEachIndexed { index, entry ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AgentFlowSpacing.s7u)
-                        .semantics(mergeDescendants = true) { stateDescription = entry.status.labelKo }
-                        .testTag("reported_todo_row_$index"),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TodoMarker(
-                        when (entry.status) {
-                            ReportedTodoStatus.COMPLETED -> TodoMarkerKind.DONE
-                            ReportedTodoStatus.IN_PROGRESS -> TodoMarkerKind.RUNNING
-                            ReportedTodoStatus.PENDING,
-                            ReportedTodoStatus.CANCELLED,
-                            ReportedTodoStatus.UNKNOWN,
-                            -> TodoMarkerKind.OPEN
-                        },
-                    )
-                    Text(
-                        text = entry.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (entry.status == ReportedTodoStatus.PENDING) tokens.fg2 else tokens.fg,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (entry.status != ReportedTodoStatus.PENDING) {
-                        Text(
-                            text = entry.status.labelKo,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.fg2,
-                        )
-                    }
-                }
+                TodoStepRow(index = index, text = entry.text, status = entry.status)
             }
         }
     }
@@ -183,40 +151,46 @@ private fun ReportedTodoCard(todoList: ReportedTodoList, onOpenList: () -> Unit)
         }
         Column {
             todoList.todos.forEachIndexed { index, todo ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AgentFlowSpacing.s7u)
-                        .semantics(mergeDescendants = true) { stateDescription = todo.status.labelKo }
-                        .testTag("reported_todo_row_$index"),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TodoMarker(
-                        when (todo.status) {
-                            ReportedTodoStatus.COMPLETED -> TodoMarkerKind.DONE
-                            ReportedTodoStatus.IN_PROGRESS -> TodoMarkerKind.RUNNING
-                            ReportedTodoStatus.PENDING,
-                            ReportedTodoStatus.CANCELLED,
-                            ReportedTodoStatus.UNKNOWN,
-                            -> TodoMarkerKind.OPEN
-                        },
-                    )
-                    Text(
-                        text = todo.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (todo.status == ReportedTodoStatus.PENDING) tokens.fg2 else tokens.fg,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (todo.status != ReportedTodoStatus.PENDING) {
-                        Text(
-                            text = todo.status.labelKo,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.fg2,
-                        )
-                    }
-                }
+                TodoStepRow(index = index, text = todo.text, status = todo.status)
             }
+        }
+    }
+}
+
+@Composable
+private fun TodoStepRow(index: Int, text: String, status: ReportedTodoStatus) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = AgentFlowSpacing.s7u)
+            .semantics(mergeDescendants = true) { stateDescription = status.labelKo }
+            .testTag("reported_todo_row_$index"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TodoMarker(
+            when (status) {
+                ReportedTodoStatus.COMPLETED -> TodoMarkerKind.DONE
+                ReportedTodoStatus.IN_PROGRESS -> TodoMarkerKind.RUNNING
+                ReportedTodoStatus.PENDING,
+                ReportedTodoStatus.CANCELLED,
+                ReportedTodoStatus.UNKNOWN,
+                -> TodoMarkerKind.OPEN
+            },
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (status == ReportedTodoStatus.PENDING) tokens.fg2 else tokens.fg,
+            modifier = Modifier.weight(1f),
+        )
+        if (status != ReportedTodoStatus.PENDING) {
+            Text(
+                text = status.labelKo,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg2,
+            )
         }
     }
 }

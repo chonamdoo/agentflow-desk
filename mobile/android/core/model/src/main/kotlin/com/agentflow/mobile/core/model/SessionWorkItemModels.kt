@@ -38,10 +38,7 @@ data class SessionWorkItem(
     val pinned: Boolean = false,
     val humanProtected: Boolean = false,
     val lastEditor: WorkItemActor? = null,
-) {
-    val isProtectedFromAgent: Boolean
-        get() = pinned || humanProtected || lastEditor == WorkItemActor.HUMAN
-}
+)
 
 @Immutable
 data class SessionWorkItemHistoryEntry(

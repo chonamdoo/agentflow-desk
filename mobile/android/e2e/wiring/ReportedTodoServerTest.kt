@@ -23,8 +23,11 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ReportedTodoStatus
+import com.agentflow.mobile.core.model.SessionWorkItemConflictException
+import com.agentflow.mobile.core.model.SessionWorkItemForbiddenException
 import com.agentflow.mobile.core.model.SessionWorkItemStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
@@ -36,7 +39,9 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import java.io.File
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -75,14 +80,16 @@ class ReportedTodoServerTest : WiringServerCase() {
         )
     }
 
-    private inner class Phone {
-        private val token = pairedToken(MobileScope.MOBILE_STANDARD)
+    private inner class Phone(
+        token: String = pairedToken(MobileScope.MOBILE_STANDARD),
+        clientScope: String = MobileScope.MOBILE_STANDARD.wire,
+    ) {
         private val baseUrl = desks.first().baseUrl
         private val host = HostProfile(
             id = "live-2640",
             displayName = "Live Desk",
             baseUrl = baseUrl,
-            scope = MobileScope.MOBILE_STANDARD.wire,
+            scope = clientScope,
             transportKind = TailscaleTransportKind.LAN_FALLBACK,
             isActive = true,
             pairedAtEpochMs = System.currentTimeMillis(),
@@ -93,10 +100,12 @@ class ReportedTodoServerTest : WiringServerCase() {
         private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         private val retrofit = NetworkModule.provideRetrofit(http, json)
 
+        fun workItemsRepo() = SessionWorkItemsRepositoryImpl(hosts, NetworkModule.provideSessionWorkItemsApi(retrofit))
+
         fun viewModel() = ProjectSessionViewModel(
             repository = ProjectSessionRepositoryImpl(hosts, NetworkModule.provideApiService(retrofit)),
             realtimeRepository = DeskRealtimeRepositoryImpl(hosts, DeskRealtimeClient(http), registry, expiry),
-            workItemsRepository = SessionWorkItemsRepositoryImpl(hosts, NetworkModule.provideSessionWorkItemsApi(retrofit)),
+            workItemsRepository = workItemsRepo(),
             hostRepository = hosts,
             sessionExpiry = expiry,
             activePollIntervalMs = 600_000L,
@@ -261,6 +270,7 @@ class ReportedTodoServerTest : WiringServerCase() {
         await { vm.state.value.session != null && vm.state.value.workItems.isLoadedOnce }
 
         assertEquals(null, vm.state.value.reportedTodo)
+        assertEquals(null, vm.state.value.activeTodoPlan)
         compose.onAllNodesWithTag("reported_todo_card").assertCountEquals(0)
         compose.onAllNodesWithTag("active_todo_plan_cleared").assertCountEquals(0)
 
@@ -276,6 +286,48 @@ class ReportedTodoServerTest : WiringServerCase() {
             "open:1",
             sqlite("SELECT status || ':' || revision FROM session_work_items WHERE session_id='$sessionId' AND id='${created.id}';"),
         )
+        val ownerRepo = phone.workItemsRepo()
+        val updated = runBlocking {
+            ownerRepo.transitionWorkItem(
+                sessionId = sessionId,
+                itemId = created.id,
+                request = TransitionSessionWorkItemRequest(
+                    status = SessionWorkItemStatus.IN_PROGRESS,
+                    expectedRevision = 1L,
+                ),
+            ).getOrThrow()
+        }
+        assertEquals(2L, updated.workItems.single { it.id == created.id }.revision)
+
+        val staleErr = runBlocking {
+            ownerRepo.transitionWorkItem(
+                sessionId = sessionId,
+                itemId = created.id,
+                request = TransitionSessionWorkItemRequest(
+                    status = SessionWorkItemStatus.BLOCKED,
+                    expectedRevision = 1L,
+                ),
+            ).exceptionOrNull()
+        }
+        assertTrue(staleErr is SessionWorkItemConflictException)
+        assertEquals("work_item_revision_conflict", (staleErr as SessionWorkItemConflictException).errorCode)
+
+        val staleReadonlyRepo = Phone(
+            token = pairedToken(MobileScope.MOBILE_READONLY),
+            clientScope = MobileScope.MOBILE_STANDARD.wire,
+        ).workItemsRepo()
+        val readonlyErr = runBlocking {
+            staleReadonlyRepo.transitionWorkItem(
+                sessionId = sessionId,
+                itemId = created.id,
+                request = TransitionSessionWorkItemRequest(
+                    status = SessionWorkItemStatus.BLOCKED,
+                    expectedRevision = 2L,
+                ),
+            ).exceptionOrNull()
+        }
+        assertTrue(readonlyErr is SessionWorkItemForbiddenException)
+
         compose.onNodeWithText("완료 판정(run.done) · 보고 TODO · 봇 B2 체크리스트와 분리됨")
             .performScrollTo()
             .assertIsDisplayed()
