@@ -176,10 +176,10 @@ const AUTH_LOSS_FORBIDDEN_CODES = new Set([
 const MOBILE_DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
 
 const READONLY_ONLY_API_PATH =
-  /^\/api\/(?:sessions(?:$|\/)|projects\/empty$|inbox\/dismiss$|bots(?:\/|$)|schedules\/parse$)/;
+  /^\/api\/(?:projects(?:$|\/)|settings(?:$|\/)|sessions(?:$|\/)|inbox(?:$|\/)|orchestration(?:$|\/)|af(?:$|\/)|qa(?:$|\/)|automations(?:$|\/)|schedules(?:$|\/)|bots(?:$|\/))/;
 
 const CLOSED_DEVICE_API_PATH =
-  /^\/api\/(?:bots\/(?:import|packs|templates|backups)(?:\/|$)|sessions\/[^/]+\/agent-config\/loaded(?:\/|$))/;
+  /^\/api\/(?:bots\/(?:import|packs|templates|backups)(?:$|\/)|sessions\/[^/]+\/agent-config\/loaded(?:$|\/))/;
 
 function isReadonlyMobileForbiddenResponse(
   apiPath: string,

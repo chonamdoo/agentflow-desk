@@ -613,3 +613,45 @@ test("mobile:readonly createFetcher refusal locks the add-project dialog cleanly
     await setupResult.server.stop();
   }
 });
+
+test("mobile:readonly GitHub clone refusal via createFetcher locks the add-project dialog", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request);
+  try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko", theme: "light" } });
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly", 1440);
+    const { page, writes } = device;
+    await page.goto(`${device.traffic.proxy.url}/`);
+    await page
+      .getByRole("button", { name: /^(Add project|프로젝트 추가)$/ })
+      .first()
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("add-project-view-only")).toHaveCount(0);
+    await dialog.getByRole("button", { name: /GitHub에서 클론|Clone from GitHub/ }).click();
+    await dialog
+      .getByPlaceholder("https://github.com/owner/repo")
+      .fill("https://github.com/example/readonly-clone");
+    writes.length = 0;
+    const refused = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/api/projects/clone",
+    );
+    await dialog.getByTestId("add-project-submit").click();
+    const refusedResponse = await refused;
+    expect(refusedResponse.status()).toBe(403);
+    expect(await refusedResponse.text()).toContain(RAW_REFUSAL);
+    await expect(dialog.getByTestId("add-project-view-only")).toBeVisible();
+    await expect(dialog.getByTestId("add-project-submit")).toBeDisabled();
+    expect(writes).toEqual(["POST /api/projects/clone 403"]);
+    expect(setupResult.runCount()).toBe(0);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});

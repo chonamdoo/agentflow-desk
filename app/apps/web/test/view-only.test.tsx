@@ -313,9 +313,18 @@ describe("view-only device", () => {
 
     for (const [path, code, message] of [
       ["/sessions/s-1/archive", "forbidden", DEVICE],
+      ["/projects", "forbidden", DEVICE],
       ["/projects/empty", "forbidden", DEVICE],
+      ["/projects/clone", "forbidden", DEVICE],
+      ["/projects/order", "forbidden", DEVICE],
+      ["/projects/p-1", "forbidden", DEVICE],
+      ["/settings", "forbidden", DEVICE],
       ["/inbox/dismiss", "forbidden", DEVICE],
       ["/sessions/s-1/messages", "forbidden", DEVICE],
+      ["/orchestration/orchestrator/messages", "forbidden", DEVICE],
+      ["/af/compositions/check", "forbidden", DEVICE],
+      ["/qa/requests", "forbidden", DEVICE],
+      ["/automations", "forbidden", DEVICE],
       [
         "/projects/p-1/starter-issues/1/revalidate?forSend=true",
         "readonly_scope",
@@ -345,12 +354,14 @@ describe("view-only device", () => {
     const http = createFetcher("http://127.0.0.1:4318", { onAuthLoss });
 
     for (const [path, message] of [
-      ["/settings", DEVICE],
       ["/network/devices", DEVICE],
       ["/providers/claude/update", DEVICE],
+      ["/provider-accounts", DEVICE],
+      ["/qa-evidence", DEVICE],
+      ["/conflicts/c-1/resolve", DEVICE],
       ["/sessions/s-1/agent-config/loaded", DEVICE],
       ["/bots/packs/preview", DEVICE],
-      ["/sessions/../settings", DEVICE],
+      ["/sessions/../network/mobile-pair", DEVICE],
       ["/sessions/s-1/archive", "Local owner only."],
       ["/projects/empty", "This endpoint is not permitted for a project-scoped mobile session."],
     ] as const) {
