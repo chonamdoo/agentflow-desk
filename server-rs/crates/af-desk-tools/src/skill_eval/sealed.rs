@@ -791,8 +791,19 @@ pub fn validate_single_holdout_min_cases(
     Ok(count)
 }
 
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
 fn reject_symlink_entry(path: &Path) -> Result<(), BenchmarkTamperedError> {
-    let meta = fs::symlink_metadata(path).map_err(|_| {
+    let clean = strip_trailing_slashes(path);
+    let meta = fs::symlink_metadata(&clean).map_err(|_| {
         BenchmarkTamperedError::new(
             path,
             "existing_non_symlink",
@@ -998,7 +1009,8 @@ pub fn capture_external_holdout_dir_with<F>(
 where
     F: FnMut(&Path) -> Result<GitProbeOutput, String>,
 {
-    let dir_meta = fs::symlink_metadata(holdout_dir).map_err(|_| {
+    let clean_holdout_dir = strip_trailing_slashes(holdout_dir);
+    let dir_meta = fs::symlink_metadata(&clean_holdout_dir).map_err(|_| {
         HoldoutValidationError::Invalid(format!(
             "External holdout directory does not exist or is not a directory: {}",
             holdout_dir.display()
@@ -1014,7 +1026,7 @@ where
             ),
         ));
     }
-    let resolved_dir = resolve_best_effort(holdout_dir);
+    let resolved_dir = resolve_best_effort(&clean_holdout_dir);
     if !resolved_dir.is_dir() {
         return Err(HoldoutValidationError::Invalid(format!(
             "External holdout directory does not exist or is not a directory: {}",
@@ -1025,7 +1037,8 @@ where
         .map_err(HoldoutValidationError::Boundary)?;
 
     let resolved_manifest = if let Some(mp) = manifest_path {
-        let meta = fs::symlink_metadata(mp).map_err(|_| {
+        let clean_mp = strip_trailing_slashes(mp);
+        let meta = fs::symlink_metadata(&clean_mp).map_err(|_| {
             HoldoutValidationError::Tampered(BenchmarkTamperedError::new(
                 mp,
                 "existing_seal_manifest",
@@ -1141,7 +1154,16 @@ where
                     ),
                 ));
             }
-            sealed_paths.insert(full_path.clone());
+            if !sealed_paths.insert(full_path.clone()) {
+                return Err(HoldoutValidationError::Tampered(
+                    BenchmarkTamperedError::new(
+                        &full_path,
+                        "unique_manifest_entry",
+                        rel.display().to_string(),
+                        "duplicate_manifest_entry",
+                    ),
+                ));
+            }
             file_digests.push((full_path.clone(), actual_hash));
             verified_bytes.insert(full_path, raw_bytes);
         }

@@ -17,8 +17,10 @@ use super::constants::{
 };
 use super::evaluator::evaluate_skill_bundle;
 use super::gates::{
-    evaluate_cost_parity_with_cases, evaluate_noise_floor, extract_cost_metrics_with_cases,
-    extract_trial_scores, validate_cost_ratio, validate_min_delta, validate_noise_floor_multiplier,
+    EvalCostMetrics, ExtractedCostMetrics, evaluate_cost_parity_with_cases, evaluate_noise_floor,
+    extract_cost_metrics_with_cases_mode, extract_trial_scores_mode,
+    invalid_cost_parity_public_verdict, invalid_noise_floor_public_verdict, validate_cost_ratio,
+    validate_min_delta, validate_noise_floor_multiplier,
 };
 use super::sealed::{
     BenchmarkSeal, BenchmarkTamperedError, HoldoutDirSeal, HoldoutValidationError,
@@ -632,15 +634,12 @@ where
     let mut incumbent_outcome =
         evaluate_skill_bundle(skill_path, Some(&seal.benchmark_doc), baseline_traces)?;
     let baseline_cost = if cost_parity_required {
-        extract_cost_metrics_with_cases(baseline_traces)?
+        extract_cost_metrics_with_cases_mode(baseline_traces, true)?
     } else {
-        extract_cost_metrics_with_cases(baseline_traces).unwrap_or_default()
+        extract_cost_metrics_with_cases_mode(baseline_traces, false)?
     };
-    let mut incumbent_trial_scores = if noise_floor_requested {
-        extract_trial_scores(baseline_traces)?
-    } else {
-        extract_trial_scores(baseline_traces).unwrap_or_default()
-    };
+    let mut incumbent_trial_scores =
+        extract_trial_scores_mode(baseline_traces, noise_floor_requested)?;
     let mut incumbent_path = skill_path.to_path_buf();
     let baseline_score = incumbent_outcome
         .report
@@ -949,15 +948,27 @@ where
 
         spent_usd += proposal.estimated_cost_usd;
         let candidate_traces = proposal.traces.as_ref().or(baseline_traces);
-        let candidate_cost = if cost_parity_required {
-            extract_cost_metrics_with_cases(proposal.traces.as_ref())?
-        } else {
-            extract_cost_metrics_with_cases(proposal.traces.as_ref()).unwrap_or_default()
+        let candidate_cost_res =
+            extract_cost_metrics_with_cases_mode(proposal.traces.as_ref(), cost_parity_required);
+        let (candidate_cost, candidate_cost_invalid) = match candidate_cost_res {
+            Ok(m) => (m, false),
+            Err(err) => {
+                if cost_parity_required {
+                    return Err(err);
+                }
+                (ExtractedCostMetrics::default(), true)
+            }
         };
-        let candidate_trial_scores = if noise_floor_requested {
-            extract_trial_scores(proposal.traces.as_ref())?
-        } else {
-            extract_trial_scores(proposal.traces.as_ref()).unwrap_or_default()
+        let candidate_trial_res =
+            extract_trial_scores_mode(proposal.traces.as_ref(), noise_floor_requested);
+        let (candidate_trial_scores, candidate_trial_invalid) = match candidate_trial_res {
+            Ok(s) => (s, false),
+            Err(err) => {
+                if noise_floor_requested {
+                    return Err(err);
+                }
+                (Vec::new(), true)
+            }
         };
         let candidate_outcome = evaluate_skill_bundle(
             &proposal.skill_path,
@@ -1042,7 +1053,13 @@ where
             .unwrap_or(0.0);
         let score_delta = cand_score - inc_score;
 
-        let noise_floor_verdict = if improved {
+        let noise_floor_verdict = if candidate_trial_invalid {
+            Some(invalid_noise_floor_public_verdict(
+                score_delta,
+                config.min_delta,
+                config.noise_floor_multiplier,
+            ))
+        } else if improved {
             evaluate_noise_floor(
                 score_delta,
                 &incumbent_trial_scores,
@@ -1060,7 +1077,13 @@ where
             reason = nf.reason.to_string();
         }
 
-        let cost_parity_verdict = if improved {
+        let cost_parity_verdict = if candidate_cost_invalid {
+            Some(invalid_cost_parity_public_verdict(
+                config.max_cost_ratio,
+                &baseline_cost.metrics,
+                &EvalCostMetrics::default(),
+            ))
+        } else if improved {
             evaluate_cost_parity_with_cases(
                 &baseline_cost,
                 &candidate_cost,

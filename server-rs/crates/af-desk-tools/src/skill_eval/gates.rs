@@ -167,14 +167,22 @@ pub fn validate_noise_floor_multiplier(multiplier: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_non_negative_f64(value: &Value, field: &str) -> Result<f64, String> {
+fn parse_non_negative_f64_mode(
+    value: &Value,
+    field: &str,
+    strict: bool,
+) -> Result<Option<f64>, String> {
     let Some(num) = value.as_f64() else {
-        return Err(format!("Invalid numeric value for '{field}'"));
+        return if strict {
+            Err(format!("Invalid numeric value for '{field}'"))
+        } else {
+            Ok(None)
+        };
     };
     if !num.is_finite() || num < 0.0 {
         return Err(format!("'{field}' must be finite and >= 0; got {num}"));
     }
-    Ok(num)
+    Ok(Some(num))
 }
 
 fn lookup_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<(&'static str, &'a Value)> {
@@ -197,9 +205,10 @@ fn lookup_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<(&'static str, &'a 
     None
 }
 
-fn aggregate_case_metric(
+fn aggregate_case_metric_mode(
     cases: &serde_json::Map<String, Value>,
     keys: &[&str],
+    strict: bool,
 ) -> Result<(Option<f64>, bool), String> {
     if cases.is_empty() {
         return Ok((None, false));
@@ -214,8 +223,10 @@ fn aggregate_case_metric(
             invalid_entry = true;
             continue;
         }
-        if let Some((field, raw)) = lookup_field(case_val, keys) {
-            sum += parse_non_negative_f64(raw, field)?;
+        if let Some((field, raw)) = lookup_field(case_val, keys)
+            && let Some(num) = parse_non_negative_f64_mode(raw, field, strict)?
+        {
+            sum += num;
             present_count += 1;
         }
     }
@@ -231,8 +242,9 @@ fn aggregate_case_metric(
     Ok((Some(sum), false))
 }
 
-pub fn extract_cost_metrics_with_cases(
+pub fn extract_cost_metrics_with_cases_mode(
     traces: Option<&Value>,
+    strict: bool,
 ) -> Result<ExtractedCostMetrics, String> {
     let Some(doc) = traces else {
         return Ok(ExtractedCostMetrics::default());
@@ -247,30 +259,37 @@ pub fn extract_cost_metrics_with_cases(
         if total_tokens.is_none()
             && let Some((field, val)) = lookup_field(source, &["totalTokens", "total_tokens"])
         {
-            total_tokens = Some(parse_non_negative_f64(val, field)?);
+            total_tokens = parse_non_negative_f64_mode(val, field, strict)?;
         }
         if cost_usd.is_none()
             && let Some((field, val)) = lookup_field(source, &["costUsd", "cost_usd"])
         {
-            cost_usd = Some(parse_non_negative_f64(val, field)?);
+            cost_usd = parse_non_negative_f64_mode(val, field, strict)?;
         }
     }
     let mut case_ids = None;
     let mut invalid_case_entry = false;
-    let used_cases = total_tokens.is_none() || cost_usd.is_none();
-    if used_cases && let Some(cases) = doc.get("cases").and_then(Value::as_object) {
+    if let Some(cases) = doc.get("cases").and_then(Value::as_object) {
         let ids: BTreeSet<String> = cases.keys().cloned().collect();
         if !ids.is_empty() {
             case_ids = Some(ids);
         }
+        for case_val in cases.values() {
+            if !case_val.is_object() {
+                invalid_case_entry = true;
+            }
+        }
         if total_tokens.is_none() {
-            let (tok, bad) =
-                aggregate_case_metric(cases, &["totalTokens", "total_tokens", "tokens"])?;
+            let (tok, bad) = aggregate_case_metric_mode(
+                cases,
+                &["totalTokens", "total_tokens", "tokens"],
+                strict,
+            )?;
             total_tokens = tok;
             invalid_case_entry |= bad;
         }
         if cost_usd.is_none() {
-            let (usd, bad) = aggregate_case_metric(cases, &["costUsd", "cost_usd"])?;
+            let (usd, bad) = aggregate_case_metric_mode(cases, &["costUsd", "cost_usd"], strict)?;
             cost_usd = usd;
             invalid_case_entry |= bad;
         }
@@ -283,6 +302,12 @@ pub fn extract_cost_metrics_with_cases(
         case_ids,
         invalid_case_entry,
     })
+}
+
+pub fn extract_cost_metrics_with_cases(
+    traces: Option<&Value>,
+) -> Result<ExtractedCostMetrics, String> {
+    extract_cost_metrics_with_cases_mode(traces, true)
 }
 
 pub fn extract_cost_metrics(traces: Option<&Value>) -> Result<EvalCostMetrics, String> {
@@ -373,9 +398,12 @@ pub fn evaluate_cost_parity_with_cases(
             candidate_cost_usd: candidate.metrics.cost_usd,
         });
     }
-    if let (Some(base_ids), Some(cand_ids)) = (&baseline.case_ids, &candidate.case_ids)
-        && base_ids != cand_ids
-    {
+    let case_ids_mismatch = match (&baseline.case_ids, &candidate.case_ids) {
+        (Some(base_ids), Some(cand_ids)) => base_ids != cand_ids,
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if case_ids_mismatch {
         return Some(CostParityVerdict {
             enforced: true,
             passed: false,
@@ -476,7 +504,28 @@ pub fn evaluate_cost_parity(
     })
 }
 
-pub fn extract_trial_scores(traces: Option<&Value>) -> Result<Vec<f64>, String> {
+pub fn invalid_cost_parity_public_verdict(
+    max_cost_ratio: Option<f64>,
+    baseline: &EvalCostMetrics,
+    candidate: &EvalCostMetrics,
+) -> CostParityVerdict {
+    let limit = max_cost_ratio.unwrap_or(DEFAULT_MAX_COST_RATIO);
+    invalid_cost_parity_verdict(limit, baseline, candidate)
+}
+
+pub fn invalid_noise_floor_public_verdict(
+    score_delta: f64,
+    min_delta: Option<f64>,
+    multiplier: Option<f64>,
+) -> NoiseFloorVerdict {
+    invalid_noise_floor_verdict(
+        score_delta,
+        min_delta.unwrap_or(0.0),
+        multiplier.unwrap_or(DEFAULT_NOISE_FLOOR_MULTIPLIER),
+    )
+}
+
+pub fn extract_trial_scores_mode(traces: Option<&Value>, strict: bool) -> Result<Vec<f64>, String> {
     let Some(doc) = traces else {
         return Ok(Vec::new());
     };
@@ -491,12 +540,20 @@ pub fn extract_trial_scores(traces: Option<&Value>) -> Result<Vec<f64>, String> 
         return Ok(Vec::new());
     }
     let Some(arr) = val.as_array() else {
-        return Err("trialScores must be an array of finite numbers".to_string());
+        return if strict {
+            Err("trialScores must be an array of finite numbers".to_string())
+        } else {
+            Ok(Vec::new())
+        };
     };
     let mut scores = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(num) = item.as_f64() else {
-            return Err("trialScores entries must be numeric".to_string());
+            return if strict {
+                Err("trialScores entries must be numeric".to_string())
+            } else {
+                Ok(Vec::new())
+            };
         };
         if !num.is_finite() {
             return Err(format!("trialScores entry must be finite; got {num}"));
@@ -504,6 +561,10 @@ pub fn extract_trial_scores(traces: Option<&Value>) -> Result<Vec<f64>, String> 
         scores.push(num);
     }
     Ok(scores)
+}
+
+pub fn extract_trial_scores(traces: Option<&Value>) -> Result<Vec<f64>, String> {
+    extract_trial_scores_mode(traces, true)
 }
 
 fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -629,7 +690,7 @@ pub fn evaluate_noise_floor(
     }
     let required_delta = min_d.max(scaled_noise);
     let trial_mean_delta = match (&baseline_stats, &candidate_stats) {
-        (Some(b), Some(c)) if b.count >= 2 && c.count >= 2 => Some(c.mean - b.mean),
+        (Some(b), Some(c)) => Some(c.mean - b.mean),
         _ => None,
     };
     let static_ok = score_delta + FLOAT_EPS >= required_delta;

@@ -2853,3 +2853,209 @@ fn noise_floor_r2_invalid_inputs_candidate_trials_and_worse_mean() {
     assert_eq!(worse_mean.reason, constants::REASON_BELOW_NOISE_FLOOR);
     assert!(worse_mean.trial_mean_delta.expect("mean delta") < 0.0);
 }
+
+#[test]
+fn r3_cost_parity_totals_with_cases_and_auto_mode_malformed_candidate() {
+    let base_totals_cases = json!({
+        "metrics": { "totalTokens": 300, "costUsd": 0.30 },
+        "cases": {
+            "m1": { "tokens": 100, "cost_usd": 0.10 },
+            "m2": { "tokens": 200, "cost_usd": 0.20 }
+        }
+    });
+    let cand_totals_subset = json!({
+        "metrics": { "totalTokens": 100, "costUsd": 0.10 },
+        "cases": {
+            "m1": { "tokens": 100, "cost_usd": 0.10 }
+        }
+    });
+    let cand_totals_null_case = json!({
+        "metrics": { "totalTokens": 100, "costUsd": 0.10 },
+        "cases": {
+            "m1": { "tokens": 100, "cost_usd": 0.10 },
+            "m2": null
+        }
+    });
+    let base_cases_only = json!({
+        "cases": {
+            "m1": { "tokens": 100, "cost_usd": 0.10 },
+            "m2": { "tokens": 200, "cost_usd": 0.20 }
+        }
+    });
+    let cand_totals_no_cases = json!({
+        "metrics": { "totalTokens": 100, "costUsd": 0.10 }
+    });
+
+    let b_tc = gates::extract_cost_metrics_with_cases(Some(&base_totals_cases)).expect("b_tc");
+    let c_ts = gates::extract_cost_metrics_with_cases(Some(&cand_totals_subset)).expect("c_ts");
+    let c_tn = gates::extract_cost_metrics_with_cases(Some(&cand_totals_null_case)).expect("c_tn");
+    let b_co = gates::extract_cost_metrics_with_cases(Some(&base_cases_only)).expect("b_co");
+    let c_nc = gates::extract_cost_metrics_with_cases(Some(&cand_totals_no_cases)).expect("c_nc");
+
+    let v1 = gates::evaluate_cost_parity_with_cases(&b_tc, &c_ts, Some(1.10), true).expect("v1");
+    assert!(!v1.passed);
+    assert_eq!(v1.reason, constants::REASON_COST_PARITY_DATA_MISSING);
+
+    let v2 = gates::evaluate_cost_parity_with_cases(&b_tc, &c_tn, Some(1.10), true).expect("v2");
+    assert!(!v2.passed);
+    assert_eq!(v2.reason, constants::REASON_COST_PARITY_DATA_MISSING);
+
+    let v3 = gates::evaluate_cost_parity_with_cases(&b_co, &c_ts, Some(1.10), true).expect("v3");
+    assert!(!v3.passed);
+    assert_eq!(v3.reason, constants::REASON_COST_PARITY_DATA_MISSING);
+
+    let v4 = gates::evaluate_cost_parity_with_cases(&b_tc, &c_nc, Some(1.10), true).expect("v4");
+    assert!(!v4.passed);
+    assert_eq!(v4.reason, constants::REASON_COST_PARITY_DATA_MISSING);
+
+    let tmp = ScopedTmp::new("af-sel-r3-auto");
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({
+            "cases": [
+                {"id": "c1", "kind": "content_assertion", "required_substrings": ["TOK_A"]},
+                {"id": "c2", "kind": "content_assertion", "required_substrings": ["TOK_B"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "r3-auto-skill",
+        "Verify auto mode rejects negative candidate metrics without swallowing errors.",
+        "# R3 Auto Skill\n\n## Workflow\n\nBaseline contains TOK_A only with detailed operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let cand = write_skill(
+        &tmp.path.join("cand"),
+        "r3-auto-skill",
+        "Verify auto mode rejects negative candidate metrics without swallowing errors.",
+        "# R3 Auto Skill\n\n## Workflow\n\nCandidate contains TOK_A and TOK_B with detailed operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let base_trace = json!({"metrics": {"totalTokens": 1000, "costUsd": 0.10}});
+    let neg_cand_trace = json!({"metrics": {"totalTokens": -5, "costUsd": 0.10}});
+    let neg_res = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig::default(),
+        Some(runner::make_candidate_list_proposer_with_traces(
+            vec![cand.clone()],
+            vec![Some(neg_cand_trace)],
+        )),
+        None,
+        Some(&base_trace),
+    )
+    .expect("run auto neg");
+    assert_eq!(neg_res["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(
+        neg_res["rounds"][0]["reason"],
+        json!(constants::REASON_COST_PARITY_INVALID_INPUT)
+    );
+    assert_eq!(neg_res["rounds"][0]["costParity"]["passed"], json!(false));
+
+    let legacy_str_trace = json!({"metrics": {"totalTokens": "1000"}});
+    let legacy_ok = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig::default(),
+        Some(runner::make_candidate_list_proposer_with_traces(
+            vec![cand],
+            vec![Some(legacy_str_trace.clone())],
+        )),
+        None,
+        Some(&legacy_str_trace),
+    )
+    .expect("run legacy string");
+    assert_eq!(legacy_ok["verdict"], json!(constants::VERDICT_PASS));
+}
+
+#[test]
+fn r3_noise_floor_worse_mean_without_multiplier() {
+    let v1 = gates::evaluate_noise_floor(0.20, &[0.8, 0.8], &[0.1], Some(0.05), None).expect("v1");
+    assert!(!v1.passed);
+    assert_eq!(v1.reason, constants::REASON_BELOW_NOISE_FLOOR);
+    assert!(v1.trial_mean_delta.expect("mean delta") < 0.0);
+
+    let v2 = gates::evaluate_noise_floor(0.20, &[0.8], &[0.1, 0.1], Some(0.05), None).expect("v2");
+    assert!(!v2.passed);
+    assert_eq!(v2.reason, constants::REASON_BELOW_NOISE_FLOOR);
+    assert!(v2.trial_mean_delta.expect("mean delta") < 0.0);
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_holdout_trailing_slash_symlink_and_case_alias() {
+    use std::os::unix::fs::symlink;
+
+    let root = repo_root();
+    let app_qa_skill = root.join("skills/desk/app-qa/1.0.0/SKILL.md");
+    let ext_tmp = ScopedTmp::new("af-sel-r3-sym");
+
+    let real_dir = ext_tmp.path.join("real-10");
+    let real_manifest = write_sealed_holdout_dir(&real_dir, 10, "PASS");
+    let sym_dir = ext_tmp.path.join("sym-dir");
+    symlink(&real_dir, &sym_dir).expect("symlink dir");
+    let sym_with_slash = format!("{}/", sym_dir.display());
+    let sym_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            sym_with_slash,
+            s("--holdout-manifest"),
+            real_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        sym_proc.status.code(),
+        Some(constants::EXIT_BENCHMARK_TAMPERED)
+    );
+    let sym_doc: Value = serde_json::from_slice(&sym_proc.stdout).expect("json");
+    assert_eq!(
+        sym_doc["holdoutVerdict"]["reason"],
+        json!("symlink_forbidden_in_holdout_dir")
+    );
+
+    let case_dir = ext_tmp.path.join("case-dup-10");
+    write_sealed_holdout_dir(&case_dir, 10, "PASS");
+    let upper_exists = case_dir.join("CASE-01.json").is_file();
+    if upper_exists {
+        let first_hash = sealed::sha256_file(&case_dir.join("case-01.json")).expect("sha");
+        let orig_manifest = fs::read_to_string(case_dir.join("manifest.sha256")).expect("read");
+        fs::write(
+            case_dir.join("manifest.sha256"),
+            format!("{orig_manifest}{first_hash}  CASE-01.json\n"),
+        )
+        .expect("write case alias manifest");
+        let dup_proc = run_cli(
+            &[
+                s("verify-sealed"),
+                s("--skill"),
+                app_qa_skill.display().to_string(),
+                s("--external-holdout-dir"),
+                case_dir.display().to_string(),
+                s("--repo-root"),
+                root.display().to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            dup_proc.status.code(),
+            Some(constants::EXIT_BENCHMARK_TAMPERED)
+        );
+        let dup_doc: Value = serde_json::from_slice(&dup_proc.stdout).expect("json");
+        assert_eq!(
+            dup_doc["holdoutVerdict"]["reason"],
+            json!("duplicate_manifest_entry")
+        );
+    }
+}
