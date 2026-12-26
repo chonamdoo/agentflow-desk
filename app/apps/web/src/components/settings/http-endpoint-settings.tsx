@@ -35,6 +35,7 @@ export function HttpEndpointHostsSettings() {
     if (mutatingRef.current || isPending) return;
     mutatingRef.current = true;
     setMutating(true);
+    setError(null);
     try {
       await updateAsync({ providers: { httpEndpointHosts: nextHosts } });
       onSuccess?.();

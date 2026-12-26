@@ -28,17 +28,6 @@ export function secretStorageDescription(
   }
 }
 
-function secretStoragePlaceholder(backend: string | undefined, t: SecretTranslate): string {
-  switch (backend) {
-    case "keyring":
-      return t("settings.secrets.storedPlaceholder");
-    case "file":
-      return t("settings.secrets.storedFilePlaceholder");
-    default:
-      return t("settings.secrets.storedGenericPlaceholder");
-  }
-}
-
 export function withSecretStorage(
   text: string,
   backend: string | undefined,
@@ -51,16 +40,11 @@ export function withSecretStorage(
   return location ? `${text} ${location}` : text;
 }
 
-/** Which keychain secrets are set (values are never sent to the browser). */
 export function useSecrets() {
   const client = useClient();
   return useQuery({ queryKey: secretsKey, queryFn: () => client.secrets.status() });
 }
 
-/**
- * An API key field backed by the OS keychain (`/api/secrets`). Shows whether a key is stored,
- * replaces it on save and can remove it. `onChange` runs after either (e.g. re-check engines).
- */
 export function SecretField({
   secret,
   label,
@@ -116,9 +100,7 @@ export function SecretField({
         value={value}
         onChange={(e) => setValue(e.target.value)}
         placeholder={
-          isSet
-            ? secretStoragePlaceholder(status.data?.backend, t)
-            : t("settings.secrets.pastePlaceholder")
+          isSet ? t("settings.secrets.storedPlaceholder") : t("settings.secrets.pastePlaceholder")
         }
         className="h-8 font-mono text-xs"
       />

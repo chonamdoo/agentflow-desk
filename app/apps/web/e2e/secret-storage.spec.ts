@@ -17,13 +17,13 @@ function expectedLocation(backend: string): {
       return {
         help: "OS 키체인에 저장됩니다.",
         toast: "OS 키체인에 저장되었습니다.",
-        placeholder: "•••••••• OS 키체인에 저장됨",
+        placeholder: "•••••••• 저장됨",
       };
     case "file":
       return {
         help: "이 서버의 데이터 폴더에 저장됩니다.",
         toast: "이 서버의 데이터 폴더에 저장됩니다.",
-        placeholder: "•••••••• 데이터 폴더에 저장됨",
+        placeholder: "•••••••• 저장됨",
       };
     case "memory":
       return {
@@ -78,12 +78,21 @@ test("saves, reloads, and removes secrets with backend-matched storage copy", as
     const geminiInput = page.getByLabel("Gemini key", { exact: true });
     const geminiRow = page.locator(".set-option").filter({ has: geminiInput });
     const geminiHelp = geminiRow.locator(".set-help");
+    const openaiInput = page.getByLabel("OpenAI key", { exact: true });
+    const openaiHelp = page
+      .locator(".set-option")
+      .filter({ has: openaiInput })
+      .locator(".set-help");
     await expect(geminiInput).toBeVisible();
+    await expect(openaiInput).toBeVisible();
     if (expected.help) {
       await expect(geminiHelp).toContainText(expected.help);
+      await expect(openaiHelp).toContainText(expected.help);
     } else {
       await expect(geminiHelp).not.toContainText("OS 키체인");
       await expect(geminiHelp).not.toContainText("데이터 폴더");
+      await expect(openaiHelp).not.toContainText("OS 키체인");
+      await expect(openaiHelp).not.toContainText("데이터 폴더");
     }
 
     const putGeminiPromise = page.waitForResponse(

@@ -179,7 +179,7 @@ export function ImageSettings() {
         </SettingRow>
         <SettingRow
           label={t("settings.images.openaiKey")}
-          help={t("settings.images.openaiKeyHelp")}
+          help={withSecretStorage(t("settings.images.openaiKeyHelp"), secrets.data?.backend, t)}
         >
           <SecretField secret="openai.apiKey" label="OpenAI key" onChange={recheck} />
         </SettingRow>

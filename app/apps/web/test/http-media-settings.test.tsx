@@ -109,6 +109,40 @@ describe("HTTP Endpoint Allowed Hosts settings", () => {
       expect(within(section).queryByTestId("http-endpoint-host-b.venice.ai")).toBeNull(),
     );
   });
+
+  it("clears the previous inline error when a host removal retry succeeds", async () => {
+    const client = createMockClient();
+    await client.updateSettings({
+      providers: { httpEndpointHosts: ["a.venice.ai"] },
+    });
+    const originalUpdateSettings = client.updateSettings.bind(client);
+    let attempts = 0;
+    vi.spyOn(client, "updateSettings").mockImplementation(async (patch) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("Save failed once");
+      return originalUpdateSettings(patch);
+    });
+
+    renderWithClient(<ProviderSettings />, client, { withRouter: true });
+
+    const section = await screen.findByTestId("http-endpoint-hosts-section");
+    const chipA = await within(section).findByTestId("http-endpoint-host-a.venice.ai");
+    const input = within(section).getByTestId("http-endpoint-host-input");
+    const removeA = within(chipA).getByRole("button", { name: "Remove a.venice.ai" });
+
+    fireEvent.click(removeA);
+    await waitFor(() => {
+      expect(within(section).getByRole("alert").textContent).toContain("Save failed once");
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+    });
+
+    fireEvent.click(removeA);
+    await waitFor(() => {
+      expect(within(section).queryByTestId("http-endpoint-host-a.venice.ai")).toBeNull();
+      expect(within(section).queryByRole("alert")).toBeNull();
+      expect(input.getAttribute("aria-invalid")).toBeNull();
+    });
+  });
 });
 
 describe("Dynamic Provider API Keys settings & SecretField", () => {
@@ -210,8 +244,9 @@ describe("Dynamic Provider API Keys settings & SecretField", () => {
 
       const fileInput = (await screen.findByLabelText("OpenAI key")) as HTMLInputElement;
       await waitFor(() => {
-        expect(fileInput.placeholder).toContain("data folder");
+        expect(fileInput.placeholder).toBe("•••••••• stored");
         expect(fileInput.placeholder.toLowerCase()).not.toContain("keychain");
+        expect(fileInput.placeholder.toLowerCase()).not.toContain("data folder");
       });
 
       fireEvent.change(fileInput, { target: { value: "sk-file-test-123" } });
