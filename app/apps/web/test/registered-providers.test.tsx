@@ -1,7 +1,10 @@
 import type { McpCatalogEntry, SetupStatus, SnapshotProviderDescriptor } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { HooksList } from "@/components/agents/hooks-list";
 import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
+import { McpServers } from "@/components/agents/mcp-servers";
+import { NewConfigFileDialog } from "@/components/agents/new-config-file-dialog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
 import { SetupChecklist } from "@/components/setup/checklist";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -34,6 +37,10 @@ const DESCRIPTORS: SnapshotProviderDescriptor[] = REGISTRY.map(
     id,
     displayName,
     loginCommand,
+    skillsDir: id === "local-llm" ? null : `.${id}/skills`,
+    projectSkillsDir: id === "local-llm" ? null : `.${id}/skills`,
+    subagentDir: id === "claude" || id === "codex" ? `.${id}/agents` : null,
+    subagentFormat: id === "claude" ? "markdown_frontmatter" : id === "codex" ? "toml" : "none",
     capabilities: { readOnly },
   }),
 );
@@ -299,6 +306,108 @@ describe("screens follow the server's provider list", () => {
         ?.state,
     ).toBe("ok");
     expect(getSetupStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it("renders server provider display names dynamically in agent config screens", async () => {
+    const base = await registryClient();
+    const listMcp = vi.fn(async () => ({
+      servers: [
+        {
+          provider: "brand-new-cli",
+          scope: "user" as const,
+          projectId: null,
+          name: "custom-mcp",
+          file: "custom-mcp.json",
+          spec: { type: "stdio" as const, command: "node" },
+        },
+        {
+          provider: "claude",
+          scope: "user" as const,
+          projectId: null,
+          name: "claude-mcp",
+          file: "claude-mcp.json",
+          spec: { type: "stdio" as const, command: "node" },
+        },
+      ],
+    }));
+    renderWithClient(<McpServers projectId={null} />, {
+      ...base,
+      agentConfig: { ...base.agentConfig, listMcp },
+    });
+    expect(await screen.findByText("Brand New CLI")).toBeTruthy();
+    expect(await screen.findByText("Claude")).toBeTruthy();
+    expect(screen.queryByText("Claude Code")).toBeNull();
+
+    renderWithClient(
+      <NewConfigFileDialog
+        kind="skill"
+        projectId={null}
+        open
+        onOpenChange={() => {}}
+        onCreated={() => {}}
+      />,
+      base,
+    );
+    expect(await screen.findByRole("button", { name: "Brand New CLI" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Local LLM" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Claude Code" })).toBeNull();
+  });
+
+  it("renders server provider display names dynamically in HooksList", async () => {
+    const base = await registryClient();
+    const listHooks = vi.fn(async () => ({
+      sources: [
+        {
+          provider: "claude" as const,
+          scope: "user" as const,
+          projectId: null,
+          file: "settings.json",
+          exists: true,
+          disableAllHooks: false,
+        },
+        {
+          provider: "agy" as const,
+          scope: "user" as const,
+          projectId: null,
+          file: "agy-settings.json",
+          exists: true,
+          disableAllHooks: false,
+        },
+      ],
+      hooks: [
+        {
+          provider: "claude" as const,
+          scope: "user" as const,
+          projectId: null,
+          file: "settings.json",
+          event: "PreToolUse",
+          matcher: null,
+          handler: { type: "command", command: "echo ok" },
+          enabled: true,
+          groupIndex: 0,
+          handlerIndex: 0,
+        },
+        {
+          provider: "agy" as const,
+          scope: "user" as const,
+          projectId: null,
+          file: "agy-settings.json",
+          event: "PostToolUse",
+          matcher: null,
+          handler: { type: "command", command: "echo agy" },
+          enabled: true,
+          groupIndex: 0,
+          handlerIndex: 0,
+        },
+      ],
+    }));
+    renderWithClient(<HooksList projectId={null} />, {
+      ...base,
+      agentConfig: { ...base.agentConfig, listHooks },
+    });
+    expect(await screen.findByText("Claude")).toBeTruthy();
+    expect(await screen.findByText("Antigravity")).toBeTruthy();
+    expect(screen.queryByText("Claude Code")).toBeNull();
   });
 
   it("renders server provider display names dynamically in McpInstallDrawer", async () => {

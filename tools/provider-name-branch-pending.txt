@@ -1,8 +1,4 @@
-app/apps/web/src/components/agents/agent-config-labels.ts 3
-app/apps/web/src/components/agents/config-templates.ts 5
 app/apps/web/src/components/agents/mcp-server-dialog.tsx 7
-app/apps/web/src/components/agents/mcp-servers.tsx 3
-app/apps/web/src/components/agents/new-config-file-dialog.tsx 3
 app/apps/web/src/components/bots/bot-routing-panel.tsx 3
 app/apps/web/src/components/channels/connector-catalog.tsx 3
 app/apps/web/src/components/common/provider-logos.tsx 12
