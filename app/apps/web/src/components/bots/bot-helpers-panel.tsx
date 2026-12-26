@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
+import { useSnapshot } from "@/lib/queries";
 import { AF_BTN_SECONDARY } from "./bot-design-tokens";
 import {
   botHelpersKey,
@@ -182,8 +182,9 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
     gcTime: 0,
     retry: false,
   });
-  const descriptors = useSnapshotData((s) => s.providers ?? EMPTY_DESCRIPTORS, EMPTY_DESCRIPTORS);
-  const disabled = useSnapshotData((s) => s.settings.providers.disabled, EMPTY_DISABLED);
+  const snapshot = useSnapshot();
+  const descriptors = snapshot.data?.providers ?? EMPTY_DESCRIPTORS;
+  const disabled = snapshot.data?.settings.providers.disabled ?? EMPTY_DISABLED;
   const save = useMutation({
     mutationFn: async (config: HelperConfig | null) => {
       const latest = await fetchBotHelpers(botId, t("bots.helpers.saveFailed"));
@@ -199,18 +200,21 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
     },
   });
 
-  if (helpers.isPending || accounts.isPending || grants.isPending) {
+  if (helpers.isPending || accounts.isPending || grants.isPending || snapshot.isPending) {
     return (
       <p role="status" className="mt-2 text-xs text-muted-foreground">
         {t("bots.helpers.loading")}
       </p>
     );
   }
-  if (helpers.isError || accounts.isError || grants.isError) {
+  if (helpers.isError || accounts.isError || grants.isError || snapshot.isError) {
     return (
       <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs">
         <p className="min-w-0 flex-1 text-destructive">
-          {helpers.error?.message ?? t("bots.helpers.accountsFailed")}
+          {helpers.error?.message ??
+            (snapshot.isError
+              ? t("bots.helpers.providersFailed")
+              : t("bots.helpers.accountsFailed"))}
         </p>
         <button
           type="button"
@@ -219,6 +223,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
             void helpers.refetch();
             void accounts.refetch();
             void grants.refetch();
+            void snapshot.refetch();
           }}
         >
           {t("inbox.tryAgain")}
@@ -266,6 +271,8 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
     model: model || null,
   });
   const locked = readOnly || save.isPending;
+  const providersEmpty = descriptors.length === 0;
+  const pickerLocked = locked || providersEmpty;
   const update = (patch: Partial<HelperConfig>) => save.mutate({ ...config, ...patch });
   const setHelper = (index: number, next: BotModelSelection) =>
     update({
@@ -320,6 +327,11 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
           ) : null}
           {config.mode === "manual" ? (
             <ul className="flex flex-col gap-2" data-testid="bot-helpers-list">
+              {providersEmpty ? (
+                <li role="status" className="text-muted-foreground">
+                  {t("bots.helpers.providersEmpty")}
+                </li>
+              ) : null}
               {slots.map(({ id, at: index, spec }) => (
                 <li key={id} className="flex items-center gap-2">
                   <div className="min-w-0 flex-1">
@@ -330,7 +342,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
                       arrange={arrange}
                       blockedReason={blockedReason}
                       value={selectionOf(spec)}
-                      disabled={locked}
+                      disabled={pickerLocked}
                       onChange={(next) => {
                         if (next) setHelper(index, next);
                       }}
@@ -363,7 +375,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
                     arrange={arrange}
                     blockedReason={blockedReason}
                     value={null}
-                    disabled={locked}
+                    disabled={pickerLocked}
                     onChange={(next) => {
                       if (!next) return;
                       update({

@@ -1487,6 +1487,8 @@ export const enPages = {
   "bots.helpers.providerUnverified":
     "This screen cannot check this provider. The saved setting stays as it is",
   "bots.helpers.accountsFailed": "Could not load your accounts.",
+  "bots.helpers.providersFailed": "Could not load the provider list.",
+  "bots.helpers.providersEmpty": "Loading providers, so helpers cannot be picked yet.",
   "bots.helpers.reset": "Reset",
   "bots.routing.title": "Provider bindings & route steps",
   "bots.routing.loading": "Loading bindings and steps…",

@@ -471,6 +471,10 @@ test("a provider that cannot run read-only is shown but not pickable, and a save
     { harness: "agy", accountId: "blocked-key" },
   ]);
 
+  await expect(
+    panel.getByText("프로바이더 목록을 불러오는 중이라 아직 도우미를 고를 수 없어요."),
+  ).toHaveCount(0);
+  await expect(panel.getByTestId("bot-helpers-add").getByRole("button")).toBeEnabled();
   await panel.getByTestId("bot-helpers-add").getByRole("button").click();
   const item = page.getByTestId("bot-model-picker-menu").getByRole("menuitem", { name: /막힌 키/ });
   await expect(item).toBeDisabled();
