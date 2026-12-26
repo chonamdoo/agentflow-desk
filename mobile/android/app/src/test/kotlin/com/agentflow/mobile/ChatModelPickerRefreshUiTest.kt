@@ -1,6 +1,7 @@
 package com.agentflow.mobile
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -8,6 +9,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProviderDirectory
@@ -72,12 +74,14 @@ class ChatModelPickerRefreshUiTest {
             compose.onAllNodesWithText("Nova 1").fetchSemanticsNodes().isNotEmpty()
         }
 
-        compose.onNodeWithTag("model-picker-refresh-all").performClick()
-        compose.onNodeWithTag("model-picker-refresh-all").performClick()
+        compose.onNodeWithTag("model-picker-refresh-all")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
         compose.waitUntil(5_000) {
             compose.onAllNodesWithText("불러오는 중…").fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("model-picker-refresh-all").assertIsNotEnabled()
+        compose.onNodeWithTag("model-picker-refresh-all").performClick()
         assertEquals(1, calls.get())
         assertEquals(listOf("nova-local"), seenIds)
 
