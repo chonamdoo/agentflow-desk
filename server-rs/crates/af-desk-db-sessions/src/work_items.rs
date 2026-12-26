@@ -1664,12 +1664,6 @@ fn upsert_session_work_item_on_tx(
         let next_status = validated
             .requested_status
             .unwrap_or(existing.status.as_str());
-        if validated.actor == WorkItemActor::AgentMcp && existing.is_terminal() {
-            return Err(DbError::Forbidden {
-                code: ERR_MCP_TERMINAL_STATUS_LOCKED,
-                message: "Agent MCP calls cannot reopen or mutate a terminal work item".to_string(),
-            });
-        }
         match validated.expected_revision {
             Some(expected_rev) if expected_rev == existing.revision => {}
             Some(expected_rev) => {
@@ -1690,6 +1684,12 @@ fn upsert_session_work_item_on_tx(
                     ),
                 });
             }
+        }
+        if validated.actor == WorkItemActor::AgentMcp && existing.is_terminal() {
+            return Err(DbError::Forbidden {
+                code: ERR_MCP_TERMINAL_STATUS_LOCKED,
+                message: "Agent MCP calls cannot reopen or mutate a terminal work item".to_string(),
+            });
         }
         if existing.is_terminal() {
             return Err(DbError::Conflict {
@@ -2329,12 +2329,6 @@ fn transition_with_receipt_on_tx(
     let next_status = prepared
         .requested_status
         .unwrap_or(existing.status.as_str());
-    if prepared.actor == WorkItemActor::AgentMcp && existing.is_terminal() {
-        return Err(DbError::Forbidden {
-            code: ERR_MCP_TERMINAL_STATUS_LOCKED,
-            message: "Agent MCP calls cannot reopen or mutate a terminal work item".to_string(),
-        });
-    }
     match prepared.expected_revision {
         Some(expected_rev) if expected_rev == existing.revision => {}
         Some(expected_rev) => {
@@ -2355,6 +2349,12 @@ fn transition_with_receipt_on_tx(
                 ),
             });
         }
+    }
+    if prepared.actor == WorkItemActor::AgentMcp && existing.is_terminal() {
+        return Err(DbError::Forbidden {
+            code: ERR_MCP_TERMINAL_STATUS_LOCKED,
+            message: "Agent MCP calls cannot reopen or mutate a terminal work item".to_string(),
+        });
     }
     if existing.is_terminal()
         && !is_terminal_status(next_status)

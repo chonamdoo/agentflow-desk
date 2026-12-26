@@ -412,6 +412,165 @@ fn expected_revision_required_on_existing_and_caller_chosen_creates() {
 }
 
 #[test]
+fn terminal_agent_mutation_checks_revision_before_terminal_lock() {
+    let db = open_test_db();
+    let sid = seed_session(&db);
+
+    db.upsert_session_work_item(
+        &sid,
+        UpsertSessionWorkItemInput {
+            id: Some("wi-term-order".to_string()),
+            title: "Terminal ordering item".to_string(),
+            expected_revision: Some(0),
+            actor: WorkItemActor::UserHost,
+            ..Default::default()
+        },
+    )
+    .expect("create item");
+    let (done, _) = db
+        .transition_session_work_item(
+            &sid,
+            "wi-term-order",
+            TransitionSessionWorkItemInput {
+                status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                evidence_ref: Some(Some("cargo test PASS".to_string())),
+                expected_revision: Some(1),
+                actor: WorkItemActor::UserHost,
+                ..Default::default()
+            },
+        )
+        .expect("mark terminal");
+    assert_eq!(done.revision, 2);
+
+    for bad_rev in [None, Some(1)] {
+        let upsert_err = db
+            .upsert_session_work_item(
+                &sid,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-term-order".to_string()),
+                    title: "Agent stale or missing upsert".to_string(),
+                    expected_revision: bad_rev,
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("missing or stale revision must fail before terminal lock on upsert");
+        assert!(matches!(
+            upsert_err,
+            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+        ));
+
+        let trans_err = db
+            .transition_session_work_item(
+                &sid,
+                "wi-term-order",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                    expected_revision: bad_rev,
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("missing or stale revision must fail before terminal lock on transition");
+        assert!(matches!(
+            trans_err,
+            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+        ));
+    }
+
+    let upsert_locked = db
+        .upsert_session_work_item(
+            &sid,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-term-order".to_string()),
+                title: "Agent matching revision upsert".to_string(),
+                expected_revision: Some(2),
+                actor: WorkItemActor::AgentMcp,
+                ..Default::default()
+            },
+        )
+        .expect_err("matching revision must hit terminal lock on upsert");
+    assert!(matches!(
+        upsert_locked,
+        DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
+    ));
+
+    let trans_locked = db
+        .transition_session_work_item(
+            &sid,
+            "wi-term-order",
+            TransitionSessionWorkItemInput {
+                status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                expected_revision: Some(2),
+                actor: WorkItemActor::AgentMcp,
+                ..Default::default()
+            },
+        )
+        .expect_err("matching revision must hit terminal lock on transition");
+    assert!(matches!(
+        trans_locked,
+        DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
+    ));
+}
+
+#[test]
+fn batch_upsert_missing_expected_revision_rolls_back_all_and_records_no_receipt() {
+    let db = open_test_db();
+    let sid = seed_session(&db);
+    let head_before = db.head_seq().expect("head seq before");
+
+    let err = db
+        .upsert_session_work_items_batch_with_idempotency(
+            &sid,
+            vec![
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-batch-ok".to_string()),
+                    title: "Valid leading item".to_string(),
+                    expected_revision: Some(0),
+                    actor: WorkItemActor::UserHost,
+                    ..Default::default()
+                },
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-batch-missing-rev".to_string()),
+                    title: "Missing revision item".to_string(),
+                    expected_revision: None,
+                    actor: WorkItemActor::UserHost,
+                    ..Default::default()
+                },
+            ],
+            Some("batch-missing-rev-key"),
+        )
+        .expect_err("missing expectedRevision mid-batch must fail");
+    assert!(matches!(
+        err,
+        DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+    ));
+
+    assert!(
+        db.list_session_work_items(&sid)
+            .expect("list after rollback")
+            .is_empty()
+    );
+    assert_eq!(db.head_seq().expect("head seq after"), head_before);
+    assert!(
+        db.list_session_work_item_history(&sid, None)
+            .expect("history after rollback")
+            .is_empty()
+    );
+    let receipt_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM session_work_item_mutations WHERE session_id = ?1",
+                [&sid],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("count receipts");
+    assert_eq!(receipt_count, 0);
+}
+
+#[test]
 fn human_created_and_pinned_rows_block_agent_even_with_latest_revision() {
     let db = open_test_db();
     let sid = seed_session(&db);
