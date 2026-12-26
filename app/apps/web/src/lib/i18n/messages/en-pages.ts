@@ -2657,6 +2657,8 @@ export const enPages = {
   "browser.dialog.ok": "OK",
   "browser.dialog.timeoutNote":
     "The page waits for an answer from you or the agent. Unanswered, it is dismissed after {minutes} minutes.",
+  "checkRun.stopError": "Couldn't stop the checks",
+  "checkRun.round": "Round {round} of {max}",
   "sessionMenu.delete": "Delete permanently",
   "sessionMenu.deleteTitle": "Delete this conversation?",
   "sessionMenu.deleteBody":

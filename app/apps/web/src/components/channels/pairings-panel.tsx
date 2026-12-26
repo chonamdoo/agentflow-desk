@@ -340,10 +340,9 @@ export function PairingsPanel({
               <div
                 key={item.pairingId}
                 data-testid={`pending-pairing-${item.pairingId}`}
-                style={{ gridTemplateColumns: "minmax(0, 1fr) auto" }}
-                className="lrow flex-wrap gap-3 text-xs"
+                className="lrow flex flex-col items-stretch gap-3 text-xs sm:flex-row sm:items-center sm:justify-between"
               >
-                <div className="flex flex-col gap-0.5">
+                <div className="flex min-w-0 flex-col gap-0.5">
                   <span className="font-semibold text-fg">
                     {item.displayName} ({item.provider}:{item.senderId})
                   </span>

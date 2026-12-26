@@ -83,7 +83,7 @@ describe("the check-run card", () => {
       <CheckRunCard item={card("in_progress")} data={data} sessionId="s1" />,
       client,
     );
-    expect(screen.getByText("Round 1 of 3")).toBeTruthy();
+    expect(screen.getByText(/(Round 1 of 3|3회 중 1회)/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "pnpm typecheck: Passed" })).toBeTruthy();
     expect(screen.getByText("exit 1")).toBeTruthy();
     const failed = screen.getByRole("button", { name: "pnpm test: Failed" });

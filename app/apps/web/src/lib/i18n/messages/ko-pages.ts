@@ -2529,7 +2529,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sessionMenu.unarchive": "보관 해제",
   "localWhisper.deleteModel": "{label} 모델 삭제",
   "channels.pairings.errorRequired":
-    "프로바이더, 보내는 사람 ID, 표시 이름, 허용 범위를 하나 이상 입력해 주세요.",
+    "프로바이더, 보내는 사람 ID, 표시 이름과 허용 범위 1개 이상이 필요해요.",
   "channels.pairings.errorCreate": "연결 요청을 만들지 못했어요.",
   "channels.pairings.errorCodeRequired": "8자리 확인 코드를 입력해 주세요.",
   "channels.pairings.errorConfirm": "연결 확인에 실패했어요.",
@@ -2638,6 +2638,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "browser.dialog.ok": "확인",
   "browser.dialog.timeoutNote":
     "사용자나 에이전트가 답할 때까지 페이지가 기다려요. 답이 없으면 {minutes}분 뒤에 자동으로 닫혀요.",
+  "checkRun.stopError": "점검을 멈추지 못했어요",
+  "checkRun.round": "{max}회 중 {round}회",
   "sessionMenu.delete": "영구 삭제",
   "sessionMenu.deleteTitle": "이 대화를 영구 삭제할까요?",
   "sessionMenu.deleteBody": "대화와 기록이 AgentFlow에서 완전히 지워져요. 되돌릴 수 없어요.",
