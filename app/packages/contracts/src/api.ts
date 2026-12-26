@@ -987,6 +987,7 @@ export const FileContent = z.object({
   /** Null when the file does not exist. */
   sha256: z.string().nullable(),
   sizeBytes: z.int().nonnegative(),
+  isExecutable: z.boolean().optional(),
 });
 export type FileContent = z.infer<typeof FileContent>;
 

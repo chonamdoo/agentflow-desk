@@ -4685,7 +4685,30 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 58. 실행 가능 파일 표시 메타 (`isExecutable`, `#46-exec`)
+
+- 기준 시안은 `docs/design/nara/README.md`의 "턴 요약과 만든 파일"이다. 실행할 수 있는 파일은 눌러도 바로 열거나 실행하지 않고 알럿으로 이유를 보여 주며, 컴퓨터는 `Finder에서 보기`, 휴대폰은 `내용 보기`를 제공한다.
+- 판정 함수는 `af-protocol::file_guard` 한 곳에 둔다(`EXECUTABLE_EXTENSIONS`, `is_executable_name_and_mode`, `is_executable_file`).
+- **확장자·번들 검사(OS 무관, 대소문자 무시, 파일이 없거나 심볼릭 링크가 막혀도 항상 수행)**:
+  - `.sh`, `.command`, `.app`, `.bash`, `.zsh`, `.csh`, `.ksh`, `.fish`, `.tool`, `.pkg`, `.dmg`, `.mpkg`, `.action`, `.workflow`, `.terminal`, `.scpt`, `.jar`, `.exe`, `.bat`, `.cmd`, `.com`, `.msi`, `.ps1`, `.vbs`, `.scr`, `.appimage`, `.run`, `.bin`, `.deb`, `.rpm`.
+  - 경로 구성 요소 중 어느 하나라도 `.app`으로 끝나면(예: `Foo.app/Contents/MacOS/Foo`) 실행 가능으로 본다.
+- **OS 실행 권한 비트 검사(Unix, containment·비추적 `symlink_metadata`)**:
+  - 안전한 containment 검사를 통과한 `resolved_disk_path`가 있고 `symlink_metadata`로 일반 파일(`is_file() == true`)임이 확인될 때만 `(mode & 0o111) != 0`을 검사한다.
+  - 디렉터리는 `.app` 번들이 아니면 항상 `false`로 본다. `stat` 실패는 요청을 실패시키지 않고 확장자 검사 결과로 폴백하며, containment 밖 심볼릭 링크는 따라가지 않는다.
+- **HTTP 응답(하위 호환 추가 필드 `isExecutable: boolean`)**:
+  - `GET /api/artifacts`, `GET /api/artifacts/:id/meta`: 기존 `ArtifactRecord` 필드를 유지하고 `isExecutable`을 추가한다(`artifact.name`·`artifact.path` 및 안전한 `data_dir` containment 경로 기준).
+  - `GET /api/files`: `exists` 여부와 관계없이 `isExecutable`을 추가한다. 기존 `403 forbidden_file`·`400 invalid_path` 응답은 바꾸지 않는다.
+  - `GET /api/sessions/:id/files/content`: `isExecutable`을 추가한다.
+  - `GET /api/sessions/:id/files`, `GET /api/projects/:id/files`: 각 항목(`FolderFileEntry` / `SessionFileEntry`)에 `isExecutable`을 추가한다. 일반 파일은 이미 조회한 `metadata()`의 Unix `+x` 비트를 재사용하고, 디렉터리와 심볼릭 링크는 추가 `stat` 없이 이름·번들 검사만 수행한다.
+- `app/packages/contracts`의 `Artifact`, `FileContent`, `SessionFileEntry`, `SessionFileContent`는 `isExecutable: z.boolean().optional()`로 하위 호환을 유지한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-26 · #46-exec 실행 가능 파일 표시 메타 (`isExecutable`)
+
+`docs/design/nara/README.md` 기준에 맞춰 `§58`을 신설했다. `af-protocol`의 `file_guard`에 단일 판정 함수(`is_executable_name_and_mode`, `is_executable_file`)를 두고 `GET /api/artifacts`, `GET /api/artifacts/:id/meta`, `GET /api/files`, `GET /api/sessions/:id/files`, `GET /api/projects/:id/files`, `GET /api/sessions/:id/files/content` 응답에 하위 호환 `isExecutable: boolean` 필드를 더했다. `app/packages/contracts`의 `Artifact`, `FileContent`, `SessionFileEntry`, `SessionFileContent`에는 선택 필드 `isExecutable?: boolean`을 추가했다. DB 스키마와 `Cargo.toml`·`Cargo.lock`은 바꾸지 않는다.
 
 ### 2026-12-26 · #45-be 호스트 자원 부족 알림과 실행 중인 로컬 서버 (`hostResources`·`servers`)
 
