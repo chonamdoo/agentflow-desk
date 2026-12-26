@@ -44,6 +44,17 @@ function botStatusLabel(status: string, t: ReturnType<typeof useI18n>["t"]): str
   }
 }
 
+function calendarEntryKey(...parts: readonly (string | number | null | undefined)[]): string {
+  return parts
+    .map((part) => {
+      if (part === null) return "null";
+      if (part === undefined) return "undef";
+      const text = String(part);
+      return `${typeof part === "string" ? "s" : "n"}${text.length}:${text}`;
+    })
+    .join("|");
+}
+
 function deviceDay(instant: Date) {
   return new Date(Date.UTC(instant.getFullYear(), instant.getMonth(), instant.getDate(), 12));
 }
@@ -125,7 +136,7 @@ export function ScheduleCalendar({
   for (const run of runs) {
     pushGrouped({
       kind: "automation",
-      key: JSON.stringify(["automation", run.automationId, run.projectId, run.at]),
+      key: calendarEntryKey("automation", run.automationId, run.projectId, run.at),
       atMs: Date.parse(run.at),
       run,
     });
@@ -133,7 +144,7 @@ export function ScheduleCalendar({
   for (const occ of botOccurrences) {
     pushGrouped({
       kind: "bot",
-      key: JSON.stringify(["bot-occ", occ.id]),
+      key: calendarEntryKey("bot-occ", occ.id),
       atMs: occ.scheduledAtMs,
       item: occ,
     });
@@ -153,12 +164,12 @@ export function ScheduleCalendar({
   for (const run of runs) {
     const atMs = Date.parse(run.at);
     if (deviceDay(new Date(atMs)).getTime() <= anchor.getTime()) continue;
-    const key = JSON.stringify(["automation", run.automationId, run.projectId, run.at]);
+    const key = calendarEntryKey("automation", run.automationId, run.projectId, run.at);
     laterMap.set(key, { kind: "automation", key, atMs, run });
   }
   for (const item of botUpcoming) {
     if (deviceDay(new Date(item.scheduledAtMs)).getTime() <= anchor.getTime()) continue;
-    const key = JSON.stringify(["bot-up", item.botId, item.routineId, item.scheduledAtMs]);
+    const key = calendarEntryKey("bot-up", item.botId, item.routineId, item.scheduledAtMs);
     laterMap.set(key, { kind: "bot", key, atMs: item.scheduledAtMs, item });
   }
   const later = [...laterMap.values()].sort((a, b) => a.atMs - b.atMs);
