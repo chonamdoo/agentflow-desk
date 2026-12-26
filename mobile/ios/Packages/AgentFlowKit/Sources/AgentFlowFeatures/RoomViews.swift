@@ -361,6 +361,7 @@ public struct EditRoomMembersSheetView: View {
 /// `@bot` mention composer, follow-up messaging after `COMPLETED`, member editing, and stop control.
 public struct RoomDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     private let roomId: String
     private let initialRoomName: String
     private let store: RoomDetailStore
@@ -1709,7 +1710,7 @@ public struct RoomDetailView: View {
         let cardState: WorkingCardState = isLate ? .late : .running
         let stage = WorkingCardMapper.stage(forProgressPhase: progress.phase)
         let botName = progress.displayName ?? botById[progress.botId]?.displayName ?? progress.botId
-        let detailText = [progress.provider.map { ComposerModelFormatters.providerDisplayName($0) }, progress.model]
+        let detailText = [progress.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) }, progress.model]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")

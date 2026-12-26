@@ -6,6 +6,7 @@ import SwiftUI
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let sessionId: String
     private let projectName: String
@@ -210,7 +211,7 @@ public struct ProjectSessionView: View {
                             CardStateBadge(state: linkedCardState)
                         }
                         if let provider = session?.provider {
-                            KindTag(ComposerModelFormatters.providerDisplayName(provider))
+                            KindTag(ComposerModelFormatters.providerDisplayName(provider, providers: providers))
                         }
                         if let model = session?.model {
                             KindTag(model)
@@ -553,7 +554,7 @@ public struct ProjectSessionView: View {
         let baseLabel: String = waitsForAnswer
             ? "답을 기다리고 있어요"
             : (state.liveProgressLabel?.isEmpty == false ? state.liveProgressLabel! : "답을 만들고 있어요")
-        let actor = session?.provider.map { ComposerModelFormatters.providerDisplayName($0) } ?? "어시스턴트"
+        let actor = session?.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) } ?? "어시스턴트"
         let runState: NaraRunState = waitsForAnswer ? .waiting("내 답") : .running
         return NaraRun(
             actor: actor,
