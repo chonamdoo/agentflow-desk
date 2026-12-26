@@ -730,12 +730,18 @@ describe("archived sessions", () => {
     useUiStore.getState().setWorktreeRemovalSessionId(null);
   });
 
-  it("localizes archived list copy and shows Open on every row and Unarchive on archived PM rows", async () => {
+  it("localizes archived list copy and keeps unarchive hidden on PM and orchestrator rows", async () => {
     useLocaleStore.getState().setLanguage("ko");
     try {
       const client = createMockClient();
       const base = archived[0];
       if (!base) throw new Error("archived fixture expected");
+      const agentRow: Session = {
+        ...base,
+        id: "s-agent-arch",
+        role: "agent",
+        title: "일반 지난 작업",
+      };
       const pmRow: Session = { ...base, id: "s-pm-arch", role: "pm", title: "PM 지난 대화" };
       const orchRow: Session = {
         ...base,
@@ -744,17 +750,19 @@ describe("archived sessions", () => {
         title: "메인 지난 대화",
       };
       vi.spyOn(client, "listArchivedSessions").mockResolvedValue({
-        sessions: [pmRow, orchRow],
+        sessions: [agentRow, pmRow, orchRow],
         nextCursor: null,
       });
       renderWithClient(<ArchivedSessionsList projectId="p-storefront" />, client, {
         withRouter: true,
       });
-      expect(await screen.findByRole("link", { name: "열기 PM 지난 대화" })).toBeTruthy();
+      expect(await screen.findByRole("link", { name: "열기 일반 지난 작업" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "보관 해제 일반 지난 작업" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "열기 PM 지난 대화" })).toBeTruthy();
       expect(screen.getByRole("link", { name: "열기 메인 지난 대화" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "보관 해제 PM 지난 대화" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "보관 해제 PM 지난 대화" })).toBeNull();
       expect(screen.queryByRole("button", { name: "보관 해제 메인 지난 대화" })).toBeNull();
-      expect(screen.getByText("읽기 전용")).toBeTruthy();
+      expect(screen.getAllByText("읽기 전용")).toHaveLength(2);
     } finally {
       useLocaleStore.getState().setLanguage("en");
     }
