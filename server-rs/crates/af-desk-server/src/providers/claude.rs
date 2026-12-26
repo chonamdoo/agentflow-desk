@@ -26,16 +26,19 @@ use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
     CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
-    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
-    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
-    ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider,
-    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelOrchestrationEntry,
+    ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy, OrchestrationTransport,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor,
+    ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput,
+    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    resolve_model_orchestration_from_table,
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
     expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
 };
+use af_protocol::pm_delegation::OrchestrationCapability;
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
@@ -1184,9 +1187,19 @@ pub use auto_mode_fallback::{
 pub struct ClaudeAdapter;
 
 const REGISTRATION: &ProviderRegistration = ProviderId::Claude.registration();
+const CLAUDE_ORCHESTRATION_DESCRIPTORS: &[ModelOrchestrationEntry] = &[];
+
+fn is_claude_orchestration_alias(raw: &str) -> bool {
+    let base = raw.split_once('[').map_or(raw, |(head, _)| head);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "default" | "opus" | "sonnet" | "haiku" | "opusplan" | "sonnetplan"
+    )
+}
 
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
         af_protocol::ProviderAccountCapabilities {
             official_login: true,
@@ -1329,6 +1342,18 @@ impl ProviderAdapter for ClaudeAdapter {
             install_methods: crate::provider_update::CLAUDE_INSTALL_METHODS,
         },
     };
+
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability {
+        resolve_model_orchestration_from_table(
+            CLAUDE_ORCHESTRATION_DESCRIPTORS,
+            query,
+            Self::ORCHESTRATION_TRANSPORT,
+            is_claude_orchestration_alias,
+        )
+    }
 
     fn reset_bound_identity_for_rebind(
         &self,
@@ -4764,5 +4789,75 @@ mod tests {
         assert!(!second);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_orchestration_fails_closed_for_unverified_aliases_and_unknown_models() {
+        use super::{
+            ClaudeAdapter, ModelOrchestrationQuery, OrchestrationCapability,
+            OrchestrationTransport, ProviderAdapter,
+        };
+        use crate::providers::ObservedNativeOrchestrationSignal;
+
+        for (model_id, resolved_model_id, transport, probe_ok, signal) in [
+            (
+                Some("default"),
+                None,
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("opus"),
+                None,
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::AcpStdio,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::StreamJson,
+                false,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+            ),
+        ] {
+            let cap = ClaudeAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id,
+                resolved_model_id,
+                cli_version: Some("2.1.353"),
+                fingerprint_matched: true,
+                transport,
+                probe_ok,
+                observed_signal: signal,
+            });
+            assert_eq!(cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+            assert!(!cap.allows_native_exclusive());
+            assert!(!cap.allows_host_exclusive());
+        }
+        assert!(super::is_claude_orchestration_alias("opus[1m]"));
+        assert!(super::is_claude_orchestration_alias("default"));
+        assert!(!super::is_claude_orchestration_alias("claude-opus-4-6"));
     }
 }

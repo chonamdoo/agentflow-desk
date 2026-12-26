@@ -88,6 +88,16 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(
+            \.projectWorkspaceContext,
+            ProjectWorkspaceContext(
+                notifications: stores.notifications.state.items,
+                readNotificationIds: stores.notifications.state.readIds,
+                lastReadAt: stores.notifications.state.lastReadAt,
+                approvals: stores.inbox.state.approvals,
+                estopActive: stores.halt.state.estop.active
+            )
+        )
         .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
@@ -679,7 +689,8 @@ public struct RootView: View {
                     evidence: stores.evidence,
                     card: card,
                     authenticate: { await stores.authenticate(reason: "\(card.title) 변경 내용과 검증 결과를 엽니다") },
-                    loadImage: { try await stores.loadEvidenceImage($0) }
+                    loadImage: { try await stores.loadEvidenceImage($0) },
+                    runActionsBlocked: RunActionGate.blockedReason(scope: stores.connection.state.activeProfile?.scope)
                 )
             } else {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
@@ -1075,7 +1086,6 @@ public struct RootView: View {
                 router: router,
                 initialPage: route.initialPreference
             )
-                .onAppear { stores.bots.send(.loadConnectors) }
         case .personalDevice:
             SettingsPersonalDeviceGate(
                 connection: stores.connection,

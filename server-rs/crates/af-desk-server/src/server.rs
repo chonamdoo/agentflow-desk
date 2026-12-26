@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::{DeskDb, InboxItemRecord};
 use bytes::{Buf, Bytes};
-use futures_util::{FutureExt, StreamExt};
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE,
     TRANSFER_ENCODING,
@@ -801,8 +800,13 @@ impl ServerState {
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
         let live_surfaces_revoke = Arc::clone(&batch3_state.live_surfaces);
-        batch2_state.set_mobile_revoke_hook(Arc::new(move |device_id| {
-            live_surfaces_revoke.revoke_tickets_for_mobile_session(device_id);
+        batch2_state.set_mobile_revoke_hook(Arc::new(move |change| match change {
+            crate::batch2_state::MobileSessionChange::Revoked(device_id) => {
+                live_surfaces_revoke.revoke_mobile_session(device_id);
+            }
+            crate::batch2_state::MobileSessionChange::ScopeChanged(device_id) => {
+                live_surfaces_revoke.revoke_tickets_for_mobile_session(Some(device_id));
+            }
         }));
         batch3_state.set_lsp_manager(Some(Arc::clone(&lsp_manager)));
         if config.legacy_upstream.is_none() {
@@ -4421,9 +4425,7 @@ async fn handle_http_request(
                         is_head,
                     ));
                 };
-                crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                    verified.allowed_project_ids,
-                ))
+                verified.project_scope()
             } else {
                 crate::approved_recall::RecallProjectScope::Unrestricted
             }
@@ -4435,9 +4437,7 @@ async fn handle_http_request(
                     is_head,
                 ));
             };
-            crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                verified.allowed_project_ids,
-            ))
+            verified.project_scope()
         } else {
             match crate::mobile_project_guard::mobile_session_scope(
                 &auth_parts.actor,
@@ -4466,8 +4466,11 @@ async fn handle_http_request(
             let resp = boxed_response(attach_cookie(resp, auth_parts.set_cookie));
             return Ok(ws_capability_rejected_response(resp, is_head));
         }
+        let is_live_surface = live_surface_verified.is_some();
+        let live_surface_subscription = is_live_surface.then(|| ws_subscription.clone()).flatten();
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
+                session: (!is_live_surface).then_some(ws_subscription).flatten(),
                 personal: (auth_parts.decoded_path == "/ws")
                     .then(|| {
                         crate::personal_access::PersonalSocket::register(
@@ -4502,14 +4505,12 @@ async fn handle_http_request(
                 realtime: &state.batch4_state,
                 live_browser: state.live_browser.as_ref(),
                 live_surfaces: &state.batch3_state.live_surfaces,
-                live_surface_subscription: (live_surface_verified.is_some())
-                    .then(|| ws_subscription.clone())
-                    .flatten(),
+                live_surface_subscription,
                 live_surface_allowed_projects: (live_surface_verified.is_some()).then(|| {
                     let b2 = Arc::clone(&state.batch2_state);
                     Arc::new(move |mobile_sid: &str| {
                         b2.verified_mobile_session_by_id(mobile_sid)
-                            .map(|verified| verified.allowed_project_ids)
+                            .map(|verified| verified.project_scope())
                     })
                         as crate::routes_batch4::live_surface_ws::AllowedProjectsResolver
                 }),
@@ -4520,14 +4521,6 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
-                let fut: NativeWsFuture = match ws_subscription {
-                    Some(session) => Box::pin(async move {
-                        let guarded = session.guard(fut.into_stream());
-                        tokio::pin!(guarded);
-                        let _ = guarded.next().await;
-                    }),
-                    None => fut,
-                };
                 let _ = ctx.native_ws_tx.send(fut);
                 return Ok(resp);
             }

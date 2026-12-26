@@ -147,6 +147,12 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEndReason {
+    Revoked,
+    Expired,
+}
+
 #[derive(Clone)]
 pub struct SessionSubscription {
     active: watch::Receiver<bool>,
@@ -175,8 +181,32 @@ impl SessionSubscription {
         }
     }
 
+    pub async fn wait_revoked(&mut self) -> SessionEndReason {
+        let deadline = tokio::time::Instant::from_std(self.expires_at);
+        tokio::select! {
+            _ = self.active.wait_for(|active| !*active) => {
+                if self.expires_at <= Instant::now() {
+                    SessionEndReason::Expired
+                } else {
+                    SessionEndReason::Revoked
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => SessionEndReason::Expired,
+        }
+    }
+
+    pub fn end_reason(&self) -> Option<SessionEndReason> {
+        if self.expires_at <= Instant::now() {
+            Some(SessionEndReason::Expired)
+        } else if !*self.active.borrow() {
+            Some(SessionEndReason::Revoked)
+        } else {
+            None
+        }
+    }
+
     pub fn is_active(&self) -> bool {
-        *self.active.borrow() && self.expires_at > Instant::now()
+        self.end_reason().is_none()
     }
 
     pub fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
