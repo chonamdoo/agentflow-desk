@@ -101,11 +101,34 @@ public enum DeskRealtimeFrameParser {
         helloFrame(from: data)?.seq
     }
 
-    public static func isResyncRequired(from data: Data) -> Bool {
-        guard let frame = try? JSONDecoder().decode(WsEventsFrame.self, from: data) else {
-            return false
+    private struct WsResyncEnvelope: Decodable {
+        let type: String?
+        let reason: String?
+        let seq: Int64?
+        let headSeq: Int64?
+    }
+
+    public struct ResyncFrame: Sendable, Equatable {
+        public let reason: String
+        public let resumeSeq: Int64?
+
+        public init(reason: String, resumeSeq: Int64?) {
+            self.reason = reason
+            self.resumeSeq = resumeSeq
         }
-        return frame.type == "resync_required"
+    }
+
+    public static func resyncFrame(from data: Data) -> ResyncFrame? {
+        guard let frame = try? JSONDecoder().decode(WsResyncEnvelope.self, from: data),
+              let type = frame.type,
+              type == "resync" || type == "resync_required" else {
+            return nil
+        }
+        let reason = frame.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedReason = (reason?.isEmpty == false) ? reason! : type
+        let rawSeq = frame.headSeq ?? frame.seq
+        let resumeSeq = rawSeq.flatMap { $0 >= 0 ? $0 : nil }
+        return ResyncFrame(reason: resolvedReason, resumeSeq: resumeSeq)
     }
 
     public static func maxEventSequence(from data: Data) -> Int64? {
@@ -115,6 +138,9 @@ public enum DeskRealtimeFrameParser {
             return events.compactMap(\.seq).filter { $0 >= 0 }.max()
         }
         if let single = try? decoder.decode(WsEventEnvelope.self, from: data),
+           single.type != "resync",
+           single.type != "resync_required",
+           single.type != "hello",
            let seq = single.seq,
            seq >= 0 {
             return seq
@@ -525,6 +551,7 @@ package enum PersonalAssistNotice: Sendable, Equatable {
     case capabilityChanged
     case disconnected
     case reconnected
+    case resync
 }
 
 public struct DeskRealtimeReconnectState: Sendable, Equatable {
@@ -559,7 +586,7 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
         return (headSeq, isReconnect)
     }
 
-    public mutating func recordFrame(maxEventSeq: Int64?, isResyncRequired: Bool) -> Bool {
+    public mutating func recordFrame(maxEventSeq: Int64?) {
         consecutiveFailures = 0
         if let maxEventSeq {
             if let current = lastSeenSeq {
@@ -570,7 +597,22 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
                 lastSeenSeq = maxEventSeq
             }
         }
-        return isResyncRequired
+    }
+
+    public mutating func recordResync(_ resync: DeskRealtimeFrameParser.ResyncFrame) -> Bool {
+        consecutiveFailures = 0
+        if let seq = resync.resumeSeq, seq >= 0 {
+            if resync.reason == "server_restarted" {
+                lastSeenSeq = seq
+            } else if let current = lastSeenSeq {
+                if seq > current {
+                    lastSeenSeq = seq
+                }
+            } else {
+                lastSeenSeq = seq
+            }
+        }
+        return true
     }
 
     public mutating func recordFailureDelaySeconds() -> Double {
@@ -704,6 +746,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     package func streamPersonalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
         streamWebSocketFrames(
             onResync: { .reconnected },
+            onSameConnectionResync: { .resync },
             onDisconnect: { .disconnected },
             emitResyncOnInitialHello: true
         ) { data, _ in
@@ -774,6 +817,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
 
     private func streamWebSocketFrames<Element: Sendable>(
         onResync: (@Sendable () -> Element)? = nil,
+        onSameConnectionResync: (@Sendable () -> Element)? = nil,
         onDisconnect: (@Sendable () -> Element)? = nil,
         emitResyncOnInitialHello: Bool = false,
         trackConnectionId: Bool = false,
@@ -867,14 +911,25 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                                 }
                                 continue
                             }
-                            let needsResync = reconnectState.recordFrame(
-                                maxEventSeq: DeskRealtimeFrameParser.maxEventSequence(from: data),
-                                isResyncRequired: DeskRealtimeFrameParser.isResyncRequired(from: data)
-                            )
-                            if needsResync, let resyncItem = onResync?() {
-                                continuation.yield(resyncItem)
+                            if let resync = DeskRealtimeFrameParser.resyncFrame(from: data) {
+                                let previous = reconnectState.lastSeenSeq
+                                let needsResync = reconnectState.recordResync(resync)
+                                if resync.reason == "server_restarted", let seq = resync.resumeSeq, seq >= 0 {
+                                    cursor.resume(from: seq, subscribingFrom: seq, previous: previous)
+                                }
+                                if needsResync {
+                                    let emit = resync.reason == "server_restarted"
+                                        ? onResync
+                                        : (onSameConnectionResync ?? onResync)
+                                    if let resyncItem = emit?() {
+                                        continuation.yield(resyncItem)
+                                    }
+                                }
                                 continue
                             }
+                            reconnectState.recordFrame(
+                                maxEventSeq: DeskRealtimeFrameParser.maxEventSequence(from: data)
+                            )
                             for item in decode(data, &cursor) {
                                 continuation.yield(item)
                             }
