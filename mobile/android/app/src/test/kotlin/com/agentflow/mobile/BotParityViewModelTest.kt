@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.model.BotDashboardFreshness
 import com.agentflow.mobile.core.model.BotDashboardLayout
 import com.agentflow.mobile.core.model.BotDashboardMetric
 import com.agentflow.mobile.core.model.BotDashboardMetricDraft
+import com.agentflow.mobile.core.model.BotDashboardMilestone
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardPreview
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
@@ -22,12 +23,14 @@ import com.agentflow.mobile.core.model.BotMemoryReceipt
 import com.agentflow.mobile.core.model.BotPageBundle
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneSnapshot
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.BotParityRepository
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.viewmodel.BotParityViewModel
+import com.agentflow.mobile.viewmodel.isCrossProjectBot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -1054,5 +1057,130 @@ class BotParityViewModelTest {
         assertEquals(1, metricCalls)
         assertEquals(0, deleteCalls)
         assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun previewDashboardGoalAndFirstMilestonePreservesMilestonesEvidenceWidgetsAndStaleAfterSec() = runTest {
+        var sentGoal: String? = null
+        var sentMilestones: List<BotDashboardMilestoneDraft> = emptyList()
+        var sentWidgets: List<String>? = null
+        var sentStaleAfterSec: Long? = null
+        val evidence = BotDashboardEvidence("bot_run", "run-1", "근거", verified = true)
+        val firstMilestone = BotDashboardMilestone("ms-a", "첫 단계", "completed", listOf(evidence), true, "bot_milestone")
+        val secondMilestone = BotDashboardMilestone("ms-b", "둘째 단계", "in_progress", listOf(evidence), false, "bot_milestone")
+        val confirmedLayout = BotDashboardLayout(
+            goal = "기존 목표",
+            milestones = listOf(firstMilestone, secondMilestone),
+            widgets = listOf("kpi", "decisions"),
+            staleAfterSec = 180L,
+            starterQuestions = emptyList(),
+        )
+        val existing = BotDashboardSnapshot.Active(
+            botId = "b1",
+            starterQuestions = emptyList(),
+            confirmedVersion = 2L,
+            codingComplete = false,
+            state = BotDashboardStateKind.CONFIRMED,
+            goal = "기존 목표",
+            milestones = confirmedLayout.milestones,
+            preview = null,
+            confirmed = BotDashboardConfirmed(
+                layout = confirmedLayout,
+                layoutSha256 = "a".repeat(64),
+                version = 2L,
+                confirmedAt = 10L,
+                confirmedBy = "owner",
+                requestId = "req-1",
+                codingComplete = false,
+                completionTruth = "bot_milestone",
+            ),
+            confirmedAt = 10L,
+            confirmedBy = "owner",
+            metrics = emptyList(),
+            decisionItems = emptyList(),
+            pendingApprovalsCount = 0L,
+            staleAfterSec = 180L,
+            lastDataUpdatedAt = null,
+            freshness = BotDashboardFreshness.FRESH,
+            stale = false,
+            completionTruth = "bot_milestone",
+        )
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun loadDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> =
+                Result.success(existing)
+
+            override suspend fun previewDashboard(
+                host: HostProfile,
+                botId: String,
+                goal: String,
+                milestones: List<BotDashboardMilestoneDraft>,
+                widgets: List<String>?,
+                staleAfterSec: Long?,
+            ): Result<BotDashboardSnapshot> {
+                sentGoal = goal
+                sentMilestones = milestones
+                sentWidgets = widgets
+                sentStaleAfterSec = staleAfterSec
+                return Result.success(existing)
+            }
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.previewDashboardGoalAndFirstMilestone("새 목표", "수정한 첫 단계")
+        advanceUntilIdle()
+
+        assertEquals("새 목표", sentGoal)
+        assertEquals(listOf("kpi", "decisions"), sentWidgets)
+        assertEquals(180L, sentStaleAfterSec)
+        assertEquals(2, sentMilestones.size)
+        assertEquals(BotDashboardMilestoneDraft("ms-a", "수정한 첫 단계", "in_progress", listOf(evidence)), sentMilestones[0])
+        assertEquals(BotDashboardMilestoneDraft("ms-b", "둘째 단계", "in_progress", listOf(evidence)), sentMilestones[1])
+    }
+
+    @Test
+    fun hostModesBlockDashboardMutationsAndCarryAcrossSameHostBotSwitch() = runTest {
+        var calls = 0
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun deleteDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> {
+                calls++
+                error("blocked")
+            }
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.updateDashboardGuards(estopActive = false, hostMode = HostMode.BOOT_HOLD)
+        assertEquals("컴퓨터가 재개 대기 상태라 대시보드를 바꿀 수 없어요.", vm.state.value.dashboardMutationBlockedReason)
+        vm.deleteDashboard()
+        advanceUntilIdle()
+        assertEquals(0, calls)
+
+        vm.bind(hostA, "b2")
+        advanceUntilIdle()
+        assertEquals(HostMode.BOOT_HOLD, vm.state.value.hostMode)
+
+        vm.updateDashboardGuards(estopActive = false, hostMode = HostMode.QUARANTINE)
+        assertEquals("호스트 점검 중이라 대시보드를 바꿀 수 없어요.", vm.state.value.dashboardMutationBlockedReason)
+        vm.deleteDashboard()
+        advanceUntilIdle()
+        assertEquals(0, calls)
+
+        vm.updateDashboardGuards(estopActive = false, hostMode = HostMode.ADOPTING)
+        assertEquals("호스트 점검 중이라 대시보드를 바꿀 수 없어요.", vm.state.value.dashboardMutationBlockedReason)
+        vm.deleteDashboard()
+        advanceUntilIdle()
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun crossProjectBotMatchesOnlyWhenBothProjectIdsExistAndDiffer() {
+        assertTrue(isCrossProjectBot("proj-a", "proj-b"))
+        assertFalse(isCrossProjectBot("proj-a", "proj-a"))
+        assertFalse(isCrossProjectBot(null, "proj-b"))
+        assertFalse(isCrossProjectBot("proj-a", null))
+        assertFalse(isCrossProjectBot(" ", "proj-b"))
     }
 }

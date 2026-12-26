@@ -190,6 +190,7 @@ data class DashboardMilestoneInputDto(
     val milestoneId: String,
     val title: String,
     val status: String,
+    val evidenceLinks: List<DashboardEvidenceInputDto>? = null,
 )
 
 @Serializable

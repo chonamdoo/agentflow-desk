@@ -15,6 +15,7 @@ import com.agentflow.mobile.core.model.BotPageBundle
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneSnapshot
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.domain.repository.BotParityRepository
@@ -38,6 +39,15 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+internal fun isCrossProjectBot(
+    botProjectId: String?,
+    currentHostProjectId: String?,
+): Boolean {
+    val botProject = botProjectId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val currentProject = currentHostProjectId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    return botProject != currentProject
+}
+
 @Immutable
 data class BotParityUiState(
     val hostId: String? = null,
@@ -45,6 +55,7 @@ data class BotParityUiState(
     val writable: Boolean = false,
     val estopActive: Boolean = false,
     val crossProjectBlocked: Boolean = false,
+    val hostMode: HostMode = HostMode.NORMAL,
     val loading: Boolean = false,
     val tone: BotToneSnapshot? = null,
     val toneError: String? = null,
@@ -73,6 +84,8 @@ data class BotParityUiState(
         get() = when {
             !writable -> "보기 권한 연결에서는 대시보드를 바꿀 수 없어요."
             estopActive -> "긴급 정지가 켜져 있어 대시보드를 바꿀 수 없어요."
+            hostMode == HostMode.BOOT_HOLD -> "컴퓨터가 재개 대기 상태라 대시보드를 바꿀 수 없어요."
+            hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING -> "호스트 점검 중이라 대시보드를 바꿀 수 없어요."
             crossProjectBlocked -> "다른 프로젝트에 속한 봇의 대시보드는 여기서 바꿀 수 없어요."
             else -> null
         }
@@ -129,6 +142,7 @@ class BotParityViewModel private constructor(
         pendingConfirmRequestId = null
         val sameHost = boundHost == host
         val carriedEstop = if (sameHost) _state.value.estopActive else false
+        val carriedHostMode = if (sameHost) _state.value.hostMode else HostMode.NORMAL
         boundHost = host
         boundBotId = cleanBot
         val writable = host != null && ParityPermissionPolicy.isWritable(host.scope)
@@ -137,6 +151,7 @@ class BotParityViewModel private constructor(
             botId = cleanBot,
             writable = writable,
             estopActive = carriedEstop,
+            hostMode = carriedHostMode,
             checklistBlockId = cleanBlock,
         )
         if (host != null && cleanBot != null) {
@@ -144,9 +159,14 @@ class BotParityViewModel private constructor(
         }
     }
 
-    fun updateDashboardGuards(estopActive: Boolean, crossProjectBlocked: Boolean = false) {
+    fun updateDashboardGuards(
+        estopActive: Boolean,
+        crossProjectBlocked: Boolean = false,
+        hostMode: HostMode = HostMode.NORMAL,
+    ) {
         if (_state.value.estopActive == estopActive &&
-            _state.value.crossProjectBlocked == crossProjectBlocked
+            _state.value.crossProjectBlocked == crossProjectBlocked &&
+            _state.value.hostMode == hostMode
         ) {
             return
         }
@@ -154,6 +174,7 @@ class BotParityViewModel private constructor(
             it.copy(
                 estopActive = estopActive,
                 crossProjectBlocked = crossProjectBlocked,
+                hostMode = hostMode,
             )
         }
     }
@@ -384,6 +405,41 @@ class BotParityViewModel private constructor(
                 }
             }
         }
+    }
+
+    fun previewDashboardGoalAndFirstMilestone(goal: String, milestoneTitle: String) {
+        val active = _state.value.dashboard as? BotDashboardSnapshot.Active
+        val baseLayout = active?.preview?.layout ?: active?.confirmed?.layout
+        val existingMilestones = baseLayout?.milestones ?: active?.milestones.orEmpty()
+        val nextMilestones = if (existingMilestones.isEmpty()) {
+            listOf(
+                BotDashboardMilestoneDraft(
+                    milestoneId = "ms-1",
+                    title = milestoneTitle,
+                    status = "planned",
+                ),
+            )
+        } else {
+            existingMilestones.mapIndexed { index, item ->
+                val nextStatus = if (item.status.trim().equals("completed", ignoreCase = true)) {
+                    "in_progress"
+                } else {
+                    item.status
+                }
+                BotDashboardMilestoneDraft(
+                    milestoneId = item.milestoneId,
+                    title = if (index == 0) milestoneTitle else item.title,
+                    status = nextStatus,
+                    evidenceLinks = item.evidenceLinks,
+                )
+            }
+        }
+        previewDashboard(
+            goal = goal,
+            milestones = nextMilestones,
+            widgets = baseLayout?.widgets?.takeIf { it.isNotEmpty() },
+            staleAfterSec = baseLayout?.staleAfterSec ?: active?.staleAfterSec,
+        )
     }
 
     fun previewDashboard(

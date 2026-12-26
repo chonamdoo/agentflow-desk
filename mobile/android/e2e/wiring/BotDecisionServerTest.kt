@@ -110,18 +110,14 @@ class BotDecisionServerTest : WiringServerCase() {
         assertEquals(listOf(link), after[1].evidenceLinks)
         compose.onNodeWithTag(confirm).assertDoesNotExist()
 
-        save(
-            BotDashboardDecisionDraft("dec-1", "가격", "회의", "open"),
-            BotDashboardDecisionDraft("dec-1", "날짜", "회의", "open"),
-        )
-        ownerVm.refreshAll()
-        await {
-            val shown = (ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
-            !ownerVm.state.value.loading && shown.map { it.itemId } == listOf("dec-1", "dec-1")
-        }
-        compose.onAllNodesWithTag("bot-decision-confirm-dec-1")[1].performClick()
-        await { stored().any { it.status == "resolved" } && !ownerVm.state.value.mutatingDashboard }
-        assertEquals(listOf("가격" to "open", "날짜" to "resolved"), stored().map { it.title to it.status })
+        val duplicateFailure = runCatching {
+            save(
+                BotDashboardDecisionDraft("dec-1", "가격", "회의", "open"),
+                BotDashboardDecisionDraft("dec-1", "날짜", "회의", "open"),
+            )
+        }.exceptionOrNull() as? com.agentflow.mobile.domain.repository.ParityFailureException
+        assertEquals("invalid_decisions_payload", duplicateFailure?.code)
+        assertEquals(listOf("가격" to "resolved", "날짜" to "open", "장소" to "open"), stored().map { it.title to it.status })
     }
 
     @Test
@@ -180,11 +176,25 @@ class BotDecisionServerTest : WiringServerCase() {
 
         compose.onNodeWithTag("bot-dashboard-open-metric").performClick()
         compose.onNodeWithTag("bot-dashboard-metric-id-input").performTextInput("leads")
+        compose.onNodeWithTag("bot-dashboard-metric-value-input").performTextInput("5")
         compose.onNodeWithTag("bot-dashboard-metric-unit-input").performTextInput("건")
         compose.onNodeWithText("지표 저장").performSemanticsAction(SemanticsActions.OnClick)
         await {
             val dash = ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active
-            dash?.metrics?.any { it.metricId == "leads" } == true && !ownerVm.state.value.mutatingDashboard
+            dash?.metrics?.singleOrNull { it.metricId == "leads" }?.value == 5.0 && !ownerVm.state.value.mutatingDashboard
+        }
+        val knownMetric = (ownerVm.state.value.dashboard as BotDashboardSnapshot.Active).metrics.single { it.metricId == "leads" }
+        assertEquals(5.0, knownMetric.value)
+        assertEquals("known", knownMetric.valueState)
+        compose.onNodeWithText("5 건").assertExists()
+
+        compose.onNodeWithTag("bot-dashboard-open-metric").performClick()
+        compose.onNodeWithTag("bot-dashboard-metric-id-input").performTextInput("leads")
+        compose.onNodeWithTag("bot-dashboard-metric-unit-input").performTextInput("건")
+        compose.onNodeWithText("지표 저장").performSemanticsAction(SemanticsActions.OnClick)
+        await {
+            val dash = ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active
+            dash?.metrics?.singleOrNull { it.metricId == "leads" }?.value == null && !ownerVm.state.value.mutatingDashboard
         }
         val metric = (ownerVm.state.value.dashboard as BotDashboardSnapshot.Active).metrics.single { it.metricId == "leads" }
         assertNull(metric.value)

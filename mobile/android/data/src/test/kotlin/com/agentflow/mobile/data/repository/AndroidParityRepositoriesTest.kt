@@ -607,6 +607,7 @@ class AndroidParityRepositoriesTest {
             ).getOrThrow()
             val metricReq = server.takeRequest()
             assertEquals("POST /api/bots/b1/dashboard/metrics", "${metricReq.method} ${metricReq.path}")
+            assertTrue(metricReq.body.readUtf8().contains(""""value":null"""))
             assertNull(saved.single().value)
             assertEquals("unknown", saved.single().valueState)
 

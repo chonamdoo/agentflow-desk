@@ -29,8 +29,6 @@ import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionInputDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardEvidenceInputDto
-import com.agentflow.mobile.core.network.dto.DashboardMetricInputDto
-import com.agentflow.mobile.core.network.dto.DashboardMetricsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardMilestoneInputDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
@@ -59,10 +57,13 @@ import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import retrofit2.Response
 
 private class ParityRequestGuard(
@@ -355,6 +356,9 @@ class BotParityRepositoryImpl @Inject constructor(
                                 milestoneId = it.milestoneId.trim(),
                                 title = it.title.trim(),
                                 status = it.status.trim(),
+                                evidenceLinks = it.evidenceLinks
+                                    .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                    .takeIf { links -> links.isNotEmpty() },
                             )
                         },
                         widgets = widgets,
@@ -400,6 +404,9 @@ class BotParityRepositoryImpl @Inject constructor(
                             milestoneId = it.milestoneId.trim(),
                             title = it.title.trim(),
                             status = it.status.trim(),
+                            evidenceLinks = it.evidenceLinks
+                                .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                .takeIf { links -> links.isNotEmpty() },
                         )
                     },
                 ),
@@ -455,24 +462,30 @@ class BotParityRepositoryImpl @Inject constructor(
         if (metrics.isEmpty()) {
             throw ParityFailureException("invalid_metrics_payload", "저장할 지표를 하나 이상 입력하세요.")
         }
-        val inputs = metrics.map { draft ->
-            val metricId = draft.metricId.trim()
-            if (metricId.isEmpty()) {
-                throw ParityFailureException("invalid_metric_id", "지표 ID를 입력하세요.")
+        val payload = buildJsonObject {
+            putJsonArray("metrics") {
+                metrics.forEach { draft ->
+                    val metricId = draft.metricId.trim()
+                    if (metricId.isEmpty()) {
+                        throw ParityFailureException("invalid_metric_id", "지표 ID를 입력하세요.")
+                    }
+                    val value = draft.value
+                    if (value != null && !value.isFinite()) {
+                        throw ParityFailureException("invalid_metric_value", "지표 값은 유한한 숫자여야 합니다.")
+                    }
+                    add(
+                        buildJsonObject {
+                            put("metricId", metricId)
+                            put("label", draft.label.trim().ifBlank { metricId })
+                            put("value", value?.let(::JsonPrimitive) ?: JsonNull)
+                            put("unit", draft.unit.trim())
+                        },
+                    )
+                }
             }
-            val value = draft.value
-            if (value != null && !value.isFinite()) {
-                throw ParityFailureException("invalid_metric_value", "지표 값은 유한한 숫자여야 합니다.")
-            }
-            DashboardMetricInputDto(
-                metricId = metricId,
-                label = draft.label.trim().ifBlank { metricId },
-                value = value,
-                unit = draft.unit.trim(),
-            )
         }
         val body = guard.unwrap(
-            api.recordMetrics(binding, cleanBot, DashboardMetricsRequestDto(metrics = inputs)),
+            api.recordMetrics(binding, cleanBot, payload),
             "지표를 저장하지 못했습니다",
         )
         AndroidParityMappers.mapDashboardMetrics(body, cleanBot)

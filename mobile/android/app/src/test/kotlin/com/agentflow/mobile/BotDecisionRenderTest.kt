@@ -1,8 +1,15 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -19,7 +26,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
 import com.agentflow.mobile.core.model.BotDashboardFreshness
 import com.agentflow.mobile.core.model.BotDashboardMetric
@@ -27,12 +36,14 @@ import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStateKind
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.viewmodel.BotParityUiState
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
@@ -326,5 +337,80 @@ class BotDecisionRenderTest {
         compose.onNodeWithTag("bot-dashboard-open-preview").assertIsNotEnabled()
         compose.onNodeWithTag("bot-dashboard-open-metric").assertIsNotEnabled()
         compose.onNodeWithTag("bot-dashboard-open-delete").assertIsNotEnabled()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun captureDashboardScreenshotsWhenRequested() {
+        val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
+        val dir = File(dirPath)
+        dir.mkdirs()
+        var darkTheme by mutableStateOf(false)
+        val dashboard = BotDashboardSnapshot.Active(
+            botId = "b1",
+            starterQuestions = emptyList(),
+            confirmedVersion = 1L,
+            codingComplete = false,
+            state = BotDashboardStateKind.CONFIRMED,
+            goal = "봄 모집 캠페인 운영",
+            milestones = emptyList(),
+            preview = null,
+            confirmed = null,
+            confirmedAt = null,
+            confirmedBy = null,
+            metrics = listOf(metric("a", 42.0), metric("b", 0.0), metric("c", 1.5), metric("d", null, "unknown")),
+            decisionItems = everyStatus,
+            pendingApprovalsCount = 2L,
+            staleAfterSec = 60L,
+            lastDataUpdatedAt = null,
+            freshness = BotDashboardFreshness.FRESH,
+            stale = false,
+            completionTruth = "bot_milestone",
+        )
+        var captureView: View? = null
+        compose.setContent {
+            captureView = LocalView.current.rootView
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Surface(color = AgentFlowTokens.colors.bg) {
+                    BotParitySection(
+                        state = BotParityUiState(
+                            hostId = "h1",
+                            botId = "b1",
+                            writable = true,
+                            dashboard = dashboard,
+                        ),
+                        onRefresh = {},
+                        onOpenPage = {},
+                        onClosePage = {},
+                        onRevokePage = {},
+                        onConfirmDashboard = {},
+                        onConfirmDecision = {},
+                        onEditMemoryDraft = {},
+                        onSaveMemoryDraft = {},
+                        onApproveMemory = {},
+                        onForgetMemory = {},
+                        onToggleChecklistItem = { _, _, _ -> },
+                        modifier = Modifier.padding(AgentFlowSpacing.s3u),
+                    )
+                }
+            }
+        }
+        listOf(false to "bot-dashboard-light-320.png", true to "bot-dashboard-dark-320.png").forEach { (isDark, fileName) ->
+            compose.runOnIdle { darkTheme = isDark }
+            compose.waitForIdle()
+            compose.runOnIdle {
+                val view = requireNotNull(captureView)
+                val bitmap = Bitmap.createBitmap(
+                    view.width.coerceAtLeast(1),
+                    view.height.coerceAtLeast(1),
+                    Bitmap.Config.ARGB_8888,
+                )
+                view.draw(Canvas(bitmap))
+                File(dir, fileName).outputStream().use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+        }
     }
 }

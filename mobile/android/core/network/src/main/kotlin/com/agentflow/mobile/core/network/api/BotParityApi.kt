@@ -11,7 +11,6 @@ import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardDeleteResponseDto
-import com.agentflow.mobile.core.network.dto.DashboardMetricsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardMetricsResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
@@ -139,7 +138,7 @@ interface BotParityApi {
     suspend fun recordMetrics(
         @Tag host: HostBinding,
         @Path("id") id: String,
-        @Body request: DashboardMetricsRequestDto,
+        @Body request: JsonObject,
     ): Response<DashboardMetricsResponseDto>
 
     @POST("/api/bots/{id}/dashboard/delete")

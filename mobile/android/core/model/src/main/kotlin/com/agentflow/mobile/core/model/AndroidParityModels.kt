@@ -198,6 +198,7 @@ data class BotDashboardMilestoneDraft(
     val milestoneId: String,
     val title: String,
     val status: String = "planned",
+    val evidenceLinks: List<BotDashboardEvidence> = emptyList(),
 )
 
 @Immutable

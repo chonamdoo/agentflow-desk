@@ -1531,12 +1531,24 @@ fun AgentFlowAppShell(
                             .map { it.blockId }
                             .distinct()
                     }
+                    val crossProjectBlocked = com.agentflow.mobile.viewmodel.isCrossProjectBot(
+                        botProjectId = bot?.projectId,
+                        currentHostProjectId = currentHostProjectId,
+                    )
                     LaunchedEffect(activeHost, key.botId) {
                         botParityViewModel.bind(activeHost, key.botId)
                     }
-                    LaunchedEffect(activeHost, key.botId, snapshot?.estop?.active) {
+                    LaunchedEffect(
+                        activeHost,
+                        key.botId,
+                        snapshot?.estop?.active,
+                        crossProjectBlocked,
+                        effectiveHostStatus?.mode,
+                    ) {
                         botParityViewModel.updateDashboardGuards(
                             estopActive = snapshot?.estop?.active == true,
+                            crossProjectBlocked = crossProjectBlocked,
+                            hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         )
                     }
                     LaunchedEffect(key.botId, checklistBlockIds) {
@@ -1601,18 +1613,7 @@ fun AgentFlowAppShell(
                                     onPageVisible = botParityViewModel::pageVisible,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
-                                    onPreviewDashboard = { goal, milestoneTitle ->
-                                        botParityViewModel.previewDashboard(
-                                            goal = goal,
-                                            milestones = listOf(
-                                                com.agentflow.mobile.core.model.BotDashboardMilestoneDraft(
-                                                    milestoneId = "ms-1",
-                                                    title = milestoneTitle,
-                                                    status = "planned",
-                                                ),
-                                            ),
-                                        )
-                                    },
+                                    onPreviewDashboard = botParityViewModel::previewDashboardGoalAndFirstMilestone,
                                     onRecordMetric = botParityViewModel::recordMetric,
                                     onDeleteDashboard = botParityViewModel::deleteDashboard,
                                     onRestoreDashboard = botParityViewModel::restoreDashboard,
