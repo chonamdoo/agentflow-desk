@@ -7165,9 +7165,24 @@ impl DeskApp {
             );
             (approvals, questions)
         };
+        let active_sid = self.active_session_id.clone();
+        let has_transcript_question = active_sid.as_deref().is_some_and(|sid| {
+            self.thread_pane.read(cx).session_id.as_deref() == Some(sid)
+                && self.thread_transcript_user_questions.iter().any(|q| {
+                    q.status == desk_protocol::ItemStatus::InProgress && !q.questions.is_empty()
+                })
+        });
+        let has_pending_question = !matching_questions.is_empty() || has_transcript_question;
         self.thread_pane.update(cx, |pane, cx| {
+            let mut changed = false;
             if pane.pending_approvals != matching {
                 pane.pending_approvals = matching;
+                changed = true;
+            }
+            if pane.set_has_pending_user_question(has_pending_question) {
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -7201,6 +7216,8 @@ impl DeskApp {
         self.thread_pane.update(cx, |pane, cx| {
             pane.begin_new_task_draft(None);
             pane.new_task_draft = false;
+            pane.set_has_pending_user_question(false);
+            pane.clear_followups();
             pane.session_status = "idle".to_string();
             cx.notify();
         });
@@ -11266,6 +11283,15 @@ impl DeskApp {
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
                         let user_questions = payload.user_questions;
+                        let followups = payload.followups;
+                        let has_pending_user_question = self
+                            .thread_pending_questions
+                            .iter()
+                            .any(|q| q.session_id == session_id)
+                            || user_questions.iter().any(|q| {
+                                q.status == desk_protocol::ItemStatus::InProgress
+                                    && !q.questions.is_empty()
+                            });
                         let (pane_was_active, new_settled_turn_item) =
                             self.thread_pane.update(cx, |pane, cx| {
                                 let same_pane_session =
@@ -11294,6 +11320,8 @@ impl DeskApp {
                                 }
                                 pane.set_item_thread_ids(payload.item_thread_ids);
                                 pane.set_items(session_id.clone(), payload.items);
+                                pane.set_has_pending_user_question(has_pending_user_question);
+                                pane.set_followups(&session_id, followups);
                                 pane.sync_last_user_prompt(payload.last_user_prompt);
                                 pane.apply_ordered_work_items(
                                     session_id.clone(),
@@ -15636,6 +15664,12 @@ impl DeskApp {
                     let response_style = doc.response_style.clone();
                     let factory = doc.factory.clone();
                     let self_improvement = doc.self_improvement.clone();
+                    let followups_enabled = doc.followups.enabled;
+                    self.thread_pane.update(cx, |p, cx| {
+                        if p.set_followups_enabled(followups_enabled) {
+                            cx.notify();
+                        }
+                    });
                     let policy_changed = self.settings_pane.update(cx, |p, cx| {
                         let previous = p.confirmed_compaction_threshold();
                         p.apply_settings_document(*doc, from_patch, cx);

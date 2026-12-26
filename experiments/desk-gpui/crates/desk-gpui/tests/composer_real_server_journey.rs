@@ -1585,6 +1585,291 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
     });
 }
 
+fn verify_thread_followup_suggestions_real_server(
+    server: RecoveryServerTarget<'_>,
+    data_dir: &Path,
+    any_win: AnyWindowHandle,
+    pane: &Entity<ThreadPane>,
+    probe: &LayoutProbe,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let repo_dir = server.repo_root.join("followups-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create followups repo");
+    let project_resp = http_post_json(
+        server.base_url,
+        server.token,
+        "/api/projects",
+        &serde_json::json!({
+            "name": "FollowupsProj",
+            "path": repo_dir.display().to_string(),
+        }),
+    );
+    let project_id = project_resp["project"]["id"]
+        .as_str()
+        .expect("followups project id")
+        .to_string();
+    let session_resp = http_post_json(
+        server.base_url,
+        server.token,
+        "/api/sessions",
+        &serde_json::json!({
+            "projectId": project_id,
+            "role": "agent",
+            "title": "추천 문구 대화",
+            "status": "completed",
+            "provider": "claude",
+        }),
+    );
+    let session_id = session_resp["sessionId"]
+        .as_str()
+        .expect("followups session id")
+        .to_string();
+
+    let db_path = data_dir.join("agentflow.db");
+    let thread_out = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(&db_path)
+        .arg(format!(
+            "SELECT id FROM threads WHERE session_id = '{session_id}' LIMIT 1;"
+        ))
+        .output()
+        .expect("query root thread id");
+    let thread_id = String::from_utf8_lossy(&thread_out.stdout)
+        .trim()
+        .to_string();
+    if thread_id.is_empty() {
+        failures.push(format!(
+            "followups: missing root thread for session {session_id}"
+        ));
+        return;
+    }
+
+    let followups_json = serde_json::json!({
+        "id": "fu-srv-1",
+        "kind": "followups",
+        "status": "completed",
+        "source": "utility",
+        "suggestions": [
+            { "prompt": "   " },
+            { "prompt": "첫 추천", "label": " 1번 " },
+            { "prompt": "둘째 추천" },
+            { "prompt": "셋째 추천" },
+            { "prompt": "넷째 추천" },
+            { "prompt": "다섯째 제외" }
+        ]
+    })
+    .to_string();
+    let sql = format!(
+        "INSERT OR IGNORE INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES ('{session_id}', 'turn-fu-1', '{thread_id}', 'completed', '2026-12-26T00:00:00Z', '2026-12-26T00:00:01Z'); \
+         INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('{session_id}', 'fu-srv-1', '{thread_id}', 'turn-fu-1', 10, 'followups', 'completed', '{}', '2026-12-26T00:00:01Z', '2026-12-26T00:00:01Z');",
+        followups_json.replace('\'', "''")
+    );
+    let insert_status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(&db_path)
+        .arg(sql)
+        .status()
+        .expect("insert followups item");
+    if !insert_status.success() {
+        failures.push("followups: sqlite insert failed".to_string());
+        return;
+    }
+
+    let rt = tokio::runtime::Runtime::new().expect("followups tokio runtime");
+    let client =
+        DeskClient::new(DeskConfig::new(server.base_url, server.token).expect("DeskConfig"))
+            .expect("DeskClient");
+    let snap = rt
+        .block_on(client.get_session_snapshot(&session_id, None))
+        .expect("get_session_snapshot");
+    let Some(followups) = desk_protocol::latest_followups_from_snapshot(&snap) else {
+        failures.push("followups: expected server snapshot followups".to_string());
+        return;
+    };
+    let prompts: Vec<&str> = followups
+        .suggestions
+        .iter()
+        .map(|s| s.prompt.as_str())
+        .collect();
+    if prompts != vec!["첫 추천", "둘째 추천", "셋째 추천", "넷째 추천"] {
+        failures.push(format!("followups: unexpected prompts {prompts:?}"));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.set_send_connection(1, Arc::from("real-server"));
+        p.begin_session_load(&session_id);
+        p.set_items(session_id.clone(), Vec::new());
+        p.displayed_session_id = Some(session_id.clone());
+        p.session_status = "idle".to_string();
+        p.composer.clear();
+        p.set_followups_enabled(true);
+        p.set_followups(&session_id, Some(followups.clone()));
+        cx.notify();
+    });
+    let initial_map = draw_focused_thread(any_win, pane, probe, cx);
+    let card = initial_map
+        .get("thread-composer-card")
+        .copied()
+        .unwrap_or_default();
+    let Some(chip_bounds) = initial_map.get("composer-followup-apply").copied() else {
+        failures.push("followups: expected composer-followup-apply rendered in window".to_string());
+        return;
+    };
+    check_inside(
+        "followups",
+        "composer-followup-apply",
+        chip_bounds,
+        card,
+        failures,
+    );
+    println!(
+        "FOLLOWUPS_JOURNEY|session={session_id}|count={}|chip={:.1}x{:.1}@({:.1},{:.1})",
+        prompts.len(),
+        px_f(chip_bounds.size.width),
+        px_f(chip_bounds.size.height),
+        px_f(chip_bounds.origin.x),
+        px_f(chip_bounds.origin.y),
+    );
+
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.focus_composer(window, cx);
+        });
+        window.dispatch_keystroke(keystroke("down"), cx);
+    });
+    if pane
+        .read(cx)
+        .visible_followup_suggestion()
+        .map(|s| s.prompt.as_str())
+        != Some("둘째 추천")
+    {
+        failures.push("followups: ArrowDown did not cycle to second suggestion".to_string());
+    }
+    let _ = any_win.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(keystroke("up"), cx);
+    });
+    if pane
+        .read(cx)
+        .visible_followup_suggestion()
+        .map(|s| s.prompt.as_str())
+        != Some("첫 추천")
+    {
+        failures.push("followups: ArrowUp did not wrap back to first suggestion".to_string());
+    }
+    let _ = any_win.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(keystroke("escape"), cx);
+    });
+    let after_escape_map = draw_focused_thread(any_win, pane, probe, cx);
+    if pane.read(cx).visible_followup_suggestion().is_some()
+        || after_escape_map.contains_key("composer-followup-apply")
+    {
+        failures.push("followups: Escape did not dismiss rendered suggestion".to_string());
+    }
+    pane.update(cx, |p, _| {
+        p.set_followups(&session_id, Some(followups.clone()));
+    });
+    if pane.read(cx).visible_followup_suggestion().is_some() {
+        failures.push("followups: identical resync must keep dismissal".to_string());
+    }
+
+    let next_turn_followups = desk_protocol::SessionFollowups {
+        item_id: "fu-srv-2".into(),
+        turn_id: Some("turn-fu-2".into()),
+        suggestions: vec![desk_protocol::FollowupSuggestion {
+            prompt: "새 턴 추천".into(),
+            label: None,
+        }],
+    };
+    pane.update(cx, |p, _| {
+        p.set_followups(&session_id, Some(next_turn_followups.clone()));
+    });
+    let next_turn_map = draw_focused_thread(any_win, pane, probe, cx);
+    if !next_turn_map.contains_key("composer-followup-apply") {
+        failures.push("followups: new turn did not re-render suggestion".to_string());
+    }
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.apply_active_followup_suggestion(window, cx);
+        });
+    });
+    let clicked_text = pane.read(cx).composer.text().to_string();
+    let clicked_sending = pane.read(cx).sending();
+    let clicked_status = pane.read(cx).session_status.clone();
+    if clicked_text != "새 턴 추천" || clicked_sending || clicked_status != "idle" {
+        failures.push(format!(
+            "followups: click insert expected draft '새 턴 추천' without send, got text='{clicked_text}' sending={clicked_sending} status='{clicked_status}'"
+        ));
+    }
+    let after_click_map = draw_focused_thread(any_win, pane, probe, cx);
+    if after_click_map.contains_key("composer-followup-apply") {
+        failures.push("followups: suggestion must disappear after click insert".to_string());
+    }
+
+    pane.update(cx, |p, _| {
+        p.composer.clear();
+        p.composer.replace_text_in_range(None, "기존 초안");
+    });
+    let _ = any_win.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(keystroke("tab"), cx);
+    });
+    let preserved = pane.read(cx).composer.text().to_string();
+    if preserved != "기존 초안" {
+        failures.push(format!(
+            "followups: Tab must not overwrite non-empty draft, got '{preserved}'"
+        ));
+    }
+
+    pane.update(cx, |p, _| {
+        p.composer.clear();
+        p.set_followups(&session_id, Some(next_turn_followups.clone()));
+    });
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.focus_composer(window, cx);
+        });
+        window.dispatch_keystroke(keystroke("tab"), cx);
+    });
+    let tab_inserted = pane.read(cx).composer.text().to_string();
+    let tab_sending = pane.read(cx).sending();
+    if tab_inserted != "새 턴 추천" || tab_sending {
+        failures.push(format!(
+            "followups: Tab expected draft '새 턴 추천' without send, got '{tab_inserted}' sending={tab_sending}"
+        ));
+    }
+    if pane.read(cx).visible_followup_suggestion().is_some() {
+        failures.push("followups: suggestion must hide when draft is non-empty".to_string());
+    }
+
+    pane.update(cx, |p, _| {
+        p.composer.clear();
+        p.set_followups_enabled(false);
+    });
+    if pane.read(cx).visible_followup_suggestion().is_some() {
+        failures.push("followups: suggestion must hide when disabled".to_string());
+    }
+    pane.update(cx, |p, _| {
+        p.set_followups_enabled(true);
+        p.set_followups(&session_id, Some(next_turn_followups.clone()));
+        p.suspend_send();
+    });
+    if pane.read(cx).visible_followup_suggestion().is_some() {
+        failures.push("followups: suspend_send must clear suggestion".to_string());
+    }
+    pane.update(cx, |p, _| {
+        p.set_send_connection(2, Arc::from("real-server"));
+        p.set_items(session_id.clone(), Vec::new());
+        p.displayed_session_id = Some(session_id.clone());
+        p.set_followups(&session_id, Some(next_turn_followups));
+        p.begin_session_load("other-session");
+    });
+    if pane.read(cx).visible_followup_suggestion().is_some() {
+        failures.push("followups: session switch must clear suggestion".to_string());
+    }
+}
+
 pub fn run() {
     let (guard, data_dir, fake_host_home) = isolated_workspace();
     let root = guard.0.clone();
@@ -1605,6 +1890,7 @@ pub fn run() {
     let base_url_for_recovery = fixture.base_url.clone();
     let token_for_recovery = fixture.token.clone();
     let root_for_recovery = root.clone();
+    let data_dir_for_followups = data_dir.clone();
     let fixture_slot = std::cell::RefCell::new(Some(fixture));
     let server_guard_slot = std::cell::RefCell::new(Some(server_guard));
     let head_sha_run = head_sha.clone();
@@ -1796,6 +2082,19 @@ pub fn run() {
                     token: &token_for_recovery,
                     repo_root: &root_for_recovery,
                 },
+                any_win,
+                &thread_pane,
+                &thread_probe,
+                cx,
+                &mut failures,
+            );
+            verify_thread_followup_suggestions_real_server(
+                RecoveryServerTarget {
+                    base_url: &base_url_for_recovery,
+                    token: &token_for_recovery,
+                    repo_root: &root_for_recovery,
+                },
+                &data_dir_for_followups,
                 any_win,
                 &thread_pane,
                 &thread_probe,
