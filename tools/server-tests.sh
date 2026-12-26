@@ -820,6 +820,7 @@ run_feature_line() {
     cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
     > "$out" 2>&1 || rc=$?
   cat "$out"
+  cat "$out" >> "$WORK_DIR/feature.log"
   ran="$(awk '
     /^test result: / { for (i = 2; i <= NF; i++) if ($i == "passed;" || $i == "failed;") total += $(i - 1) }
     END { print total + 0 }
@@ -848,6 +849,7 @@ job_nested() {
   )
   rc=$?
   set -e
+  : > "$WORK_DIR/feature.log"
   while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
     run_feature_line "$index" || rc=1
     index=$((index + 1))
@@ -999,7 +1001,7 @@ record_group_counts() {
   local group="$1" p=0 f=0 i=0 cp=0 cf=0 ci=0
   read -r p f i <<< "$(junit_counts "$TARGET_DIR/nextest/$group/junit.xml")"
   if [ "$group" = nested ]; then
-    read -r cp cf ci <<< "$(cargo_log_counts "$WORK_DIR/nested.log")"
+    read -r cp cf ci <<< "$(cargo_log_counts "$WORK_DIR/feature.log")"
     p=$((p + cp))
     f=$((f + cf))
     i=$((i + ci))
@@ -1167,6 +1169,21 @@ prune_old_objects() {
   echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((matched - failed))개"
 }
 
+prune_nested_fixture_artifacts() (
+  trap - EXIT INT TERM HUP
+  dir="$NESTED_TARGET_DIR/debug"
+  [ ! -L "$NESTED_TARGET_DIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  for sub in deps .fingerprint incremental; do
+    [ -d "$dir/$sub" ] && [ ! -L "$dir/$sub" ] || continue
+    find "$dir/$sub" -maxdepth 1 -cmin +60 \( \
+      -name 'af-journey-fixture-*' -o -name 'af_journey_fixture_*' -o -name 'libaf_journey_fixture_*' -o \
+      -name 'journey_*' -o \
+      -name 'sample-crate-*' -o -name 'sample_crate_*' -o -name 'libsample_crate_*' -o \
+      -name 'sample_e2e_*' \
+    \) -exec rm -rf -- {} + 2>/dev/null || true
+  done
+)
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   local run_start="$SECONDS" init_dur report_start
@@ -1176,6 +1193,7 @@ run_all() {
     || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."
   echo "==> [+${SECONDS}s] 작업 폴더 tree: $TREE_HASH"
   prune_old_objects
+  prune_nested_fixture_artifacts
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done

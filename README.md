@@ -197,8 +197,8 @@ bash tools/server-tests.sh list
 bash tools/server-tests.sh verify
 ```
 
-- 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 세 묶음을 겹쳐 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다. 묶음마다 같은 이름의 nextest profile을 씁니다.
-  - 첫 빌드 전에 `target`, `target/plain`, `target/nested`의 `debug/deps`에서 파일 상태가 바뀐 지(ctime) 60분이 넘은 `*.rcgu.o`를 지우고 지운 개수를 출력합니다. 수정 시각이 옛것인 파일도 hard link로 새로 가져오면 ctime이 새로 바뀌어 남습니다. macOS는 새 실행 파일을 처음 실행할 때 그 폴더의 파일 목록을 읽어, 파일이 많으면 느립니다. 지우지 못하면 경고만 합니다. `list`와 `verify`는 지우지 않습니다.
+- 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 세 묶음을 겹쳐 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남고, 단계별 시간·통과·실패·무시 건수 요약은 같은 폴더의 `timings.tsv`와 `timings.json` 및 표준 출력 표에 남습니다. 묶음마다 같은 이름의 nextest profile을 씁니다.
+  - 첫 빌드 전에 `target`, `target/plain`, `target/nested`의 `debug/deps`에서 파일 상태가 바뀐 지(ctime) 60분이 넘은 `*.rcgu.o`를 지우고 지운 개수를 출력합니다. `target/nested`에서는 ctime 60분이 넘은 pid 기반 픽스처 산출물(`af-journey-fixture-*`, `journey_*`, `sample-crate-*`, `sample_e2e_*`)도 함께 정리합니다. 수정 시각이 옛것인 파일도 hard link로 새로 가져오면 ctime이 새로 바뀌어 남습니다. macOS는 새 실행 파일을 처음 실행할 때 그 폴더의 파일 목록을 읽어, 파일이 많으면 느립니다. 지우지 못하면 경고만 합니다. `list`와 `verify`는 지우지 않습니다.
   - 처음에 `server` 시험 실행 파일과 기능 없는 `af-desk-server`를 함께 빌드합니다. 뒤의 것은 `target/plain`에 만듭니다.
   - macOS의 `run`은 메모리 크기의 1/4(최대 6GB)인 메모리 디스크를 만들어 `/var/tmp/afm-<uid>/<pid>`에 붙이고(서버가 `TMPDIR` 아래에 여는 유닉스 소켓 경로가 macOS 한도 103바이트를 넘지 않게 짧은 자리를 쓰고, 윗폴더가 내 소유의 700 폴더가 아니면 보통 디스크를 씁니다), 그 폴더를 시험의 `TMPDIR`로 쓰며 DB 틀도 거기에 둡니다. 끝나면 뗍니다. 디스크 비우기(fsync)가 많은 저장소 시험이 함께 돌면 다른 시험이 몇 배 느려지거나 실패하기 때문입니다. 강제 종료로 남은 디스크는 다음 `run`이 뗍니다. 만들 크기가 5GB보다 작거나(메모리 20GB 미만이거나) 만들지 못하면 보통 디스크를 씁니다. `SERVER_TESTS_MEMORY_DISK_GB=0`이면 끄고, 다른 정수는 최대 크기(GB)입니다. 시험이 임시 폴더에 남긴 파일을 봐야 할 때는 끄세요.
   - `PATH`의 git이 `/usr/bin/git`(macOS 대리 실행 파일)이면 `run`은 `xcrun -f git`이 알려 주는 git을 직접 씁니다. 그 git을 링크로 불렀을 때 `--exec-path`가 달라지거나 실패하면 원래 git을 씁니다.
@@ -206,7 +206,7 @@ bash tools/server-tests.sh verify
   - `server` 시험은 `server` 빌드와 `server_warm`이 끝나면 시작합니다. `other`, `nested` 시험은 `other` 빌드, `target/plain` 빌드, `server_warm`, `other_warm`이 모두 끝나면 시작합니다. 빌드가 실패한 묶음만 건너뜁니다.
   - 미리 실행하는 까닭: macOS는 처음 실행하는 파일을 검사합니다. 새 시험 실행 파일 여러 개를 검사하는 동안에는 시험이 새로 만든 가짜 스크립트도 10초 넘게 기다릴 수 있고, 그러면 시험이 시간 초과로 실패합니다.
   - 각 단계의 로그는 그 단계가 끝날 때 한 번에 출력합니다. 한 단계가 실패해도 나머지는 끝까지 실행하고 종료값은 0이 아닙니다. 중단하면 하위 프로세스를 모두 멈춥니다.
-- 시험 스레드 수는 `server`가 CPU 수의 2/3, `other`가 CPU 수의 1/3(둘 다 내림, 최소 1), `nested`가 1입니다. CPU 18개면 12, 6, 1입니다. CPU 수는 `getconf _NPROCESSORS_ONLN`으로 얻고, 얻지 못하면 4로 계산하고 까닭을 출력합니다. `SERVER_TEST_THREADS_SERVER`, `SERVER_TEST_THREADS_OTHER`, `SERVER_TEST_THREADS_NESTED`에 1 이상의 정수를 넣으면 그 값을 씁니다. 묶음이 동시에 돌므로 부하는 세 값의 합에 따라 커집니다. `run`은 시작할 때 쓰는 값을 출력합니다.
+- 시험 스레드 수는 CPU 16개 이상에서 `server`가 CPU 수의 8/9, `other`가 CPU 수의 4/9(그 미만은 각각 2/3, 1/3, 내림, 최소 1·최대 CPU 수)이고, `nested`는 CPU 12개 이상에서 2(그 미만은 1)입니다. CPU 18개면 `server=16`, `other=8`, `nested=2`입니다. CPU 수는 `getconf _NPROCESSORS_ONLN`으로 얻고, 얻지 못하면 4로 계산하고 까닭을 출력합니다. `AF_SERVER_TESTS_NESTED_JOBS`로 `nested` 동시 실행 수를 지정할 수 있고, `SERVER_TEST_THREADS_SERVER`, `SERVER_TEST_THREADS_OTHER`, `SERVER_TEST_THREADS_NESTED`에 1 이상의 정수를 넣으면 그 값을 우선 씁니다. 묶음이 동시에 돌므로 부하는 세 값의 합에 따라 커집니다. `run`은 시작할 때 쓰는 값을 출력합니다.
 - `nested`에는 이미 만든 시험 실행 파일 목록(`server.binaries.json`, `other.binaries.json`)을 `AFDESK_TEST_BINARIES`에 `:`로 이어 넘깁니다. `server` 빌드가 실패하면 `other.binaries.json`만 넘깁니다.
 - `run`은 첫 빌드 전에 작업 폴더의 git tree 해시를 계산해 `nested`에만 `AFDESK_TEST_BINARIES_TREE`로 넘깁니다. 무시 규칙에 걸리지 않는 새 파일은 `git add`하지 않아도 해시에 들어갑니다. index 복사본과 임시 객체 폴더를 써서 진짜 index와 작업 폴더는 바꾸지 않습니다. 계산에 실패하면 빌드 전에 실패합니다.
 - `nested` 시험이 부르는 `cargo`는 `target/nested`를 씁니다. 처음 한 번은 의존성까지 새로 빌드합니다. `target/plain`도 같습니다.

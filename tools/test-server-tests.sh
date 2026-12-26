@@ -265,6 +265,7 @@ case "$command" in
         echo "testbinaries $group $lists" >> "$FAKE_DIR/calls"
         echo "tree $group ${AFDESK_TEST_BINARIES_TREE:-}" >> "$FAKE_DIR/calls"
         echo "fake output-begin $group"
+        [ "$group" != nested ] || [ -z "${FAKE_JUNIT_XML:-}" ] || echo "test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         step "run-$group"
         echo "fake output-end $group"
         target="$(jq -r '.target' "$binaries")"
