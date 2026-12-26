@@ -1653,6 +1653,8 @@ export const enPages = {
     "Check recent CSV and token usage patterns for savings opportunities.",
   "factory.notConnected.title": "The factory isn't connected on this server yet",
   "factory.notConnected.back": "Back to the project",
+  "factory.workerRefusal.title": "New work isn't starting",
+  "factory.workerRefusal.openSettings": "Open project settings",
   "details.summary.heading": "Verified session summary",
   "details.stable.aria": "Stable session fields",
   "details.stable.heading": "Stable fields",

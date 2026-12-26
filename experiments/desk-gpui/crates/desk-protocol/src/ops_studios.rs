@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use af_protocol::factory::pending_spot_check_sample;
 pub use af_protocol::factory::{SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note};
-pub use af_protocol::{FactoryStartThrottle, FactoryThrottleReason};
+pub use af_protocol::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -353,6 +353,7 @@ pub struct FactoryLessonRecord {
 #[serde(rename_all = "camelCase")]
 pub struct FactoryProjectState {
     pub start_throttle: Option<FactoryStartThrottle>,
+    pub worker_refusal: Option<FactoryWorkerRefusal>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub project_id: String,
     #[serde(default, rename = "loop")]

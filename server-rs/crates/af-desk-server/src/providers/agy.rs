@@ -191,6 +191,7 @@ impl ProviderAdapter for AgyAdapter {
             project_dir: Some(".agents/skills"),
             override_store: None,
         },
+        unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: false,

@@ -56,7 +56,7 @@ pub use capabilities::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
-pub use factory::{FactoryStartThrottle, FactoryThrottleReason};
+pub use factory::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 pub use feature_discovery::{
     DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
     FEATURE_STATUS_SCHEMA, FeatureSettingReason, FeatureSettingSource, FeatureSettingStatus,
