@@ -1245,6 +1245,14 @@ async fn run_git_readonly(workdir: &Path, args: &[&str]) -> Result<std::process:
     run_git_with_timeout(workdir, args, true, GIT_COMMAND_TIMEOUT).await
 }
 
+const MAX_BOUNDED_GIT_STDERR_BYTES: usize = 64 * 1024;
+const MAX_COMPARE_RECONCILE_FILES: usize = 200;
+
+enum BoundedPipeErr {
+    Oversized,
+    Io(std::io::Error),
+}
+
 async fn run_git_readonly_bounded_stdout(
     workdir: &Path,
     args: &[&str],
@@ -1270,45 +1278,62 @@ async fn run_git_readonly_bounded_stdout(
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let read_all = async {
-        let mut out_buf = Vec::new();
-        let mut oversized = false;
-        if let Some(ref mut pipe) = stdout {
-            let mut chunk = [0u8; 8192];
-            loop {
-                let n = pipe.read(&mut chunk).await?;
-                if n == 0 {
-                    break;
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = pipe.read(&mut chunk).await.map_err(BoundedPipeErr::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len().saturating_add(n) > max_stdout_bytes {
+                        return Err(BoundedPipeErr::Oversized);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
                 }
-                if out_buf.len().saturating_add(n) > max_stdout_bytes {
-                    oversized = true;
-                    break;
-                }
-                out_buf.extend_from_slice(&chunk[..n]);
             }
-        }
-        if oversized {
-            drop(stdout.take());
-            drop(stderr.take());
-            reap_git_child_on_timeout(&mut child, child_pid).await;
-            return Ok::<Option<std::process::Output>, std::io::Error>(None);
-        }
-        let read_stderr = async {
+            Ok::<Vec<u8>, BoundedPipeErr>(buf)
+        };
+        let read_err = async {
             let mut buf = Vec::new();
             if let Some(ref mut pipe) = stderr {
-                pipe.read_to_end(&mut buf).await?;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = pipe.read(&mut chunk).await.map_err(BoundedPipeErr::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let room = MAX_BOUNDED_GIT_STDERR_BYTES.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
             }
-            Ok::<Vec<u8>, std::io::Error>(buf)
+            Ok::<Vec<u8>, BoundedPipeErr>(buf)
         };
-        let (status, err_buf) = tokio::try_join!(child.wait(), read_stderr)?;
-        Ok::<Option<std::process::Output>, std::io::Error>(Some(std::process::Output {
+        let (out_buf, err_buf) = tokio::try_join!(read_out, read_err)?;
+        let status = child.wait().await.map_err(BoundedPipeErr::Io)?;
+        Ok::<std::process::Output, BoundedPipeErr>(std::process::Output {
             status,
             stdout: out_buf,
             stderr: err_buf,
-        }))
+        })
     };
     match tokio::time::timeout(GIT_COMMAND_TIMEOUT, read_all).await {
-        Ok(Ok(res)) => Ok(res),
-        Ok(Err(e)) => Err(format!("Failed running git: {e}")),
+        Ok(Ok(output)) => Ok(Some(output)),
+        Ok(Err(BoundedPipeErr::Oversized)) => {
+            drop(stdout);
+            drop(stderr);
+            reap_git_child_on_timeout(&mut child, child_pid).await;
+            Ok(None)
+        }
+        Ok(Err(BoundedPipeErr::Io(e))) => {
+            drop(stdout);
+            drop(stderr);
+            reap_git_child_on_timeout(&mut child, child_pid).await;
+            Err(format!("Failed running git: {e}"))
+        }
         Err(_) => {
             drop(stdout);
             drop(stderr);
@@ -1330,21 +1355,43 @@ enum BlobReadOutcome {
 
 async fn git_show_blob_bytes(
     workdir: &Path,
-    target_ref: &str,
-    repo_rel: &str,
-    expected_size: u64,
+    blob_oid: &str,
+    expected_size: Option<u64>,
 ) -> BlobReadOutcome {
-    if expected_size > MAX_UNTRACKED_DIFF_FILE_BYTES as u64 {
+    if expected_size.is_some_and(|size| size > MAX_UNTRACKED_DIFF_FILE_BYTES as u64) {
         return BlobReadOutcome::Oversized;
     }
-    let spec = format!("{target_ref}:{repo_rel}");
-    match run_git_readonly_bounded_stdout(workdir, &["show", &spec], MAX_UNTRACKED_DIFF_FILE_BYTES)
-        .await
+    if !crate::git_checkpoint::is_valid_oid(blob_oid) {
+        return BlobReadOutcome::Failed;
+    }
+    match run_git_readonly_bounded_stdout(
+        workdir,
+        &["cat-file", "blob", blob_oid],
+        MAX_UNTRACKED_DIFF_FILE_BYTES,
+    )
+    .await
     {
         Ok(Some(out)) if out.status.success() => BlobReadOutcome::Bytes(out.stdout),
         Ok(None) => BlobReadOutcome::Oversized,
         _ => BlobReadOutcome::Failed,
     }
+}
+
+async fn git_hash_blob_bytes(workdir: &Path, bytes: Vec<u8>) -> Option<String> {
+    let out = run_git_with_timeout_and_stdin(
+        workdir,
+        &["hash-object", "--stdin"],
+        true,
+        GIT_COMMAND_TIMEOUT,
+        Some(bytes),
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    crate::git_checkpoint::is_valid_oid(&oid).then_some(oid)
 }
 
 fn open_regular_under_root_no_follow(
@@ -2582,47 +2629,50 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
     chunks
 }
 
-fn numstat_rename_readings(path: &str) -> impl Iterator<Item = (String, String)> {
-    let sides = path.split_once(" => ");
-    let braced = sides.and_then(|(left, right)| {
-        let (prefix, old) = left.rsplit_once('{')?;
-        let (new, suffix) = right.split_once('}')?;
-        let join = |name: &str| {
-            format!("{prefix}{name}{suffix}")
-                .replace("//", "/")
-                .trim_start_matches('/')
-                .to_string()
-        };
-        Some((join(old), join(new)))
-    });
-    let plain = sides.map(|(old, new)| {
-        (
-            old.trim_matches('"').to_string(),
-            new.trim_matches('"').to_string(),
-        )
-    });
-    [braced, plain].into_iter().flatten()
-}
-
-fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
+fn parse_numstat_files_z(raw: &[u8], diff_text: &str) -> Vec<Value> {
     let patches = split_unified_diff_by_file(diff_text);
     let mut files = Vec::new();
-    for line in raw.lines() {
-        let mut cols = line.splitn(3, '\t');
-        let (Some(add), Some(del), Some(path)) = (cols.next(), cols.next(), cols.next()) else {
+    let mut parts = raw.split(|b| *b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(header) = std::str::from_utf8(entry) else {
             continue;
         };
+        let mut cols = header.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path_field)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        let (old_path, new_path) = if path_field.is_empty() {
+            let Some(old_raw) = parts.next() else {
+                break;
+            };
+            let Some(new_raw) = parts.next() else {
+                break;
+            };
+            let (Ok(old_s), Ok(new_s)) =
+                (std::str::from_utf8(old_raw), std::str::from_utf8(new_raw))
+            else {
+                continue;
+            };
+            (Some(old_s), new_s)
+        } else {
+            (None, path_field)
+        };
         let binary = add.trim() == "-" && del.trim() == "-";
-        let renamed = numstat_rename_readings(path).find(|(_, new)| {
-            patches
-                .iter()
-                .any(|(p, _, change)| p == new && *change == "rename")
-        });
-        let new_path = renamed.as_ref().map_or(path, |(_, new)| new.as_str());
         let matched = patches.iter().find(|(p, _, _)| p == new_path);
         let (patch, change) = match matched {
             Some((_, sec, ch)) => (sec.clone(), *ch),
-            None => (String::new(), "modify"),
+            None => (
+                String::new(),
+                if old_path.is_some() {
+                    "rename"
+                } else {
+                    "modify"
+                },
+            ),
         };
         let mut file = json!({
             "path": new_path,
@@ -2632,7 +2682,7 @@ fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
             "binary": binary,
             "patch": patch
         });
-        if let Some((old, _)) = &renamed {
+        if let Some(old) = old_path {
             file["previousPath"] = json!(old);
         }
         files.push(file);
@@ -2791,10 +2841,12 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
 
 async fn append_untracked_files_to_diff(
     workdir: &Path,
+    workdir_handle: &af_skill_bundle::fs_no_follow::PinnedDirHandle,
     repo_prefix: &str,
     diff_text: &mut String,
     files: &mut Vec<Value>,
     track_policy_truncation: bool,
+    patch_budget_used: &mut usize,
 ) -> bool {
     let Ok(out) = run_git_readonly(
         workdir,
@@ -2807,6 +2859,9 @@ async fn append_untracked_files_to_diff(
     if !out.status.success() {
         return false;
     }
+    let Ok(root_handle) = workdir_handle.try_clone_cloexec() else {
+        return false;
+    };
     let existing_paths: std::collections::HashSet<String> = files
         .iter()
         .filter_map(|f| {
@@ -2815,99 +2870,76 @@ async fn append_untracked_files_to_diff(
                 .map(ToString::to_string)
         })
         .collect();
-    let workdir_owned = workdir.to_path_buf();
     let prefix_owned = repo_prefix.to_string();
+    let initial_count = *patch_budget_used;
     let stdout = out.stdout;
-    let Ok((extra_diff, extra_files, untracked_truncated)) = tokio::task::spawn_blocking(move || {
-        let Ok((root_handle, _)) =
-            af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&workdir_owned)
-        else {
-            return (String::new(), Vec::new(), false);
-        };
-        let mut seen = existing_paths;
-        let mut patch_buf = String::new();
-        let mut added_files = Vec::new();
-        let mut added_count = 0usize;
-        let mut truncated = false;
-        for raw_rel in stdout.split(|b| *b == 0) {
-            if raw_rel.is_empty() {
-                continue;
-            }
-            let Ok(rel_path) = std::str::from_utf8(raw_rel) else {
-                continue;
-            };
-            let repo_rel = format!("{prefix_owned}{rel_path}");
-            if seen.contains(&repo_rel) {
-                continue;
-            }
-            if added_count >= MAX_UNTRACKED_DIFF_FILES {
-                if !track_policy_truncation {
-                    break;
-                }
-                if af_adr_lint::lexer::Language::from_path(&repo_rel).is_none() {
+    let Ok((extra_diff, extra_files, untracked_truncated, new_count)) =
+        tokio::task::spawn_blocking(move || {
+            let mut seen = existing_paths;
+            let mut patch_buf = String::new();
+            let mut added_files = Vec::new();
+            let mut added_count = initial_count;
+            let mut truncated = false;
+            for raw_rel in stdout.split(|b| *b == 0) {
+                if raw_rel.is_empty() {
                     continue;
                 }
-                if open_regular_under_root_no_follow(&root_handle, rel_path).is_some() {
-                    truncated = true;
-                    break;
+                let Ok(rel_path) = std::str::from_utf8(raw_rel) else {
+                    continue;
+                };
+                let repo_rel = format!("{prefix_owned}{rel_path}");
+                if seen.contains(&repo_rel) {
+                    continue;
                 }
-                continue;
-            }
-            let Some((mut file, meta)) = open_regular_under_root_no_follow(&root_handle, rel_path)
-            else {
-                continue;
-            };
-            added_count += 1;
-            seen.insert(repo_rel.clone());
-            let (patch, additions, binary) = if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64 {
-                if track_policy_truncation
-                    && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some()
-                {
-                    truncated = true;
-                }
-                (
-                    format!(
-                        "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
-                    ),
-                    0usize,
-                    true,
-                )
-            } else {
-                use std::io::Read;
-                let mut bytes = Vec::with_capacity(
-                    meta.len().min(MAX_UNTRACKED_DIFF_FILE_BYTES as u64) as usize,
-                );
-                match (&mut file)
-                    .take((MAX_UNTRACKED_DIFF_FILE_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)
-                {
-                    Ok(_) if bytes.len() > MAX_UNTRACKED_DIFF_FILE_BYTES => {
-                        if track_policy_truncation
-                            && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some()
-                        {
-                            truncated = true;
-                        }
-                        (
-                            format!(
-                                "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
-                            ),
-                            0usize,
-                            true,
-                        )
+                if added_count >= MAX_UNTRACKED_DIFF_FILES {
+                    if !track_policy_truncation {
+                        break;
                     }
-                    Ok(_) => {
-                        if bytes.contains(&0) {
-                            (
-                                format!(
-                                    "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
-                                ),
-                                0usize,
-                                true,
-                            )
-                        } else if let Ok(text) = String::from_utf8(bytes) {
-                            let (synthesized, adds) = synthesize_added_file_patch(&repo_rel, &text);
-                            (synthesized, adds, false)
-                        } else {
+                    if af_adr_lint::lexer::Language::from_path(&repo_rel).is_none() {
+                        continue;
+                    }
+                    if open_regular_under_root_no_follow(&root_handle, rel_path).is_some() {
+                        truncated = true;
+                        break;
+                    }
+                    continue;
+                }
+                let Some((mut file, meta)) =
+                    open_regular_under_root_no_follow(&root_handle, rel_path)
+                else {
+                    continue;
+                };
+                added_count += 1;
+                seen.insert(repo_rel.clone());
+                let (patch, additions, binary) = if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64
+                {
+                    if track_policy_truncation
+                        && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some()
+                    {
+                        truncated = true;
+                    }
+                    (
+                        format!(
+                            "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
+                        ),
+                        0usize,
+                        true,
+                    )
+                } else {
+                    use std::io::Read;
+                    let mut bytes = Vec::with_capacity(
+                        meta.len().min(MAX_UNTRACKED_DIFF_FILE_BYTES as u64) as usize,
+                    );
+                    match (&mut file)
+                        .take((MAX_UNTRACKED_DIFF_FILE_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                    {
+                        Ok(_) if bytes.len() > MAX_UNTRACKED_DIFF_FILE_BYTES => {
+                            if track_policy_truncation
+                                && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some()
+                            {
+                                truncated = true;
+                            }
                             (
                                 format!(
                                     "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
@@ -2916,29 +2948,52 @@ async fn append_untracked_files_to_diff(
                                 true,
                             )
                         }
+                        Ok(_) => {
+                            if bytes.contains(&0) {
+                                (
+                                    format!(
+                                        "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
+                                    ),
+                                    0usize,
+                                    true,
+                                )
+                            } else if let Ok(text) = String::from_utf8(bytes) {
+                                let (synthesized, adds) =
+                                    synthesize_added_file_patch(&repo_rel, &text);
+                                (synthesized, adds, false)
+                            } else {
+                                (
+                                    format!(
+                                        "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
+                                    ),
+                                    0usize,
+                                    true,
+                                )
+                            }
+                        }
+                        Err(_) => continue,
                     }
-                    Err(_) => continue,
+                };
+                if !patch_buf.is_empty() && !patch_buf.ends_with('\n') {
+                    patch_buf.push('\n');
                 }
-            };
-            if !patch_buf.is_empty() && !patch_buf.ends_with('\n') {
-                patch_buf.push('\n');
+                patch_buf.push_str(&patch);
+                added_files.push(json!({
+                    "path": repo_rel,
+                    "change": "add",
+                    "additions": additions,
+                    "deletions": 0,
+                    "binary": binary,
+                    "patch": patch,
+                }));
             }
-            patch_buf.push_str(&patch);
-            added_files.push(json!({
-                "path": repo_rel,
-                "change": "add",
-                "additions": additions,
-                "deletions": 0,
-                "binary": binary,
-                "patch": patch,
-            }));
-        }
-        (patch_buf, added_files, truncated)
-    })
-    .await
+            (patch_buf, added_files, truncated, added_count)
+        })
+        .await
     else {
         return false;
     };
+    *patch_budget_used = new_count;
     if !extra_diff.is_empty() {
         if !diff_text.is_empty() && !diff_text.ends_with('\n') {
             diff_text.push('\n');
@@ -3106,13 +3161,12 @@ async fn belongs_to_allowed_project(
     let Some(repository) = resolve_git_path(workdir, "--git-common-dir").await? else {
         return Ok(container.is_some_and(|folder| folder.allowed));
     };
-    if let Some(folder) = container {
-        let work_tree = resolve_git_path(workdir, "--show-toplevel").await?;
-        if work_tree.is_some()
-            && work_tree == resolve_git_path(&folder.root, "--show-toplevel").await?
-        {
-            return Ok(folder.allowed);
-        }
+    let work_tree = resolve_git_path(workdir, "--show-toplevel").await?;
+    if let Some(folder) = container
+        && work_tree.is_some()
+        && work_tree == resolve_git_path(&folder.root, "--show-toplevel").await?
+    {
+        return Ok(folder.allowed);
     }
     let mut is_registered = false;
     let mut parents = Vec::new();
@@ -3122,6 +3176,16 @@ async fn belongs_to_allowed_project(
         };
         if found == repository {
             if folder.allowed {
+                let folder_top = resolve_git_path(&folder.root, "--show-toplevel").await?;
+                let folder_is_subdir = folder_top.as_ref().is_some_and(|top| top != &folder.root);
+                if folder_is_subdir
+                    && work_tree.is_some()
+                    && work_tree == folder_top
+                    && !workdir.starts_with(&folder.root)
+                {
+                    is_registered = true;
+                    continue;
+                }
                 return Ok(true);
             }
             is_registered = true;
@@ -3139,136 +3203,17 @@ async fn belongs_to_allowed_project(
     Ok(owner.is_some_and(|folder| folder.allowed))
 }
 
-async fn resolve_compare_target(
-    ctx: &Batch3Context<'_>,
-    session: &af_desk_db::models::SessionRecord,
-    workdir: &Path,
-    body: &Value,
-) -> Result<(String, Value), Box<Response<Full<Bytes>>>> {
-    let Some(other_id) = body
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    else {
-        return Err(Box::new(ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "비교할 대화를 지정해 주세요.",
-        )));
-    };
-    let scope = crate::routes_batch3::request_read_scope(ctx);
-    let is_restricted = scope.is_restricted();
-    let other_id_db = other_id.clone();
-    let lookup = run_db(ctx.db, move |db| {
-        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-        let binding =
-            crate::mobile_project_scope::session_binding(db, &aliases, &scope, &other_id_db)?;
-        if binding == crate::mobile_project_scope::Binding::Missing
-            || (is_restricted && binding != crate::mobile_project_scope::Binding::Visible)
-        {
-            return Ok(None);
-        }
-        let other = db.get_session(&other_id_db)?;
-        let checkpoints = db.list_session_checkpoints(&other_id_db)?;
-        Ok(Some((other, checkpoints)))
-    })
-    .await;
-    let (other, checkpoints) = match lookup {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            return Err(Box::new(ctx.err(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                &format!("No such session {other_id}"),
-            )));
-        }
-        Err(err) => return Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
-    };
-    if session.project_id.is_none() || other.project_id != session.project_id {
-        return Err(Box::new(ctx.err(
-            StatusCode::CONFLICT,
-            "different_project",
-            "같은 프로젝트의 대화와만 비교할 수 있습니다.",
-        )));
-    }
-    if other.runner_id != session.runner_id {
-        return Err(Box::new(ctx.err(
-            StatusCode::CONFLICT,
-            "different_runner",
-            "같은 실행기의 대화와만 비교할 수 있습니다.",
-        )));
-    }
-    let Some(latest_cp) = checkpoints.last() else {
-        return Err(Box::new(ctx.err(
-            StatusCode::CONFLICT,
-            "no_checkpoints",
-            "비교할 대화에 저장된 체크포인트가 없습니다.",
-        )));
-    };
-    let stored_commit = latest_cp.commit.trim();
-    let ref_sha = if is_safe_git_ref(&latest_cp.ref_name) {
-        crate::isolated_git::git_resolve_commit(workdir, &latest_cp.ref_name).await
-    } else {
-        None
-    };
-    let commit_sha = if !stored_commit.is_empty() {
-        if !is_safe_git_ref(stored_commit) {
-            return Err(Box::new(ctx.err(
-                StatusCode::NOT_FOUND,
-                "checkpoint_not_found",
-                "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-            )));
-        }
-        let Some(stored_sha) =
-            crate::isolated_git::git_resolve_commit(workdir, stored_commit).await
-        else {
-            return Err(Box::new(ctx.err(
-                StatusCode::NOT_FOUND,
-                "checkpoint_not_found",
-                "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-            )));
-        };
-        if let Some(resolved_ref_sha) = ref_sha
-            && resolved_ref_sha != stored_sha
-        {
-            return Err(Box::new(ctx.err(
-                StatusCode::CONFLICT,
-                "checkpoint_ref_mismatch",
-                "체크포인트 참조가 저장된 커밋과 일치하지 않습니다.",
-            )));
-        }
-        stored_sha
-    } else if let Some(resolved_ref_sha) = ref_sha {
-        resolved_ref_sha
-    } else {
-        return Err(Box::new(ctx.err(
-            StatusCode::NOT_FOUND,
-            "checkpoint_not_found",
-            "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-        )));
-    };
-    let against = json!({
-        "sessionId": other.id,
-        "index": latest_cp.index,
-        "at": latest_cp.created_at,
-    });
-    Ok((commit_sha, against))
-}
-
-async fn refuse_phone_outside_folder(
+async fn load_phone_project_paths(
     ctx: &Batch3Context<'_>,
     project_id: &str,
-    workdir: &Path,
-) -> Option<Response<Full<Bytes>>> {
+) -> Result<Option<Vec<(PathBuf, bool)>>, Response<Full<Bytes>>> {
     if !crate::http_primitives::is_valid_mobile_scope(ctx.actor) {
-        return None;
+        return Ok(None);
     }
     let scope = match ctx.as_batch1().recall_scope {
-        Ok(RecallProjectScope::Unrestricted) => return None,
+        Ok(RecallProjectScope::Unrestricted) => return Ok(None),
         Ok(scope) => scope,
-        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        Err(err) => return Err(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     let id = project_id.to_string();
     let projects = match run_db(ctx.db, move |db| {
@@ -3288,7 +3233,97 @@ async fn refuse_phone_outside_folder(
     .await
     {
         Ok(found) => found,
-        Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+        Err(err) => return Err(db_error_response(err, &ctx.as_batch1())),
+    };
+    Ok(Some(projects))
+}
+
+async fn within_allowed_monorepo_prefix(
+    workdir: &Path,
+    workdir_prefix: &str,
+    projects: Vec<(PathBuf, bool)>,
+) -> std::io::Result<bool> {
+    let Some(repository) = resolve_git_path(workdir, "--git-common-dir").await? else {
+        return Ok(false);
+    };
+    let work_tree = resolve_git_path(workdir, "--show-toplevel").await?;
+    let mut saw_allowed_same_repo = false;
+    for (path, allowed) in projects {
+        if !allowed || !path.is_absolute() {
+            continue;
+        }
+        let Ok(root) = tokio::fs::canonicalize(&path).await else {
+            continue;
+        };
+        if !root.is_dir() {
+            continue;
+        }
+        let Some(found) = resolve_git_path(&root, "--git-common-dir").await? else {
+            continue;
+        };
+        if found != repository {
+            continue;
+        }
+        saw_allowed_same_repo = true;
+        let folder_top = resolve_git_path(&root, "--show-toplevel").await?;
+        let Some(top) = folder_top else {
+            continue;
+        };
+        if top == root {
+            return Ok(true);
+        }
+        let Ok(rel) = root.strip_prefix(&top) else {
+            continue;
+        };
+        let folder_prefix = format!("{}/", rel.to_string_lossy().trim_matches('/'));
+        if folder_prefix == "/" {
+            return Ok(true);
+        }
+        if !workdir_prefix.is_empty() && workdir_prefix.starts_with(&folder_prefix) {
+            if work_tree.as_ref() == Some(&top) && !workdir.starts_with(&root) {
+                continue;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(!saw_allowed_same_repo)
+}
+
+async fn refuse_scoped_diff_monorepo_escape(
+    ctx: &Batch3Context<'_>,
+    project_id: &str,
+    workdir: &Path,
+    workdir_prefix: &str,
+) -> Option<Response<Full<Bytes>>> {
+    let projects = match load_phone_project_paths(ctx, project_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(resp) => return Some(resp),
+    };
+    match within_allowed_monorepo_prefix(workdir, workdir_prefix, projects).await {
+        Ok(true) => None,
+        Ok(false) => Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "This session works outside the allowed project directory.",
+        )),
+        Err(err) => Some(ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_repository_check_failed",
+            &err.to_string(),
+        )),
+    }
+}
+
+async fn refuse_phone_outside_folder(
+    ctx: &Batch3Context<'_>,
+    project_id: &str,
+    workdir: &Path,
+) -> Option<Response<Full<Bytes>>> {
+    let projects = match load_phone_project_paths(ctx, project_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(resp) => return Some(resp),
     };
     match belongs_to_allowed_project(workdir, projects).await {
         Ok(true) => None,
@@ -3447,6 +3482,23 @@ async fn resolve_compare_target_commit(
                 {
                     return Err(refusal);
                 }
+                let other_prefix_out =
+                    run_git_readonly(&other_canon, &["rev-parse", "--show-prefix"]).await;
+                let (other_prefix, _) =
+                    match resolve_diff_repo_prefix_from_output(other_prefix_out, true) {
+                        Ok(resolved) => resolved,
+                        Err((status, code, msg)) => return Err(ctx.err(status, code, &msg)),
+                    };
+                if let Some(refusal) = refuse_scoped_diff_monorepo_escape(
+                    ctx,
+                    other.project_id.as_deref().unwrap_or_default(),
+                    &other_canon,
+                    &other_prefix,
+                )
+                .await
+                {
+                    return Err(refusal);
+                }
             }
         }
     }
@@ -3559,9 +3611,9 @@ fn rewrite_no_index_patch(rel: &str, raw_patch: &str) -> (String, usize, usize, 
 }
 
 fn parse_no_index_numstat(raw: &[u8]) -> Option<(usize, usize, bool)> {
-    let text = String::from_utf8_lossy(raw);
-    let line = text.lines().find(|l| !l.is_empty())?;
-    let mut parts = line.splitn(3, '\t');
+    let first = raw.split(|b| *b == 0).find(|part| !part.is_empty())?;
+    let text = std::str::from_utf8(first).ok()?;
+    let mut parts = text.splitn(3, '\t');
     let add_str = parts.next()?;
     let del_str = parts.next()?;
     if add_str == "-" || del_str == "-" {
@@ -3585,9 +3637,12 @@ fn parse_ls_tree_blobs_z(raw: &[u8]) -> std::collections::HashMap<String, (Strin
             continue;
         };
         let mut parts = meta.split_whitespace();
-        let Some(_mode) = parts.next() else {
+        let Some(mode) = parts.next() else {
             continue;
         };
+        if !matches!(mode, "100644" | "100755") {
+            continue;
+        }
         let Some(kind) = parts.next() else {
             continue;
         };
@@ -3607,62 +3662,42 @@ fn parse_ls_tree_blobs_z(raw: &[u8]) -> std::collections::HashMap<String, (Strin
     map
 }
 
-fn hash_open_file_git_oid(workdir: &Path, file: &mut fs::File) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+enum LocalCompareRead {
+    Bytes(Vec<u8>),
+    Oversized,
+}
 
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut cmd = crate::git_env::git_std_command();
-    cmd.args(["hash-object", "--stdin"])
-        .current_dir(workdir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if stdin.write_all(&buf[..n]).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    drop(stdin);
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!oid.is_empty()).then_some(oid)
+struct CompareReconcileContext<'a> {
+    workdir: &'a Path,
+    workdir_handle: &'a af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    repo_prefix: &'a str,
+    target_ref: &'a str,
+    track_policy_truncation: bool,
 }
 
 async fn reconcile_compare_untracked_files(
-    workdir: &Path,
-    repo_prefix: &str,
-    target_ref: &str,
+    rc: CompareReconcileContext<'_>,
     diff_text: &mut String,
     files: &mut Vec<Value>,
-) {
+    patch_budget_used: &mut usize,
+) -> bool {
+    let CompareReconcileContext {
+        workdir,
+        workdir_handle,
+        repo_prefix,
+        target_ref,
+        track_policy_truncation,
+    } = rc;
     let Ok(untracked_out) = run_git_readonly(
         workdir,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
     .await
     else {
-        return;
+        return false;
     };
     if !untracked_out.status.success() {
-        return;
+        return false;
     }
     let untracked: std::collections::HashMap<String, String> =
         parse_nul_utf8_paths(&untracked_out.stdout)
@@ -3670,9 +3705,9 @@ async fn reconcile_compare_untracked_files(
             .map(|local_rel| (format!("{repo_prefix}{local_rel}"), local_rel))
             .collect();
     if untracked.is_empty() {
-        return;
+        return false;
     }
-    let reconcile_entries: Vec<(String, String)> = files
+    let mut reconcile_entries: Vec<(String, String)> = files
         .iter()
         .filter(|f| f.get("change").and_then(Value::as_str) == Some("delete"))
         .filter_map(|f| f.get("path").and_then(Value::as_str))
@@ -3682,7 +3717,18 @@ async fn reconcile_compare_untracked_files(
         })
         .collect();
     if reconcile_entries.is_empty() {
-        return;
+        return false;
+    }
+    let mut truncated = false;
+    if reconcile_entries.len() > MAX_COMPARE_RECONCILE_FILES {
+        if track_policy_truncation
+            && reconcile_entries[MAX_COMPARE_RECONCILE_FILES..]
+                .iter()
+                .any(|(repo_rel, _)| af_adr_lint::lexer::Language::from_path(repo_rel).is_some())
+        {
+            truncated = true;
+        }
+        reconcile_entries.truncate(MAX_COMPARE_RECONCILE_FILES);
     }
     let Ok(tree_out) = run_git_readonly(
         workdir,
@@ -3699,47 +3745,34 @@ async fn reconcile_compare_untracked_files(
     )
     .await
     else {
-        return;
+        return truncated;
     };
     if !tree_out.status.success() {
-        return;
+        return truncated;
     }
     let tree_blobs = parse_ls_tree_blobs_z(&tree_out.stdout);
-    let Ok((root_handle, _)) =
-        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(workdir)
-    else {
-        return;
-    };
     let mut updates: std::collections::HashMap<String, Option<Value>> =
         std::collections::HashMap::new();
     let tmp_dir = crate::git_checkpoint::TempIndexDir::create("wb-compare").ok();
-    let mut modified_patch_count = 0usize;
     for (repo_rel, local_rel) in reconcile_entries {
         let Some((cp_oid, cp_size)) = tree_blobs.get(&repo_rel) else {
             continue;
         };
-        let Ok(root_clone) = root_handle.try_clone_cloexec() else {
+        let Ok(root_clone) = workdir_handle.try_clone_cloexec() else {
             continue;
         };
-        let workdir_for_open = workdir.to_path_buf();
-        let cp_oid_owned = cp_oid.clone();
         let cp_size_val = *cp_size;
         let local_rel_owned = local_rel.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            use std::io::{Read, Seek, SeekFrom};
+            use std::io::Read;
 
             let (mut file, meta) =
                 open_regular_under_root_no_follow(&root_clone, &local_rel_owned)?;
-            let local_oid = hash_open_file_git_oid(&workdir_for_open, &mut file)?;
-            if local_oid == cp_oid_owned {
-                return Some((true, None, false));
-            }
             if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64
                 || cp_size_val > MAX_UNTRACKED_DIFF_FILE_BYTES as u64
             {
-                return Some((false, None, true));
+                return Some(LocalCompareRead::Oversized);
             }
-            file.seek(SeekFrom::Start(0)).ok()?;
             let mut buf =
                 Vec::with_capacity(meta.len().min(MAX_UNTRACKED_DIFF_FILE_BYTES as u64) as usize);
             (&mut file)
@@ -3747,52 +3780,62 @@ async fn reconcile_compare_untracked_files(
                 .read_to_end(&mut buf)
                 .ok()?;
             if buf.len() > MAX_UNTRACKED_DIFF_FILE_BYTES {
-                return Some((false, None, true));
+                return Some(LocalCompareRead::Oversized);
             }
-            Some((false, Some(buf), false))
+            Some(LocalCompareRead::Bytes(buf))
         })
         .await
         .ok()
         .flatten();
-        let Some((identical, maybe_new_bytes, oversized)) = opened else {
+        let Some(local_read) = opened else {
             continue;
         };
-        if identical {
+        let is_policy_lang =
+            track_policy_truncation && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some();
+        let can_build_patch = *patch_budget_used < MAX_UNTRACKED_DIFF_FILES;
+        let new_bytes = match local_read {
+            LocalCompareRead::Oversized => {
+                if is_policy_lang {
+                    truncated = true;
+                }
+                let patch = if can_build_patch {
+                    *patch_budget_used += 1;
+                    format!(
+                        "diff --git a/{repo_rel} b/{repo_rel}\nBinary files a/{repo_rel} and b/{repo_rel} differ\n"
+                    )
+                } else {
+                    String::new()
+                };
+                updates.insert(
+                    repo_rel.clone(),
+                    Some(json!({
+                        "path": repo_rel,
+                        "change": "modify",
+                        "additions": 0,
+                        "deletions": 0,
+                        "binary": true,
+                        "patch": patch,
+                    })),
+                );
+                continue;
+            }
+            LocalCompareRead::Bytes(bytes) => bytes,
+        };
+        if new_bytes.len() as u64 == cp_size_val
+            && let Some(local_oid) = git_hash_blob_bytes(workdir, new_bytes.clone()).await
+            && local_oid == *cp_oid
+        {
             updates.insert(repo_rel, None);
             continue;
         }
-        let can_build_patch = modified_patch_count < MAX_UNTRACKED_DIFF_FILES;
-        if oversized {
-            let patch = if can_build_patch {
-                modified_patch_count += 1;
-                format!(
-                    "diff --git a/{repo_rel} b/{repo_rel}\nBinary files a/{repo_rel} and b/{repo_rel} differ\n"
-                )
-            } else {
-                String::new()
-            };
-            updates.insert(
-                repo_rel.clone(),
-                Some(json!({
-                    "path": repo_rel,
-                    "change": "modify",
-                    "additions": 0,
-                    "deletions": 0,
-                    "binary": true,
-                    "patch": patch,
-                })),
-            );
-            continue;
-        }
-        let Some(new_bytes) = maybe_new_bytes else {
-            continue;
-        };
-        let old_bytes = match git_show_blob_bytes(workdir, target_ref, &repo_rel, cp_size_val).await
-        {
+        let old_bytes = match git_show_blob_bytes(workdir, cp_oid, Some(cp_size_val)).await {
             BlobReadOutcome::Bytes(bytes) => bytes,
             BlobReadOutcome::Oversized => {
+                if is_policy_lang {
+                    truncated = true;
+                }
                 let patch = if can_build_patch {
-                    modified_patch_count += 1;
+                    *patch_budget_used += 1;
                     format!(
                         "diff --git a/{repo_rel} b/{repo_rel}\nBinary files a/{repo_rel} and b/{repo_rel} differ\n"
                     )
@@ -3820,11 +3863,14 @@ async fn reconcile_compare_untracked_files(
         }
         if old_bytes.contains(&0) || new_bytes.contains(&0) {
             let patch = if can_build_patch {
-                modified_patch_count += 1;
+                *patch_budget_used += 1;
                 format!(
                     "diff --git a/{repo_rel} b/{repo_rel}\nBinary files a/{repo_rel} and b/{repo_rel} differ\n"
                 )
             } else {
+                if is_policy_lang {
+                    truncated = true;
+                }
                 String::new()
             };
             updates.insert(
@@ -3879,6 +3925,7 @@ async fn reconcile_compare_untracked_files(
                     "diff",
                     "--no-index",
                     "--numstat",
+                    "-z",
                     "--no-color",
                     "--",
                     &old_s,
@@ -3900,7 +3947,7 @@ async fn reconcile_compare_untracked_files(
             continue;
         }
         if can_build_patch {
-            modified_patch_count += 1;
+            *patch_budget_used += 1;
             let raw_patch = String::from_utf8_lossy(&diff_out.stdout).into_owned();
             let (patch, additions, deletions, binary) =
                 rewrite_no_index_patch(&repo_rel, &raw_patch);
@@ -3915,24 +3962,27 @@ async fn reconcile_compare_untracked_files(
                     "patch": patch,
                 })),
             );
-        } else if let Some((additions, deletions, binary)) =
-            parse_no_index_numstat(&diff_out.stdout)
-        {
-            updates.insert(
-                repo_rel.clone(),
-                Some(json!({
-                    "path": repo_rel,
-                    "change": "modify",
-                    "additions": additions,
-                    "deletions": deletions,
-                    "binary": binary,
-                    "patch": "",
-                })),
-            );
+        } else {
+            if is_policy_lang {
+                truncated = true;
+            }
+            if let Some((additions, deletions, binary)) = parse_no_index_numstat(&diff_out.stdout) {
+                updates.insert(
+                    repo_rel.clone(),
+                    Some(json!({
+                        "path": repo_rel,
+                        "change": "modify",
+                        "additions": additions,
+                        "deletions": deletions,
+                        "binary": binary,
+                        "patch": "",
+                    })),
+                );
+            }
         }
     }
     if updates.is_empty() {
-        return;
+        return truncated;
     }
     let sections = split_unified_diff_by_file(diff_text);
     let mut rebuilt = String::new();
@@ -3961,6 +4011,7 @@ async fn reconcile_compare_untracked_files(
         }
     }
     *files = new_files;
+    truncated
 }
 
 async fn handle_workbench(
@@ -4019,15 +4070,26 @@ async fn handle_workbench(
             Err((code, msg)) => return Some(ctx.err(StatusCode::NOT_FOUND, code, &msg)),
         };
 
-    let canonical_workdir = if raw_workdir.is_dir() {
-        tokio::fs::canonicalize(&raw_workdir)
-            .await
-            .ok()
-            .filter(|dir| dir.is_dir())
+    let (canonical_workdir, verified_workdir_handle) = if raw_workdir.is_dir() {
+        let raw_owned = raw_workdir.clone();
+        match tokio::task::spawn_blocking(move || {
+            let canon = fs::canonicalize(&raw_owned).ok()?;
+            if !canon.is_dir() {
+                return None;
+            }
+            let (handle, resolved) =
+                af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&canon).ok()?;
+            Some((resolved, handle))
+        })
+        .await
+        {
+            Ok(Some((resolved, handle))) => (Some(resolved), Some(handle)),
+            _ => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
-    let Some(workdir) = canonical_workdir else {
+    let (Some(workdir), Some(workdir_handle)) = (canonical_workdir, verified_workdir_handle) else {
         return Some(ctx.err(
             StatusCode::NOT_FOUND,
             "workdir_not_found",
@@ -4152,6 +4214,17 @@ async fn handle_workbench(
                     Ok(resolved) => resolved,
                     Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
                 };
+            if is_scoped_mobile
+                && let Some(refusal) = refuse_scoped_diff_monorepo_escape(
+                    ctx,
+                    session.project_id.as_deref().unwrap_or_default(),
+                    &workdir,
+                    &repo_prefix,
+                )
+                .await
+            {
+                return Some(refusal);
+            }
             let mut diff_args = vec![
                 "-c",
                 "core.quotepath=false",
@@ -4224,6 +4297,7 @@ async fn handle_workbench(
                 "diff",
                 "--no-relative",
                 "--numstat",
+                "-z",
             ];
             if let Some(r) = target_ref.as_deref() {
                 stat_args.push(r);
@@ -4237,11 +4311,15 @@ async fn handle_workbench(
                     .await
                 {
                     Ok(o) if o.success => {
-                        let mut stat_text = String::from_utf8_lossy(&o.stdout).into_owned();
+                        let mut stat_bytes = o.stdout;
                         if o.truncated {
-                            truncate_to_line_boundary(&mut stat_text);
+                            if let Some(pos) = stat_bytes.iter().rposition(|b| *b == 0) {
+                                stat_bytes.truncate(pos + 1);
+                            } else {
+                                stat_bytes.clear();
+                            }
                         }
-                        (parse_numstat_files(&stat_text, &diff_text), o.truncated)
+                        (parse_numstat_files_z(&stat_bytes, &diff_text), o.truncated)
                     }
                     _ => (Vec::new(), false),
                 }
@@ -4250,7 +4328,7 @@ async fn handle_workbench(
                     .await
                     .ok()
                     .filter(|o| o.status.success())
-                    .map(|o| parse_numstat_files(&String::from_utf8_lossy(&o.stdout), &diff_text))
+                    .map(|o| parse_numstat_files_z(&o.stdout, &diff_text))
                     .unwrap_or_default();
                 (files, false)
             };
@@ -4267,28 +4345,38 @@ async fn handle_workbench(
             })
             .await
             .unwrap_or((false, Vec::new()));
+            let mut untracked_patch_count = 0usize;
             let untracked_truncated = if include_untracked {
-                let truncated = append_untracked_files_to_diff(
+                let append_truncated = append_untracked_files_to_diff(
                     &workdir,
+                    &workdir_handle,
                     &repo_prefix,
                     &mut diff_text,
                     &mut files,
                     no_comment_policy,
+                    &mut untracked_patch_count,
                 )
                 .await;
-                if compare_against.is_some()
+                let reconcile_truncated = if compare_against.is_some()
                     && let Some(ref target) = target_ref
                 {
                     reconcile_compare_untracked_files(
-                        &workdir,
-                        &repo_prefix,
-                        target,
+                        CompareReconcileContext {
+                            workdir: &workdir,
+                            workdir_handle: &workdir_handle,
+                            repo_prefix: &repo_prefix,
+                            target_ref: target,
+                            track_policy_truncation: no_comment_policy,
+                        },
                         &mut diff_text,
                         &mut files,
+                        &mut untracked_patch_count,
                     )
-                    .await;
-                }
-                truncated
+                    .await
+                } else {
+                    false
+                };
+                append_truncated || reconcile_truncated
             } else {
                 false
             };
@@ -5595,8 +5683,9 @@ mod workbench_subpath_tests {
     use crate::routes_wave0::HostRuntimeState;
 
     use super::{
-        BlobReadOutcome, MAX_UNTRACKED_DIFF_FILE_BYTES, git_show_blob_bytes,
-        open_regular_under_root_no_follow, resolve_diff_repo_prefix_from_output,
+        BlobReadOutcome, MAX_UNTRACKED_DIFF_FILE_BYTES, MAX_UNTRACKED_DIFF_FILES,
+        git_show_blob_bytes, open_regular_under_root_no_follow, parse_ls_tree_blobs_z,
+        parse_numstat_files_z, resolve_diff_repo_prefix_from_output,
     };
 
     #[tokio::test]
@@ -6178,15 +6267,29 @@ mod workbench_subpath_tests {
         db.insert_session_checkpoint(&s1.id, 0, &s1_cp0, &sha_cp, None, "2026-12-25T00:00:00Z")
             .expect("insert cp");
 
+        let big_diff_oid = run_git(&["rev-parse", &format!("{s1_cp0}:big_diff.txt")])
+            .trim()
+            .to_string();
         assert!(matches!(
             git_show_blob_bytes(
                 &repo,
-                &s1_cp0,
-                "big_diff.txt",
-                (MAX_UNTRACKED_DIFF_FILE_BYTES + 1) as u64
+                &big_diff_oid,
+                Some((MAX_UNTRACKED_DIFF_FILE_BYTES + 1) as u64)
             )
             .await,
             BlobReadOutcome::Oversized
+        ));
+        assert!(matches!(
+            git_show_blob_bytes(&repo, &big_diff_oid, Some(10)).await,
+            BlobReadOutcome::Oversized
+        ));
+        assert!(matches!(
+            git_show_blob_bytes(&repo, &big_diff_oid, None).await,
+            BlobReadOutcome::Oversized
+        ));
+        assert!(matches!(
+            git_show_blob_bytes(&repo, "not-a-valid-oid", Some(10)).await,
+            BlobReadOutcome::Failed
         ));
 
         let model_discovery = ModelDiscoveryCache::new(None);
@@ -6234,18 +6337,21 @@ mod workbench_subpath_tests {
         )
         .expect("json body");
         let files = body["files"].as_array().expect("files array");
-        assert!(
-            files.iter().all(|f| f["path"] != "big_same.txt"),
-            "identical >256KiB file must be omitted"
-        );
-        let big_diff_row = files
+        for oversized_name in ["big_same.txt", "big_diff.txt"] {
+            let row = files
+                .iter()
+                .find(|f| f["path"] == oversized_name)
+                .unwrap_or_else(|| panic!("{oversized_name} row missing"));
+            assert_eq!(row["change"], "modify", "{row}");
+            assert_eq!(row["binary"], true, "{row}");
+            assert_eq!(row["additions"], 0, "{row}");
+            assert_eq!(row["deletions"], 0, "{row}");
+        }
+        let patched_count = files
             .iter()
-            .find(|f| f["path"] == "big_diff.txt")
-            .expect("big_diff row");
-        assert_eq!(big_diff_row["change"], "modify", "{big_diff_row}");
-        assert_eq!(big_diff_row["binary"], true, "{big_diff_row}");
-        assert_eq!(big_diff_row["additions"], 0, "{big_diff_row}");
-        assert_eq!(big_diff_row["deletions"], 0, "{big_diff_row}");
+            .filter(|f| f["patch"].as_str().is_some_and(|p| !p.is_empty()))
+            .count();
+        assert_eq!(patched_count, MAX_UNTRACKED_DIFF_FILES, "{files:?}");
         for i in 0..52 {
             let name = format!("f{i:02}.txt");
             let matches: Vec<&Value> = files.iter().filter(|f| f["path"] == name).collect();
@@ -6257,7 +6363,7 @@ mod workbench_subpath_tests {
             assert_eq!(matches[0]["additions"], 2, "{name}: {}", matches[0]);
             assert_eq!(matches[0]["deletions"], 1, "{name}: {}", matches[0]);
             assert_eq!(matches[0]["binary"], false, "{name}: {}", matches[0]);
-            if i >= 49 {
+            if i >= 48 {
                 assert_eq!(matches[0]["patch"], "", "{name}: {}", matches[0]);
             }
         }
@@ -6777,6 +6883,359 @@ mod workbench_subpath_tests {
             assert!(!serialized.contains("proj_b/"), "{serialized}");
             assert!(!serialized.contains("secret-b"), "{serialized}");
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_ls_tree_blobs_z_ignores_symlinks_and_accepts_regular_modes() {
+        let oid_reg = "1111111111111111111111111111111111111111";
+        let oid_exec = "2222222222222222222222222222222222222222";
+        let oid_link = "3333333333333333333333333333333333333333";
+        let raw = format!(
+            "100644 blob {oid_reg}      12\tregular.txt\0\
+             100755 blob {oid_exec}      34\trun.sh\0\
+             120000 blob {oid_link}       8\tlink.txt\0"
+        );
+        let blobs = parse_ls_tree_blobs_z(raw.as_bytes());
+        assert_eq!(blobs.get("regular.txt"), Some(&(oid_reg.to_string(), 12)));
+        assert_eq!(blobs.get("run.sh"), Some(&(oid_exec.to_string(), 34)));
+        assert!(!blobs.contains_key("link.txt"));
+    }
+
+    #[test]
+    fn parse_numstat_files_z_preserves_special_paths_and_renames() {
+        let raw = b"1\t2\tspecial\t\"name\".rs\03\t4\t\0old\tname.rs\0new\tname.rs\0";
+        let files = parse_numstat_files_z(raw, "");
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(files[0]["path"], "special\t\"name\".rs");
+        assert_eq!(files[0]["additions"], 1);
+        assert_eq!(files[0]["deletions"], 2);
+        assert_eq!(files[1]["path"], "new\tname.rs");
+        assert_eq!(files[1]["previousPath"], "old\tname.rs");
+        assert_eq!(files[1]["change"], "rename");
+    }
+
+    #[tokio::test]
+    async fn scoped_monorepo_diff_rejects_root_and_unregistered_sibling_folder() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-wb-mono-escape-{}", new_uuid()));
+        let mono = base.join("mono");
+        let proj_a = mono.join("proj_a");
+        let proj_a_evil = mono.join("proj_a_evil");
+        let proj_b = mono.join("proj_b");
+        fs::create_dir_all(&proj_a).expect("mkdir proj_a");
+        fs::create_dir_all(&proj_a_evil).expect("mkdir proj_a_evil");
+        fs::create_dir_all(&proj_b).expect("mkdir proj_b");
+        let run_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(&mono)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        run_git(&["init"]);
+        fs::write(proj_a.join("a.txt"), "a\n").expect("write a");
+        fs::write(proj_a_evil.join("evil.txt"), "evil\n").expect("write evil");
+        fs::write(proj_b.join("b.txt"), "b\n").expect("write b");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        let sha_init = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+
+        let (pa, _) = db
+            .create_project(&serde_json::json!({
+                "name": "mono-a-only",
+                "path": proj_a.display().to_string()
+            }))
+            .expect("create pa");
+        let (s_valid, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": pa.id,
+                    "role": "agent",
+                    "cwd": proj_a.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s_valid");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let issued = b2.issue_pair_code(
+            "127.0.0.1".to_string(),
+            "env-test".to_string(),
+            crate::http_primitives::SCOPE_MOBILE_READONLY.to_string(),
+        );
+        let exchanged = b2
+            .exchange_pair_code(crate::batch2_state::PairExchangeInput {
+                code: issued.code,
+                device_name: "ro-mono-escape".to_string(),
+                platform: Some("ios".to_string()),
+                requested_scope: Some(crate::http_primitives::SCOPE_MOBILE_READONLY.to_string()),
+                env: Some("env-test".to_string()),
+                host: Some("127.0.0.1".to_string()),
+                biometric_public_key: None,
+                node_id: None,
+                requested_project_ids: Some(vec![pa.id.clone()]),
+                requested_platforms: None,
+            })
+            .expect("exchange pair code");
+        assert!(b2.set_mobile_session_allowed_projects(&exchanged.session_id, vec![pa.id.clone()]));
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let restricted =
+            crate::approved_recall::RecallProjectScope::from_allowed(Some(vec![pa.id.clone()]));
+
+        for bad_cwd in [&mono, &proj_b, &proj_a_evil] {
+            let (s_bad, _) = db
+                .create_session(
+                    &serde_json::json!({
+                        "projectId": pa.id,
+                        "role": "agent",
+                        "cwd": bad_cwd.display().to_string()
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .expect("create s_bad");
+            let bad_cp = crate::git_checkpoint::checkpoint_ref(&s_bad.id, 0);
+            run_git(&["update-ref", &bad_cp, &sha_init]);
+            db.insert_session_checkpoint(
+                &s_bad.id,
+                0,
+                &bad_cp,
+                &sha_init,
+                None,
+                "2026-12-25T00:00:00Z",
+            )
+            .expect("insert cp");
+
+            let bad_route = format!("/api/sessions/{}/diff", s_bad.id);
+            let empty_payload = serde_json::to_vec(&serde_json::json!({})).expect("json");
+            let ctx_bad = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &base,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor: crate::http_primitives::SCOPE_MOBILE_READONLY,
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: Some(&exchanged.session_token),
+                raw_query: None,
+                body: &empty_payload,
+            };
+            let resp = crate::mobile_project_guard::with_request_scope(
+                restricted.clone(),
+                try_handle_batch3(&Method::POST, &bad_route, &ctx_bad),
+            )
+            .await
+            .expect("bad cwd diff response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "cwd={bad_cwd:?}");
+            let body: Value = serde_json::from_slice(
+                &resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect")
+                    .to_bytes(),
+            )
+            .expect("json body");
+            assert_eq!(body["error"]["code"], "project_forbidden", "{body}");
+
+            let valid_route = format!("/api/sessions/{}/diff", s_valid.id);
+            let cmp_payload = serde_json::to_vec(&serde_json::json!({
+                "kind": "compare",
+                "sessionId": s_bad.id
+            }))
+            .expect("json");
+            let ctx_cmp = Batch3Context {
+                body: &cmp_payload,
+                ..ctx_bad
+            };
+            let resp = crate::mobile_project_guard::with_request_scope(
+                restricted.clone(),
+                try_handle_batch3(&Method::POST, &valid_route, &ctx_cmp),
+            )
+            .await
+            .expect("compare bad cwd response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "cmp cwd={bad_cwd:?}");
+            let body: Value = serde_json::from_slice(
+                &resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect")
+                    .to_bytes(),
+            )
+            .expect("json body");
+            assert_eq!(body["error"]["code"], "project_forbidden", "{body}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn compare_diff_shares_patch_budget_and_propagates_comment_policy_truncation() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-wb-shared-budget-{}", new_uuid()));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        run_git(&["init"]);
+        for i in 0..30 {
+            fs::write(
+                repo.join(format!("mod_{i:02}.rs")),
+                format!("fn m{i:02}() {{}}\n"),
+            )
+            .expect("write mod cp");
+        }
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "cp"]);
+        let sha_cp = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        for i in 0..30 {
+            run_git(&["rm", "--cached", &format!("mod_{i:02}.rs")]);
+        }
+        run_git(&["commit", "-m", "untrack"]);
+        for i in 0..25 {
+            fs::write(
+                repo.join(format!("add_{i:02}.rs")),
+                format!("fn a{i:02}() {{}}\n"),
+            )
+            .expect("write add");
+        }
+        for i in 0..30 {
+            fs::write(
+                repo.join(format!("mod_{i:02}.rs")),
+                format!("fn m{i:02}() {{ let _x = {i}; }}\n"),
+            )
+            .expect("write mod wt");
+        }
+
+        let (proj, _) = db
+            .create_project(&serde_json::json!({
+                "name": "proj-budget",
+                "path": repo.display().to_string(),
+                "noCommentPolicy": true
+            }))
+            .expect("create proj");
+        let (s1, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s1");
+        let (s2, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s2");
+        let s1_cp0 = crate::git_checkpoint::checkpoint_ref(&s1.id, 0);
+        run_git(&["update-ref", &s1_cp0, &sha_cp]);
+        db.insert_session_checkpoint(&s1.id, 0, &s1_cp0, &sha_cp, None, "2026-12-25T00:00:00Z")
+            .expect("insert cp");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "compare",
+            "sessionId": s1.id
+        }))
+        .expect("json");
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: &payload,
+        };
+        let route = format!("/api/sessions/{}/diff", s2.id);
+        let resp = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("compare budget response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json body");
+        let files = body["files"].as_array().expect("files array");
+        let patched_count = files
+            .iter()
+            .filter(|f| f["patch"].as_str().is_some_and(|p| !p.is_empty()))
+            .count();
+        assert_eq!(patched_count, MAX_UNTRACKED_DIFF_FILES, "{files:?}");
+        assert_eq!(body["commentPolicy"]["truncated"], true, "{body}");
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -7486,7 +7945,7 @@ mod workbench_conflict_commit_tests {
     use super::{
         CONFLICT_BINARY_PROBE_BYTES, ConflictStreamScanner, MAX_COMPARE_DIFF_BYTES,
         MAX_UNTRACKED_DIFF_FILE_BYTES, MAX_UNTRACKED_DIFF_FILES,
-        find_unmerged_paths_with_unsafe_attrs, git_subcommand_label, parse_numstat_files,
+        find_unmerged_paths_with_unsafe_attrs, git_subcommand_label, parse_numstat_files_z,
         parse_unsafe_attrs_z, run_git_with_timeout, scan_worktree_regular_file,
         split_unified_diff_by_file,
     };
@@ -8309,13 +8768,13 @@ mod workbench_conflict_commit_tests {
             ]
         );
         let numstat = concat!(
-            "1\t0\t회의 기록.md\n",
-            "1\t0\t회의 폴더/표.md\n",
-            "1\t0\tsp ace.md\n",
-            "1\t0\ttrailing \n",
-            "0\t1\tdel me.md\n",
+            "1\t0\t회의 기록.md\0",
+            "1\t0\t회의 폴더/표.md\0",
+            "1\t0\tsp ace.md\0",
+            "1\t0\ttrailing \0",
+            "0\t1\tdel me.md\0",
         );
-        let files = parse_numstat_files(numstat, diff_text);
+        let files = parse_numstat_files_z(numstat.as_bytes(), diff_text);
         assert_eq!(files.len(), 5, "{files:?}");
         for (expected_path, expected_change, needle) in [
             ("회의 기록.md", "modify", "+회의 추가"),
