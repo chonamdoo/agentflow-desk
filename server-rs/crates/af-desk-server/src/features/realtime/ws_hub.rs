@@ -245,6 +245,48 @@ async fn drain_ws_events_to_head(
                     )
                 });
             }
+            if events
+                .iter()
+                .any(|ev| ev.event_type == "session.todo_plan.changed")
+            {
+                let settings_res = drain_data_dir
+                    .as_deref()
+                    .map(af_desk_db::settings::try_read_settings_json);
+                let mut todo_read_cache: std::collections::HashMap<String, bool> =
+                    std::collections::HashMap::new();
+                events.retain(|ev| {
+                    if ev.event_type != "session.todo_plan.changed" {
+                        return true;
+                    }
+                    let Some(Ok(settings)) = settings_res.as_ref() else {
+                        return false;
+                    };
+                    let Some(sid) = ev
+                        .session_id
+                        .as_deref()
+                        .or_else(|| ev.payload.get("sessionId").and_then(Value::as_str))
+                    else {
+                        return false;
+                    };
+                    if let Some(&allowed) = todo_read_cache.get(sid) {
+                        return allowed;
+                    }
+                    let allowed = d
+                        .get_session(sid)
+                        .ok()
+                        .filter(|s| s.validate_wire_role().is_ok())
+                        .is_some_and(|session| {
+                            crate::session_todos::session_allows_todo_reads_with_settings(
+                                d,
+                                settings,
+                                "mobile:readonly",
+                                &session,
+                            )
+                        });
+                    todo_read_cache.insert(sid.to_string(), allowed);
+                    allowed
+                });
+            }
             crate::subagent_control::SubagentControlCoordinator::enrich_ws_events(
                 d,
                 drain_data_dir.as_deref(),

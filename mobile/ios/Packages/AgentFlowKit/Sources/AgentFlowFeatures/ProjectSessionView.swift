@@ -379,6 +379,12 @@ public struct ProjectSessionView: View {
         )
     }
 
+    private var isReadonlyScope: Bool {
+        sessionScope == nil
+            || sessionScope == .readonly
+            || connectionStore?.state.activeProfile?.scope == .readonly
+    }
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && connectionStore?.state.activeProfile?.scope != .readonly
@@ -621,7 +627,7 @@ public struct ProjectSessionView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
-                queuedMessagesSection(state: state, disconnected: disconnected, palette: palette)
+                queuedMessagesSection(state: state, session: session, disconnected: disconnected, palette: palette)
                 if !liveSurfaceModel.isShowingOverlay, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
                     NaraNote(
                         message: notice,
@@ -889,6 +895,49 @@ public struct ProjectSessionView: View {
         }
     }
 
+    nonisolated public static func isSessionActiveForQueue(
+        state: ProjectSessionState,
+        session: ProjectSessionSummary?,
+        cachedSession: ProjectSessionSummary? = nil
+    ) -> Bool {
+        let resolvedSession = session ?? cachedSession
+        guard resolvedSession?.isArchived != true else { return false }
+        return state.isTurnInFlight || resolvedSession?.isActiveTurn == true
+    }
+
+    nonisolated public static func canRestoreUnsent(
+        canCompose: Bool,
+        sessionScope: MobileScope?,
+        disconnected: Bool,
+        state: ProjectSessionState,
+        session: ProjectSessionSummary?
+    ) -> Bool {
+        canCompose
+            && sessionScope != nil
+            && sessionScope != .readonly
+            && !disconnected
+            && !state.accessState.isUnavailable
+            && !state.isDeleted
+            && session?.isArchived != true
+    }
+
+    nonisolated public static func turnStateCaption(
+        for message: ProjectSessionMessage,
+        isSessionActive: Bool
+    ) -> String? {
+        guard message.role == .user else { return nil }
+        switch message.turnState {
+        case .sent:
+            return nil
+        case .queued:
+            return isSessionActive ? "답변이 끝나면 이어서 볼게요" : "아직 보내지 않았어요"
+        case .cancelled:
+            return message.hasAttachments
+                ? "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+                : "보내지 않은 말이에요."
+        }
+    }
+
     @ViewBuilder
     private func messagesListSection(
         state: ProjectSessionState,
@@ -906,25 +955,43 @@ public struct ProjectSessionView: View {
             || isTurnInFlight
             || state.isSendBusy
             || state.isAwaitingReply
-        let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+        let regularMessages = state.messages.filter { !($0.role == .user && $0.turnState == .queued) }
+        let queuedUserMessages = state.messages.filter { $0.role == .user && $0.turnState == .queued }
+        let latestChoiceId = ProjectSessionState.latestChoiceMessageId(in: state.messages)
+        let isSessionActive = Self.isSessionActiveForQueue(
+            state: state,
+            session: session,
+            cachedSession: cachedSession
+        )
+        let allowRestoreUnsent = Self.canRestoreUnsent(
+            canCompose: canCompose,
+            sessionScope: sessionScope,
+            disconnected: disconnected,
+            state: state,
+            session: session
+        )
         let usageRequest = checkUsageRequest
         let completionChecks = CompletionCheckPlacement(
             checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
             returns: state.automaticReturns,
-            messageIds: state.messages.map(\.id),
+            messageIds: regularMessages.filter { $0.turnState.isSent }.map(\.id),
             isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
         )
         questionCards(after: nil, state: state, isConnected: !disconnected)
         CompletionCheckList(entries: completionChecks.leading)
-        ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
-            let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
-            let isLatest = offset == lastAssistantOffset && !trailingHasUser
+        ForEach(regularMessages) { message in
+            let isLatest = message.id == latestChoiceId
             if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
             messageCard(
                 message,
                 palette: palette,
                 canChoose: isLatest && canCompose && !choiceBlocked,
-                isDisconnected: disconnected
+                isDisconnected: disconnected,
+                isSessionActive: isSessionActive,
+                onRestoreUnsent: allowRestoreUnsent ? { restoreText in
+                    let nextDraft = SessionUnsentDraftPolicy.appendUnsentText(restoreText, to: store.state.composerText)
+                    store.send(.updateComposer(nextDraft))
+                } : nil
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             CompletionCheckList(entries: completionChecks.after(message.id))
@@ -945,6 +1012,28 @@ public struct ProjectSessionView: View {
         } else if isTurnInFlight {
             turnProgressRow(state: state, session: session)
         }
+        let isQueueBusy = state.queueActionMessageId != nil
+        let canActOnQueued = canCompose
+            && !disconnected
+            && !state.accessState.isUnavailable
+            && session?.isArchived != true
+            && !isQueueBusy
+        ForEach(queuedUserMessages) { message in
+            let matchedQueued = Self.matchedQueuedMessage(for: message, in: state.queuedMessages)
+            if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
+            messageCard(
+                message,
+                palette: palette,
+                canChoose: false,
+                isDisconnected: disconnected,
+                isSessionActive: isSessionActive,
+                onRestoreUnsent: nil,
+                matchedQueuedMessage: matchedQueued,
+                isQueuedHeld: matchedQueued.map { state.heldQueuedMessageIds.contains($0.id) } ?? false,
+                canActOnQueued: canActOnQueued
+            )
+            .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+        }
     }
 
     private func turnProgressRow(state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
@@ -954,7 +1043,7 @@ public struct ProjectSessionView: View {
     }
 
     private func turnProgressContent(date: Date, state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
-        let fallbackStart = state.messages.last?.role == .user ? state.messages.last?.createdAt : nil
+        let fallbackStart = state.lastSentMessage?.role == .user ? state.lastSentMessage?.createdAt : nil
         let start = state.turnStartedAt ?? fallbackStart ?? date
         let secs = max(0, Int(date.timeIntervalSince(start)))
         let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
@@ -996,9 +1085,10 @@ public struct ProjectSessionView: View {
         messages: [ProjectSessionMessage],
         submittedChoiceBlockIds: Set<String>
     ) -> Bool {
-        guard let offset = messages.lastIndex(where: { $0.role == .assistant }) else { return false }
-        guard !messages[(offset + 1)...].contains(where: { $0.role == .user }) else { return false }
-        let latest = messages[offset]
+        guard let latestId = ProjectSessionState.latestChoiceMessageId(in: messages),
+              let latest = messages.first(where: { $0.id == latestId }) else {
+            return false
+        }
         guard !submittedChoiceBlockIds.contains(latest.id) else { return false }
         return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: latest.genuiBlocksJson, agentName: "어시스턴트").contains { core in
             core.isSelectable || core.canSubmitForm
@@ -1130,17 +1220,126 @@ public struct ProjectSessionView: View {
         }
     }
 
+    static func matchedQueuedMessage(
+        for message: ProjectSessionMessage,
+        in queuedMessages: [QueuedSessionMessage]
+    ) -> QueuedSessionMessage? {
+        guard message.role == .user,
+              message.turnState == .queued,
+              let cleanTurnId = message.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cleanTurnId.isEmpty else {
+            return nil
+        }
+        return queuedMessages.first { queued in
+            queued.resolvedTurnId == cleanTurnId || queued.id == cleanTurnId
+        }
+    }
+
+    static func visibleQueuedMessages(
+        queuedMessages: [QueuedSessionMessage],
+        messages: [ProjectSessionMessage]
+    ) -> [QueuedSessionMessage] {
+        let renderedQueuedTurnIds = Set(
+            messages.compactMap { message -> String? in
+                guard message.role == .user, message.turnState == .queued else { return nil }
+                let clean = message.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (clean?.isEmpty == false) ? clean : nil
+            }
+        )
+        guard !renderedQueuedTurnIds.isEmpty else { return queuedMessages }
+        return queuedMessages.filter { queued in
+            if let resolvedTurnId = queued.resolvedTurnId, renderedQueuedTurnIds.contains(resolvedTurnId) {
+                return false
+            }
+            return !renderedQueuedTurnIds.contains(queued.id)
+        }
+    }
+
+    @ViewBuilder
+    private func queuedActionControls(
+        messageId: String,
+        isHeld: Bool,
+        canAct: Bool,
+        showStatusLabel: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        if !isReadonlyScope {
+            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if showStatusLabel {
+                        Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                    Button {
+                        store.send(.sendQueuedMessageNow(messageId: messageId))
+                    } label: {
+                        Text("지금 보내기")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAct)
+                    .accessibilityIdentifier("session-queue-send-now")
+                    Button {
+                        store.send(.holdQueuedMessage(messageId: messageId))
+                    } label: {
+                        Text("끝난 뒤")
+                            .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
+                            .foregroundStyle(isHeld ? palette.fg : palette.fg2)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAct)
+                    .accessibilityIdentifier("session-queue-hold")
+                    Button {
+                        store.send(.cancelQueuedMessage(messageId: messageId))
+                    } label: {
+                        Text("취소")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAct)
+                    .accessibilityIdentifier("session-queue-cancel")
+                }
+                Text("지금 보내면 하던 답을 멈춰요")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityIdentifier("session-queue-stop-warning")
+            }
+        } else if showStatusLabel {
+            Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                .font(AgentFlowFont.xxxs)
+                .foregroundStyle(palette.fg3)
+        }
+    }
+
     @ViewBuilder
     private func queuedMessagesSection(
         state: ProjectSessionState,
+        session: ProjectSessionSummary?,
         disconnected: Bool,
         palette: AgentFlowPalette
     ) -> some View {
-        if let latest = state.queuedMessages.last {
-            let earlier = Array(state.queuedMessages.dropLast())
+        let visibleQueued = Self.visibleQueuedMessages(
+            queuedMessages: state.queuedMessages,
+            messages: state.messages
+        )
+        if let latest = visibleQueued.last {
+            let earlier = Array(visibleQueued.dropLast())
             let isHeld = state.heldQueuedMessageIds.contains(latest.id)
             let isBusy = state.queueActionMessageId != nil
-            let canAct = canCompose && !disconnected && !state.accessState.isUnavailable && !isBusy
+            let canAct = canCompose
+                && !disconnected
+                && !state.accessState.isUnavailable
+                && session?.isArchived != true
+                && !isBusy
             let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
                 if !earlier.isEmpty {
@@ -1175,51 +1374,13 @@ public struct ProjectSessionView: View {
                         .padding(.vertical, AgentFlowSpace.u2)
                         .background(bubbleShape.fill(palette.hov))
                         .overlay(bubbleShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg3)
-                        Button {
-                            store.send(.sendQueuedMessageNow(messageId: latest.id))
-                        } label: {
-                            Text("지금 보내기")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                                .foregroundStyle(palette.fg)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAct)
-                        .accessibilityIdentifier("session-queue-send-now")
-                        Button {
-                            store.send(.holdQueuedMessage(messageId: latest.id))
-                        } label: {
-                            Text("끝난 뒤")
-                                .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
-                                .foregroundStyle(isHeld ? palette.fg : palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAct)
-                        .accessibilityIdentifier("session-queue-hold")
-                        Button {
-                            store.send(.cancelQueuedMessage(messageId: latest.id))
-                        } label: {
-                            Text("취소")
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAct)
-                        .accessibilityIdentifier("session-queue-cancel")
-                    }
-                    Text("지금 보내면 하던 답을 멈춰요")
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.fg3)
-                        .accessibilityIdentifier("session-queue-stop-warning")
+                    queuedActionControls(
+                        messageId: latest.id,
+                        isHeld: isHeld,
+                        canAct: canAct,
+                        showStatusLabel: true,
+                        palette: palette
+                    )
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1234,25 +1395,62 @@ public struct ProjectSessionView: View {
         _ message: ProjectSessionMessage,
         palette: AgentFlowPalette,
         canChoose: Bool,
-        isDisconnected: Bool
+        isDisconnected: Bool,
+        isSessionActive: Bool = false,
+        onRestoreUnsent: ((String) -> Void)? = nil,
+        matchedQueuedMessage: QueuedSessionMessage? = nil,
+        isQueuedHeld: Bool = false,
+        canActOnQueued: Bool = false
     ) -> some View {
         if message.role == .user {
+            let isQueued = message.turnState == .queued
+            let isCancelled = message.turnState == .cancelled
+            let isMuted = isQueued || isCancelled
             HStack {
                 Spacer(minLength: AgentFlowSpace.u7)
-                Text(message.content)
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.userBubbleFg)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, AgentFlowSpace.u3_5)
-                    .padding(.vertical, AgentFlowSpace.u2_5)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                            .fill(palette.userBubbleBg)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                    )
+                VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                    Text(message.content)
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(isMuted ? palette.fg2 : palette.userBubbleFg)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, AgentFlowSpace.u3_5)
+                        .padding(.vertical, AgentFlowSpace.u2_5)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                                .fill(isMuted ? palette.s1 : palette.userBubbleBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                        )
+                    if let caption = Self.turnStateCaption(for: message, isSessionActive: isSessionActive) {
+                        Text(caption)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .multilineTextAlignment(.trailing)
+                            .accessibilityIdentifier(
+                                isQueued ? "session-msg-queued-caption" : "session-msg-cancelled-caption"
+                            )
+                    }
+                    if isQueued, let matchedQueuedMessage {
+                        queuedActionControls(
+                            messageId: matchedQueuedMessage.id,
+                            isHeld: isQueuedHeld,
+                            canAct: canActOnQueued,
+                            showStatusLabel: false,
+                            palette: palette
+                        )
+                    }
+                    if isCancelled,
+                       let onRestoreUnsent,
+                       let restoreText = message.restorableUnsentText {
+                        Button("입력창에 넣기") {
+                            onRestoreUnsent(restoreText)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                        .accessibilityIdentifier("session-msg-restore-button")
+                    }
+                }
             }
         } else if message.isError {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
