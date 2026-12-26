@@ -204,6 +204,10 @@ impl Batch4State {
     pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<EphemeralEvent> {
         self.ephemeral_tx.subscribe()
     }
+
+    pub fn ephemeral_receiver_count(&self) -> usize {
+        self.ephemeral_tx.receiver_count()
+    }
 }
 
 /// Drains all committed `events` rows past `last_broadcast_seq` up to the current DB head

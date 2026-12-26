@@ -184,6 +184,7 @@ pub struct ServerState {
     qa_browser: Option<Arc<QaBrowserManager>>,
     live_browser: Option<Arc<LiveBrowserManager>>,
     pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
+    pub host_resources: Arc<crate::host_resources::HostResourcesMonitor>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
@@ -1202,6 +1203,11 @@ impl ServerState {
             )
             .into());
         }
+        let host_resources = Arc::new(crate::host_resources::HostResourcesMonitor::new(
+            Arc::clone(&batch3_state.disk_guard),
+        ));
+        host_resources.set_data_dir(data_dir.clone());
+        host_resources.set_own_port(auth.port);
         Ok(Self {
             config,
             auth,
@@ -1236,6 +1242,7 @@ impl ServerState {
             qa_browser,
             live_browser,
             direct_api,
+            host_resources,
             executed_startup_steps,
             shutdown_tx,
             resume_deadline_tx,
@@ -1282,6 +1289,14 @@ impl ServerState {
                     port: state.auth.port,
                     shutdown_rx: state.shutdown_tx.subscribe(),
                 },
+            );
+            state.host_resources.set_data_dir(state.data_dir.clone());
+            state.host_resources.set_own_port(state.auth.port);
+            crate::host_resources::spawn_host_resources_watcher(
+                Arc::clone(&state.host_resources),
+                state.db.clone(),
+                Arc::clone(&state.batch4_state),
+                state.shutdown_tx.subscribe(),
             );
         }
         Ok(())
@@ -1946,6 +1961,30 @@ impl RunningServer {
             .batch3_state
             .disk_guard
             .set_override_free_bytes(bytes);
+        self.state.host_resources.invalidate_cache();
+    }
+
+    pub fn set_test_host_resources_snapshot(
+        &self,
+        snapshot: Option<af_protocol::host_mode::HostResourcesSnapshot>,
+    ) {
+        self.state
+            .host_resources
+            .set_test_snapshot_override(snapshot);
+    }
+
+    pub fn set_test_local_servers(
+        &self,
+        servers: Option<Vec<af_protocol::host_mode::HostLocalServer>>,
+    ) {
+        self.state.host_resources.set_test_servers_override(servers);
+    }
+
+    pub async fn publish_host_resources_if_changed(&self) -> bool {
+        self.state
+            .host_resources
+            .publish_if_changed(self.state.db.as_ref(), &self.state.batch4_state)
+            .await
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4684,6 +4723,22 @@ async fn dispatch_in_request_scope(
         ));
     }
 
+    let host_resources = if !proxy_only
+        && matches!(parts.method, Method::GET | Method::HEAD)
+        && decoded_path == "/api/host/status"
+        && actor != "anonymous"
+        && actor != "proxy"
+    {
+        let scope = crate::mobile_project_guard::actor_read_scope(&actor);
+        Some(
+            state
+                .host_resources
+                .sample_for_scope(state.db.as_ref(), &scope)
+                .await,
+        )
+    } else {
+        None
+    };
     let wave0_ctx = Wave0Context {
         version: &state.config.version,
         started_at: state.started_at,
@@ -4695,6 +4750,7 @@ async fn dispatch_in_request_scope(
         skip_csp,
         proxy_only,
         has_upstream: state.upstream.is_some(),
+        host_resources,
     };
     if let Some(resp) = try_handle_wave0(&parts.method, &decoded_path, &wave0_ctx).await {
         return Ok(finalize_local_response(
