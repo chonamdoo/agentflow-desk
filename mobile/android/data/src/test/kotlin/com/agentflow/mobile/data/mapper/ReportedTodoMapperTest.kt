@@ -78,4 +78,42 @@ class ReportedTodoMapperTest {
     fun aSessionWithoutATodoListHasNone() {
         assertNull(todo(item("""{"kind":"assistant_message","id":"a1","text":"안녕"}""", position = 1)))
     }
+
+    @Test
+    fun followupsAreMappedOnlyAfterLatestTurnAndCappedAtFour() {
+        val active = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                items = listOf(
+                    item("""{"kind":"assistant_message","id":"a1","text":"완료"}""", position = 1),
+                    item(
+                        """{"kind":"followups","id":"fu-1","source":"utility","suggestions":[
+                            {"prompt":"하나","label":"1번"},
+                            {"prompt":"둘"},
+                            {"prompt":"셋"},
+                            {"prompt":"넷"},
+                            {"prompt":"다섯"}
+                        ]}""",
+                        position = 2,
+                    ),
+                ),
+            ),
+            "s1",
+        )
+        assertEquals("fu-1", active.followups?.itemId)
+        assertEquals(4, active.followups?.suggestions?.size)
+        assertEquals("1번", active.followups?.suggestions?.first()?.displayText)
+
+        val clearedByUser = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                items = listOf(
+                    item("""{"kind":"followups","id":"fu-1","source":"utility","suggestions":[{"prompt":"하나"}]}""", position = 1),
+                    item("""{"kind":"user_message","id":"u2","text":"새 질문"}""", position = 2),
+                ),
+            ),
+            "s1",
+        )
+        assertNull(clearedByUser.followups)
+    }
 }

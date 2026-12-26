@@ -55,6 +55,8 @@ import com.agentflow.mobile.core.model.SessionQuestionOption
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.SubagentControlPolicy
 import com.agentflow.mobile.core.model.SubagentItem
+import com.agentflow.mobile.core.model.FollowupList
+import com.agentflow.mobile.core.model.FollowupsJsonParser
 import com.agentflow.mobile.core.model.ReportedTodoJsonParser
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -1109,6 +1111,7 @@ object DeskMappers {
                 ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
                 ?.let(ReportedTodoJsonParser::parse)
         }
+        val followups = extractActiveFollowups(sortedItems, session.sessionId)
         val queuedMessages = dto.queuedMessages
             .filter { it.id.isNotBlank() }
             .map { q ->
@@ -1132,7 +1135,26 @@ object DeskMappers {
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
             queuedMessages = queuedMessages,
+            followups = followups,
         )
+    }
+
+    private fun extractActiveFollowups(
+        sortedItems: List<SessionItemDto>,
+        sessionId: String,
+    ): FollowupList? {
+        for (entry in sortedItems.asReversed()) {
+            if (entry.sessionId.isNotBlank() && entry.sessionId != sessionId) continue
+            val obj = entry.item as? JsonObject ?: continue
+            val kind = obj["kind"].primitiveContentOrNull()?.trim().orEmpty()
+            if (kind == "followups") {
+                return FollowupsJsonParser.parse(obj, fallbackItemId = "${entry.turnId}:${entry.position}")
+            }
+            if (kind == "user_message" || kind == "assistant_message") {
+                return null
+            }
+        }
+        return null
     }
 
     private fun JsonElement?.primitiveContentOrNull(): String? =

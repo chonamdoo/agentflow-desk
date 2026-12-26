@@ -191,6 +191,7 @@ data class ProjectSessionUiState(
     val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val busyQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val queueNoticeMessage: String? = null,
+    val followups: com.agentflow.mobile.core.model.FollowupList? = null,
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
 ) {
@@ -713,6 +714,11 @@ class ProjectSessionViewModel internal constructor(
                         if (event.sessionId == sessionId) {
                             reportedTodoRevision += 1L
                             mutableState.value = mutableState.value.copy(reportedTodo = event.todoList)
+                        }
+                    }
+                    is DeskRealtimeEvent.SessionFollowupsUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            mutableState.value = mutableState.value.copy(followups = event.followups)
                         }
                     }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
@@ -1684,6 +1690,21 @@ class ProjectSessionViewModel internal constructor(
                 loadInternal(sid, forcePoll = false, suppressFailureUi = latest.messages.isNotEmpty())
             }
         }
+    }
+
+    fun sendFollowup(prompt: String) {
+        val trimmed = prompt.trim()
+        val current = mutableState.value
+        if (trimmed.isEmpty() ||
+            current.sessionId.isBlank() ||
+            current.isSending ||
+            current.starter.isRevalidatingForSend ||
+            current.recall.isVerifyingForSend
+        ) {
+            return
+        }
+        mutableState.value = current.copy(inputText = trimmed, followups = null)
+        sendMessage()
     }
 
     fun sendMessage() {
@@ -3251,6 +3272,7 @@ class ProjectSessionViewModel internal constructor(
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
             queuedMessages = detail.queuedMessages,
             heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),
+            followups = if (turnActive) null else detail.followups,
         )
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()

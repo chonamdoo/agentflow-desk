@@ -141,6 +141,7 @@ object DeskRealtimeEventParser {
         val timestampMs = parseTimestampMs(obj, payload) ?: fallbackNowMs
         val envelopeSessionId = obj.optionalString("sessionId")
         parseReportedTodoEvent(type, payload, envelopeSessionId, timestampMs)?.let { return it }
+        parseFollowupsEvent(type, payload, envelopeSessionId, timestampMs)?.let { return it }
 
         return when (type) {
             "agent.turn.progress" -> DeskRealtimeEvent.AgentTurnProgress(
