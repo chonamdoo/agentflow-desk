@@ -107,8 +107,8 @@ public struct RootView: View {
             )
         )
         .providerDirectory(from: stores.connection)
-        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
-            if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
+        .onChange(of: HostDraftScope(stores.connection.state), initial: true) { previous, scope in
+            if previous != scope {
                 router.reconcileProjects([])
             }
             projectNotes.select(scope)
@@ -522,7 +522,7 @@ public struct RootView: View {
         .onChange(of: stores.hostMode.state.status?.mode) { _, _ in
             stores.cancelApprovalDecisionsIfBlocked()
         }
-        .task(id: stores.shouldPoll ? stores.connection.state.activeProfile?.id : nil) {
+        .task(id: hostResourcesStreamKey) {
             guard stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
                 stores.accountFailover.send(.receivedRealtime(event))
@@ -739,12 +739,15 @@ public struct RootView: View {
                 hostId: stores.connection.state.activeProfile?.id,
                 projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                workItemsSheetScopeKey: "\(projectId)|\(sessionId)|\(stores.connection.state.activeProfile?.id ?? "offline")|\(stores.connection.state.pairedGeneration)",
+                workItemsIsExpired: stores.connection.state.requiresRepair,
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
                 hostResourcesStore: stores.hostResources,
+                hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
             .followingMovedSession { movedId in
@@ -1000,6 +1003,7 @@ public struct RootView: View {
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
                 requiresRepair: stores.connection.state.requiresRepair,
+                pairedGeneration: stores.connection.state.pairedGeneration,
                 onOpenBotHandoff: { handoff in
                     let matchedBot = stores.bots.state.bots.first { $0.id == handoff.botId }
                     let resolvedName = handoff.displayName ?? matchedBot?.displayName ?? handoff.botId

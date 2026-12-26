@@ -758,6 +758,17 @@ extension WorkspaceClient {
         }
     }
 
+    package func fetchFollowupsSettings() async throws -> FollowupsSettings {
+        try await execute { context in
+            let dto: DeskSettingsDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/settings",
+                bearerToken: context.token
+            )
+            return dto.followups?.domain ?? FollowupsSettings()
+        }
+    }
+
     package func fetchIdleCompactionSettings() async throws -> IdleCompactionSettings? {
         try await execute { context in
             let dto: DeskSettingsDTO = try await api.get(

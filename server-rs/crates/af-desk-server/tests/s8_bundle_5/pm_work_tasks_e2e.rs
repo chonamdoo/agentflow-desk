@@ -3379,6 +3379,7 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
             sid,
             &json!({ "text": "waiting before archive" }),
             Some("user"),
+            &[],
             None,
         )
         .expect("enqueue");
@@ -3417,6 +3418,7 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
                 &worker.id,
                 &json!({ "text": "waiting before archive" }),
                 Some("user"),
+                &[],
                 None,
             )
             .expect("enqueue worker");

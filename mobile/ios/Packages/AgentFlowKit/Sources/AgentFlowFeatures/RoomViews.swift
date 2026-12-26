@@ -396,6 +396,7 @@ public struct RoomDetailView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let requiresRepair: Bool
+    private let pairedGeneration: UInt64
     private let onOpenBotHandoff: ((RoomBotHandoff) -> Void)?
     private let onOpenConnection: (() -> Void)?
     private let materialAccess: ComposerMaterialAccess?
@@ -416,6 +417,7 @@ public struct RoomDetailView: View {
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
         requiresRepair: Bool = false,
+        pairedGeneration: UInt64 = 0,
         onOpenBotHandoff: ((RoomBotHandoff) -> Void)? = nil,
         onOpenConnection: (() -> Void)? = nil,
         materialAccess: ComposerMaterialAccess? = nil
@@ -429,6 +431,7 @@ public struct RoomDetailView: View {
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.requiresRepair = requiresRepair
+        self.pairedGeneration = pairedGeneration
         self.onOpenBotHandoff = onOpenBotHandoff
         self.onOpenConnection = onOpenConnection
     }
@@ -853,7 +856,7 @@ public struct RoomDetailView: View {
             onOpenBotHandoff?(handoff)
             store.send(.consumeBotHandoff)
         }
-        .task(id: "\(roomId)-\(scenePhase == .active)-\(requiresRepair)") {
+        .task(id: "\(roomId)-\(pairedGeneration)-\(scenePhase == .active)-\(requiresRepair)") {
             guard scenePhase == .active, !requiresRepair else { return }
             store.send(.refresh)
             for await event in realtimeClient.streamRoomEvents(roomId: roomId) {

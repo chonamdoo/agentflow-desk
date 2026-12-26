@@ -3107,6 +3107,9 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var userQuestions: [SessionUserQuestion]
     public var questionDrafts: [String: SessionQuestionDraft]
     public var questionPhases: [String: SessionQuestionPhase]
+    public var followups: SessionFollowups? = nil
+    public var dismissedFollowupItemId: String? = nil
+    public var followupIndex: Int = 0
     public var isRealtimeConnected: Bool
     public var isOffline: Bool = false
     public var accessState: SessionAccessState = .accessible
@@ -3246,6 +3249,50 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.errorMessage = errorMessage
     }
 
+    public struct VisibleFollowup: Sendable, Equatable {
+        public let itemId: String
+        public let suggestion: FollowupSuggestion
+        public let index: Int
+        public let total: Int
+    }
+
+    public func visibleFollowupSuggestion(
+        settings: FollowupsSettings,
+        canCompose: Bool,
+        hasPendingApproval: Bool = false,
+        hasPendingDecisionCard: Bool = false
+    ) -> VisibleFollowup? {
+        guard settings.enabled,
+              canCompose,
+              !isOffline,
+              isRealtimeConnected,
+              !accessState.isUnavailable,
+              !isTurnInFlight,
+              !isSendBusy,
+              !isInterrupting,
+              session?.isArchived != true,
+              composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              attachments.isEmpty,
+              attachedMaterial == nil,
+              attachedQuotes.isEmpty,
+              !userQuestions.contains(where: acceptsQuestionInput),
+              !hasPendingDecisionCard,
+              !hasPendingApproval,
+              let followups,
+              !followups.suggestions.isEmpty,
+              dismissedFollowupItemId != followups.itemId else {
+            return nil
+        }
+        let total = followups.suggestions.count
+        let safeIndex = ((followupIndex % total) + total) % total
+        return VisibleFollowup(
+            itemId: followups.itemId,
+            suggestion: followups.suggestions[safeIndex],
+            index: safeIndex,
+            total: total
+        )
+    }
+
     public var sessionsSendingHere: Set<String> {
         Set(pendingSubmissionsBySessionId.keys).union(isSending ? [sessionId] : [])
     }
@@ -3363,6 +3410,9 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case realtimeProgress(turnId: String? = nil, label: String?)
     case realtimeTerminal(turnId: String? = nil)
     case realtimeSubagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
+    case realtimeFollowupsUpdated(sessionId: String, followups: SessionFollowups?)
+    case cycleFollowupSuggestion(delta: Int)
+    case dismissFollowupSuggestion
     case realtimeDisconnected(sessionId: String)
     case clearSubagentControls
     case resetForConnectionChange
@@ -3469,6 +3519,9 @@ public struct ProjectSessionReducer: MviReducer {
                 next.userQuestions = []
                 next.questionDrafts = [:]
                 next.questionPhases = [:]
+                next.followups = nil
+                next.dismissedFollowupItemId = nil
+                next.followupIndex = 0
                 next.isRealtimeConnected = true
                 next.isOffline = false
                 next.accessState = .accessible
@@ -3573,6 +3626,10 @@ public struct ProjectSessionReducer: MviReducer {
             next.messages = detail.messages
             next.loads += 1
             next.reportedTodoLists = detail.reportedTodoLists
+            if next.followups?.itemId != detail.followups?.itemId {
+                next.followupIndex = 0
+            }
+            next.followups = detail.followups
             next.activeTodoPlan = detail.activeTodoPlan
             next.replaceQuestions(with: detail.userQuestions)
             next.completionChecks = detail.completionChecks
@@ -3934,6 +3991,8 @@ public struct ProjectSessionReducer: MviReducer {
             next.materialSendRefusal = nil
             next.recallSendRefusal = nil
             next.errorMessage = nil
+            next.followups = nil
+            next.followupIndex = 0
             let attachedRef = next.attachedMaterial?.ref
             let quoteRefs = ConversationRecallPolicy.canonicalizeQuoteRefs(next.attachedQuotes.map(\.ref))
             let effectiveText = attachedRef == nil ? trimmed : rawText
@@ -4027,6 +4086,8 @@ public struct ProjectSessionReducer: MviReducer {
             next.materialSendRefusal = nil
             next.recallSendRefusal = nil
             next.errorMessage = nil
+            next.followups = nil
+            next.followupIndex = 0
             let attachedRef = next.attachedMaterial?.ref
             let effectiveText = attachedRef == nil ? trimmed : rawText
             let clientMessageId = Self.resolveDraftClientMessageId(
@@ -4350,11 +4411,42 @@ public struct ProjectSessionReducer: MviReducer {
             )
             return ReduceResult(state: next)
 
+        case .realtimeFollowupsUpdated(let eventSessionId, let followups):
+            guard !next.sessionId.isEmpty, next.sessionId == eventSessionId else {
+                return ReduceResult(state: next)
+            }
+            next.isRealtimeConnected = true
+            if let incomingTurnId = followups?.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !incomingTurnId.isEmpty,
+               let latestTurnId = next.messages.last(where: { $0.turnId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })?.turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               incomingTurnId != latestTurnId {
+                return ReduceResult(state: next)
+            }
+            if next.followups?.itemId != followups?.itemId {
+                next.followupIndex = 0
+            }
+            next.followups = followups
+            return ReduceResult(state: next)
+
+        case .cycleFollowupSuggestion(let delta):
+            guard let count = next.followups?.suggestions.count, count > 1 else {
+                return ReduceResult(state: next)
+            }
+            next.followupIndex = ((next.followupIndex + delta) % count + count) % count
+            return ReduceResult(state: next)
+
+        case .dismissFollowupSuggestion:
+            if let itemId = next.followups?.itemId {
+                next.dismissedFollowupItemId = itemId
+            }
+            return ReduceResult(state: next)
+
         case .realtimeDisconnected(let eventSessionId):
             guard next.sessionId.isEmpty || next.sessionId == eventSessionId else {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = false
+            next.followups = nil
             Self.stripAndExpireSubagentControls(in: &next)
             return ReduceResult(state: next)
 
