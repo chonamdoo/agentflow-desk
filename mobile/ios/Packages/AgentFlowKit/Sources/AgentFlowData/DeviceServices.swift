@@ -320,7 +320,7 @@ public actor ApprovalAlertService {
             seen = ids
             return
         }
-        let fresh = approvals.filter { !previous.contains($0.id) }
+        let fresh = approvals.filter { !previous.contains($0.id) && !$0.isStoppedRunWithoutRecord }
         guard !fresh.isEmpty, !DevicePreferences.quietHours(defaults).contains(now) else {
             seen = previous.union(ids)
             return
