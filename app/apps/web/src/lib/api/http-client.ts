@@ -87,6 +87,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
 import { httpBotBackupsApi } from "./bot-backups-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
+import { httpCompletionChecksApi } from "./completion-checks-api";
 import { httpDecisionMetricsApi } from "./decision-metrics-api";
 import { httpDiagnosticsApi } from "./diagnostics-api";
 import { httpFactoryApi } from "./factory-api";
@@ -589,6 +590,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getUpdates: (o) =>
       get(`/updates${o?.refresh ? "?refresh=1" : ""}`, (v) => UpdateStatus.parse(v)),
     updates: httpUpdatesApi(http, origin),
+    completionChecks: httpCompletionChecksApi(http),
     async completeSetup() {
       await post("/setup/complete", {}, parseSetupCompleteResponse);
     },

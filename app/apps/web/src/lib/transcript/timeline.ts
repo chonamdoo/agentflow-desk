@@ -131,6 +131,7 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
   };
 
   let currentTurn: string | null = null;
+  const completionCheckRowByChain = new Map<string, number>();
   for (const entry of entries) {
     const { item, turnId } = entry;
     // Follow-ups are no rows, and the server's own suggestions for a turn can arrive after the
@@ -210,6 +211,23 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       cardTurn = turnId;
       cardCode = item.error.code;
       rows.push({ key: item.id, type: "card", item, retryTurnId: latest ? turnId : null });
+    } else if (
+      item.kind === "notice" &&
+      item.code === "completion_check" &&
+      item.data &&
+      typeof item.data === "object" &&
+      !Array.isArray(item.data) &&
+      typeof (item.data as Record<string, unknown>).chainId === "string"
+    ) {
+      const chainId = (item.data as Record<string, unknown>).chainId as string;
+      const existingIndex = completionCheckRowByChain.get(chainId);
+      const nextRow: TimelineRow = { key: `cc:${chainId}`, type: "card", item };
+      if (existingIndex !== undefined) {
+        rows[existingIndex] = nextRow;
+      } else {
+        completionCheckRowByChain.set(chainId, rows.length);
+        rows.push(nextRow);
+      }
     } else if (CARD_KINDS.has(item.kind)) rows.push({ key: item.id, type: "card", item });
   }
   flush();

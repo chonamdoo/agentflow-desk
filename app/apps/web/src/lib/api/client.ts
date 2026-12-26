@@ -101,6 +101,7 @@ import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
 import type { BotBackupsApi } from "./bot-backups-api";
+import type { CompletionChecksApi } from "./completion-checks-api";
 import type { DecisionMetricsApi } from "./decision-metrics-api";
 import type { DiagnosticsApi } from "./diagnostics-api";
 import type { FactoryApi } from "./factory-api";
@@ -466,6 +467,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   getUpdates(opts?: { refresh?: boolean }): Promise<UpdateStatus>;
   /** One-click self-update: install, restart, roll back, release notes (§16). */
   readonly updates: UpdatesApi;
+  readonly completionChecks: CompletionChecksApi;
   loginCommand(tool: LoginToolId): Promise<LoginCommandResponse>;
   /** Ask a provider for its models again (a model was released, the CLI was updated). */
   refreshModels(providerId: string): Promise<RefreshModelsResponse>;

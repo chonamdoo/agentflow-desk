@@ -212,4 +212,20 @@ contract_order_swapped 다른 부모 소유자 판정을 완료 위조 판정보
     기대 성질 P24: 일치
 변이 검출: 92 / 92
 성질별 반례가 나온 변이가 있는 성질: 25 / 25
+== D22: 대표 PM 자율 위임·Class B 격리 유효 정책 결정 ==
+설계(D22 policy)  입력     368640  반례 0
+  AllowBothOrchestrators  입력 368640  반례 검출: D22P1,D22P8
+  UnknownFallsBackToDesk  입력 368640  반례 검출: D22P2
+  HumanApprovedUnknownOpensDesk  입력 368640  반례 검출: D22P2
+  CandidateEnablesNative  입력 368640  반례 검출: D22P2,D22P3
+  StaleBindingAllowed  입력 368640  반례 검출: D22P2,D22P3
+  UncontrolledNativeAllowed  입력 368640  반례 검출: D22P3
+  ClassBOffKeepsDeskMcp  입력 368640  반례 검출: D22P4,D22P8
+  ClassBOffSkipsClassAPolicy  입력 368640  반례 검출: D22P4,D22P5
+  NonUserOriginSpawns  입력 368640  반례 검출: D22P2,D22P5,D22P6
+  SubagentsWithoutDisableSpawnsDesk  입력 368640  반례 검출: D22P6
+  ChildExceedsParentAutonomy  입력 368640  반례 검출: D22P7
+  AttachPmMcpOnNative  입력 368640  반례 검출: D22P4,D22P8
+D22 policy 변이 검출: 12 / 12
+D22 policy 성질 커버리지: 8 / 8
 결과: 기대대로

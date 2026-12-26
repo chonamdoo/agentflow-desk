@@ -1270,4 +1270,44 @@ describe("realtime runner status", () => {
       }
     }
   });
+
+  it("drops stale nested budget usd when project.updated arrives without canonical scalar fields", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const firstProject = snapshot.projects[0];
+    if (!firstProject) throw new Error("expected a seeded project");
+    const queryClient = new QueryClient();
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: null,
+          ts: snapshot.generatedAt,
+          type: "project.updated",
+          payload: {
+            project: {
+              ...firstProject,
+              factoryLimits: {
+                dailyBudget: { usd: 15, tokens: 50 },
+                itemBudget: { usd: 4 },
+              },
+            },
+          },
+        },
+      ],
+    });
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq + 1);
+    const updated = queryClient
+      .getQueryData<Snapshot>(snapshotKey)
+      ?.projects.find((p) => p.id === firstProject.id);
+    expect(updated?.factoryLimits.dailyBudget).toEqual({ tokens: 50 });
+    expect(updated?.factoryLimits.itemBudget).toEqual({});
+  });
 });

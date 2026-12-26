@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -16,16 +17,21 @@ import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AccountFailoverProjection
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProviderLoginContract
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.AccountFailoverRepositoryImpl
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.GeneralServerSettingsSection
 import com.agentflow.mobile.ui.screens.UsageScreen
@@ -177,5 +183,48 @@ class NaraToolsUsageSettingsServerTest : WiringServerCase() {
         compose.onNodeWithText("짧고 핵심만").assertIsDisplayed()
         compose.onNodeWithText("대화 압축").assertIsDisplayed()
         compose.onNodeWithText("75%").assertIsDisplayed()
+    }
+
+    @Test
+    fun realServerProviderCapabilitiesAndMobileLoginBoundary() {
+        val standardToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val device = Device(standardToken, MobileScope.MOBILE_STANDARD.wire)
+        val hosts = InMemoryHostRepository(listOf(device.host), standardToken)
+        val registry = ActiveHostRegistry().apply {
+            update(device.host.baseUrl, standardToken, device.host.id, device.host.pairedAtEpochMs)
+        }
+        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val retrofit = NetworkModule.provideRetrofit(http, json)
+        val api = NetworkModule.provideApiService(retrofit)
+        val repo = AccountFailoverRepositoryImpl(hosts, api)
+
+        val accountSnapshot = runBlocking { repo.load().getOrThrow() }
+        assertTrue(accountSnapshot.providers.entries.isNotEmpty())
+
+        val targetId = accountSnapshot.accounts.firstOrNull()?.id ?: "acc-check"
+        val loginReq = Request.Builder()
+            .url("${device.host.baseUrl}/api/provider-accounts/$targetId/login-command")
+            .post("""{}""".toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(loginReq).execute().use { res ->
+            assertEquals(403, res.code)
+        }
+
+        val uiState = AccountFailoverUiState(
+            slices = AccountFailoverProjection.buildSlices(accountSnapshot),
+            allowConversationAccountSwitch = accountSnapshot.allowConversationAccountSwitch,
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                AccountFailoverSectionPanel(
+                    stateProvider = { uiState },
+                    onRetryLoad = {},
+                    hostName = device.host.displayName,
+                    canSwitchConversationAccount = false,
+                )
+            }
+        }
+        compose.onNodeWithTag("mobile-login-boundary-notice").assertIsDisplayed()
+        compose.onNodeWithText(ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE, substring = true).assertIsDisplayed()
     }
 }

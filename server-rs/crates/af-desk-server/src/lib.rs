@@ -83,6 +83,7 @@ pub use af_desk_routes::power_gate;
 pub use af_desk_routes::project_materials;
 pub use af_desk_routes::prompt_compaction;
 pub(crate) use af_desk_routes::provider_headroom;
+pub use af_desk_routes::provider_login_sessions;
 pub use af_desk_routes::provider_secrets_store;
 pub use af_desk_routes::provider_update;
 pub use af_desk_routes::provider_update_auto;
