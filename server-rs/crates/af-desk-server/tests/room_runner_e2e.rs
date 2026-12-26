@@ -7419,3 +7419,128 @@ async fn mid_chain_room_member_patch_updates_next_hop_and_steered_followup() {
     assert_eq!(senders, vec!["bot-a", "bot-c"]);
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn sole_bot_paused_during_active_room_halts_instead_of_staying_turn_active() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-sole-paused",
+                "name": "Sole Bot Paused Room",
+                "mode": "coordinator",
+                "members": ["bot-a"],
+                "coordinatorBotId": "bot-a",
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-sole-paused/messages",
+            json!({ "content": "SLOW_TURN sole bot paused" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let slow_pid = fixture.root.join("slow.pid");
+    tokio::time::timeout(TIMEOUT, async {
+        while !slow_pid.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("sole bot turn started");
+    let (st, paused) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/bot-a",
+            json!({ "state": "paused" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{paused}");
+    let halted = fixture
+        .wait_for_room_state("room-sole-paused", "HALTED_LOOP")
+        .await;
+    assert!(halted["turnOwner"].is_null());
+    assert_eq!(halted["haltReason"], "room_member_unavailable");
+    wait_for_room_runner_exit(&fixture, "room-sole-paused").await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn steered_followup_mentioning_removed_bot_halts_without_broadcasting() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-steer-removed-mention",
+                "name": "Steer Removed Mention Room",
+                "mode": "coordinator",
+                "members": ["bot-a", "bot-b"],
+                "coordinatorBotId": "bot-a",
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-steer-removed-mention/messages",
+            json!({
+                "content": "QUEUE_FILES_GATE initial turn",
+                "replyTarget": { "mode": "bot", "botId": "bot-a" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let ready = fixture.root.join("queue.ready");
+    tokio::time::timeout(TIMEOUT, async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("first turn started");
+    let (st, steered) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-steer-removed-mention/messages",
+            json!({
+                "content": "@bot-b QUEUE_FILES_GATE follow up for removed bot",
+                "sendMode": "steer"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{steered}");
+    assert_eq!(steered["steered"], true);
+    let (st, patched) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/rooms/room-steer-removed-mention",
+            json!({ "members": ["bot-a"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["members"], json!(["bot-a"]));
+    fs::write(fixture.root.join("queue.release"), "").expect("release first turn");
+    let halted = fixture
+        .wait_for_room_state("room-steer-removed-mention", "HALTED_LOOP")
+        .await;
+    assert_eq!(halted["haltReason"], "room_target_unavailable");
+    assert_eq!(
+        fixture.call_count(),
+        1,
+        "steered message targeting removed @bot-b must not broadcast to bot-a"
+    );
+    wait_for_room_runner_exit(&fixture, "room-steer-removed-mention").await;
+    fixture.finish().await;
+}

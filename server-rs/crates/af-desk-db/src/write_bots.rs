@@ -110,10 +110,12 @@ impl DeskDb {
         self.bots().create_bot_with_actor(input, actor)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot(&self, bot_id: &str, patch: &Value) -> Result<Value, DbError> {
         self.update_bot_with_actor(bot_id, patch, "desktop_owner:local", true)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_with_actor(
         &self,
         bot_id: &str,

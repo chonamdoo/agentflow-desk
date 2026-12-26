@@ -312,18 +312,15 @@ impl SessionsDb<'_> {
             .as_deref()
             .is_some_and(|v| matches!(v, "1" | "true" | "on"));
         let created_estop_epoch = af_desk_db_core::estop_epoch_on_conn(&tx)?;
-        let session = crate::session_read::get_session_on_conn(&tx, session_id).ok();
-        let af_bound = session.as_ref().is_some_and(|s| s.is_af_bound());
+        let session = crate::session_read::get_session_on_conn(&tx, session_id)?;
+        let af_bound = session.is_af_bound();
         if !af_bound && estop_active {
             return Err(DbError::Forbidden {
                 code: "estop_active",
                 message: "Emergency stop is active; new tool approvals are blocked".to_string(),
             });
         }
-        if session
-            .as_ref()
-            .is_some_and(|s| s.archived_at.is_some() || s.status == "archived")
-        {
+        if session.archived_at.is_some() || session.status == "archived" {
             return Err(DbError::Conflict {
                 code: "session_archived",
                 message: "Archived session cannot create tool approvals".to_string(),

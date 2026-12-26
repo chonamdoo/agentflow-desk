@@ -147,13 +147,15 @@ fn notice_for(db: &DeskDb, event: &RealtimeEvent) -> Result<Option<Notice>, DbEr
         let Some(notice) = inbox_notice(&event.payload["item"]) else {
             return Ok(None);
         };
-        if let Some(session_id) = notice.session_id.as_deref()
-            && matches!(
-                db.get_session(session_id),
-                Ok(session) if session.archived_at.is_some() || session.status == "archived"
-            )
-        {
-            return Ok(None);
+        if let Some(session_id) = notice.session_id.as_deref() {
+            match db.get_session(session_id) {
+                Ok(session) if session.archived_at.is_some() || session.status == "archived" => {
+                    return Ok(None);
+                }
+                Ok(_) => {}
+                Err(DbError::NotFound { .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         }
         return Ok(Some(notice));
     }
@@ -786,6 +788,137 @@ mod tests {
             notice_for(&db, &active_inbox_event)
                 .expect("notice_for active inbox")
                 .is_some()
+        );
+
+        let missing_session_approval = db.create_session_tool_approval_unless_estopped(
+            &af_desk_db::session_tool_approvals::CreateSessionToolApprovalInput {
+                approval_id: "appr-missing-1",
+                session_id: "no-such-session",
+                turn_id: "turn-1",
+                provider: provider_id,
+                request_id: "req-missing-1",
+                tool_name: "Bash",
+                tool_input: &input,
+                risk_level: af_desk_db::session_tool_approvals::ToolApprovalRiskLevel::Medium,
+                action_hash: &hash,
+                created_at: "2026-12-25T00:00:00Z",
+                expires_at: "2026-12-25T01:00:00Z",
+            },
+        );
+        assert!(matches!(
+            missing_session_approval,
+            Err(DbError::NotFound {
+                code: "session_not_found",
+                ..
+            })
+        ));
+        assert!(
+            db.list_session_tool_approvals(
+                Some("no-such-session"),
+                Some("pending"),
+                "2026-12-25T00:00:01Z",
+            )
+            .expect("list missing session approvals")
+            .is_empty()
+        );
+
+        let missing_inbox_event = RealtimeEvent {
+            seq: 5,
+            event_type: "inbox.created".to_string(),
+            bot_id: None,
+            session_id: None,
+            payload: json!({
+                "item": {
+                    "id": "inbox-missing-1",
+                    "kind": "question",
+                    "notify": "needs_you",
+                    "sessionId": "no-such-session"
+                }
+            }),
+        };
+        assert!(
+            notice_for(&db, &missing_inbox_event)
+                .expect("notice_for missing session inbox")
+                .is_none()
+        );
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET deleted_at = '2026-12-25T00:00:00Z' WHERE id = ?1",
+                [active.id.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("soft delete session");
+
+        let deleted_session_approval = db.create_session_tool_approval_unless_estopped(
+            &af_desk_db::session_tool_approvals::CreateSessionToolApprovalInput {
+                approval_id: "appr-deleted-1",
+                session_id: &active.id,
+                turn_id: "turn-1",
+                provider: provider_id,
+                request_id: "req-deleted-1",
+                tool_name: "Bash",
+                tool_input: &input,
+                risk_level: af_desk_db::session_tool_approvals::ToolApprovalRiskLevel::Medium,
+                action_hash: &hash,
+                created_at: "2026-12-25T00:00:00Z",
+                expires_at: "2026-12-25T01:00:00Z",
+            },
+        );
+        assert!(matches!(
+            deleted_session_approval,
+            Err(DbError::NotFound {
+                code: "session_not_found",
+                ..
+            })
+        ));
+
+        let deleted_inbox_event = RealtimeEvent {
+            seq: 6,
+            event_type: "inbox.created".to_string(),
+            bot_id: None,
+            session_id: None,
+            payload: json!({
+                "item": {
+                    "id": "inbox-deleted-1",
+                    "kind": "question",
+                    "notify": "needs_you",
+                    "sessionId": active.id
+                }
+            }),
+        };
+        assert!(
+            notice_for(&db, &deleted_inbox_event)
+                .expect("notice_for soft-deleted session inbox")
+                .is_none()
+        );
+
+        let broken_db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open broken db");
+        broken_db
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TABLE sessions;")?;
+                Ok(())
+            })
+            .expect("drop sessions table");
+        let broken_inbox_event = RealtimeEvent {
+            seq: 7,
+            event_type: "inbox.created".to_string(),
+            bot_id: None,
+            session_id: None,
+            payload: json!({
+                "item": {
+                    "id": "inbox-broken-1",
+                    "kind": "question",
+                    "notify": "needs_you",
+                    "sessionId": active.id
+                }
+            }),
+        };
+        assert!(
+            notice_for(&broken_db, &broken_inbox_event).is_err(),
+            "DB error must fail closed instead of sending push notice"
         );
     }
 }

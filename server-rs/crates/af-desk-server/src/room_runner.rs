@@ -4069,6 +4069,17 @@ async fn execute_room_chain(
         return;
     }
     if active_members.is_empty() {
+        halt_room_with_guard(
+            runtime,
+            &req.room_id,
+            json!({
+                "expectedChainId": expected_chain_id,
+                "expectedTurnSeq": initial_snapshot.turn_seq,
+                "state": "HALTED_LOOP",
+                "reason": "room_member_unavailable"
+            }),
+        )
+        .await;
         return;
     }
 
@@ -4080,6 +4091,17 @@ async fn execute_room_chain(
     ): (bool, Option<Vec<String>>, String, String) = match &req.reply_target {
         RoomReplyTarget::Bot(target_id) => {
             if !active_members.iter().any(|id| id == target_id) {
+                halt_room_with_guard(
+                    runtime,
+                    &req.room_id,
+                    json!({
+                        "expectedChainId": expected_chain_id,
+                        "expectedTurnSeq": initial_snapshot.turn_seq,
+                        "state": "HALTED_LOOP",
+                        "reason": "room_target_unavailable"
+                    }),
+                )
+                .await;
                 return;
             }
             (
@@ -5180,6 +5202,23 @@ async fn execute_room_chain(
                                             effective_max_hops = active_members.len().max(1);
                                         }
                                         _ => {
+                                            if room_mention_rejection(
+                                                &steered_content,
+                                                &active_bots,
+                                            )
+                                            .is_some()
+                                            {
+                                                halt_room_with_guard(
+                                                    runtime,
+                                                    &req.room_id,
+                                                    json!({
+                                                        "reason": "room_target_unavailable",
+                                                        "expectedChainId": expected_chain_id,
+                                                    }),
+                                                )
+                                                .await;
+                                                return;
+                                            }
                                             let (mentioned_bots, cleaned_task) =
                                                 resolve_room_mentioned_bots(
                                                     &steered_content,
@@ -8459,6 +8498,98 @@ mod tests {
             "disabled turn must not create room workspace dir"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sole_paused_bot_halts_turn_active_room_before_runner_starts() {
+        let dir =
+            std::env::temp_dir().join(format!("af-room-sole-paused-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        db.create_bot(&json!({
+            "botId": "bot-sole",
+            "slug": "bot-sole",
+            "displayName": "Sole Bot",
+            "role": "reviewer",
+            "agentHarness": "claude",
+            "model": "claude-test-model",
+            "instructionsMd": "Review."
+        }))
+        .expect("create sole bot");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-prestart-paused",
+            "name": "Prestart Paused",
+            "mode": "coordinator",
+            "members": ["bot-sole"],
+            "coordinatorBotId": "bot-sole",
+            "autoRun": false
+        }))
+        .expect("create room");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO p4_room_chains (
+                    chain_id, room_id, root_principal, taint, authority_ceiling,
+                    hop, tokens_used, status, created_at, max_hops, token_budget,
+                    bot_visit_counts_json, seen_edges_json, seen_briefs_json
+                 ) VALUES (
+                    'chain-prestart-1', 'room-prestart-paused', 'owner', 0, 3,
+                    0, 0, 'active', 1, 6, 50000,
+                    '{}', '[]', '[]'
+                 )",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE p4_rooms
+                 SET state = 'TURN_ACTIVE', active_chain_id = 'chain-prestart-1', turn_owner = NULL
+                 WHERE room_id = 'room-prestart-paused'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("mark room TURN_ACTIVE");
+        db.update_bot("bot-sole", &json!({ "state": "paused" }))
+            .expect("pause sole bot before runner start");
+
+        let runtime = RoomRunnerRuntime {
+            db: Arc::clone(&db),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        let req = RoomRunRequest {
+            room_id: "room-prestart-paused".to_string(),
+            chain_id: Some("chain-prestart-1".to_string()),
+            trigger_message_id: None,
+            trigger_content: "hello".to_string(),
+            explicit_target_bot_id: None,
+            reply_target: RoomReplyTarget::Auto,
+            deep_drill: false,
+            owner_initiated: true,
+            elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            initiator_kind: UsageInitiatorKind::Owner,
+        };
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let (activity_tx, _activity_rx) = tokio::sync::watch::channel(0u64);
+        execute_room_chain(
+            &runtime,
+            &req,
+            "run-prestart-1",
+            &mut cancel_rx,
+            &activity_tx,
+            None,
+        )
+        .await;
+
+        let after = db.get_p4_room("room-prestart-paused").expect("reload room");
+        assert_eq!(after["state"], "HALTED_LOOP", "{after}");
+        assert_eq!(after["haltReason"], "room_member_unavailable", "{after}");
+        assert!(after["turnOwner"].is_null(), "{after}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

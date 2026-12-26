@@ -10942,12 +10942,6 @@ pub fn spawn_session_turn_with_provenance(
                     d.confirm_session_login(&login_sid, provider.id())
                 })
                 .await;
-                let sid_clear_manual = session.id.clone();
-                let _ = run_db(&db, move |d| {
-                    let _ = d.clear_session_manual_compact_handoff_pending(&sid_clear_manual)?;
-                    Ok(())
-                })
-                .await;
                 let compact_boundary = output
                     .usage
                     .as_ref()

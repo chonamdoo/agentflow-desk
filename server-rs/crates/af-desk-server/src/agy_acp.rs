@@ -3793,6 +3793,8 @@ where
                 .find(|value| value.eq_ignore_ascii_case(DEFAULT_MODE_ID))
                 .cloned()
             {
+                let prev_thought_level = state.active_thought_level.take();
+                let prev_thought_levels = state.active_thought_levels.take();
                 let outcome = apply_config_option_if_changed(
                     conn,
                     state,
@@ -3802,9 +3804,24 @@ where
                     &default_opt,
                 )
                 .await?;
-                if matches!(outcome, ConfigOptionOutcome::Updated) {
-                    conn.drain_buffered_notifications(state).await?;
-                    current_level = state.active_thought_level.clone();
+                match outcome {
+                    ConfigOptionOutcome::Updated => {
+                        conn.drain_buffered_notifications(state).await?;
+                        current_level = state.active_thought_level.clone();
+                    }
+                    ConfigOptionOutcome::Unchanged => {
+                        if state.active_thought_level.is_none() {
+                            state.active_thought_level = prev_thought_level;
+                        }
+                        if state.active_thought_levels.is_none() {
+                            state.active_thought_levels = prev_thought_levels;
+                        }
+                    }
+                    ConfigOptionOutcome::Rejected => {
+                        return Err(AcpFailure::Protocol(format!(
+                            "Antigravity 재개 세션의 모델을 기본 모델({default_opt})로 되돌리지 못했습니다"
+                        )));
+                    }
                 }
             } else if let Some(default_direct) =
                 available_model_ids(&opened.setup).and_then(|ids| {
@@ -3817,6 +3834,8 @@ where
                     .clone()
                     .or_else(|| direct_model_current_value(&opened.setup));
                 if current_direct.as_deref() != Some(default_direct.as_str()) {
+                    state.active_thought_level = None;
+                    state.active_thought_levels = None;
                     let resp = conn
                         .request(
                             "session/set_model",
@@ -12395,6 +12414,199 @@ for line in sys.stdin:
             !stuck_log
                 .iter()
                 .any(|msg| msg["method"] == "session/prompt")
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_default_model_reject_aborts_and_success_resets_thought_level() {
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let reject_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let mut log = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                log.push(msg.clone());
+                let method = msg["method"].as_str().unwrap_or_default().to_string();
+                let id = msg["id"].clone();
+                let reply = match method.as_str() {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                        }
+                    }),
+                    "session/resume" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "resumed-reject-model",
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [{ "id": "default" }]
+                            },
+                            "configOptions": [
+                                {
+                                    "id": "model",
+                                    "currentValue": "gemini-3.8-flash",
+                                    "options": [
+                                        { "value": "default" },
+                                        { "value": "gemini-3.8-flash" }
+                                    ]
+                                }
+                            ]
+                        }
+                    }),
+                    "session/set_config_option" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "model switch rejected" }
+                    }),
+                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                if agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            log
+        });
+        let mut reject_plan = plan(ToolProfile::WriteWorker);
+        reject_plan.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
+        reject_plan.resume_session_id = Some("resumed-reject-model".to_string());
+        reject_plan.model = None;
+        let noop_progress: fn(CliProgressSignal) = |_| {};
+        let mut reject_state = TurnState::new(
+            reject_plan.tool_profile,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            noop_progress,
+        );
+        reject_state.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
+        let mut reject_conn =
+            AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+        let reject_outcome =
+            drive_turn(&mut reject_conn, &mut reject_state, &reject_plan, "/tmp").await;
+        drop(reject_conn);
+        let reject_log = reject_task.await.expect("reject agent task");
+        assert!(reject_outcome.is_err(), "rejected default reset must abort");
+        assert!(
+            !reject_log
+                .iter()
+                .any(|msg| msg["method"] == "session/prompt"),
+            "prompt must not be sent after rejected default model reset: {reject_log:?}"
+        );
+
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let effort_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let mut log = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                log.push(msg.clone());
+                let method = msg["method"].as_str().unwrap_or_default().to_string();
+                let id = msg["id"].clone();
+                let reply = match method.as_str() {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                        }
+                    }),
+                    "session/resume" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "resumed-reset-effort",
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [{ "id": "default" }]
+                            },
+                            "configOptions": [
+                                {
+                                    "id": "model",
+                                    "currentValue": "gemini-3.8-flash",
+                                    "options": [
+                                        { "value": "default" },
+                                        { "value": "gemini-3.8-flash" }
+                                    ]
+                                },
+                                {
+                                    "id": "thought_level",
+                                    "currentValue": "high",
+                                    "options": [
+                                        { "value": "low" },
+                                        { "value": "high" }
+                                    ]
+                                }
+                            ]
+                        }
+                    }),
+                    "session/set_config_option" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "configOptions": [
+                                {
+                                    "id": msg["params"]["configId"],
+                                    "currentValue": msg["params"]["value"]
+                                }
+                            ]
+                        }
+                    }),
+                    "session/prompt" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                if agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            log
+        });
+        let mut effort_plan = plan(ToolProfile::WriteWorker);
+        effort_plan.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
+        effort_plan.resume_session_id = Some("resumed-reset-effort".to_string());
+        effort_plan.model = None;
+        effort_plan.effort = Some("high".to_string());
+        let mut effort_state = TurnState::new(
+            effort_plan.tool_profile,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            noop_progress,
+        );
+        effort_state.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
+        let mut effort_conn =
+            AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+        let effort_outcome =
+            drive_turn(&mut effort_conn, &mut effort_state, &effort_plan, "/tmp").await;
+        drop(effort_conn);
+        let effort_log = effort_task.await.expect("effort agent task");
+        assert_eq!(effort_outcome.ok().as_deref(), Some("end_turn"));
+        assert!(
+            effort_log.iter().any(|msg| {
+                msg["method"] == "session/set_config_option"
+                    && msg["params"]["configId"] == "thought_level"
+                    && msg["params"]["value"] == "high"
+            }),
+            "thought_level must be re-applied after default model reset: {effort_log:?}"
         );
     }
 }

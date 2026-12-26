@@ -222,7 +222,10 @@ pub fn parse_project_default_fields(patch: &Value) -> Result<ParsedProjectDefaul
         Some(Value::Null) => Some(None),
         Some(Value::String(raw)) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.len() > 200 || trimmed.chars().any(char::is_control) {
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 200
+                || trimmed.chars().any(char::is_control)
+            {
                 return Err(DbError::InvalidInput {
                     code: "invalid_default_model",
                     message:
@@ -6362,6 +6365,17 @@ mod automation_actor_tests {
         assert_eq!(updated.default_effort.as_deref(), Some("high"));
 
         let long_model = "m".repeat(201);
+        let multibyte_ok = "가".repeat(67);
+        let multibyte_200 = "가".repeat(200);
+        let multibyte_201 = "가".repeat(201);
+        for ok_model in [multibyte_ok.as_str(), multibyte_200.as_str()] {
+            let mb_updated = db
+                .update_project(&project.id, &json!({ "defaultModel": ok_model }))
+                .expect("multibyte model <= 200 chars must succeed");
+            assert_eq!(mb_updated.default_model.as_deref(), Some(ok_model));
+        }
+        db.update_project(&project.id, &json!({ "defaultModel": "  model-v1  " }))
+            .expect("restore model-v1");
         for (patch, expected_code) in [
             (
                 json!({ "defaultProvider": "unknown-xyz" }),
@@ -6376,6 +6390,10 @@ mod automation_actor_tests {
             ),
             (
                 json!({ "defaultModel": long_model }),
+                "invalid_default_model",
+            ),
+            (
+                json!({ "defaultModel": multibyte_201 }),
                 "invalid_default_model",
             ),
             (json!({ "defaultModel": 42 }), "invalid_default_model"),
