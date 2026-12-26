@@ -71,6 +71,8 @@ import { useWindowWidth } from "@/lib/viewport";
 import { resolveSidebarWidth } from "@/stores/layout";
 
 function CodingWorkflowSettingsCard() {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const projects = useSnapshotData((s) => s.projects, []);
   const afProjects = useSnapshotData((s) => s.af?.projects, []);
   const activeProjects = projects.filter((p) => !p.archivedAt);
@@ -87,22 +89,30 @@ function CodingWorkflowSettingsCard() {
 
   return (
     <SettingsSection
-      title="코딩 작업 흐름"
-      description="저장소별 코딩 작업 단계와 분기 조건을 확인하고 사용자 정의 작업 흐름을 편집합니다."
+      title={isKo ? "코딩 작업 흐름" : "Coding workflows"}
+      description={
+        isKo
+          ? "저장소별 코딩 작업 단계와 분기 조건을 확인하고 사용자 정의 작업 흐름을 편집합니다."
+          : "Inspect coding steps and branch conditions per repository and edit custom workflows."
+      }
       testId="settings-coding-workflow-card"
     >
       <SettingRow
-        label="작업 흐름 편집"
-        help="변경한 작업 흐름은 다음 작업부터 적용되며 실행 중인 작업에는 영향을 주지 않습니다."
+        label={isKo ? "작업 흐름 편집" : "Edit workflows"}
+        help={
+          isKo
+            ? "변경한 작업 흐름은 다음 작업부터 적용되며 실행 중인 작업에는 영향을 주지 않습니다."
+            : "Changes apply to the next run and do not affect tasks already in progress."
+        }
       >
         <div className="flex flex-wrap items-center gap-2">
           {projectOptions.length > 1 && (
             <select
-              aria-label="작업 흐름 대상 프로젝트"
+              aria-label={isKo ? "작업 흐름 대상 프로젝트" : "Workflow target project"}
               data-testid="settings-workflow-project-select"
               value={targetProjectId}
               onChange={(e) => setSelectedProjectId(e.target.value)}
-              className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              className="in nara-focus-inset h-8 px-2.5 text-xs outline-none"
             >
               {projectOptions.map((project) => (
                 <option key={project.id} value={project.id}>
@@ -120,7 +130,7 @@ function CodingWorkflowSettingsCard() {
             onClick={() => setWorkflowOpen(true)}
           >
             <GitBranch className="mr-1.5 size-3.5" />
-            작업 흐름 편집
+            {isKo ? "작업 흐름 편집" : "Edit workflows"}
           </Button>
         </div>
       </SettingRow>
@@ -613,7 +623,7 @@ export function SettingsPage({
                       },
                       "data-section": s.id,
                       className:
-                        "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
+                        "set-row nara-focus-inset ds-press hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]",
                     } as const;
                     const content = (
                       <>

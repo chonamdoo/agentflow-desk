@@ -36,6 +36,7 @@ import {
   type KillSwitchMode,
   type KillSwitchRequestInit,
   KillSwitchResponse,
+  type PipelineStep,
   ProjectStopSetting,
   type PutVisionRequest,
   PutVisionResponse,
@@ -358,7 +359,17 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   return parsed.success ? parsed.data : null;
 }
 
-function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
+export type AdaptedFactoryItemResponse = FactoryItemResponse & { serverStep?: PipelineStep };
+
+export function getFactoryItemServerStep(
+  data: FactoryItemResponse | undefined,
+): PipelineStep | undefined {
+  if (!data || !("serverStep" in data)) return undefined;
+  const candidate = (data as AdaptedFactoryItemResponse).serverStep;
+  return typeof candidate === "string" ? candidate : undefined;
+}
+
+export function adaptFactoryItemResponse(raw: unknown): AdaptedFactoryItemResponse {
   const whole = FactoryItemResponse.safeParse(
     isRecord(raw) && isRecord(raw.item)
       ? {
@@ -383,7 +394,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
   const type = WorkType.safeParse(state.work_type);
   const spotCheck = SpotCheck.safeParse(state.spotCheck);
   const followUps = z.array(FactoryFollowUp).safeParse(state.followUps);
-  return FactoryItemResponse.parse({
+  const parsed = FactoryItemResponse.parse({
     item: {
       ...work,
       projectId: raw.projectId,
@@ -414,6 +425,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
     stageDurations: raw.stageDurations,
     totalDurationMs: raw.totalDurationMs,
   });
+  return { ...parsed, serverStep: work.step };
 }
 
 function adaptRustSpotCheckEntry(raw: unknown): SpotCheckEntry | null {
