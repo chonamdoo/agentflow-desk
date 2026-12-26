@@ -149,23 +149,31 @@ public struct ContextUsageDetailPanel: View {
                 }
 
                 if isStale {
-                    InlineNotice(
-                        tone: .needs,
-                        icon: "exclamationmark.triangle",
-                        title: "이전 사용량 표시 중",
-                        detail: "새로고침하지 못해 마지막으로 확인된 사용량을 표시합니다."
+                    NaraNote(
+                        message: "이전 사용량 표시 중",
+                        reason: "새로고침하지 못해 마지막으로 확인된 사용량을 표시합니다.",
+                        tone: .offline
                     )
                 }
 
                 if !usage.isObserved {
-                    InlineNotice(
-                        tone: .idle,
-                        icon: "questionmark.circle",
-                        title: "사용량 미확인",
-                        detail: "제공자가 현재 턴의 토큰 사용량을 아직 보고하지 않았습니다. 0 토큰과 구별됩니다."
+                    NaraNote(
+                        message: "사용량 미확인",
+                        reason: "제공자가 현재 턴의 토큰 사용량을 아직 보고하지 않았습니다. 0 토큰과 구별됩니다.",
+                        tone: .neutral
                     )
                     .accessibilityIdentifier("context-usage-unknown-notice")
                 }
+
+                NaraNum(
+                    label: "대화 문맥",
+                    value: usage.isObserved ? usage.percent.map { $0.formatted(.number.precision(.fractionLength(0))) } : nil,
+                    unit: usage.isObserved && usage.percent != nil ? "%" : nil,
+                    comparison: usage.contextWindowTokens.map { "전체 \($0.formatted()) 토큰" },
+                    ratio: usage.isObserved ? usage.percent.map { $0 / 100 } : nil,
+                    sampledAt: isStale ? "이전 값 표시 중" : nil,
+                    failed: false
+                )
 
                 VStack(spacing: AgentFlowSpace.u2) {
                     LabeledContent("사용한 토큰", value: usage.isObserved ? (usage.usedTokens?.formatted() ?? "—") : "미확인")
@@ -335,12 +343,16 @@ public struct ContextUsageDetailPanel: View {
                         }
 
                         if let notice = actionController.noticeMessage {
-                            InlineNotice(tone: .done, icon: "checkmark.circle", title: "압축 정책 반영됨", detail: notice)
+                            NaraNote(message: "압축 정책 반영됨", reason: notice, tone: .neutral)
                         }
                         if let error = actionController.errorMessage {
-                            RefusalNoticeBanner(title: "압축 요청 실패", detail: error) {
-                                actionController.errorMessage = nil
-                            }
+                            NaraNote(
+                                message: "압축 요청 실패",
+                                reason: error,
+                                tone: .failed,
+                                actionTitle: NaraCopy.closeAction,
+                                onAction: { actionController.errorMessage = nil }
+                            )
                         }
                     }
                     .padding(AgentFlowSpace.u3)
@@ -350,6 +362,7 @@ public struct ContextUsageDetailPanel: View {
             }
             .padding(AgentFlowSpace.u4)
         }
+        .interactiveDismissDisabled(actionController.isMutating)
         .onChange(of: scope) { _, nextScope in
             pendingCompactScope = nil
             actionController.resetForConnectionChange(scope: nextScope)
@@ -359,15 +372,18 @@ public struct ContextUsageDetailPanel: View {
                 thresholdDraft = String(nextPct)
             }
         }
-        .alert(
-            "이 대화의 문맥을 압축할까요?",
-            isPresented: Binding(
-                get: { pendingCompactScope != nil },
-                set: { if !$0 { pendingCompactScope = nil } }
-            ),
-            presenting: pendingCompactScope
-        ) { capturedScope in
-            Button("지금 압축") {
+        .naraManagedAlert(
+            model: pendingCompactScope.map { _ in
+                NaraAlertModel(
+                    id: "composer-compact-confirm",
+                    title: "이 대화의 문맥을 압축할까요?",
+                    message: "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요.",
+                    primaryLabel: "지금 압축",
+                    secondaryLabel: "취소"
+                )
+            },
+            onPrimary: {
+                guard let capturedScope = pendingCompactScope else { return }
                 pendingCompactScope = nil
                 Task {
                     let ok = await actionController.compactNow(
@@ -379,13 +395,11 @@ public struct ContextUsageDetailPanel: View {
                     )
                     if ok { onRefreshUsage() }
                 }
-            }
-            Button("취소", role: .cancel) {
+            },
+            onSecondary: {
                 pendingCompactScope = nil
             }
-        } message: { _ in
-            Text("다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요.")
-        }
+        )
     }
 }
 
@@ -397,6 +411,7 @@ struct ComposerUsageButton: View {
     let canMutate: Bool
     let mutationDisabledReason: String?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Binding private var state: ComposerUsageState
     @State private var expanded = false
     @State private var refresh = 0
@@ -432,8 +447,10 @@ struct ComposerUsageButton: View {
                 let usage = reading.usage
                 let label = usage.percent.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "미확인"
                 Button {
-                    expanded = true
-                    refresh += 1
+                    if NaraSheetSlotHelper.acquire(id: "composer-usage-sheet", coordinator: sheetCoordinator) {
+                        expanded = true
+                        refresh += 1
+                    }
                 } label: {
                     HStack(spacing: AgentFlowSpace.u1) {
                         ZStack {
@@ -463,18 +480,28 @@ struct ComposerUsageButton: View {
                 .accessibilityLabel("컨텍스트")
                 .accessibilityValue(reading.stale ? "이전 사용량 · \(label)" : label)
                 .accessibilityIdentifier("composer-usage")
-                .popover(isPresented: $expanded) {
-                    ContextUsageDetailPanel(
-                        scope: scope,
-                        usage: usage,
-                        isStale: reading.stale,
-                        busy: busy,
-                        canMutate: canMutate,
-                        mutationDisabledReason: mutationDisabledReason,
-                        compactionRepository: compactionRepository,
-                        onRefreshUsage: { refresh += 1 }
-                    )
-                    .frame(idealWidth: AgentFlowComponentSize.composerPanel, idealHeight: 420)
+                .sheet(
+                    isPresented: $expanded,
+                    onDismiss: { NaraSheetSlotHelper.release(id: "composer-usage-sheet", coordinator: sheetCoordinator) }
+                ) {
+                    NaraSheet(
+                        title: "대화 문맥",
+                        onClose: {
+                            NaraSheetSlotHelper.release(id: "composer-usage-sheet", coordinator: sheetCoordinator)
+                            expanded = false
+                        }
+                    ) {
+                        ContextUsageDetailPanel(
+                            scope: scope,
+                            usage: usage,
+                            isStale: reading.stale,
+                            busy: busy,
+                            canMutate: canMutate,
+                            mutationDisabledReason: mutationDisabledReason,
+                            compactionRepository: compactionRepository,
+                            onRefreshUsage: { refresh += 1 }
+                        )
+                    }
                     .presentationDetents([.medium, .large])
                 }
             } else {
@@ -484,7 +511,11 @@ struct ComposerUsageButton: View {
         }
         .onChange(of: scope) { _, _ in
             expanded = false
+            NaraSheetSlotHelper.release(id: "composer-usage-sheet", coordinator: sheetCoordinator)
             state.resetForConnectionChange()
+        }
+        .onDisappear {
+            NaraSheetSlotHelper.release(id: "composer-usage-sheet", coordinator: sheetCoordinator)
         }
         .task(id: RefreshTrigger(scope: scope, busy: busy, refresh: refresh)) {
             guard !busy || expanded || state.current(for: scope) == nil else { return }

@@ -2453,9 +2453,54 @@ public struct MobileSettingsDTO: Codable, Sendable {
     public let allowConversationAccountSwitch: Bool?
 }
 
+public struct CompactionSettingsDTO: Codable, Sendable, Equatable {
+    public let autoCompactThresholdPercent: Int?
+    public let idleCompactEnabled: Bool?
+    public let idleCompactMinUsedPercent: Int?
+
+    public init(
+        autoCompactThresholdPercent: Int? = nil,
+        idleCompactEnabled: Bool? = nil,
+        idleCompactMinUsedPercent: Int? = nil
+    ) {
+        self.autoCompactThresholdPercent = autoCompactThresholdPercent
+        self.idleCompactEnabled = idleCompactEnabled
+        self.idleCompactMinUsedPercent = idleCompactMinUsedPercent
+    }
+}
+
+public struct IdleCompactionPatchRequestDTO: Encodable, Sendable, Equatable {
+    public struct Body: Encodable, Sendable, Equatable {
+        public let idleCompactEnabled: Bool
+        public let idleCompactMinUsedPercent: Int
+
+        public init(idleCompactEnabled: Bool, idleCompactMinUsedPercent: Int) {
+            self.idleCompactEnabled = idleCompactEnabled
+            self.idleCompactMinUsedPercent = idleCompactMinUsedPercent
+        }
+    }
+
+    public let compaction: Body
+
+    public init(enabled: Bool, minUsedPercent: Int) {
+        self.compaction = Body(idleCompactEnabled: enabled, idleCompactMinUsedPercent: minUsedPercent)
+    }
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
     public let mobile: MobileSettingsDTO?
+    public let compaction: CompactionSettingsDTO?
+
+    public init(
+        providers: ProvidersSettingsDTO? = nil,
+        mobile: MobileSettingsDTO? = nil,
+        compaction: CompactionSettingsDTO? = nil
+    ) {
+        self.providers = providers
+        self.mobile = mobile
+        self.compaction = compaction
+    }
 }
 
 public struct ProviderAccountDetailDTO: Decodable, Sendable {
