@@ -1998,15 +1998,17 @@ fn render_provider_accounts_settings_observed_internal(
                         .child(
                             div()
                                 .w_full()
-                                .flex_shrink_0()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
                                 .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .min_w(px(dim::legacy::D120))
+                                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
                                         .max_w_full()
+                                        .overflow_hidden()
+                                        .truncate()
                                         .text_size(px(type_scale::UI))
                                         .line_height(px(type_scale::legacy::LH_17_5))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -2063,7 +2065,9 @@ fn render_provider_accounts_settings_observed_internal(
                         .child(
                             div()
                                 .w_full()
-                                .min_w_0()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .overflow_hidden()
+                                .truncate()
                                 .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(

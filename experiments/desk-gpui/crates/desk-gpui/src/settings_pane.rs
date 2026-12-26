@@ -2638,6 +2638,25 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        self.render_input_box_with_min_w(
+            spec,
+            dim::legacy::D140,
+            palette,
+            is_focused,
+            caret_visible,
+            cx,
+        )
+    }
+
+    fn render_input_box_with_min_w(
+        &self,
+        spec: SettingsInputSpec,
+        min_w: f32,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let field = spec.field;
         let buf = self.composer_for_field(field);
         let is_active = self.active_field == Some(field);
@@ -2645,7 +2664,7 @@ impl SettingsPane {
         div()
             .id(spec.id)
             .w_full()
-            .min_w(px(dim::legacy::D140))
+            .min_w(px(min_w))
             .h(px(component_size::CONTROL_MD))
             .overflow_hidden()
             .rounded(px(radius::MD))
@@ -3374,18 +3393,21 @@ impl SettingsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S1_5U))
-                            .child(div().w(px(space::S9U + space::S9U)).child(self.render_input_box(
-                                SettingsInputSpec {
-                                    id: "settings-global-compaction-input",
-                                    field: SettingsTextField::GlobalCompactionThreshold,
-                                    placeholder: "1~100",
-                                    masked: false,
-                                },
-                                palette,
-                                is_focused,
-                                caret_visible,
-                                cx,
-                            )))
+                            .child(div().w(px(space::S9U + space::S9U)).child(
+                                self.render_input_box_with_min_w(
+                                    SettingsInputSpec {
+                                        id: "settings-global-compaction-input",
+                                        field: SettingsTextField::GlobalCompactionThreshold,
+                                        placeholder: "1~100",
+                                        masked: false,
+                                    },
+                                    space::S9U + space::S9U,
+                                    palette,
+                                    is_focused,
+                                    caret_visible,
+                                    cx,
+                                ),
+                            ))
                             .child(Self::render_action_button(
                                 "settings-global-compaction-apply",
                                 "적용",
@@ -3458,13 +3480,14 @@ impl SettingsPane {
                     .child(
                         div()
                             .w(px(space::S9U + space::S9U))
-                            .child(self.render_input_box(
+                            .child(self.render_input_box_with_min_w(
                                 SettingsInputSpec {
                                     id: "settings-idle-compaction-min-input",
                                     field: SettingsTextField::IdleCompactionMinUsed,
                                     placeholder: "40~90",
                                     masked: false,
                                 },
+                                space::S9U + space::S9U,
                                 palette,
                                 is_focused,
                                 caret_visible,
