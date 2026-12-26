@@ -804,6 +804,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 browserCapabilities: stores.bots.state.browserCapabilitiesByBotId[botId] ?? BotBrowserCapabilities(),
+                browserWallRequest: stores.bots.state.browserWallRequestByBotId[botId],
                 routines: stores.bots.state.routinesByBotId[botId] ?? [],
                 routineBusyIds: stores.bots.state.routineBusyIds,
                 routineError: stores.bots.state.routineError,

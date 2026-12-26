@@ -342,6 +342,7 @@ public struct BotsState: Sendable, Equatable {
     public var botToggleBusyIds: Set<String>
     public var botToggleError: String?
     public var browserCapabilitiesByBotId: [String: BotBrowserCapabilities]
+    public var browserWallRequestByBotId: [String: BrowserWallRequest] = [:]
     public var workflowRuns: [WorkflowRunSummary]
     public var handoffsByRunId: [String: [WorkflowHandoffSummary]]
     public var workflowBusyRunIds: Set<String>
@@ -568,7 +569,8 @@ public enum BotsIntent: Sendable, Equatable {
     case connectorsLoaded([ConnectorHealthSummary])
     case connectorsFailed(String)
     case resolveBrowserWall(botId: String, action: String, runId: String?)
-    case browserWallResolved(botId: String)
+    case browserWallResolved(botId: String, runId: String?)
+    case browserWallFailed(botId: String, runId: String?, message: String)
     case loadResumableSessions
     case resumableSessionsLoaded([ResumableSessionSummary])
     case resumableLoadFailed(String)
@@ -1144,10 +1146,17 @@ public struct BotsReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .resolveBrowserWall(let botId, let action, let runId):
+            guard next.startsWallRequest(botId: botId, runId: runId) else { return ReduceResult(state: next) }
+            next.browserWallRequestByBotId[botId] = BrowserWallRequest(action: action, runId: runId, phase: .sending)
             return ReduceResult(state: next, effects: [.postBrowserWallResolve(botId: botId, action: action, runId: runId)])
 
-        case .browserWallResolved(let botId):
+        case .browserWallResolved(let botId, let runId):
+            next.moveWallRequest(botId: botId, runId: runId, to: .accepted)
             return ReduceResult(state: next, effects: [.fetchBotDetail(botId: botId)])
+
+        case .browserWallFailed(let botId, let runId, let message):
+            next.moveWallRequest(botId: botId, runId: runId, to: .failed(message))
+            return ReduceResult(state: next)
 
         case .loadResumableSessions:
             next.resumableError = nil
@@ -1401,6 +1410,7 @@ public struct BotsReducer: MviReducer {
             next.promptErrors[botId] = nil
             next.routinesByBotId[botId] = nil
             next.browserCapabilitiesByBotId[botId] = nil
+            next.browserWallRequestByBotId[botId] = nil
             next.mcpPreviewByBotId[botId] = nil
             next.botIntegrationsByBotId[botId] = nil
             next.automationsByBotId[botId] = nil

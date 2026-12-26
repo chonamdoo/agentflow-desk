@@ -15,6 +15,7 @@ public struct BotBrowserCardView: View {
     private let botId: String
     private let activity: BotBrowserActivityState
     private let canResolveWall: Bool
+    private let wallRequest: BrowserWallRequest?
     private let loadScreenshot: ((String) async throws -> Data)?
     private let onResolveWall: ((_ action: String, _ runId: String?) -> Void)?
 
@@ -28,12 +29,14 @@ public struct BotBrowserCardView: View {
         botId: String,
         activity: BotBrowserActivityState,
         canResolveWall: Bool,
+        wallRequest: BrowserWallRequest? = nil,
         loadScreenshot: ((String) async throws -> Data)? = nil,
         onResolveWall: ((_ action: String, _ runId: String?) -> Void)? = nil
     ) {
         self.botId = botId
         self.activity = activity
         self.canResolveWall = canResolveWall
+        self.wallRequest = wallRequest
         self.loadScreenshot = loadScreenshot
         self.onResolveWall = onResolveWall
     }
@@ -173,6 +176,11 @@ public struct BotBrowserCardView: View {
                 wallPostponed = false
             }
         }
+        .onChange(of: wallRequest?.failureMessage) { _, failure in
+            if failure != nil {
+                wallPostponed = false
+            }
+        }
         .sheet(isPresented: $isPreviewSheetPresented) {
             screenshotPreviewSheet(palette: palette)
         }
@@ -264,6 +272,8 @@ public struct BotBrowserCardView: View {
 
     private func wallBanner(_ wall: BotBrowserWallAlert, palette: AgentFlowPalette) -> some View {
         let wallShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        let request = wallRequest?.runId == wall.runId ? wallRequest : nil
+        let locked = !canResolveWall || onResolveWall == nil || request?.blocksAnswer == true
         return HStack(spacing: 0) {
             Rectangle()
                 .fill(palette.ember)
@@ -294,23 +304,29 @@ public struct BotBrowserCardView: View {
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if let failure = request?.failureMessage {
+                    InlineNotice(tone: .failed, title: "요청을 처리하지 못했어요", detail: failure)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("bot-browser-wall-failure")
+                }
+
                 Button {
                     onResolveWall?("finish", wall.runId)
                 } label: {
-                    Text("작업 끝내기").frame(maxWidth: .infinity)
+                    Text(wallLabel("finish", request, idle: "작업 끝내기", sending: "끝내는 중…", accepted: "작업을 끝냈어요")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
-                .disabled(!canResolveWall || onResolveWall == nil)
+                .disabled(locked)
                 .accessibilityIdentifier("bot-browser-wall-finish")
 
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button {
                         onResolveWall?("abort", wall.runId)
                     } label: {
-                        Text("그만두기").frame(maxWidth: .infinity)
+                        Text(wallLabel("abort", request, idle: "그만두기", sending: "그만두는 중…", accepted: "그만뒀어요")).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .disabled(!canResolveWall || onResolveWall == nil)
+                    .disabled(locked)
                     .accessibilityIdentifier("bot-browser-wall-abort")
 
                     Button {
@@ -330,6 +346,17 @@ public struct BotBrowserCardView: View {
         .overlay(wallShape.strokeBorder(palette.ember.opacity(0.45), lineWidth: AgentFlowBorder.hairline))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("bot-browser-wall-banner")
+    }
+
+    private func wallLabel(
+        _ action: String, _ request: BrowserWallRequest?, idle: String, sending: String, accepted: String
+    ) -> String {
+        guard let request, request.action == action else { return idle }
+        switch request.phase {
+        case .sending: return sending
+        case .accepted: return accepted
+        case .failed: return idle
+        }
     }
 
     private func screenshotPreviewSheet(palette: AgentFlowPalette) -> some View {

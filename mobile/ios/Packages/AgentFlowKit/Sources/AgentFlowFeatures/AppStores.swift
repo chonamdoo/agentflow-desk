@@ -714,10 +714,10 @@ public final class AppStores {
                 case .postBrowserWallResolve(let botId, let action, let runId):
                     do {
                         try await botRepo.resolveBrowserWall(botId: botId, action: action, runId: runId)
-                        dispatch(.browserWallResolved(botId: botId))
+                        dispatch(.browserWallResolved(botId: botId, runId: runId))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(Self.errorMessage(error))"))
+                        dispatch(.browserWallFailed(botId: botId, runId: runId, message: Self.errorMessage(error)))
                     }
                 case .fetchResumableSessions:
                     do {
