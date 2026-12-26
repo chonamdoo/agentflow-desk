@@ -2,6 +2,7 @@ import type { SnapshotProviderDescriptor } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useSuggestions } from "@/components/composer/use-suggestions";
 import { ProviderDiagnosticsSection } from "@/components/settings/provider-diagnostics";
@@ -133,6 +134,7 @@ describe("D24 dynamic provider parity across diagnostics, suggestions, and price
 
   it("PricesDialog defaults to the first snapshot provider and keeps cleared input empty without saving", async () => {
     const saveSpy = vi.spyOn(mockUsageApi, "saveSettings");
+    const errorSpy = vi.spyOn(toast, "error");
     const view = renderWithClient(<PricesDialog />, createMockClient());
     act(() => {
       view.queryClient.setQueryData(snapshotKey, { providers: [FUTURE_PROVIDER] });
@@ -149,5 +151,6 @@ describe("D24 dynamic provider parity across diagnostics, suggestions, and price
     await waitFor(() => expect(saveButton.disabled).toBe(false));
     fireEvent.click(saveButton);
     expect(saveSpy).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith("Enter a provider id");
   });
 });
