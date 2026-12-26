@@ -216,6 +216,38 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertEqual(tfResult, .failure(.unconfiguredFeed))
     }
 
+    @MainActor
+    func testAppUpdateStoreFactoryWiresCacheBypassLookupCheckerEndToEnd() async throws {
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let publishedJSON = Data(#"{"resultCount":1,"results":[{"bundleId":"app.agentflow.ios","version":"1.2.0","releaseNotes":"Fix"}]}"#.utf8)
+        let checker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { request in
+                XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+                return (200, publishedJSON)
+            }
+        )
+        let suiteName = "app-update-factory-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppUpdateStoreFactory.make(
+            installed: installed,
+            checker: checker,
+            defaults: defaults
+        )
+        store.send(.check(isOnline: true))
+        for _ in 0..<50 {
+            if case .available(let snapshot) = store.state.phase {
+                XCTAssertEqual(snapshot.latestVersion, "1.2.0")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("Expected .available(1.2.0) from AppUpdateStoreFactory.make, got \(store.state.phase)")
+    }
+
     #if os(macOS)
     @MainActor
     func testCaptureAppUpdateCardSnapshotsIfRequested() throws {

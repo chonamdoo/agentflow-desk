@@ -756,6 +756,7 @@ public struct AppStoreLookupUpdateChecker: AppUpdateChecker {
         }
 
         var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
