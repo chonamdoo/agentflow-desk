@@ -3,9 +3,20 @@ package com.agentflow.mobile
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalCursorBlinkEnabled
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
@@ -28,7 +39,9 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -60,9 +73,8 @@ import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.ConversationFilter
+import com.agentflow.mobile.ui.screens.ProjectAddFormContent
 import com.agentflow.mobile.ui.screens.ProjectDrawer
-import com.agentflow.mobile.ui.screens.ProjectEditor
-import com.agentflow.mobile.ui.screens.ProjectForm
 import com.agentflow.mobile.ui.screens.ProjectListFilter
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
@@ -528,24 +540,41 @@ class NaraProjectsAndBotsTest {
         var conflict by mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null)
         var hostView: View? = null
         compose.setContent {
-            AgentFlowTheme(darkTheme = darkTheme) {
-                hostView = LocalView.current.rootView
-                ProjectEditor(
-                    form = ProjectForm.ADD,
-                    project = null,
-                    session = null,
-                    writable = true,
-                    busy = false,
-                    error = null,
-                    onModels = { Result.success(emptyList()) },
-                    loadVision = { Result.success("") },
-                    onClose = {},
-                    submit = {},
-                    onCreateEmptyProject = {},
-                    emptyProjectConflict = conflict,
-                    onOpenExistingProject = {},
-                    onEmptyNameChange = {},
-                )
+            CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                AgentFlowTheme(darkTheme = darkTheme) {
+                    val tokens = AgentFlowTokens.colors
+                    hostView = LocalView.current.rootView
+                    Surface(color = tokens.s1, modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(AgentFlowSpacing.s4u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+                        ) {
+                            Text(
+                                text = "프로젝트 추가",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = tokens.fg,
+                            )
+                            ProjectAddFormContent(
+                                input = if (conflict != null) "demo" else "",
+                                onInputChange = {},
+                                path = "",
+                                onPathChange = {},
+                                writable = true,
+                                busy = false,
+                                busyEmptyProject = false,
+                                validLocalPath = false,
+                                error = null,
+                                emptyProjectConflict = conflict,
+                                onCreateEmptyProject = {},
+                                onOpenExistingProject = {},
+                                onAddLocalProject = {},
+                            )
+                            TextButton(onClick = {}, modifier = Modifier.fillMaxWidth()) {
+                                Text("취소")
+                            }
+                        }
+                    }
+                }
             }
         }
         fun savePng(fileName: String) {
