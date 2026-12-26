@@ -8,6 +8,7 @@ import type { SwarmBatchDetail } from "@/lib/api/feature-apis";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
+import { latestFollowups } from "@/lib/transcript/timeline";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -255,7 +256,7 @@ describe("ThreadView follow-up visibility", () => {
   });
 
   it("hides follow-up suggestion when transcript has an in-progress approval_request", async () => {
-    await setupThread({
+    const { session } = await setupThread({
       id: "s-followups-approval",
       extraItems: [
         {
@@ -270,6 +271,11 @@ describe("ThreadView follow-up visibility", () => {
       ],
     });
     await screen.findByLabelText("Message");
+    await screen.findByTestId("transcript-scroll");
+    await waitFor(() => {
+      const t = useTranscriptsStore.getState().byId[session.id];
+      expect(t && latestFollowups(t, `th-${session.id}`)?.length).toBeGreaterThan(0);
+    });
     expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
   });
 
@@ -359,6 +365,20 @@ describe("ThreadView follow-up visibility", () => {
             createdAt: TS,
             updatedAt: TS,
             item: {
+              id: "m-pm",
+              kind: "assistant_message",
+              status: "completed",
+              text: "PM reply rendered",
+            },
+          },
+          {
+            sessionId: session.id,
+            threadId,
+            turnId: "t-1",
+            position: 1,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
               id: "f-pm",
               kind: "followups",
               status: "completed",
@@ -374,7 +394,12 @@ describe("ThreadView follow-up visibility", () => {
     renderWithClient(<RoleChat kind="pm" projectId={projectId} empty={() => null} />, client, {
       withRouter: true,
     });
+    await screen.findByTestId("transcript-scroll");
     await screen.findByTestId("swarm-batches-panel");
+    await waitFor(() => {
+      const t = useTranscriptsStore.getState().byId[session.id];
+      expect(t && latestFollowups(t, threadId)?.length).toBeGreaterThan(0);
+    });
     expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
   });
 
@@ -435,6 +460,20 @@ describe("ThreadView follow-up visibility", () => {
             createdAt: TS,
             updatedAt: TS,
             item: {
+              id: "m-home",
+              kind: "assistant_message",
+              status: "completed",
+              text: "Home reply rendered",
+            },
+          },
+          {
+            sessionId: session.id,
+            threadId,
+            turnId: "t-1",
+            position: 1,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
               id: "f-home",
               kind: "followups",
               status: "completed",
@@ -487,7 +526,12 @@ describe("ThreadView follow-up visibility", () => {
       client,
       { withRouter: true },
     );
+    await screen.findByTestId("transcript-scroll");
     await screen.findByTestId("home-project-candidate-p-a");
+    await waitFor(() => {
+      const t = useTranscriptsStore.getState().byId[session.id];
+      expect(t && latestFollowups(t, threadId)?.length).toBeGreaterThan(0);
+    });
     expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
   });
 });
