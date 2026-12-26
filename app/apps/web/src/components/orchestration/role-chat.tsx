@@ -66,6 +66,7 @@ import {
   useHomeProjectRequestController,
   wasHomeProjectErrorShownInline,
 } from "./home-project-request-controller";
+import { PmWorkTasksPanel } from "./pm-work-tasks-panel";
 import { RoleBadge } from "./role-badge";
 import { SwarmApproval, useHasProposedSwarmBatch } from "./swarm-approval";
 
@@ -833,7 +834,7 @@ export function RoleChat({
               <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
             ) : undefined
           }
-          belowHeader={homeTargetBar}
+          belowHeader={isHome ? homeTargetBar : <PmWorkTasksPanel sessionId={session.id} />}
           checkInterceptSend={isHome ? homeController.checkIntercept : undefined}
           onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}
           onInterceptSend={isHome ? homeController.sendTargeted : undefined}
