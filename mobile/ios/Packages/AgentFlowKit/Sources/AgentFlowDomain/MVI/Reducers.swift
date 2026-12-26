@@ -564,7 +564,6 @@ public enum BotsIntent: Sendable, Equatable {
     case loadTemplates(botId: String?)
     case templatesLoaded(BotTemplatesCatalog)
     case templatesFailed(String)
-    case loadConnectors
     case connectorsLoaded([ConnectorHealthSummary])
     case connectorsFailed(String)
     case resolveBrowserWall(botId: String, action: String, runId: String?)
@@ -618,7 +617,6 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchRooms
     case fetchBotDetail(botId: String)
     case fetchDeliverables(botId: String)
-    case fetchRunDiff(runId: String)
     case dispatchPrompt(
         botId: String,
         prompt: String,
@@ -1126,10 +1124,6 @@ public struct BotsReducer: MviReducer {
             next.templatesLoading = false
             next.templatesError = message
             return ReduceResult(state: next)
-
-        case .loadConnectors:
-            next.connectorsError = nil
-            return ReduceResult(state: next, effects: [.fetchConnectors])
 
         case .connectorsLoaded(let items):
             next.connectors = items

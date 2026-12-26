@@ -3,6 +3,10 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
 import XCTest
+#if os(macOS)
+import AppKit
+import SwiftUI
+#endif
 @testable import AgentFlowFeatures
 
 final class NaraShellAndPartsTests: XCTestCase {
@@ -450,5 +454,92 @@ final class NaraShellAndPartsTests: XCTestCase {
         )
         XCTAssertEqual(mapped.text, "파일 확인해 줘")
         XCTAssertEqual(mapped.attachmentCount, 2)
+    }
+
+    @MainActor
+    func testDiffDetailPreservesWideHorizontalWidthInUnifiedAndSplitModes() {
+        #if os(macOS)
+        let longText = "let veryLongIdentifier = computeSomethingWithManyParametersAndDetailedDiagnostics(first: alphaValue, second: betaValue, third: gammaValue, fourth: deltaValue, fifth: epsilonValue)"
+        let lines = [
+            DiffHunkLine(id: "l1", oldLine: 10, newLine: 10, kind: .context, text: "func runExample() {"),
+            DiffHunkLine(id: "l2", oldLine: 11, newLine: nil, kind: .deletion, text: "    return oldShortValue()"),
+            DiffHunkLine(id: "l3", oldLine: nil, newLine: 11, kind: .addition, text: "    " + longText),
+            DiffHunkLine(id: "l4", oldLine: 12, newLine: 12, kind: .context, text: "}")
+        ]
+        let file = DiffFile(path: "Sources/Example/VeryWideDiffFile.swift", additions: 1, deletions: 1, lines: lines)
+        let run = RunEvidence(
+            runId: "run-1",
+            projectId: "proj-1",
+            title: "Diff 폭 검증",
+            cardState: .needsYou,
+            diffFiles: [file],
+            visualItems: [],
+            pullRequest: nil,
+            actions: []
+        )
+        let card = BoardCard(
+            id: "card-1",
+            title: "Diff 폭 검증",
+            cardState: .needsYou,
+            waitingKind: .human,
+            origin: .afRun(project: "proj-1", run: "run-1"),
+            characterSeed: "diff"
+        )
+        let setter = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        if NSApplication.shared.responds(to: setter) {
+            NSApplication.shared.perform(setter, with: NSNumber(value: true), with: "AXEnhancedUserInterface" as NSString)
+        }
+        defer {
+            if NSApplication.shared.responds(to: setter) {
+                NSApplication.shared.perform(setter, with: NSNumber(value: false), with: "AXEnhancedUserInterface" as NSString)
+            }
+        }
+        for layout in [DiffLayout.unified, DiffLayout.split] {
+            let state = EvidenceState(card: card, evidence: run, layout: layout, isLoading: false)
+            let store = EvidenceStore(initialState: state, reducer: EvidenceReducer()) { effect, send in
+                if case .fetchEvidence = effect {
+                    send(.loaded(run))
+                }
+            }
+            let host = NSHostingView(rootView: AnyView(
+                EvidenceDetailView(
+                    evidence: store,
+                    card: card,
+                    authenticate: { true },
+                    loadImage: { _ in Data() }
+                )
+                .environment(\.colorScheme, .light)
+            ))
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 375, height: 600),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.contentView = host
+            win.orderFrontRegardless()
+            host.frame = NSRect(x: 0, y: 0, width: 375, height: 600)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            host.layoutSubtreeIfNeeded()
+            var found: [NSAccessibilityElementProtocol] = []
+            var queue: [Any] = [win]
+            while !queue.isEmpty {
+                let next = queue.removeFirst()
+                if let el = next as? NSAccessibilityElementProtocol { found.append(el) }
+                queue += (next as AnyObject).accessibilityChildren?() ?? []
+            }
+            let lineWidth = found.compactMap { el -> CGFloat? in
+                let obj = el as AnyObject
+                let val = (obj.responds(to: NSSelectorFromString("accessibilityValue")) ? obj.value(forKey: "accessibilityValue") as? String : nil) ?? ""
+                let lbl = (obj.responds(to: NSSelectorFromString("accessibilityLabel")) ? obj.value(forKey: "accessibilityLabel") as? String : nil) ?? ""
+                guard val.contains("veryLongIdentifier") || lbl.contains("veryLongIdentifier") else { return nil }
+                return obj.accessibilityFrame?().width
+            }.max() ?? 0
+            XCTAssertGreaterThan(lineWidth, 300, "layout=\(layout)")
+            win.close()
+        }
+        #endif
     }
 }

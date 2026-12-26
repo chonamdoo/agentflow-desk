@@ -781,7 +781,7 @@ public struct EvidenceDetailView: View {
     }
 
     private func unified(_ lines: [DiffHunkLine], palette: AgentFlowPalette) -> some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(lines) { line in
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Text(line.newLine.map(String.init) ?? line.oldLine.map(String.init) ?? "")
@@ -810,7 +810,7 @@ public struct EvidenceDetailView: View {
     private enum Side { case old, new }
 
     private func column(_ lines: [DiffHunkLine], side: Side, palette: AgentFlowPalette) -> some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(lines) { line in
                 let shown = line.kind == .context || (side == .old ? line.kind == .deletion : line.kind == .addition)
                 HStack(spacing: AgentFlowSpace.u1_5) {

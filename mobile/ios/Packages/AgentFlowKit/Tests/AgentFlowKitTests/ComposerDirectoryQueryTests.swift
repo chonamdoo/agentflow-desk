@@ -68,12 +68,13 @@ final class ComposerDirectoryQueryTests: XCTestCase {
         XCTAssertFalse(state.begin(nil, scope: scopeA))
         XCTAssertTrue(state.names.isEmpty)
 
-        if state.begin(requestA, scope: scopeA) {
-            fetchCount += 1
-            state.finish(["should-not-refetch"], for: requestA)
-        }
-        XCTAssertEqual(fetchCount, 1)
+        XCTAssertTrue(state.begin(requestA, scope: scopeA))
         XCTAssertEqual(state.names, ["review", "plan"])
+        XCTAssertEqual(state.loaded, requestA)
+        fetchCount += 1
+        state.finish(["review", "plan", "ship"], for: requestA)
+        XCTAssertEqual(fetchCount, 2)
+        XCTAssertEqual(state.names, ["review", "plan", "ship"])
         XCTAssertEqual(state.loaded, requestA)
 
         state.syncScope(scopeRelogin)
@@ -100,7 +101,7 @@ final class ComposerDirectoryQueryTests: XCTestCase {
         XCTAssertTrue(state.names.isEmpty)
         fetchCount += 1
         state.finish(["deploy"], for: requestRelogin)
-        XCTAssertEqual(fetchCount, 2)
+        XCTAssertEqual(fetchCount, 3)
         XCTAssertEqual(state.names, ["deploy"])
 
         let requestB = ComposerDirectorySuggestions.Request(
@@ -114,7 +115,7 @@ final class ComposerDirectoryQueryTests: XCTestCase {
         XCTAssertTrue(state.names.isEmpty)
         fetchCount += 1
         state.finish(["other-host"], for: requestB)
-        XCTAssertEqual(fetchCount, 3)
+        XCTAssertEqual(fetchCount, 4)
         XCTAssertEqual(state.names, ["other-host"])
     }
 }

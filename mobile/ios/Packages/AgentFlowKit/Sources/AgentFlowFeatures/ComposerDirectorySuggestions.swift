@@ -142,7 +142,7 @@ struct ComposerDirectorySuggestions: View {
             if let cached = cache[key] {
                 names = cached
                 loaded = request
-                return false
+                return true
             }
             loaded = nil
             names = []

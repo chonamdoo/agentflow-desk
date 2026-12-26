@@ -727,8 +727,8 @@ public final class NewSessionRecallController {
         }
         let normalizedTarget = targetProjectId.flatMap { $0.isEmpty ? nil : $0 }
         do {
-            let verified = try await withThrowingTaskGroup(of: QuoteRef.self) { group in
-                for draft in quotes {
+            let verified = try await withThrowingTaskGroup(of: (Int, QuoteRef).self) { group in
+                for (index, draft) in quotes.enumerated() {
                     group.addTask {
                         let source: OwnerItemSource
                         do {
@@ -755,19 +755,19 @@ public final class NewSessionRecallController {
                         } else if let normalizedTarget, source.projectId != normalizedTarget {
                             throw QuoteVerificationFailure.blocked(.crossScopeRecallForbidden)
                         }
-                        return source.quoteRef
+                        return (index, source.quoteRef)
                     }
                 }
-                var collected: [QuoteRef] = []
+                var collected: [(Int, QuoteRef)] = []
                 collected.reserveCapacity(quotes.count)
-                for try await ref in group {
+                for try await pair in group {
                     guard isCurrent() else {
                         group.cancelAll()
                         throw QuoteVerificationFailure.blocked(.hostContextChanged)
                     }
-                    collected.append(ref)
+                    collected.append(pair)
                 }
-                return collected
+                return collected.sorted { $0.0 < $1.0 }.map(\.1)
             }
             guard isCurrent() else { return .failure(.hostContextChanged) }
             return .success(ConversationRecallPolicy.canonicalizeQuoteRefs(verified))

@@ -1387,4 +1387,44 @@ final class ConversationRecallTests: XCTestCase {
         XCTAssertNil(controller.quoteVerificationError)
         XCTAssertFalse(controller.isVerifyingQuotes)
     }
+
+    @MainActor
+    func testParallelQuoteVerificationPreservesInputOrderOnOutOfOrderReplies() async {
+        let first = sampleSource(sessionId: "sess-1", itemId: "item-1", revision: 1, sha256: Self.sampleSha)
+        let second = sampleSource(sessionId: "sess-1", itemId: "item-2", revision: 1, sha256: Self.updatedSha)
+        let stub = StubRecallClient()
+        await stub.setCapabilities(.success(.allAvailable))
+        await stub.setSource(sessionId: "sess-1", itemId: "item-1", result: .success(first))
+        await stub.setSource(sessionId: "sess-1", itemId: "item-2", result: .success(second))
+
+        let gate = QuoteVerifyTestGate()
+        await stub.setOnFetchItemSource { _, itemId in
+            if itemId == "item-1" {
+                await gate.pause()
+            }
+        }
+
+        let controller = NewSessionRecallController()
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: first, hostId: "desk-a")))
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: second, hostId: "desk-a")))
+
+        let inFlight = Task { @MainActor in
+            await controller.verifyBeforeSend(
+                projectId: "proj-1",
+                hostId: "desk-a",
+                isConnected: true,
+                requiresRepair: false,
+                scope: .standard,
+                client: stub
+            )
+        }
+        await gate.waitUntilEntered()
+        await gate.release()
+
+        let result = await inFlight.value
+        guard case .success(let verified) = result else {
+            return XCTFail("Expected quote verification success, got \(result)")
+        }
+        XCTAssertEqual(verified.quoteRefs.map(\.itemId), ["item-1", "item-2"])
+    }
 }

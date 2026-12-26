@@ -550,13 +550,6 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
-                case .fetchRunDiff(let runId):
-                    do {
-                        dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId)))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(Self.errorMessage(error))"))
-                    }
                 case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments, let deepDrill):
                     do {
                         let result = try await botRepo.sendBotChatMessage(
