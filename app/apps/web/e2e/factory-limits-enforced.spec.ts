@@ -328,7 +328,9 @@ test("limits saved in the settings change what the factory lets through", async 
     if (evidenceDir) {
       mkdirSync(evidenceDir, { recursive: true });
       await page.setViewportSize({ width: 1440, height: 900 });
-      await clearedDialog.getByLabel("Daily budget (USD)", { exact: true }).scrollIntoViewIfNeeded();
+      await clearedDialog
+        .getByLabel("Daily budget (USD)", { exact: true })
+        .scrollIntoViewIfNeeded();
       await page.evaluate(() => {
         document.documentElement.classList.remove("dark");
         document.documentElement.dataset.theme = "light";
