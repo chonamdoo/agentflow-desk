@@ -318,6 +318,7 @@ impl PmDelegationPolicyDecision {
                     && self.child_autonomy_cap == 0
                     && self.max_children == 0
                     && self.max_depth == 0
+                    && matches!(self.cancel_scope, PmCancelScopePolicy::None)
             }
             PmExecutionModePolicy::NativeExclusive => {
                 self.native_spawn_enabled
@@ -328,6 +329,8 @@ impl PmDelegationPolicyDecision {
                         self.cancel_scope,
                         PmCancelScopePolicy::IndividualAndTurn | PmCancelScopePolicy::TurnOnly
                     )
+                    && self.max_children > 0
+                    && self.max_depth > 0
             }
             PmExecutionModePolicy::HostExclusive => {
                 !self.native_spawn_enabled
@@ -338,12 +341,35 @@ impl PmDelegationPolicyDecision {
                         self.cancel_scope,
                         PmCancelScopePolicy::IndividualAndTurn | PmCancelScopePolicy::TurnOnly
                     )
+                    && self.max_children > 0
+                    && self.max_depth > 0
             }
         };
         mode_ok
             && self.child_autonomy_cap <= PM_MAX_CHILD_AUTONOMY_CAP
             && self.max_children <= PM_INITIAL_MAX_CHILDREN
             && self.max_depth <= PM_MAX_DEPTH
+    }
+}
+
+const fn effective_grant_for_caller_tier(
+    caller_tier: PmCallerTier,
+    grant: ElevationGrant,
+) -> ElevationGrant {
+    match caller_tier {
+        PmCallerTier::LocalOwner | PmCallerTier::SshAttach => grant,
+        PmCallerTier::MobileStandard
+        | PmCallerTier::MobileReadOnly
+        | PmCallerTier::BotOrRoleSession
+        | PmCallerTier::LedgerWake
+        | PmCallerTier::ScheduleOrExternal
+        | PmCallerTier::Unknown => {
+            if matches!(grant, ElevationGrant::Owner) {
+                ElevationGrant::MobileStandard
+            } else {
+                grant
+            }
+        }
     }
 }
 
@@ -418,7 +444,7 @@ const fn evaluate_host_exclusive(input: &PmDelegationPolicyInput) -> PmDelegatio
             input.requested_child_autonomy,
             input.parent_autonomy,
             input.owner_cap,
-            input.grant,
+            effective_grant_for_caller_tier(input.caller_tier, input.grant),
         ),
         max_children,
         max_depth,
@@ -529,7 +555,7 @@ pub const fn evaluate_pm_delegation_policy(
                     input.requested_child_autonomy,
                     input.parent_autonomy,
                     input.owner_cap,
-                    input.grant,
+                    effective_grant_for_caller_tier(input.caller_tier, input.grant),
                 ),
                 max_children,
                 max_depth,
@@ -915,13 +941,47 @@ mod tests {
             PmDelegationReasonPolicy::BudgetUnavailable
         );
 
+        let local_owner_dec = evaluate_pm_delegation_policy(&base_input());
+        assert_eq!(
+            local_owner_dec.execution_mode,
+            PmExecutionModePolicy::NativeExclusive
+        );
+        assert_eq!(
+            local_owner_dec.child_autonomy_cap,
+            PM_MAX_CHILD_AUTONOMY_CAP
+        );
+
         let mut mobile_ok = base_input();
         mobile_ok.caller_tier = PmCallerTier::MobileStandard;
         mobile_ok.caller_project_allowed = true;
+        mobile_ok.grant = ElevationGrant::Owner;
+        let mobile_dec = evaluate_pm_delegation_policy(&mobile_ok);
         assert_eq!(
-            evaluate_pm_delegation_policy(&mobile_ok).execution_mode,
+            mobile_dec.execution_mode,
             PmExecutionModePolicy::NativeExclusive
         );
+        assert_eq!(mobile_dec.child_autonomy_cap, swarm_scalars::SUPERVISED);
+        assert!(mobile_dec.satisfies_mutual_exclusion());
+
+        let mut mobile_host = mobile_ok;
+        mobile_host.capability = PmOrchestrationCapability {
+            mode: PmModelOrchestrationMode::SingleAgentHarnessEligible,
+            evidence: PmOrchestrationEvidenceKind::LiveModel,
+            native_control: PmNativeControlSupport::ALL_DISABLED,
+            host_channel_available: true,
+            max_children: PM_INITIAL_MAX_CHILDREN,
+            max_depth: PM_MAX_DEPTH,
+        };
+        let mobile_host_dec = evaluate_pm_delegation_policy(&mobile_host);
+        assert_eq!(
+            mobile_host_dec.execution_mode,
+            PmExecutionModePolicy::HostExclusive
+        );
+        assert_eq!(
+            mobile_host_dec.child_autonomy_cap,
+            swarm_scalars::SUPERVISED
+        );
+        assert!(mobile_host_dec.satisfies_mutual_exclusion());
 
         let mut mobile_denied = mobile_ok;
         mobile_denied.caller_project_allowed = false;
@@ -966,10 +1026,12 @@ mod tests {
 
         let mut ssh_attach = base_input();
         ssh_attach.caller_tier = PmCallerTier::SshAttach;
+        let ssh_dec = evaluate_pm_delegation_policy(&ssh_attach);
         assert_eq!(
-            evaluate_pm_delegation_policy(&ssh_attach).execution_mode,
+            ssh_dec.execution_mode,
             PmExecutionModePolicy::NativeExclusive
         );
+        assert_eq!(ssh_dec.child_autonomy_cap, PM_MAX_CHILD_AUTONOMY_CAP);
 
         let mut direct_req = base_input();
         direct_req.explicit_direct_only = true;
@@ -1142,6 +1204,70 @@ mod tests {
             max_depth: 0,
         };
         assert!(!direct_with_autonomy.satisfies_mutual_exclusion());
+
+        let native_zero_children = PmDelegationPolicyDecision {
+            execution_mode: PmExecutionModePolicy::NativeExclusive,
+            reason: PmDelegationReasonPolicy::NativeVerified,
+            observability: PmObservabilityPolicy::Observable,
+            cancel_scope: PmCancelScopePolicy::TurnOnly,
+            native_spawn_enabled: true,
+            desk_spawn_enabled: false,
+            pm_consult_tool_exposed: false,
+            child_autonomy_cap: 1,
+            max_children: 0,
+            max_depth: 1,
+        };
+        assert!(!native_zero_children.satisfies_mutual_exclusion());
+
+        let native_zero_depth = PmDelegationPolicyDecision {
+            max_children: 1,
+            max_depth: 0,
+            ..native_zero_children
+        };
+        assert!(!native_zero_depth.satisfies_mutual_exclusion());
+
+        let host_zero_children = PmDelegationPolicyDecision {
+            execution_mode: PmExecutionModePolicy::HostExclusive,
+            reason: PmDelegationReasonPolicy::HostHarnessVerified,
+            observability: PmObservabilityPolicy::Observable,
+            cancel_scope: PmCancelScopePolicy::TurnOnly,
+            native_spawn_enabled: false,
+            desk_spawn_enabled: true,
+            pm_consult_tool_exposed: true,
+            child_autonomy_cap: 1,
+            max_children: 0,
+            max_depth: 1,
+        };
+        assert!(!host_zero_children.satisfies_mutual_exclusion());
+
+        let host_zero_depth = PmDelegationPolicyDecision {
+            max_children: 1,
+            max_depth: 0,
+            ..host_zero_children
+        };
+        assert!(!host_zero_depth.satisfies_mutual_exclusion());
+
+        let direct_with_cancel = PmDelegationPolicyDecision {
+            execution_mode: PmExecutionModePolicy::DirectOnly,
+            reason: PmDelegationReasonPolicy::ExplicitDirectOnly,
+            observability: PmObservabilityPolicy::Unknown,
+            cancel_scope: PmCancelScopePolicy::TurnOnly,
+            native_spawn_enabled: false,
+            desk_spawn_enabled: false,
+            pm_consult_tool_exposed: false,
+            child_autonomy_cap: 0,
+            max_children: 0,
+            max_depth: 0,
+        };
+        assert!(!direct_with_cancel.satisfies_mutual_exclusion());
+
+        let denied_with_cancel = PmDelegationPolicyDecision {
+            execution_mode: PmExecutionModePolicy::Denied,
+            reason: PmDelegationReasonPolicy::PolicyDenied,
+            cancel_scope: PmCancelScopePolicy::IndividualAndTurn,
+            ..direct_with_cancel
+        };
+        assert!(!denied_with_cancel.satisfies_mutual_exclusion());
     }
 
     #[test]
