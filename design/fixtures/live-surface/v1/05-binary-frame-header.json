@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "magicAscii": "AFLS",
+  "headerVersion": 1,
+  "headerLengthBytes": 36,
+  "byteOrder": "big_endian",
+  "maxFrameBytes": 8388608,
+  "validHeaders": [
+    {
+      "name": "jpeg_portrait_android",
+      "header": {
+        "version": 1,
+        "codec": "jpeg",
+        "rotationDeg": 0,
+        "generation": 1,
+        "frameSeq": 42,
+        "timestampMs": 1798296720000,
+        "width": 1080,
+        "height": 2400
+      },
+      "hex": "41464c53010100000000000000000001000000000000002a000001a2b2d6528004380960"
+    },
+    {
+      "name": "png_landscape_rotated_chrome",
+      "header": {
+        "version": 1,
+        "codec": "png",
+        "rotationDeg": 90,
+        "generation": 3,
+        "frameSeq": 7,
+        "timestampMs": 1798296720500,
+        "width": 1280,
+        "height": 720
+      },
+      "hex": "41464c530102005a00000000000000030000000000000007000001a2b2d65474050002d0"
+    }
+  ],
+  "invalidHeaders": [
+    {
+      "name": "bad_magic",
+      "hex": "424144210101000000000000000000010000000000000001000001a2a898120004380960"
+    },
+    {
+      "name": "unsupported_version",
+      "hex": "41464c530201000000000000000000010000000000000001000001a2a898120004380960"
+    },
+    {
+      "name": "unknown_codec",
+      "hex": "41464c530109000000000000000000010000000000000001000001a2a898120004380960"
+    },
+    {
+      "name": "invalid_rotation",
+      "hex": "41464c530101002d00000000000000010000000000000001000001a2a898120004380960"
+    },
+    {
+      "name": "zero_width",
+      "hex": "41464c530101000000000000000000010000000000000001000001a2a898120000000960"
+    },
+    {
+      "name": "short_buffer",
+      "hex": "41464c5301010000"
+    }
+  ]
+}

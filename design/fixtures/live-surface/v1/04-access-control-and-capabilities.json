@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "capabilities": [
+    "live.surface",
+    "live.android",
+    "live.ios",
+    "live.chrome",
+    "live.remote_control"
+  ],
+  "defaultCapabilityState": "disabled",
+  "ticketPolicy": {
+    "requiredScope": "live_surface",
+    "defaultTtlSecs": 30,
+    "generalWsTicketRejected": true,
+    "revokeEnforcedOnActiveStream": true
+  },
+  "mobileSingleSurfaceConstraint": {
+    "enforced": true,
+    "maxOpenDevices": 1,
+    "switchingPolicy": "replace_or_pause_previous"
+  },
+  "otherProjectLocalServerOpensInSystemBrowser": true,
+  "sensitiveScreenRedacted": true,
+  "hostClipboardSyncAllowed": false,
+  "qaMobileActivityIncludesVideo": false,
+  "callerMatrix": [
+    {
+      "caller": "local_owner",
+      "listAndWatch": "allow",
+      "createAndDelete": "allow",
+      "remoteControl": "allow",
+      "projectScopeEnforced": false
+    },
+    {
+      "caller": "ssh_attach",
+      "listAndWatch": "allow",
+      "createAndDelete": "allow",
+      "remoteControl": "allow",
+      "projectScopeEnforced": false
+    },
+    {
+      "caller": "mobile_standard",
+      "listAndWatch": "allowed_project_only",
+      "createAndDelete": "allowed_project_only",
+      "remoteControl": "allowed_project_only",
+      "projectScopeEnforced": true
+    },
+    {
+      "caller": "mobile_readonly",
+      "listAndWatch": "allowed_project_only",
+      "createAndDelete": "403 forbidden",
+      "remoteControl": "403 forbidden",
+      "projectScopeEnforced": true
+    },
+    {
+      "caller": "remote_browser",
+      "listAndWatch": "existing_auth_scope_only",
+      "createAndDelete": "existing_auth_scope_only",
+      "remoteControl": "existing_auth_scope_only",
+      "projectScopeEnforced": true
+    }
+  ],
+  "mobileReadonlyControlForbiddenResponse": {
+    "status": 403,
+    "body": {
+      "error": {
+        "code": "forbidden",
+        "message": "Read-only mobile sessions cannot control live surfaces."
+      }
+    }
+  }
+}

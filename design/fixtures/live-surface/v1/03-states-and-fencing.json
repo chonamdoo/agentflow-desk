@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "surfaceKinds": [
+    {
+      "kind": "android",
+      "capability": "live.android",
+      "supportsBackButton": true
+    },
+    {
+      "kind": "ios",
+      "capability": "live.ios",
+      "supportsBackButton": false
+    },
+    {
+      "kind": "chrome",
+      "capability": "live.chrome",
+      "supportsBackButton": true
+    }
+  ],
+  "viewerModes": [
+    "pip",
+    "docked",
+    "expanded",
+    "mobile_single"
+  ],
+  "transitions": {
+    "allowed": [
+      { "from": "starting", "to": "live" },
+      { "from": "starting", "to": "paused" },
+      { "from": "starting", "to": "ended" },
+      { "from": "starting", "to": "error" },
+      { "from": "live", "to": "paused" },
+      { "from": "live", "to": "reconnecting" },
+      { "from": "live", "to": "ended" },
+      { "from": "live", "to": "error" },
+      { "from": "paused", "to": "live" },
+      { "from": "paused", "to": "reconnecting" },
+      { "from": "paused", "to": "ended" },
+      { "from": "paused", "to": "error" },
+      { "from": "reconnecting", "to": "live" },
+      { "from": "reconnecting", "to": "paused" },
+      { "from": "reconnecting", "to": "ended" },
+      { "from": "reconnecting", "to": "error" }
+    ],
+    "rejected": [
+      { "from": "ended", "to": "live" },
+      { "from": "ended", "to": "reconnecting" },
+      { "from": "error", "to": "live" },
+      { "from": "error", "to": "paused" }
+    ]
+  },
+  "controlEpochFencing": {
+    "activeEpoch": 5,
+    "cases": [
+      {
+        "name": "matching_epoch_accepted",
+        "controlEpoch": 5,
+        "expectedAccepted": true
+      },
+      {
+        "name": "stale_epoch_rejected",
+        "controlEpoch": 4,
+        "expectedAccepted": false
+      },
+      {
+        "name": "future_epoch_rejected",
+        "controlEpoch": 6,
+        "expectedAccepted": false
+      },
+      {
+        "name": "missing_epoch_rejected_fail_closed",
+        "controlEpoch": null,
+        "expectedAccepted": false
+      }
+    ]
+  },
+  "frameAckBackpressure": {
+    "maxInFlightFramesPerViewer": 1,
+    "idleCaptureStopMs": 2000,
+    "sequence": [
+      { "op": "frame", "seq": 1, "expectSend": true, "expectDroppedTotal": 0 },
+      { "op": "frame", "seq": 2, "expectSend": false, "expectDroppedTotal": 0 },
+      { "op": "frame", "seq": 3, "expectSend": false, "expectDroppedTotal": 1 },
+      { "op": "frame", "seq": 4, "expectSend": false, "expectDroppedTotal": 2 },
+      { "op": "ack", "seq": 99, "expectFlushSeq": null, "expectDroppedTotal": 2 },
+      { "op": "ack", "seq": 1, "expectFlushSeq": 4, "expectDroppedTotal": 2 },
+      { "op": "ack", "seq": 4, "expectFlushSeq": null, "expectDroppedTotal": 2 },
+      { "op": "frame", "seq": 5, "expectSend": true, "expectDroppedTotal": 2 }
+    ]
+  }
+}
