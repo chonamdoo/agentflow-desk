@@ -45,8 +45,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class CompletionCheckUsageScreenTest {
 
@@ -250,7 +252,12 @@ class CompletionCheckUsageScreenTest {
             val layouts = mutableListOf<TextLayoutResult>()
             composeRule.onNode(hasText(words), useUnmergedTree = true)
                 .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-            assertFalse(words, layouts.single().hasVisualOverflow)
+            val layout = layouts.single()
+            val maxLineWidth = (0 until layout.lineCount).maxOf { layout.getLineRight(it) - layout.getLineLeft(it) }
+            assertFalse(
+                words,
+                layout.didOverflowHeight || layout.multiParagraph.didExceedMaxLines || maxLineWidth > layout.size.width + 1f,
+            )
         }
     }
 }
