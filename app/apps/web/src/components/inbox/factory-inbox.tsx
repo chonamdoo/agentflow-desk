@@ -60,7 +60,7 @@ function DigestCard({ item }: { item: InboxItem }) {
   });
   return (
     <div
-      className="rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,0_1px_2px_oklch(0_0_0/22%)),inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+      className="rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1)]"
       data-testid="factory-digest"
     >
       <Header
@@ -105,7 +105,7 @@ function EscalationCard({ item }: { item: InboxItem }) {
   const open = item.status === "open";
   return (
     <div
-      className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_34%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,0_6px_18px_-6px_oklch(0_0_0/42%)),inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+      className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_34%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2)]"
       data-testid="factory-escalation"
     >
       <Header
@@ -151,7 +151,7 @@ function SpecCard({ item }: { item: InboxItem }) {
   const open = item.status === "open";
   return (
     <div
-      className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_34%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,0_6px_18px_-6px_oklch(0_0_0/42%)),inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+      className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_34%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2)]"
       data-testid="factory-spec-approval"
     >
       <Header

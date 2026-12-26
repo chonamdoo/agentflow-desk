@@ -136,7 +136,7 @@ export function ViewCardButton({
       data-testid="factory-view-card"
       data-state={card.state}
       className={cn(
-        "group @container w-full animate-rise rounded-xl border bg-[var(--s1,var(--card))] px-2.5 py-2 text-left shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] transition-all hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--card))] hover:shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+        "group @container w-full animate-rise rounded-xl border bg-[var(--s1,var(--card))] px-2.5 py-2 text-left shadow-[var(--lift-1)] transition-all hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--card))] hover:shadow-[var(--lift-2)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
         card.state === "person" &&
           "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_45%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_6%,var(--s1,var(--card)))]",
         card.state === "failed" &&

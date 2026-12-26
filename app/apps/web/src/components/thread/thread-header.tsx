@@ -83,7 +83,7 @@ function Chip({
     <span
       title={title}
       className={cn(
-        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] [&_svg]:size-3",
+        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_1px_0_var(--hl)] [&_svg]:size-3",
         className,
       )}
     >

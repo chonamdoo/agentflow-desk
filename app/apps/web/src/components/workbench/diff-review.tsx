@@ -191,7 +191,7 @@ function CommentCard({
   const editing = comment.draft !== undefined && !locked;
   return (
     <div
-      className="max-w-[46rem] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] text-xs text-[var(--fg,var(--foreground))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      className="max-w-[46rem] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] text-xs text-[var(--fg,var(--foreground))] shadow-[var(--lift-1)]"
       data-testid="diff-comment"
       data-comment-id={comment.id}
     >
