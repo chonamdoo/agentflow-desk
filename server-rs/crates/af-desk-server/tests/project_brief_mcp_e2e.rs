@@ -3035,9 +3035,9 @@ for item in argv:
         url = json.loads(item.split("=", 1)[1])
 token = os.environ.get("AFDESK_RO_TOKEN")
 prompt = argv[-1] if argv else ""
-assert url and token
 
 if "DASH_CONFIRMED_CHECK" in prompt:
+    assert url and token
     rejected = call_ro(url, token, {
         "name": "get_bot_dashboard",
         "arguments": {"botId": "bot-dash-b"}
@@ -3059,16 +3059,18 @@ if "DASH_CONFIRMED_CHECK" in prompt:
         assert expected in content, content
     for forbidden in ["draft goal", "open decision", "dismissed decision", "foreign secret goal"]:
         assert forbidden not in content, content
+
+    proj_denied = call_ro(url, token, {
+        "name": "get_project_brief",
+        "arguments": {"projectId": "proj-dash-p1"}
+    })
+    assert proj_denied["result"]["isError"] is True
+    proj_err = json.loads(proj_denied["result"]["content"][0]["text"])
+    assert proj_err["code"] == "project_not_readable"
     reply = "dashboard confirmed e2e ok"
 elif "DASH_REVOKED_CHECK" in prompt:
-    revoked = call_ro(url, token, {"name": "get_bot_dashboard", "arguments": {}})
-    assert revoked["result"]["isError"] is False
-    sc = revoked["result"]["structuredContent"]
-    assert sc["status"] == "empty"
-    assert sc["confirmedVersion"] == 0
-    assert sc["truncated"] is False
-    assert sc["content"] == ""
-    reply = "dashboard revoked e2e ok"
+    assert url is None and token is None
+    reply = "dashboard revoked e2e detached ok"
 else:
     raise AssertionError(f"unexpected prompt: {prompt}")
 
@@ -3180,14 +3182,9 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
              VALUES ('proj-dash-p1', 'repo', 'Dash Project', 'dash-project', ?1, 1, ?2, ?2, NULL)",
             params![project_repo.display().to_string(), now],
         )?;
-        conn.execute(
-            "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
-             VALUES ('bot-dash-a', 'project.read', '{\"projectId\":\"proj-dash-p1\"}')",
-            [],
-        )?;
         Ok(())
     })
-    .expect("seed project and capability");
+    .expect("seed project without bot capability");
 
     for (room_id, content, should_revoke_first) in [
         ("room-dash-confirmed", "DASH_CONFIRMED_CHECK", false),
@@ -3261,10 +3258,10 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("parse audit line"))
         .collect();
-    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries.len(), 1, "{entries:?}");
 
     let first_calls = entries[0]["calls"].as_array().expect("first calls");
-    assert_eq!(first_calls.len(), 2, "{entries:?}");
+    assert_eq!(first_calls.len(), 3, "{entries:?}");
     assert_eq!(first_calls[0]["toolName"], TOOL_GET_BOT_DASHBOARD);
     assert_eq!(first_calls[0]["outcome"], "invalid_arguments");
     assert_eq!(first_calls[0]["projectId"], Value::Null);
@@ -3272,13 +3269,9 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
     assert_eq!(first_calls[1]["outcome"], "ok");
     assert_eq!(first_calls[1]["projectId"], Value::Null);
     assert_eq!(first_calls[1]["sourceStatuses"]["dashboard"], "ok");
-
-    let second_calls = entries[1]["calls"].as_array().expect("second calls");
-    assert_eq!(second_calls.len(), 1, "{entries:?}");
-    assert_eq!(second_calls[0]["toolName"], TOOL_GET_BOT_DASHBOARD);
-    assert_eq!(second_calls[0]["outcome"], "ok");
-    assert_eq!(second_calls[0]["projectId"], Value::Null);
-    assert_eq!(second_calls[0]["sourceStatuses"]["dashboard"], "empty");
+    assert_eq!(first_calls[2]["toolName"], TOOL_GET_PROJECT_BRIEF);
+    assert_eq!(first_calls[2]["outcome"], "project_not_readable");
+    assert_eq!(first_calls[2]["projectId"], "proj-dash-p1");
 
     drop(server);
     let _ = fs::remove_dir_all(&root);

@@ -258,6 +258,10 @@ pub trait ProjectBriefBackend: Send + Sync {
     ) -> BoxBackendFuture<'a, Result<Option<BotDashboardSnapshot>, SourceError>> {
         Box::pin(async { Ok(None) })
     }
+
+    fn supports_bot_dashboard(&self) -> bool {
+        true
+    }
 }
 
 /// Configurable B-class tuning parameters for `ReadOnlyBriefMcpServer`.
@@ -817,6 +821,10 @@ impl ProjectBriefBackend for RoleProjectBriefBackend {
             ))
         })
     }
+
+    fn supports_bot_dashboard(&self) -> bool {
+        false
+    }
 }
 
 /// Turn-scoped call budget and audit collector shared across all passes of a single turn.
@@ -1129,14 +1137,17 @@ impl ReadOnlyBriefMcpServer {
 
     /// Builds a `ReadOnlyMcpAttachment` suitable for `TurnRequest::readonly_mcp`.
     pub fn to_attachment(&self, mcp_config_path: Option<PathBuf>) -> ReadOnlyMcpAttachment {
+        let supports_bot_dashboard = self.shared.backend.supports_bot_dashboard();
+        let allowed_tool_names = READONLY_BRIEF_TOOLS
+            .iter()
+            .filter(|name| supports_bot_dashboard || **name != TOOL_GET_BOT_DASHBOARD)
+            .map(|name| (*name).to_string())
+            .collect();
         ReadOnlyMcpAttachment {
             url: self.url(),
             token: self.shared.token.clone(),
             server_name: READONLY_BRIEF_SERVER_NAME.to_string(),
-            allowed_tool_names: READONLY_BRIEF_TOOLS
-                .iter()
-                .map(|name| (*name).to_string())
-                .collect(),
+            allowed_tool_names,
             mcp_config_path,
             pm_swarm: None,
         }
@@ -1179,6 +1190,24 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot(
     maybe_start_readonly_brief_mcp_for_bot_with_budget(db, data_dir, bot_id, provider, None).await
 }
 
+fn bot_has_confirmed_dashboard(
+    conn: &af_desk_db::rusqlite::Connection,
+    bot_id: &str,
+) -> Result<bool, DbError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS( \
+            SELECT 1 FROM bot_dashboards \
+            WHERE bot_id = ?1 \
+              AND confirmed_version > 0 \
+              AND deleted_at IS NULL \
+              AND revoked_at IS NULL \
+        )",
+        [bot_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 pub fn is_bot_readonly_brief_mcp_eligible(db: &DeskDb, bot_id: &str) -> bool {
     let bid = bot_id.trim();
     if bid.is_empty() {
@@ -1190,8 +1219,13 @@ pub fn is_bot_readonly_brief_mcp_eligible(db: &DeskDb, bot_id: &str) -> bool {
     if estop {
         return false;
     }
-    db.with_conn(|conn| Ok(!resolve_bot_project_readable_ids(conn, bid)?.is_empty()))
-        .unwrap_or(false)
+    db.with_conn(|conn| {
+        if !resolve_bot_project_readable_ids(conn, bid)?.is_empty() {
+            return Ok(true);
+        }
+        bot_has_confirmed_dashboard(conn, bid)
+    })
+    .unwrap_or(false)
 }
 
 /// Starts a per-turn `afdesk_ro` MCP server sharing an optional turn-scoped call budget across passes.
@@ -1691,6 +1725,14 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
             "annotations": annotations,
         }),
     ]
+}
+
+pub fn readonly_brief_tool_definitions_for(supports_bot_dashboard: bool) -> Vec<Value> {
+    let mut defs = readonly_brief_tool_definitions();
+    if !supports_bot_dashboard {
+        defs.retain(|def| def.get("name").and_then(Value::as_str) != Some(TOOL_GET_BOT_DASHBOARD));
+    }
+    defs
 }
 
 pub fn readonly_brief_resource_definitions() -> Vec<Value> {
@@ -2235,7 +2277,7 @@ impl ReadOnlyShared {
                 let tools = if closed {
                     Vec::new()
                 } else {
-                    readonly_brief_tool_definitions()
+                    readonly_brief_tool_definitions_for(self.backend.supports_bot_dashboard())
                 };
                 Ok(json!({ "tools": tools }))
             }
@@ -3203,13 +3245,114 @@ mod tests {
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open db"),
         );
-        let role_backend =
-            RoleProjectBriefBackend::new(Arc::clone(&db), std::env::temp_dir(), BTreeSet::new());
+        let role_backend: Arc<dyn ProjectBriefBackend> = Arc::new(RoleProjectBriefBackend::new(
+            Arc::clone(&db),
+            std::env::temp_dir(),
+            BTreeSet::new(),
+        ));
         let role_err = role_backend
             .read_confirmed_bot_dashboard("bot-1")
             .await
             .expect_err("role backend must forbid bot dashboard");
         assert_eq!(role_err.code, "bot_dashboard_forbidden");
+
+        let role_server = ReadOnlyBriefMcpServer::start("session:role-1".to_string(), role_backend)
+            .await
+            .expect("start role server");
+        role_server.open();
+        let role_attachment = role_server.to_attachment(None);
+        assert_eq!(role_attachment.allowed_tool_names.len(), 4);
+        assert!(
+            !role_attachment
+                .allowed_tool_names
+                .iter()
+                .any(|name| name == TOOL_GET_BOT_DASHBOARD)
+        );
+        let role_port = role_server.port();
+        let role_token = role_server.token().to_string();
+        let role_rpc = |id: u64, method: &str, params: Value| {
+            let body = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .expect("serialize");
+            let token = role_token.clone();
+            async move {
+                let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, role_port))
+                    .await
+                    .expect("connect");
+                let request = format!(
+                    "POST {MCP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{role_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(request.as_bytes()).await.expect("write");
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).await.expect("read");
+                let (_, json_body) = raw.split_once("\r\n\r\n").expect("http split");
+                serde_json::from_str::<Value>(json_body).expect("parse json")
+            }
+        };
+        let role_tools = role_rpc(1, "tools/list", json!({})).await;
+        let role_tool_names: Vec<&str> = role_tools["result"]["tools"]
+            .as_array()
+            .expect("role tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(role_tool_names.len(), 4);
+        assert!(!role_tool_names.contains(&TOOL_GET_BOT_DASHBOARD));
+        let role_call = role_rpc(
+            2,
+            "tools/call",
+            json!({ "name": TOOL_GET_BOT_DASHBOARD, "arguments": {} }),
+        )
+        .await;
+        assert_eq!(role_call["result"]["isError"], json!(true));
+        let role_err_payload: Value = serde_json::from_str(
+            role_call["result"]["content"][0]["text"]
+                .as_str()
+                .expect("role error text"),
+        )
+        .expect("role error json");
+        assert_eq!(role_err_payload["code"], json!("bot_dashboard_forbidden"));
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, autonomy_level, exec_tier, policy_epoch, created_at, updated_at) \
+                 VALUES ('bot-dash-only', 'dash-only', 'Dash Only', 'specialist', 'ops', ?1, 'active', 0, 1, 1, 1700000000000, 1700000000000)",
+                af_desk_db::rusqlite::params!["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+            )?;
+            Ok(())
+        })
+        .expect("seed dash-only bot");
+        assert!(!is_bot_readonly_brief_mcp_eligible(&db, "bot-dash-only"));
+        let draft = db
+            .preview_bot_dashboard_layout(
+                "bot-dash-only",
+                &json!({
+                    "goal": "draft only",
+                    "milestones": [{ "milestoneId": "ms-1", "title": "m1", "status": "planned" }],
+                }),
+            )
+            .expect("draft preview");
+        assert!(!is_bot_readonly_brief_mcp_eligible(&db, "bot-dash-only"));
+        let draft_sha = draft["preview"]["previewSha256"].as_str().expect("sha");
+        db.confirm_bot_dashboard_layout(
+            "bot-dash-only",
+            &json!({ "confirm": true, "previewSha256": draft_sha }),
+            "owner",
+            "owner",
+        )
+        .expect("confirm dashboard");
+        assert!(is_bot_readonly_brief_mcp_eligible(&db, "bot-dash-only"));
+        db.delete_bot_dashboard("bot-dash-only")
+            .expect("delete dashboard");
+        assert!(!is_bot_readonly_brief_mcp_eligible(&db, "bot-dash-only"));
+        db.restore_bot_dashboard("bot-dash-only")
+            .expect("restore dashboard");
+        assert!(is_bot_readonly_brief_mcp_eligible(&db, "bot-dash-only"));
 
         let desk_backend = DeskProjectBriefBackend::new(Arc::clone(&db), std::env::temp_dir());
         for bad_id in ["", "   ", "session:abc"] {
@@ -3221,11 +3364,16 @@ mod tests {
         }
 
         db.set_estop(true).expect("enable estop");
+        assert!(!is_bot_readonly_brief_mcp_eligible(&db, "bot-dash-only"));
         let estop_err = desk_backend
             .read_confirmed_bot_dashboard("bot-1")
             .await
             .expect_err("estop must block bot dashboard read");
         assert_eq!(estop_err.code, "estop_active");
+        db.set_estop(false).expect("disable estop");
+        db.revoke_bot_dashboard("bot-dash-only")
+            .expect("revoke dashboard");
+        assert!(!is_bot_readonly_brief_mcp_eligible(&db, "bot-dash-only"));
 
         let oversized_title = "<&>".repeat(crate::project_materials::MAX_PREVIEW_BYTES / 2);
         let snap = build_confirmed_bot_dashboard(&json!({
