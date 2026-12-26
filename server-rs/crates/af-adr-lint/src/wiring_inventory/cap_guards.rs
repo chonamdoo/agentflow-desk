@@ -218,11 +218,9 @@ pub struct ClientGuardInventory {
 }
 
 pub fn collect_repo_guard_inventory(repo_root: &Path) -> Result<ClientGuardInventory, String> {
-    let rs = [
-        "experiments/desk-gpui/crates/desk-protocol/src",
-        "experiments/desk-gpui/crates/desk-gpui/src",
-    ];
-    let mut files = collect_repo_sources(repo_root, &rs, &["rs"], is_skipped_rust_path)?;
+    let rs = super::collect_gpui_src_roots(repo_root)?;
+    let rs_refs: Vec<&str> = rs.iter().map(String::as_str).collect();
+    let mut files = collect_repo_sources(repo_root, &rs_refs, &["rs"], is_skipped_rust_path)?;
     files.extend(collect_repo_sources(
         repo_root,
         &["app/apps/web/src"],
