@@ -1135,7 +1135,7 @@ class BotParityViewModelTest {
         assertEquals(listOf("kpi", "decisions"), sentWidgets)
         assertEquals(180L, sentStaleAfterSec)
         assertEquals(2, sentMilestones.size)
-        assertEquals(BotDashboardMilestoneDraft("ms-a", "수정한 첫 단계", "in_progress", listOf(evidence)), sentMilestones[0])
+        assertEquals(BotDashboardMilestoneDraft("ms-a", "수정한 첫 단계", "completed", listOf(evidence)), sentMilestones[0])
         assertEquals(BotDashboardMilestoneDraft("ms-b", "둘째 단계", "in_progress", listOf(evidence)), sentMilestones[1])
     }
 

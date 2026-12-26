@@ -365,7 +365,7 @@ private fun BotDashboardCard(
                     }
                 }
                 val preview = dash.preview
-                if (dash.state == BotDashboardStateKind.PREVIEW && preview != null && state.canMutateDashboard) {
+                if (preview != null && state.canMutateDashboard) {
                     PrimaryActionButton(
                         label = if (state.mutatingDashboard) "확정 중" else "대시보드 확정",
                         onClick = { onConfirmDashboard(preview.previewSha256) },

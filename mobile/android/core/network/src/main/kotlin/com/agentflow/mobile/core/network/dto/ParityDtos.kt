@@ -259,21 +259,6 @@ data class DashboardDecisionsResponseDto(
 )
 
 @Serializable
-data class DashboardMetricInputDto(
-    val metricId: String,
-    val label: String? = null,
-    val value: Double? = null,
-    val unit: String? = null,
-    val staleAfterSec: Long? = null,
-    val diagnostic: String? = null,
-)
-
-@Serializable
-data class DashboardMetricsRequestDto(
-    val metrics: List<DashboardMetricInputDto>,
-)
-
-@Serializable
 data class DashboardMetricsResponseDto(
     val botId: String? = null,
     val metrics: List<DashboardMetricDto>? = null,

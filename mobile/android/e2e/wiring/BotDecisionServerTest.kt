@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
@@ -142,9 +143,7 @@ class BotDecisionServerTest : WiringServerCase() {
                     onClosePage = {},
                     onRevokePage = {},
                     onConfirmDashboard = { sha -> vm.confirmDashboard(sha) },
-                    onPreviewDashboard = { goal, milestone ->
-                        vm.previewDashboard(goal, listOf(BotDashboardMilestoneDraft("ms-1", milestone, "planned")))
-                    },
+                    onPreviewDashboard = vm::previewDashboardGoalAndFirstMilestone,
                     onRecordMetric = vm::recordMetric,
                     onDeleteDashboard = vm::deleteDashboard,
                     onRestoreDashboard = vm::restoreDashboard,
@@ -172,6 +171,20 @@ class BotDecisionServerTest : WiringServerCase() {
         await {
             val dash = ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active
             dash?.state == BotDashboardStateKind.CONFIRMED && !ownerVm.state.value.mutatingDashboard
+        }
+
+        compose.onNodeWithTag("bot-dashboard-open-preview").performClick()
+        compose.onNodeWithTag("bot-dashboard-goal-input").performTextClearance()
+        compose.onNodeWithTag("bot-dashboard-goal-input").performTextInput("가을 캠페인")
+        compose.onNodeWithText("미리보기 저장").performSemanticsAction(SemanticsActions.OnClick)
+        await {
+            val dash = ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active
+            dash?.preview?.layout?.goal == "가을 캠페인" && !ownerVm.state.value.mutatingDashboard
+        }
+        compose.onNodeWithTag("bot-dashboard-confirm").assertExists().performClick()
+        await {
+            val dash = ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active
+            dash?.state == BotDashboardStateKind.CONFIRMED && dash.goal == "가을 캠페인" && !ownerVm.state.value.mutatingDashboard
         }
 
         compose.onNodeWithTag("bot-dashboard-open-metric").performClick()

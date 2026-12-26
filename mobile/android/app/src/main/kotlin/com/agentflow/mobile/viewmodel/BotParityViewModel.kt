@@ -421,15 +421,10 @@ class BotParityViewModel private constructor(
             )
         } else {
             existingMilestones.mapIndexed { index, item ->
-                val nextStatus = if (item.status.trim().equals("completed", ignoreCase = true)) {
-                    "in_progress"
-                } else {
-                    item.status
-                }
                 BotDashboardMilestoneDraft(
                     milestoneId = item.milestoneId,
                     title = if (index == 0) milestoneTitle else item.title,
-                    status = nextStatus,
+                    status = item.status,
                     evidenceLinks = item.evidenceLinks,
                 )
             }

@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
@@ -340,12 +341,9 @@ class BotDecisionRenderTest {
     }
 
     @Test
-    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    @Config(sdk = [34], qualifiers = "w320dp-h1000dp-xhdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun captureDashboardScreenshotsWhenRequested() {
-        val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
-        val dir = File(dirPath)
-        dir.mkdirs()
         var darkTheme by mutableStateOf(false)
         val dashboard = BotDashboardSnapshot.Active(
             botId = "b1",
@@ -396,6 +394,13 @@ class BotDecisionRenderTest {
                 }
             }
         }
+        compose.waitForIdle()
+        compose.onNodeWithText("닫음").assertIsDisplayed()
+        compose.onNodeWithText("일정 d").assertIsDisplayed()
+        compose.onNodeWithText("미확인").assertIsDisplayed()
+        val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
+        val dir = File(dirPath)
+        dir.mkdirs()
         listOf(false to "bot-dashboard-light-320.png", true to "bot-dashboard-dark-320.png").forEach { (isDark, fileName) ->
             compose.runOnIdle { darkTheme = isDark }
             compose.waitForIdle()
