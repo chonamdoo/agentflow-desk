@@ -1783,13 +1783,14 @@ public struct PendingOrchestratorPrompt: Sendable, Equatable {
         turnId: String?,
         clientMessageId: String?
     ) -> PendingOrchestratorPrompt {
-        PendingOrchestratorPrompt(
+        let moved = self.sessionId != nil && (Self.nonEmpty(sessionId) ?? self.sessionId) != self.sessionId
+        return PendingOrchestratorPrompt(
             sendToken: sendToken,
             sessionId: Self.nonEmpty(sessionId) ?? self.sessionId,
             serverItemId: Self.nonEmpty(itemId) ?? self.serverItemId,
             serverTurnId: Self.nonEmpty(turnId) ?? self.serverTurnId,
             clientMessageId: Self.nonEmpty(clientMessageId) ?? self.clientMessageId,
-            baselineCount: baselineCount,
+            baselineCount: moved ? 0 : baselineCount,
             rawText: rawText,
             attachments: attachments,
             message: message
@@ -3118,6 +3119,9 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeSendDefaultReset: Bool
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
+    public var movedSession: MovedSession?
+    public var deliveryBySessionId: [String: SessionDelivery] = [:]
+    public var retiredSendToken = 0
 
     public init(
         sessionId: String = "",
@@ -3278,6 +3282,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessageWithVerifiedQuotes([QuoteRef])
     case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
+    case messageMoved(sessionId: String, destination: String, sentText: String, sendToken: Int)
     case sendFailed(
         sessionId: String,
         message: String,
@@ -3411,6 +3416,7 @@ public struct ProjectSessionReducer: MviReducer {
                 let restored = next.draftsBySessionId[sessionId] ?? .empty
                 next.sessionId = sessionId
                 next.projectName = projectName
+                next.movedSession = nil
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
@@ -4063,10 +4069,20 @@ public struct ProjectSessionReducer: MviReducer {
                 ]
             )
 
+        case .messageMoved(let sentSessionId, let destination, let sentText, let sendToken):
+            return moved(
+                state: state,
+                sessionId: sentSessionId,
+                destination: destination,
+                sentText: sentText,
+                sendToken: sendToken
+            )
+
         case .messageSent(let sentSessionId, let sentText, let sendToken):
             if let sentClientMessageId = next.clientMessageIdsBySendToken.removeValue(forKey: sendToken) {
                 Self.forgetClientMessageId(sentClientMessageId, in: &next)
             }
+            next.noteDelivery(sessionId: sentSessionId, sendToken: sendToken, destination: nil)
             let reconciledPending = Self.reconcileSubmittedSessionDraft(
                 in: &next,
                 sessionId: sentSessionId,
@@ -4313,7 +4329,7 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
         case .resetForConnectionChange:
-            return ReduceResult(state: ProjectSessionState(), effects: [.clearRealtimeConnectionId])
+            return ReduceResult(state: state.afterConnectionChange(), effects: [.clearRealtimeConnectionId])
         }
     }
 

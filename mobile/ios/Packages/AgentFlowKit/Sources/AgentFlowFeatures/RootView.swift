@@ -730,6 +730,16 @@ public struct RootView: View {
                 hostResourcesStore: stores.hostResources,
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
+            .followingMovedSession { movedId in
+                stores.projects.send(.load)
+                router.follow(
+                    from: route,
+                    to: .projectSession(
+                        projectId: projectId, sessionId: movedId,
+                        projectName: projectName, initialTitle: initialTitle
+                    )
+                )
+            }
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
                 projectId: projectId,

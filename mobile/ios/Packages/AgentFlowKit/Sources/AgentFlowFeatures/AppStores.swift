@@ -2054,17 +2054,19 @@ public final class AppStores {
             case .postMessage(let sessionId, let text, let sendToken, let model, let attachments, let clientMessageId):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: nil,
-                            quoteRefs: [],
-                            excludeMemoryIds: [],
-                            clientMessageId: clientMessageId
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: nil,
+                                quoteRefs: [],
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(
@@ -2081,17 +2083,19 @@ public final class AppStores {
             case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef, let clientMessageId):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: materialRef,
-                            quoteRefs: [],
-                            excludeMemoryIds: [],
-                            clientMessageId: clientMessageId
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: materialRef,
+                                quoteRefs: [],
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(
@@ -2117,17 +2121,19 @@ public final class AppStores {
             ):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: materialRef,
-                            quoteRefs: quoteRefs,
-                            excludeMemoryIds: [],
-                            clientMessageId: clientMessageId
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: materialRef,
+                                quoteRefs: quoteRefs,
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         let recallRefusal: ConversationRecallBlockReason? =

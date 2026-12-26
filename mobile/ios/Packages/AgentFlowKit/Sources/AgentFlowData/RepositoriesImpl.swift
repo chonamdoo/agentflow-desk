@@ -2033,6 +2033,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token,
             classifyRecallSend: usesRecall
         )
+        SentSessionCapture.current?.record(response.sessionId)
         return response.status ?? "sent"
     }
 
@@ -2204,17 +2205,19 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         if let materialRef {
             let session = try await resolveOrchestratorSession()
-            let status = try await sendSessionMessage(
-                sessionId: session.id,
-                text: prompt,
-                model: model,
-                attachments: attachments,
-                materialRef: materialRef
-            )
+            let sent = try await SentSessionCapture.send(to: session.id) {
+                try await self.sendSessionMessage(
+                    sessionId: session.id,
+                    text: prompt,
+                    model: model,
+                    attachments: attachments,
+                    materialRef: materialRef
+                )
+            }
             return OrchestratorPromptReceipt(
-                sessionId: session.id,
+                sessionId: sent.movedTo ?? session.id,
                 turnId: nil,
-                status: status
+                status: sent.status
             )
         }
         let response: OrchestratorMessageResponseDTO = try await apiClient.post(

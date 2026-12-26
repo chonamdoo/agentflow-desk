@@ -711,6 +711,7 @@ public struct CreateSessionResponseDTO: Decodable, Sendable {
 
 public struct SendSessionMessageResponseDTO: Decodable, Sendable {
     public let ok: Bool?
+    public let sessionId: String?
     public let status: String?
     public let turnId: String?
     public let plannedMemoryIds: [String]?
