@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.*
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
@@ -30,38 +31,12 @@ fun AccountFailoverSectionPanel(
 ) {
     val state = stateProvider()
     val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
     var selectedAccount by remember { mutableStateOf<ProviderAccountItem?>(null) }
     var showTroubleshoot by remember { mutableStateOf(false) }
     val effectiveSwitchEnabled = canSwitchConversationAccount && onSelectConversationAccount != null
 
-    Column(
-        modifier = modifier.fillMaxWidth().testTag("mobile-connected-accounts-panel"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-    ) {
-        AccountFailoverHeader(
-            hostName = hostName,
-            canSwitchConversationAccount = effectiveSwitchEnabled,
-            onOpenTroubleshoot = { showTroubleshoot = true },
-        )
-        if (state.isLoading && state.slices.all { it.allAccounts.isEmpty() }) {
-            Text("연결된 컴퓨터의 계정 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-        }
-        state.errorMessage?.let { error ->
-            NoticeBox(title = "연결 계정 정보를 불러오지 못했습니다", body = error, tone = NoticeTone.WARN)
-            TextButton(onClick = onRetryLoad, modifier = Modifier.testTag("accounts-retry")) { Text("다시 확인") }
-        }
-        for (slice in state.slices) {
-            key(slice.provider.wire) {
-                ProviderConnectedAccountsCard(
-                    slice = slice,
-                    selectedAccountId = state.selectedNewChatAccounts[slice.provider],
-                    onSelectAccount = { selectedAccount = it },
-                )
-            }
-        }
-    }
-
-    selectedAccount?.let { account ->
+    fun accountAlertSpec(account: ProviderAccountItem): NaraAlertSpec {
         val recovery = AccountRecoveryClassifier.classify(account)
         val displayHost = hostName?.takeIf { it.isNotBlank() } ?: "연결된 컴퓨터"
         val allowPick = effectiveSwitchEnabled && account.isVerified
@@ -85,7 +60,7 @@ fun AccountFailoverSectionPanel(
             }
             add("${displayHost}의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다.")
         }.joinToString("\n")
-        val spec = NaraAlertSpec(
+        return NaraAlertSpec(
             title = "${account.providerName} · ${account.displayLabel}",
             body = bodyText,
             confirmLabel = if (allowPick) {
@@ -104,14 +79,9 @@ fun AccountFailoverSectionPanel(
             },
             onDismiss = { selectedAccount = null },
         )
-        NaraAlert(
-            spec = spec,
-            onConfirm = spec.onConfirm,
-            onDismiss = spec.onDismiss,
-        )
     }
 
-    if (showTroubleshoot) {
+    fun troubleshootAlertSpec(): NaraAlertSpec {
         val issues = state.slices.flatMap { it.allAccounts }.mapNotNull { acct ->
             AccountRecoveryClassifier.classify(acct)?.let { acct to it }
         }
@@ -122,7 +92,7 @@ fun AccountFailoverSectionPanel(
                 "${acct.providerName} · ${acct.displayLabel}: ${guide.title} — ${guide.detail}"
             }
         }
-        val spec = NaraAlertSpec(
+        return NaraAlertSpec(
             title = "연결 문제 확인",
             body = bodyText,
             confirmLabel = "상태 다시 확인",
@@ -133,11 +103,65 @@ fun AccountFailoverSectionPanel(
             },
             onDismiss = { showTroubleshoot = false },
         )
-        NaraAlert(
-            spec = spec,
-            onConfirm = spec.onConfirm,
-            onDismiss = spec.onDismiss,
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth().testTag("mobile-connected-accounts-panel"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+    ) {
+        AccountFailoverHeader(
+            hostName = hostName,
+            canSwitchConversationAccount = effectiveSwitchEnabled,
+            onOpenTroubleshoot = {
+                if (sheetController != null) {
+                    sheetController.openAlert(troubleshootAlertSpec())
+                } else {
+                    showTroubleshoot = true
+                }
+            },
         )
+        if (state.isLoading && state.slices.all { it.allAccounts.isEmpty() }) {
+            Text("연결된 컴퓨터의 계정 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        }
+        state.errorMessage?.let { error ->
+            NoticeBox(title = "연결 계정 정보를 불러오지 못했습니다", body = error, tone = NoticeTone.WARN)
+            TextButton(onClick = onRetryLoad, modifier = Modifier.testTag("accounts-retry")) { Text("다시 확인") }
+        }
+        for (slice in state.slices) {
+            key(slice.provider.wire) {
+                ProviderConnectedAccountsCard(
+                    slice = slice,
+                    selectedAccountId = state.selectedNewChatAccounts[slice.provider],
+                    onSelectAccount = { account ->
+                        if (sheetController != null) {
+                            sheetController.openAlert(accountAlertSpec(account))
+                        } else {
+                            selectedAccount = account
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    if (sheetController == null) {
+        selectedAccount?.let { account ->
+            val spec = accountAlertSpec(account)
+            NaraAlert(
+                spec = spec,
+                onConfirm = spec.onConfirm,
+                onDismiss = spec.onDismiss,
+            )
+        }
+
+        if (showTroubleshoot) {
+            val spec = troubleshootAlertSpec()
+            NaraAlert(
+                spec = spec,
+                onConfirm = spec.onConfirm,
+                onDismiss = spec.onDismiss,
+            )
+        }
     }
 }
 
@@ -265,18 +289,36 @@ fun LimitNoticeDialog(
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val sheetController = LocalNaraSheetController.current
+    val currentOnOpenSettings by rememberUpdatedState(onOpenSettings)
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     val providerDisplay = providers.nameOf(notice.provider)
-    val spec = NaraAlertSpec(
-        title = "$providerDisplay 구독 한도에 도달했습니다",
-        body = FailoverNoticeCopy.limitReachedBody(providerDisplay, notice.resetsAt),
-        confirmLabel = FailoverNoticeCopy.OPEN_SETTINGS_LABEL,
-        cancelLabel = FailoverNoticeCopy.DISMISS_LABEL,
-        onConfirm = onOpenSettings,
-        onDismiss = onDismiss,
-    )
-    NaraAlert(
-        spec = spec,
-        onConfirm = spec.onConfirm,
-        onDismiss = spec.onDismiss,
-    )
+    val spec = remember(notice, providerDisplay) {
+        NaraAlertSpec(
+            title = "$providerDisplay 구독 한도에 도달했습니다",
+            body = FailoverNoticeCopy.limitReachedBody(providerDisplay, notice.resetsAt),
+            confirmLabel = FailoverNoticeCopy.OPEN_SETTINGS_LABEL,
+            cancelLabel = FailoverNoticeCopy.DISMISS_LABEL,
+            onConfirm = { currentOnOpenSettings() },
+            onDismiss = { currentOnDismiss() },
+        )
+    }
+    if (sheetController != null) {
+        LaunchedEffect(sheetController, spec) {
+            sheetController.openAlert(spec)
+        }
+        DisposableEffect(sheetController, spec) {
+            onDispose {
+                if (sheetController.activeAlert === spec) {
+                    sheetController.dismissAlert()
+                }
+            }
+        }
+    } else {
+        NaraAlert(
+            spec = spec,
+            onConfirm = spec.onConfirm,
+            onDismiss = spec.onDismiss,
+        )
+    }
 }

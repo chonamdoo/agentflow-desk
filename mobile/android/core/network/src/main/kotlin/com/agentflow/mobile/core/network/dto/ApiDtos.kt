@@ -499,9 +499,23 @@ data class MobileSettingsDto(
 )
 
 @Serializable
+data class ResponseStyleSettingsDto(
+    val preset: String? = null,
+    val customText: String = "",
+)
+
+@Serializable
+data class CompactionSettingsDto(
+    val autoCompactThresholdPercent: Int? = null,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
+    val responseStyle: ResponseStyleSettingsDto? = null,
+    val compaction: CompactionSettingsDto? = null,
+    val autoCompactThresholdPercent: Int? = null,
 )
 
 @Serializable

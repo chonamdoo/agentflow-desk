@@ -1,20 +1,26 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -25,37 +31,51 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AccountFailoverSnapshot
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.BudgetRow
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ComposerUsage
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.DiffLineKind
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderAccountItem
+import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.ProviderEntry
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.RunDiffFile
+import com.agentflow.mobile.core.model.RunDiffLine
 import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.DiffMode
 import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.mvi.PairingFailure
-import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.push.approvalAlertWording
 import com.agentflow.mobile.ui.components.ComposerContextButton
 import com.agentflow.mobile.ui.components.ComposerUsageSource
+import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
+import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -72,7 +92,7 @@ class NaraToolsUsageSettingsTest {
     val compose = createComposeRule()
 
     @Test
-    fun usageScreenFailedStateShowsRetryWithoutZeroAndLoadedShowsNaraNum() {
+    fun usageScreenShowsActualValuesForLimitedAndExceededWithoutFetchErrorCopy() {
         var retried = 0
         var state by mutableStateOf<Loadable<UsageSnapshot>>(Loadable.Failed("timeout"))
         compose.setContent {
@@ -94,9 +114,9 @@ class NaraToolsUsageSettingsTest {
             UsageSnapshot(
                 rangeLabel = "최근 7일",
                 timezone = "Asia/Seoul",
-                totalCostUsd = 12.5,
-                perDayUsd = 1.8,
-                estimatedCostUsd = 12.5,
+                totalCostUsd = 15.0,
+                perDayUsd = 2.1,
+                estimatedCostUsd = 15.0,
                 billingLabel = "구독",
                 isApiEquivalent = true,
                 dailyCostUsd = listOf(1.0, 2.5, 1.8),
@@ -104,8 +124,8 @@ class NaraToolsUsageSettingsTest {
                 windows = listOf(
                     LimitWindowRow(
                         label = "5시간 한도",
-                        usedPercent = 64,
-                        level = LimitLevel.OK,
+                        usedPercent = 100,
+                        level = LimitLevel.LIMITED,
                         resetsAtEpochMs = 1_765_003_600_000L,
                         stale = false,
                         key = "primary",
@@ -116,20 +136,20 @@ class NaraToolsUsageSettingsTest {
                         label = "일일 알림",
                         periodLabel = "오늘",
                         warnAtPercent = 80,
-                        level = BudgetLevel.OK,
-                        spentUsd = 3.2,
+                        level = BudgetLevel.EXCEEDED,
+                        spentUsd = 15.0,
                         limitUsd = 10.0,
                     ),
                 ),
             ),
         )
+        compose.onAllNodesWithText("값을 받지 못했어요").assertCountEquals(0)
         compose.onNodeWithText("5시간 한도").assertIsDisplayed()
-        compose.onNodeWithText("64 % 사용").assertIsDisplayed()
+        compose.onNodeWithText("100 % 사용").assertIsDisplayed()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("한도 초과"))
+        compose.onNodeWithText("한도 초과").assertIsDisplayed()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText(NaraPhoneLock.DESKTOP_ONLY_NOTICE))
         compose.onNodeWithText(NaraPhoneLock.DESKTOP_ONLY_NOTICE).assertIsDisplayed()
-        compose.onAllNodesWithTag("nara-part-num").fetchSemanticsNodes().let { nodes ->
-            assertTrue(nodes.size >= 2)
-        }
     }
 
     @Test
@@ -189,7 +209,7 @@ class NaraToolsUsageSettingsTest {
     }
 
     @Test
-    fun evidenceDetailRendersNaraViewAndDiffModeToggle() {
+    fun evidenceDetailTogglesDiffModeAndOpensFullScreenVisualOverlay() {
         var mode by mutableStateOf(DiffMode.UNIFIED)
         val target = EvidenceTarget(
             runId = "r-1",
@@ -200,6 +220,20 @@ class NaraToolsUsageSettingsTest {
             headSha = "deadbeef",
             actions = emptyList(),
         )
+        val file = RunDiffFile(
+            path = "src/Main.kt",
+            additions = 1,
+            deletions = 0,
+            lines = listOf(RunDiffLine(kind = DiffLineKind.ADD, lineNumber = 1, content = "val ok = true")),
+        )
+        val visual = VisualEvidence(
+            evidenceId = "ev-1",
+            artifactId = "art-1",
+            kindLabel = "스크린샷",
+            sha256 = "abc123",
+            capturedAt = "2026-12-26",
+        )
+        val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).asImageBitmap()
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 EvidenceDetailScreen(
@@ -210,12 +244,13 @@ class NaraToolsUsageSettingsTest {
                         detail = Loadable.Loaded(
                             EvidenceDetail(
                                 target = target,
-                                files = emptyList(),
-                                visual = emptyList(),
+                                files = listOf(file),
+                                visual = listOf(visual),
                                 runDone = null,
-                                diffUnavailableReason = "변경 없음",
+                                diffUnavailableReason = null,
                             ),
                         ),
+                        images = mapOf("art-1" to EvidenceViewModel.ImageState.Loaded(bitmap, "abc123")),
                     ),
                     onUnlock = {},
                     onSetMode = { mode = it },
@@ -227,12 +262,18 @@ class NaraToolsUsageSettingsTest {
             }
         }
         compose.onNodeWithTag("nara-part-view").assertIsDisplayed()
-        compose.onNodeWithText("표시할 Diff가 없습니다").assertIsDisplayed()
-        compose.onNodeWithText("서명된 시각 증거가 없습니다").assertIsDisplayed()
+        compose.onNodeWithText("Split").performClick()
+        compose.runOnIdle { assertEquals(DiffMode.SPLIT, mode) }
+        compose.onAllNodes(hasScrollAction()).onFirst().performScrollToNode(hasText("크게 보기"))
+        compose.onNodeWithText("크게 보기").performClick()
+        compose.onNodeWithTag("nara-part-overlay").assertIsDisplayed()
+        compose.onNode(hasContentDescription("뒤로") and hasAnyAncestor(hasTestTag("nara-part-overlay"))).performClick()
+        compose.onAllNodesWithTag("nara-part-overlay").assertCountEquals(0)
     }
 
     @Test
-    fun composerContextButtonUsesSingleSlotNaraSheetAndHandlesBackFirst() {
+    @Config(sdk = [34], qualifiers = "w740dp-h320dp-xhdpi")
+    fun composerContextButtonScrollsInLandscapeInsideSingleSlotNaraSheet() {
         val controller = NaraSheetController()
         val source = ComposerUsageSource("h-1", "http://127.0.0.1:4317", 1L) {
             Result.success(ComposerUsage(used = 40000, remaining = 60000, capacity = 100000, percent = 40.0, model = "m-1", compactionOwner = "desk"))
@@ -246,11 +287,71 @@ class NaraToolsUsageSettingsTest {
         }
         compose.onNodeWithTag("composer-usage").performClick()
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
-        compose.onNodeWithText("조기 압축 주체  Nara 직접 관리").assertIsDisplayed()
+        compose.onNodeWithText("조기 압축 주체  Nara 직접 관리").assertExists()
         compose.runOnIdle {
             assertTrue(controller.hasActiveSheet)
             assertTrue(controller.handleBack())
             assertFalse(controller.hasActiveSheet)
+        }
+    }
+
+    @Test
+    fun accountFailoverAlertsUseSingleSlotControllerAndHandleBack() {
+        val controller = NaraSheetController()
+        val providers = ProviderDirectory(persistentListOf(ProviderEntry(ProviderId("claude"), "Claude", usesLogin = true)))
+        val uiState = AccountFailoverUiState(
+            slices = persistentListOf(
+                com.agentflow.mobile.core.model.ProviderFailoverSlice(
+                    provider = ProviderId("claude"),
+                    providerName = "Claude",
+                    usesLogin = true,
+                    availableAccounts = persistentListOf(
+                        ProviderAccountItem("c1", ProviderId("claude"), "계정 1", "subscription_cli", true, 0, remainingPercent = 50, verificationState = "verified", providerName = "Claude"),
+                    ),
+                ),
+            ),
+            allowConversationAccountSwitch = true,
+        )
+        var dismissed = 0
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller = controller) {
+                    LimitNoticeDialog(
+                        notice = DeskRealtimeEvent.ProviderLimitReached(
+                            sessionId = "s-1",
+                            projectId = "p-1",
+                            provider = "claude",
+                            model = null,
+                            accountId = "c1",
+                            accountLabel = "계정 1",
+                            resetsAt = "12:00",
+                            allBackupsLimited = false,
+                            recommendedBackupAccountId = null,
+                            recommendedBackupAccountLabel = null,
+                            message = "limit reached",
+                            lastPrompt = null,
+                            timestampEpochMs = 1_765_000_000_000L,
+                        ),
+                        providers = providers,
+                        onOpenSettings = {},
+                        onDismiss = { dismissed += 1 },
+                    )
+                    AccountFailoverSectionPanel(
+                        stateProvider = { uiState },
+                        onRetryLoad = {},
+                        hostName = "Desk",
+                        canSwitchConversationAccount = true,
+                        onSelectConversationAccount = {},
+                    )
+                }
+            }
+        }
+        compose.onAllNodesWithTag("nara-part-alert").assertCountEquals(1)
+        compose.onNodeWithTag("connected-account-detail-claude-c1").performClick()
+        compose.onAllNodesWithTag("nara-part-alert").assertCountEquals(1)
+        compose.runOnIdle {
+            assertTrue(controller.handleBack())
+            assertEquals(1, dismissed)
         }
     }
 

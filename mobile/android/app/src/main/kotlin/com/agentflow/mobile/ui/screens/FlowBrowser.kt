@@ -179,11 +179,12 @@ internal fun FlowBrowser(
                                 NaraFlowStep(
                                     title = step,
                                     owner = "${idx + 1}단계",
-                                    state = if (idx == 0) NaraLoadState.RUNNING else NaraLoadState.READY,
+                                    state = NaraLoadState.READY,
                                 )
                             },
                         )
                         SecondaryActionButton("작업 흐름 편집", { editor = true })
+                        SectionLabel("순서 편집")
                     }
                     itemsIndexed(draft.steps) { index, step ->
                         DsCard {

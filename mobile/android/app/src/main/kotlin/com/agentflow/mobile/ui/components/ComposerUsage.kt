@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -134,28 +136,36 @@ internal fun ComposerContextButton(
             onDismiss = { expanded = false },
         ) {
             val format = NumberFormat.getIntegerInstance()
-            NaraNum(
-                label = "사용 비율",
-                value = if (percent != null) percent.roundToInt().toString() else null,
-                unit = if (percent != null) "%" else "",
-                limitRatio = percent?.let { (it / 100.0).toFloat() },
-                comparison = if (reading.stale) "이전 사용량 표시 중" else null,
-                state = when {
-                    percent == null -> NaraLoadState.EMPTY
-                    reading.stale -> NaraLoadState.OFFLINE
-                    else -> NaraLoadState.READY
-                },
-            )
             Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
-                if (reading.stale) Text("새로고침하지 못해 이전 사용량을 표시합니다.", color = colors.fg2)
-                Text("사용한 토큰  " + (current.used?.let(format::format) ?: "—"), color = colors.fg2)
-                Text("남은 토큰  " + (current.remaining?.let(format::format) ?: "—"), color = colors.fg2)
-                Text("전체 토큰  " + (current.capacity?.let(format::format) ?: "—"), color = colors.fg2)
-                Text("모델  " + (current.model ?: "미확인"), color = colors.fg2)
-                Text("조기 압축 주체  " + compactionOwnerLabel(current.compactionOwner), color = colors.fg2)
+                NaraNum(
+                    label = "사용 비율",
+                    value = if (percent != null) percent.roundToInt().toString() else null,
+                    unit = if (percent != null) "%" else "",
+                    limitRatio = percent?.let { (it / 100.0).toFloat() },
+                    comparison = if (reading.stale) "이전 사용량 표시 중" else null,
+                    state = when {
+                        percent == null -> NaraLoadState.EMPTY
+                        reading.stale -> NaraLoadState.OFFLINE
+                        else -> NaraLoadState.READY
+                    },
+                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    if (reading.stale) Text("새로고침하지 못해 이전 사용량을 표시합니다.", color = colors.fg2)
+                    Text("사용한 토큰  " + (current.used?.let(format::format) ?: "—"), color = colors.fg2)
+                    Text("남은 토큰  " + (current.remaining?.let(format::format) ?: "—"), color = colors.fg2)
+                    Text("전체 토큰  " + (current.capacity?.let(format::format) ?: "—"), color = colors.fg2)
+                    Text("모델  " + (current.model ?: "미확인"), color = colors.fg2)
+                    Text("조기 압축 주체  " + compactionOwnerLabel(current.compactionOwner), color = colors.fg2)
+                }
             }
         }
     }

@@ -20,12 +20,19 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
+import dagger.Lazy
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -37,7 +44,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class NaraToolsUsageSettingsServerTest : WiringServerCase() {
     @Test
-    fun realServerSnapshotSettingsUsageDriveEvidenceAndUsageScreens() {
+    fun realServerSnapshotSettingsUsageDriveEvidenceUsageAndSettingsPersistence() {
         val workDir = File(root, "work")
         val projectId = call(
             "POST",
@@ -50,25 +57,61 @@ class NaraToolsUsageSettingsServerTest : WiringServerCase() {
             """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Nara tools live"}""",
         ).text("sessionId")
 
-        val settingsJson = call("GET", "/api/settings")
-        assertTrue(settingsJson.isNotEmpty())
-
-        val token = pairedToken(MobileScope.MOBILE_STANDARD)
-        val device = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val standardToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val device = Device(standardToken, MobileScope.MOBILE_STANDARD.wire)
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
-        val hosts = InMemoryHostRepository(listOf(device.host), token)
-        val registry = ActiveHostRegistry().apply {
-            update(device.host.baseUrl, token, device.host.id, device.host.pairedAtEpochMs)
+
+        val standardHosts = InMemoryHostRepository(listOf(device.host), standardToken)
+        val standardRegistry = ActiveHostRegistry().apply {
+            update(device.host.baseUrl, standardToken, device.host.id, device.host.pairedAtEpochMs)
         }
-        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
-        val retrofit = NetworkModule.provideRetrofit(http, json)
-        val api = NetworkModule.provideApiService(retrofit)
-        val usageRepo = UsageRepositoryImpl(hosts, api, registry)
-        val usageResult = runBlocking { usageRepo.load() }
-        val usageLoadable = usageResult.fold(
-            onSuccess = { Loadable.Loaded(it) },
-            onFailure = { Loadable.Failed(it.message ?: "error") },
+        val standardHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(standardRegistry))
+        val standardRetrofit = NetworkModule.provideRetrofit(standardHttp, json)
+        val standardApi = NetworkModule.provideApiService(standardRetrofit)
+        val standardWorkspaceApi = NetworkModule.provideWorkspaceApi(standardRetrofit)
+        val usageRepo = UsageRepositoryImpl(standardHosts, standardApi, standardRegistry)
+        val usageSnapshot = runBlocking { usageRepo.load().getOrThrow() }
+
+        val standardWorkspace = WorkspaceRepository(
+            profiles = standardHosts,
+            registry = standardRegistry,
+            api = standardWorkspaceApi,
+            sessionExpiry = SessionExpiry(),
+            notes = Lazy { error("notes unused") },
         )
+        runBlocking {
+            standardWorkspace.edit(device.host, WorkspaceEdit.ResponseStyle("concise", "")).getOrThrow()
+            standardWorkspace.edit(device.host, WorkspaceEdit.AutoCompact(75)).getOrThrow()
+            val reloaded = standardWorkspace.generalSettings(device.host).getOrThrow()
+            assertEquals("concise", reloaded.responseStylePreset)
+            assertEquals(75, reloaded.autoCompactThresholdPercent)
+        }
+
+        val roToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val roHost = device.host.copy(id = "live-ro", scope = MobileScope.MOBILE_READONLY.wire)
+        val roHosts = InMemoryHostRepository(listOf(roHost), roToken)
+        val roRegistry = ActiveHostRegistry().apply {
+            update(roHost.baseUrl, roToken, roHost.id, roHost.pairedAtEpochMs)
+        }
+        val roHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(roRegistry))
+        val roRetrofit = NetworkModule.provideRetrofit(roHttp, json)
+        val roWorkspace = WorkspaceRepository(
+            profiles = roHosts,
+            registry = roRegistry,
+            api = NetworkModule.provideWorkspaceApi(roRetrofit),
+            sessionExpiry = SessionExpiry(),
+            notes = Lazy { error("notes unused") },
+        )
+        val roWrite = runBlocking { roWorkspace.edit(roHost, WorkspaceEdit.ResponseStyle("friendly", "")) }
+        assertTrue(roWrite.isFailure)
+        val roPatchReq = Request.Builder()
+            .url(device.host.baseUrl.trimEnd('/') + "/api/settings")
+            .header("Authorization", "Bearer $roToken")
+            .patch("""{"responseStyle":{"preset":"friendly","customText":""}}""".toRequestBody("application/json".toMediaType()))
+            .build()
+        roHttp.newCall(roPatchReq).execute().use { response ->
+            assertEquals(403, response.code)
+        }
 
         var openedSession: String? = null
         var authExpired by mutableStateOf(false)
@@ -79,7 +122,7 @@ class NaraToolsUsageSettingsServerTest : WiringServerCase() {
             AgentFlowTheme(darkTheme = false) {
                 if (showUsage) {
                     UsageScreen(
-                        state = usageLoadable,
+                        state = Loadable.Loaded(usageSnapshot),
                         nowMs = System.currentTimeMillis(),
                         onRetry = {},
                         onBack = { showUsage = false },
@@ -112,13 +155,7 @@ class NaraToolsUsageSettingsServerTest : WiringServerCase() {
         compose.runOnIdle { assertTrue(reconnected) }
 
         showUsage = true
-        when (usageLoadable) {
-            is Loadable.Loaded -> {
-                compose.onNode(hasScrollAction()).performScrollToNode(hasText(NaraPhoneLock.DESKTOP_ONLY_NOTICE))
-                compose.onNodeWithText(NaraPhoneLock.DESKTOP_ONLY_NOTICE).assertIsDisplayed()
-            }
-            is Loadable.Failed -> compose.onNodeWithText("값을 받지 못했어요").assertIsDisplayed()
-            else -> error("unexpected usage state: $usageLoadable")
-        }
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText(NaraPhoneLock.DESKTOP_ONLY_NOTICE))
+        compose.onNodeWithText(NaraPhoneLock.DESKTOP_ONLY_NOTICE).assertIsDisplayed()
     }
 }

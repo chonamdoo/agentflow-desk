@@ -62,6 +62,8 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun imageEngines(host: HostProfile) = repository.imageEngines(host)
 
+    suspend fun generalSettings(host: HostProfile) = repository.generalSettings(host)
+
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))
         return try {

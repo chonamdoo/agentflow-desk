@@ -13,14 +13,17 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -33,6 +36,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPick
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPickItem
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
@@ -146,9 +150,17 @@ internal fun SettingsIndex(
             item(key = area.name) { SectionLabel(area.label, Modifier.padding(vertical = AgentFlowSpacing.s3u)) }
             pages.forEach { page ->
                 item(key = page.name) {
+                    val tokens = AgentFlowTokens.colors
                     NaraRow(
                         title = page.title,
                         subtitle = page.detail,
+                        leading = {
+                            Icon(
+                                imageVector = page.icon,
+                                contentDescription = null,
+                                tint = tokens.fg3,
+                            )
+                        },
                         onClick = { open(page) },
                     )
                 }
@@ -191,11 +203,18 @@ private fun PreferenceDialog(
     title: String,
     enabled: Boolean,
     close: () -> Unit,
+    onSaveFailure: ((String) -> Unit)? = null,
     save: suspend () -> Result<String>,
     content: @Composable (Boolean) -> Unit,
 ) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var active by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        active = true
+        onDispose { active = false }
+    }
+    val currentOnSaveFailure by rememberUpdatedState(onSaveFailure)
     val scope = rememberCoroutineScope()
     NaraSheet(
         title = title,
@@ -206,9 +225,19 @@ private fun PreferenceDialog(
         onPrimary = {
             if (busy) return@NaraSheet
             busy = true
+            error = null
             scope.launch {
                 try {
-                    save().onSuccess { close() }.onFailure { error = it.message }
+                    save()
+                        .onSuccess { if (active) close() }
+                        .onFailure { err ->
+                            val msg = err.message ?: "저장하지 못했습니다."
+                            if (active) {
+                                error = msg
+                            } else {
+                                currentOnSaveFailure?.invoke(msg)
+                            }
+                        }
                 } finally {
                     busy = false
                 }
@@ -219,17 +248,21 @@ private fun PreferenceDialog(
         NaraForm(modifier = Modifier.weight(1f, fill = false)) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 content(busy)
-                error?.let { Text(it) }
+                error?.let { NaraNote(title = "저장하지 못했어요", reason = it, isError = true) }
             }
         }
     }
 }
 
 @Composable
-internal fun BudgetDialog(close: () -> Unit, save: suspend (Double) -> Result<String>) {
+internal fun BudgetDialog(
+    close: () -> Unit,
+    onSaveFailure: ((String) -> Unit)? = null,
+    save: suspend (Double) -> Result<String>,
+) {
     var amount by rememberSaveable { mutableStateOf("") }
     val value = amount.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
-    PreferenceDialog("예산 알림", value != null, close, { save(requireNotNull(value)) }) { busy ->
+    PreferenceDialog("예산 알림", value != null, close, onSaveFailure, { save(requireNotNull(value)) }) { busy ->
         Text("전체 프로젝트의 일일 알림 한도입니다. 80%부터 경고합니다. 기존 모바일 알림은 이 값으로 변경됩니다.")
         OutlinedTextField(amount, { amount = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !busy,
             label = { Text("한도 (USD)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -238,11 +271,15 @@ internal fun BudgetDialog(close: () -> Unit, save: suspend (Double) -> Result<St
 }
 
 @Composable
-internal fun AccountDialog(close: () -> Unit, save: suspend (WorkspaceEdit.Account) -> Result<String>) {
+internal fun AccountDialog(
+    close: () -> Unit,
+    onSaveFailure: ((String) -> Unit)? = null,
+    save: suspend (WorkspaceEdit.Account) -> Result<String>,
+) {
     val providers = LocalProviderDirectory.current.entries
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
-    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
+    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, onSaveFailure, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
         AccountFields(providers, provider, name, busy, onProvider = { provider = it }, onName = { name = it })
     }
 }
@@ -278,7 +315,13 @@ internal fun AccountFields(
 }
 
 @Composable
-internal fun ImageDialog(host: HostProfile, workspace: WorkspaceViewModel, writable: Boolean, close: () -> Unit) {
+internal fun ImageDialog(
+    host: HostProfile,
+    workspace: WorkspaceViewModel,
+    writable: Boolean,
+    onSaveFailure: ((String) -> Unit)? = null,
+    close: () -> Unit,
+) {
     var engines by remember { mutableStateOf<List<ImageEngine>?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<String?>(null) }
@@ -287,7 +330,7 @@ internal fun ImageDialog(host: HostProfile, workspace: WorkspaceViewModel, writa
         failure = null
         workspace.imageEngines(host).onSuccess { engines = it }.onFailure { failure = it.message }
     }
-    PreferenceDialog("이미지와 보조 모델", writable && selected != null, close,
+    PreferenceDialog("이미지와 보조 모델", writable && selected != null, close, onSaveFailure,
         { workspace.apply(host, WorkspaceEdit.Image(requireNotNull(selected))) }) { busy ->
         when {
             failure != null -> NaraRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })

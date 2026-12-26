@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -36,7 +37,7 @@ import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
-import com.agentflow.mobile.core.designsystem.components.nara.NaraOut
+import com.agentflow.mobile.core.designsystem.components.nara.NaraOverlay
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraView
@@ -230,12 +231,15 @@ fun EvidenceListScreen(
             }
             items(project.sessions.size, key = { "sess-${project.projectId}-${project.sessions[it].sessionId}" }) { index ->
                 val session = project.sessions[index]
-                NaraRow(
-                    title = session.title,
-                    subtitle = listOfNotNull("대화", session.provider, session.model).joinToString(" · "),
-                    trailing = session.statusLabelKo,
-                    onClick = { onOpenSession(session, project) },
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                    NaraRow(
+                        title = session.title,
+                        subtitle = listOfNotNull("대화", session.provider, session.model).joinToString(" · "),
+                        trailing = session.statusLabelKo,
+                        onClick = { onOpenSession(session, project) },
+                    )
+                    session.linkedCardState?.let { CardStateBadge(it) }
+                }
             }
             items(projectTargets.size, key = { "run-${project.projectId}-${projectTargets[it].runId}" }) { index ->
                 val target = projectTargets[index]
@@ -297,6 +301,7 @@ fun EvidenceDetailScreen(
     onRereadWork: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
+    var previewVisual by remember(target?.runId) { mutableStateOf<VisualEvidence?>(null) }
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "프로젝트") }
         if (target == null) {
@@ -341,8 +346,42 @@ fun EvidenceDetailScreen(
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
             is Loadable.Loaded -> evidenceBody(
-                detail.value, target.actions, workActionsBlocked, state, onSetMode, onAct, onRereadWork, onLoadImage,
+                detail.value,
+                target.actions,
+                workActionsBlocked,
+                state,
+                onSetMode,
+                onAct,
+                onRereadWork,
+                onLoadImage,
+                onPreviewVisual = { previewVisual = it },
             )
+        }
+    }
+    previewVisual?.let { v ->
+        val loadedImage = state.images[v.artifactId] as? EvidenceViewModel.ImageState.Loaded
+        NaraOverlay(
+            title = v.kindLabel,
+            subtitle = v.capturedAt.ifBlank { "검증 캡처" },
+            overlayId = "evidence-preview:${v.artifactId}",
+            onDismiss = { previewVisual = null },
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+            ) {
+                if (loadedImage != null) {
+                    Image(
+                        bitmap = loadedImage.bitmap,
+                        contentDescription = "시각 증거 · ${v.kindLabel}",
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(AgentFlowLegacyRadius.dp10)),
+                        contentScale = ContentScale.FillWidth,
+                    )
+                    StatusPill("무결성 확인됨", StatusTone.DONE)
+                } else {
+                    NaraNote(title = "이미지를 불러오는 중입니다.")
+                }
+            }
         }
     }
 }
@@ -356,25 +395,27 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     onAct: (AfActionRef, AfActionAnswer) -> Unit,
     onRereadWork: () -> Unit,
     onLoadImage: (VisualEvidence) -> Unit,
+    onPreviewVisual: (VisualEvidence) -> Unit,
 ) {
-    item {
-        NaraView(
-            name = "${detail.files.size}개 파일",
-            subtitle = if (state.mode == DiffMode.UNIFIED) "Unified" else "Split",
-            state = if (detail.files.isEmpty()) NaraLoadState.EMPTY else NaraLoadState.READY,
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
-                FilterPill("Unified", state.mode == DiffMode.UNIFIED, { onSetMode(DiffMode.UNIFIED) })
-                FilterPill("Split", state.mode == DiffMode.SPLIT, { onSetMode(DiffMode.SPLIT) })
-            }
-        }
-    }
     if (detail.files.isEmpty()) {
         item {
             NaraNote(
                 title = "표시할 Diff가 없습니다",
                 reason = detail.diffUnavailableReason ?: "이 작업에는 연결된 변경 내용이 없습니다.",
             )
+        }
+    } else {
+        item {
+            NaraView(
+                name = "${detail.files.size}개 파일",
+                subtitle = if (state.mode == DiffMode.UNIFIED) "Unified" else "Split",
+                state = NaraLoadState.READY,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
+                    FilterPill("Unified", state.mode == DiffMode.UNIFIED, { onSetMode(DiffMode.UNIFIED) })
+                    FilterPill("Split", state.mode == DiffMode.SPLIT, { onSetMode(DiffMode.SPLIT) })
+                }
+            }
         }
     }
     items(detail.files.size, key = { "file-" + detail.files[it].path }) { index ->
@@ -388,35 +429,37 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
         val v = detail.visual[index]
         androidx.compose.runtime.LaunchedEffect(v.artifactId) { onLoadImage(v) }
         val imageState = state.images[v.artifactId]
-        NaraOut(
-            name = v.kindLabel,
-            creator = v.capturedAt.ifBlank { "검증 캡처" },
-            badge = when (imageState) {
-                is EvidenceViewModel.ImageState.Loaded -> "무결성 확인됨"
-                is EvidenceViewModel.ImageState.Failed -> "열 수 없음"
-                else -> "불러오는 중"
+        DsCard(
+            onClick = {
+                if (imageState is EvidenceViewModel.ImageState.Loaded) {
+                    onPreviewVisual(v)
+                } else {
+                    onLoadImage(v)
+                }
             },
-            state = when (imageState) {
-                is EvidenceViewModel.ImageState.Loaded -> NaraLoadState.DONE
-                is EvidenceViewModel.ImageState.Failed -> NaraLoadState.FAILED
-                else -> NaraLoadState.LOADING
-            },
-            onClick = { onLoadImage(v) },
-            thumbnail = if (imageState is EvidenceViewModel.ImageState.Loaded) {
-                {
+        ) {
+            when (imageState) {
+                is EvidenceViewModel.ImageState.Loaded -> {
                     Image(
                         bitmap = imageState.bitmap,
                         contentDescription = "시각 증거 · ${v.kindLabel}",
                         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(AgentFlowLegacyRadius.dp10)),
                         contentScale = ContentScale.FillWidth,
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
+                        StatusPill("무결성 확인됨", StatusTone.DONE)
+                        MonoTag("크게 보기")
+                    }
                 }
-            } else {
-                null
-            },
-        )
-        if (imageState is EvidenceViewModel.ImageState.Failed) {
-            NaraNote(title = "이미지를 표시하지 못했습니다", reason = imageState.message, isError = true)
+                is EvidenceViewModel.ImageState.Failed -> {
+                    NaraNote(title = "이미지를 표시하지 못했습니다", reason = imageState.message, isError = true)
+                }
+                else -> {
+                    Text("이미지를 불러오는 중", style = MaterialTheme.typography.bodyMedium, color = AgentFlowTokens.colors.fg3)
+                }
+            }
+            KeyValueRow("종류", v.kindLabel)
+            if (v.capturedAt.isNotBlank()) KeyValueRow("캡처", v.capturedAt)
         }
     }
     item { SectionLabel("검증 결과") }
