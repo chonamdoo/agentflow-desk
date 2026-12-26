@@ -84,7 +84,7 @@ export function AddAccountDialog({
       (descriptor === undefined ? true : supportsProviderMultiAccount(descriptor.capabilities))) ||
     sameProviderAccounts.length === 0;
   const officialLoginSupported =
-    descriptor === undefined ? true : descriptor.capabilities.officialLogin !== false;
+    descriptor === undefined ? false : descriptor.capabilities.officialLogin === true;
   const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
   const needsEndpoint = isLocalHttp || effectiveProvider === "openai_compat";
   const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;

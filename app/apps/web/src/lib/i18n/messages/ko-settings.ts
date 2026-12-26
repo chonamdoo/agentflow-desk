@@ -896,14 +896,16 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "이 서비스는 현재 환경에서 다중 프로필 격리를 지원하지 않습니다.",
   "providers.err.concurrentUnsupported":
     "이 서비스는 서로 다른 계정의 동시 실행을 지원하지 않습니다.",
-  "providers.err.ownerRequired": "이 작업은 호스트 소유자만 할 수 있습니다.",
   "providers.err.mobileSwitchForbidden":
     "휴대폰에서 계정 바꾸기가 허용되지 않았거나 허용된 프로젝트가 아닙니다.",
   "providers.err.forbidden": "이 작업은 호스트에서 소유자 권한으로만 할 수 있습니다.",
   "providers.login.title": "공식 CLI 로그인",
   "providers.login.legacyTitle": "공식 CLI 로그인 명령",
+  "providers.login.hostDescription":
+    "호스트의 공식 CLI로 로그인한 뒤 서버가 계정 신원을 확인하면 연결됨으로 표시합니다.",
   "providers.login.hostOnlyNotice":
     "보안을 위해 공식 CLI 로그인과 인증 코드는 호스트 기기에서만 진행·표시합니다.",
+  "providers.login.start": "공식 CLI 로그인 시작",
   "providers.login.starting": "공식 CLI 로그인을 준비하는 중입니다…",
   "providers.login.awaitingBrowser": "호스트 브라우저에서 공식 로그인을 마쳐 주세요.",
   "providers.login.awaitingTerminal": "호스트 터미널에서 공식 CLI 로그인을 마쳐 주세요.",
@@ -914,6 +916,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.login.unverifiedOutcome":
     "로그인이 끝났지만 계정 신원이 아직 확인되지 않았습니다. 상태를 다시 확인하세요.",
   "providers.login.failed": "공식 CLI 로그인을 완료하지 못했습니다.",
+  "providers.login.pollError":
+    "일시적으로 로그인 상태를 확인하지 못했습니다. 잠시 후 다시 확인합니다.",
   "providers.login.cancelled": "로그인 시도를 취소했습니다. 필요하면 상태를 다시 확인하세요.",
   "providers.login.expired":
     "로그인 시간이 만료되었습니다. 자동 로그아웃하지 않았으며 상태를 다시 확인하세요.",
@@ -926,11 +930,15 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.login.copyFallback": "명령 복사 보기",
   "providers.login.recheck": "상태 다시 확인",
   "providers.login.copyCmd": "명령 복사",
+  "providers.login.copied": "명령어가 복사되었습니다.",
   "providers.login.close": "닫기",
+  "providers.login.envVars": "격리 환경 변수:",
   "providers.login.envRemove": "제거할 환경 변수:",
+  "providers.login.profileDir": "프로필 경로: {path}",
   "providers.login.deviceCodeLabel": "호스트 전용 일회용 코드",
   "providers.setDefaultManual": "기본으로",
-  "providers.setDefaultManualAria": "{name}을 프로젝트 기본 계정으로 수동 전환",
+  "providers.setDefaultManualFor": "{project} 기본으로",
+  "providers.setDefaultManualAria": "{name}을 {project} 프로젝트 기본 계정으로 수동 전환",
   "providers.probeAllRunning": "점검 중...",
   "providers.probeAllSummary": "전체 점검 완료: 성공 {ok}건, 실패 {failed}건",
   "settings.features.generalTitle": "옵트인 기능",

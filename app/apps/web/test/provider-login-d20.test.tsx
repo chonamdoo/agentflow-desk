@@ -316,7 +316,7 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     );
   });
 
-  it("shows device code and cancel/recheck on local owner session, discards stale authGeneration, hides on remote/viewOnly, and falls back to legacy copy command", async () => {
+  it("shows device code and cancel/recheck on local owner session, keeps cancel on stale authGeneration, hides on remote/viewOnly, handles omitted authGeneration, stops polling on succeeded, and falls back to legacy copy command", async () => {
     const baseClient = createMockClient();
     const cancelLoginSession = vi.fn(async (id: string, attemptId: string) => ({
       attemptId,
@@ -328,21 +328,20 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
       authGeneration: 2,
       recheckRequired: true,
     }));
-    const startLoginSession = vi.fn(async (id: string) => ({
+    const deviceSession = {
       attemptId: "att-1",
-      accountId: id,
+      accountId: "acc-1",
       state: "awaiting_user" as const,
       interaction: "device_code" as const,
       expiresAt: "2026-12-26T10:05:00Z",
       verificationState: "needs_login" as const,
       authGeneration: 2,
       deviceUserCode: "ABCD-1234",
-    }));
+    };
     const client = {
       ...baseClient,
       providerAccounts: {
         ...baseClient.providerAccounts,
-        startLoginSession,
         cancelLoginSession,
       },
     };
@@ -352,6 +351,7 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
         expectedAuthGeneration={2}
         hostKind="local_mac"
         viewOnly={false}
+        startOutcome={{ kind: "session", session: deviceSession }}
         onClose={vi.fn()}
         onProbe={vi.fn()}
         onVerified={vi.fn()}
@@ -366,12 +366,51 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     await screen.findByTestId("login-session-recheck-notice");
     firstView.unmount();
 
+    const staleCancel = vi.fn(async (id: string, attemptId: string) => ({
+      attemptId,
+      accountId: id,
+      state: "cancelled" as const,
+      interaction: "device_code" as const,
+      expiresAt: "2026-12-26T10:05:00Z",
+      verificationState: "unverified" as const,
+      authGeneration: 2,
+      recheckRequired: true,
+    }));
     const staleView = renderWithClient(
       <ProviderLoginDialog
         accountId="acc-1"
         expectedAuthGeneration={4}
         hostKind="local_mac"
         viewOnly={false}
+        startOutcome={{ kind: "session", session: deviceSession }}
+        onClose={vi.fn()}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        formatError={(_e, fb) => fb}
+      />,
+      {
+        ...baseClient,
+        providerAccounts: { ...baseClient.providerAccounts, cancelLoginSession: staleCancel },
+      },
+    );
+    await screen.findByTestId("login-session-stale-notice");
+    expect(screen.queryByTestId("login-session-device-code")).toBeNull();
+    fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
+    await waitFor(() => expect(staleCancel).toHaveBeenCalledWith("acc-1", "att-1"));
+    staleView.unmount();
+
+    const minimalFixture = loadFixture("03-login-session-states.json");
+    const minimalEntry = (minimalFixture.states as Array<{ name: string; response: unknown }>).find(
+      (s) => s.name === "awaiting_user_host_browser_minimal",
+    );
+    const minimalSession = ProviderLoginSessionResponse.parse(minimalEntry?.response);
+    const minimalView = renderWithClient(
+      <ProviderLoginDialog
+        accountId={minimalSession.accountId}
+        expectedAuthGeneration={4}
+        hostKind="local_mac"
+        viewOnly={false}
+        startOutcome={{ kind: "session", session: minimalSession }}
         onClose={vi.fn()}
         onProbe={vi.fn()}
         onVerified={vi.fn()}
@@ -379,17 +418,19 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
       />,
       client,
     );
-    await screen.findByTestId("login-session-stale-notice");
-    expect(screen.queryByTestId("login-session-device-code")).toBeNull();
-    staleView.unmount();
+    await screen.findByTestId("login-session-status");
+    expect(screen.queryByTestId("login-session-stale-notice")).toBeNull();
+    minimalView.unmount();
 
-    startLoginSession.mockClear();
+    const startSpy = vi.fn();
     const remoteView = renderWithClient(
       <ProviderLoginDialog
         accountId="acc-1"
         expectedAuthGeneration={2}
         hostKind="cloud_vm"
         viewOnly={false}
+        startOutcome={{ kind: "session", session: deviceSession }}
+        onStartAttempt={startSpy}
         onClose={vi.fn()}
         onProbe={vi.fn()}
         onVerified={vi.fn()}
@@ -399,85 +440,251 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     );
     await screen.findByTestId("login-host-only-notice");
     expect(screen.queryByTestId("login-session-device-code")).toBeNull();
-    expect(startLoginSession).not.toHaveBeenCalled();
+    expect(startSpy).not.toHaveBeenCalled();
     remoteView.unmount();
 
-    const fallbackClient = {
-      ...baseClient,
-      providerAccounts: {
-        ...baseClient.providerAccounts,
-        startLoginSession: vi.fn(async () => {
-          throw new ApiRequestError(501, "capability_unavailable", "not implemented");
-        }),
-        loginCommand: vi.fn(async (id: string) => ({
-          accountId: id,
-          command: "provider-cli auth login",
-          shellCommand: "env -u PROVIDER_API_KEY provider-cli auth login",
-          argv: ["provider-cli", "auth", "login"],
-          envKeys: [],
-          env: {},
-          envRemove: ["PROVIDER_API_KEY"],
-          cwd: "/profiles/acc-1",
-          profileDir: "/profiles/acc-1",
-        })),
-      },
-    };
-    const fallbackView = renderWithClient(
+    const viewOnlyView = renderWithClient(
       <ProviderLoginDialog
-        accountId="acc-fallback"
-        expectedAuthGeneration={1}
+        accountId="acc-1"
+        expectedAuthGeneration={2}
         hostKind="local_mac"
-        viewOnly={false}
+        viewOnly={true}
+        startOutcome={{ kind: "session", session: deviceSession }}
+        onStartAttempt={startSpy}
         onClose={vi.fn()}
         onProbe={vi.fn()}
         onVerified={vi.fn()}
         formatError={(_e, fb) => fb}
       />,
-      fallbackClient,
+      client,
     );
-    expect((await screen.findByTestId("login-command-text")).textContent).toBe(
-      "env -u PROVIDER_API_KEY provider-cli auth login",
-    );
-    expect(screen.getByText("PROVIDER_API_KEY")).toBeTruthy();
-    fallbackView.unmount();
+    await screen.findByTestId("login-host-only-notice");
+    expect(screen.queryByTestId("login-session-device-code")).toBeNull();
+    expect(startSpy).not.toHaveBeenCalled();
+    viewOnlyView.unmount();
 
-    const legacy200Client = {
-      ...baseClient,
-      providerAccounts: {
-        ...baseClient.providerAccounts,
-        startLoginSession: vi.fn(async (id: string) => {
-          const { LegacyLoginCommandFallbackError } = await import(
-            "@/lib/api/provider-accounts-api"
-          );
-          throw new LegacyLoginCommandFallbackError({
-            accountId: id,
-            command: "legacy-cli auth login",
-            argv: ["legacy-cli", "auth", "login"],
-            envKeys: ["PROFILE_HOME"],
-            env: { PROFILE_HOME: "/profiles/legacy" },
-            cwd: "/profiles/legacy",
-            profileDir: "/profiles/legacy",
-          });
-        }),
-        loginCommand: vi.fn(),
+    const onVerified = vi.fn();
+    const getStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        attemptId: "att-poll",
+        accountId: "acc-poll",
+        state: "succeeded" as const,
+        interaction: "host_browser" as const,
+        expiresAt: "2026-12-26T10:05:00Z",
+        verificationState: "verified" as const,
+        authGeneration: 2,
+      })
+      .mockResolvedValue({
+        attemptId: "att-poll",
+        accountId: "acc-poll",
+        state: "failed" as const,
+        interaction: "host_browser" as const,
+        expiresAt: "2026-12-26T10:05:00Z",
+        verificationState: "needs_login" as const,
+        authGeneration: 2,
+      });
+    const pollView = renderWithClient(
+      <ProviderLoginDialog
+        accountId="acc-poll"
+        expectedAuthGeneration={2}
+        hostKind="local_mac"
+        viewOnly={false}
+        startOutcome={{
+          kind: "session",
+          session: {
+            attemptId: "att-poll",
+            accountId: "acc-poll",
+            state: "awaiting_user",
+            interaction: "host_browser",
+            expiresAt: "2026-12-26T10:05:00Z",
+            verificationState: "needs_login",
+            authGeneration: 2,
+          },
+        }}
+        onClose={vi.fn()}
+        onProbe={vi.fn()}
+        onVerified={onVerified}
+        formatError={(_e, fb) => fb}
+      />,
+      {
+        ...baseClient,
+        providerAccounts: { ...baseClient.providerAccounts, getLoginSessionStatus: getStatus },
       },
-    };
-    renderWithClient(
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("login-session-status").getAttribute("data-state")).toBe(
+        "succeeded",
+      ),
+    );
+    expect(onVerified).toHaveBeenCalledTimes(1);
+    const callsAfterSuccess = getStatus.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 1700));
+    expect(getStatus.mock.calls.length).toBe(callsAfterSuccess);
+    expect(screen.getByTestId("login-session-status").getAttribute("data-state")).toBe("succeeded");
+    pollView.unmount();
+
+    const transientPollView = renderWithClient(
+      <ProviderLoginDialog
+        accountId="acc-transient"
+        expectedAuthGeneration={1}
+        hostKind="local_mac"
+        viewOnly={false}
+        startOutcome={{
+          kind: "session",
+          session: {
+            attemptId: "att-tr",
+            accountId: "acc-transient",
+            state: "awaiting_user",
+            interaction: "host_browser",
+            expiresAt: "2026-12-26T10:05:00Z",
+            verificationState: "needs_login",
+            authGeneration: 1,
+          },
+        }}
+        onClose={vi.fn()}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        formatError={(_e, fb) => fb}
+      />,
+      {
+        ...baseClient,
+        providerAccounts: {
+          ...baseClient.providerAccounts,
+          getLoginSessionStatus: vi.fn(async () => {
+            throw new Error("temporary network blip");
+          }),
+        },
+      },
+    );
+    await screen.findByTestId("login-session-poll-error");
+    expect(screen.getByTestId("login-session-status").getAttribute("data-state")).toBe(
+      "awaiting_user",
+    );
+    transientPollView.unmount();
+
+    const legacy200View = renderWithClient(
       <ProviderLoginDialog
         accountId="acc-legacy-200"
         expectedAuthGeneration={1}
         hostKind="local_mac"
         viewOnly={false}
+        startOutcome={{
+          kind: "legacy",
+          command: {
+            accountId: "acc-legacy-200",
+            command: "provider-cli auth login",
+            shellCommand: "env -u PROVIDER_API_KEY provider-cli auth login",
+            argv: ["provider-cli", "auth", "login"],
+            envKeys: [],
+            env: {},
+            envRemove: ["PROVIDER_API_KEY"],
+            cwd: "/profiles/acc-legacy-200",
+            profileDir: "/profiles/acc-legacy-200",
+          },
+        }}
         onClose={vi.fn()}
         onProbe={vi.fn()}
         onVerified={vi.fn()}
         formatError={(_e, fb) => fb}
       />,
-      legacy200Client,
+      baseClient,
     );
     expect((await screen.findByTestId("login-command-text")).textContent).toBe(
-      "PROFILE_HOME=/profiles/legacy legacy-cli auth login",
+      "env -u PROVIDER_API_KEY provider-cli auth login",
     );
-    expect(legacy200Client.providerAccounts.loginCommand).not.toHaveBeenCalled();
+    expect(screen.getByText("PROVIDER_API_KEY")).toBeTruthy();
+    legacy200View.unmount();
+  });
+
+  it("calls startLoginSession exactly once per user click even when queries invalidate", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const ts = "2026-12-26T10:00:00.000Z";
+    const startLoginSession = vi.fn(async (id: string) => ({
+      attemptId: "att-once",
+      accountId: id,
+      state: "awaiting_user" as const,
+      interaction: "host_browser" as const,
+      expiresAt: "2026-12-26T10:05:00Z",
+      verificationState: "needs_login" as const,
+      authGeneration: 1,
+    }));
+    const client = {
+      ...baseClient,
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        capabilities: {
+          schema: 1,
+          items: { "providers.multi_account_login": { state: "available" } },
+        },
+      }),
+      providerAccounts: {
+        ...baseClient.providerAccounts,
+        startLoginSession,
+        getLoginSessionStatus: vi.fn(async (id: string) => ({
+          attemptId: "att-once",
+          accountId: id,
+          state: "awaiting_user" as const,
+          interaction: "host_browser" as const,
+          expiresAt: "2026-12-26T10:05:00Z",
+          verificationState: "needs_login" as const,
+          authGeneration: 1,
+        })),
+        list: async () => ({
+          accounts: [
+            {
+              account: {
+                id: "acc-once",
+                providerKind: "claude",
+                label: "Once",
+                authGeneration: 1,
+                authMode: "subscription_cli" as const,
+                profileIsolation: "isolated_dir" as const,
+                profileDir: "/profiles/acc-once",
+                vaultSecretRef: null,
+                endpointUrl: null,
+                enabled: true,
+                priority: 0,
+                defaultModel: null,
+                defaultEffort: null,
+                createdAt: ts,
+                updatedAt: ts,
+                archivedAt: null,
+              },
+              status: {
+                accountId: "acc-once",
+                authState: "needs_login" as const,
+                verificationState: "needs_login" as const,
+                isolationStatus: "isolated_verified" as const,
+                authGeneration: 1,
+                accountEmail: null,
+                loginExpiresAt: null,
+                quotaSnapshot: {
+                  windows: [],
+                  worstRemainingPercent: null,
+                  status: "unknown" as const,
+                  resetsAt: null,
+                },
+                cooldownUntil: null,
+                lastCheckedAt: ts,
+                hostCompatibility: "local_only" as const,
+                errorMessage: null,
+              },
+            },
+          ],
+          hostKind: "local_mac" as const,
+          isBOff: false,
+        }),
+      },
+    };
+    const { queryClient } = renderWithClient(<ProviderAccountsSettings />, client, {
+      withRouter: true,
+    });
+    fireEvent.click(await screen.findByTestId("provider-account-login-btn-acc-once"));
+    await screen.findByTestId("login-session-status");
+    await queryClient.invalidateQueries();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(startLoginSession).toHaveBeenCalledTimes(1);
   });
 });

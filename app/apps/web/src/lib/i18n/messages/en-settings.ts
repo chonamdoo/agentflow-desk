@@ -909,14 +909,16 @@ export const enSettings = {
     "This service does not support isolated multi-profile login in this environment.",
   "providers.err.concurrentUnsupported":
     "This service does not support concurrent runs across different accounts.",
-  "providers.err.ownerRequired": "Only the host owner can perform this action.",
   "providers.err.mobileSwitchForbidden":
     "Conversation account switching from mobile is disabled or outside allowed projects.",
   "providers.err.forbidden": "This action requires owner permission on the host.",
   "providers.login.title": "Official CLI sign-in",
   "providers.login.legacyTitle": "Official CLI sign-in command",
+  "providers.login.hostDescription":
+    "After finishing official CLI sign-in on the host, the account is marked connected once the server verifies its identity.",
   "providers.login.hostOnlyNotice":
     "For security, official CLI sign-in and one-time codes are shown and performed on the host machine only.",
+  "providers.login.start": "Start official CLI sign-in",
   "providers.login.starting": "Preparing official CLI sign-in…",
   "providers.login.awaitingBrowser": "Finish official sign-in in the host browser.",
   "providers.login.awaitingTerminal": "Finish official CLI sign-in in the host terminal.",
@@ -928,6 +930,7 @@ export const enSettings = {
   "providers.login.unverifiedOutcome":
     "Sign-in finished, but account identity is not verified yet. Recheck status.",
   "providers.login.failed": "Official CLI sign-in did not complete.",
+  "providers.login.pollError": "Temporarily unable to check sign-in status. Retrying shortly.",
   "providers.login.cancelled": "Sign-in attempt cancelled. Recheck status if needed.",
   "providers.login.expired":
     "Sign-in attempt expired. No automatic sign-out was run; recheck status.",
@@ -940,11 +943,15 @@ export const enSettings = {
   "providers.login.copyFallback": "Show copy command",
   "providers.login.recheck": "Recheck status",
   "providers.login.copyCmd": "Copy command",
+  "providers.login.copied": "Command copied.",
   "providers.login.close": "Close",
+  "providers.login.envVars": "Isolated env vars:",
   "providers.login.envRemove": "Unset env vars:",
+  "providers.login.profileDir": "Profile path: {path}",
   "providers.login.deviceCodeLabel": "Host-only one-time code",
   "providers.setDefaultManual": "Set default",
-  "providers.setDefaultManualAria": "Manually set {name} as project default account",
+  "providers.setDefaultManualFor": "Default for {project}",
+  "providers.setDefaultManualAria": "Manually set {name} as default account for {project}",
   "providers.probeAllRunning": "Checking...",
   "providers.probeAllSummary": "Probe complete: {ok} succeeded, {failed} failed",
   "settings.features.generalTitle": "Opt-in features",

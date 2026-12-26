@@ -21,10 +21,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useClient } from "@/lib/api";
-import {
-  isUnsupportedLoginSessionError,
-  LegacyLoginCommandFallbackError,
-} from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
 
 const POLL_INTERVAL_MS = Math.min(
@@ -58,13 +54,7 @@ export function formatIsolatedLoginCommand(cmd: AccountLoginCommandResponse): st
   return [envPrefix, ...assignments, trimmed].filter(Boolean).join(" ");
 }
 
-function makeLoginRequestId(): string {
-  const bytes = globalThis.crypto?.randomUUID?.();
-  if (bytes) return `req-login-${bytes}`;
-  return `req-login-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-type StartOutcome =
+export type LoginStartOutcome =
   | { readonly kind: "session"; readonly session: ProviderLoginSessionResponse }
   | { readonly kind: "legacy"; readonly command: AccountLoginCommandResponse };
 
@@ -73,6 +63,10 @@ export function ProviderLoginDialog({
   expectedAuthGeneration,
   hostKind,
   viewOnly,
+  startOutcome = null,
+  startPending = false,
+  startError = null,
+  onStartAttempt,
   onClose,
   onProbe,
   onVerified,
@@ -82,6 +76,10 @@ export function ProviderLoginDialog({
   readonly expectedAuthGeneration?: number | null;
   readonly hostKind: HostDeploymentKind;
   readonly viewOnly: boolean;
+  readonly startOutcome?: LoginStartOutcome | null;
+  readonly startPending?: boolean;
+  readonly startError?: unknown;
+  readonly onStartAttempt?: (accountId: string) => void;
   readonly onClose: () => void;
   readonly onProbe: (id: string) => void;
   readonly onVerified: () => void;
@@ -91,64 +89,53 @@ export function ProviderLoginDialog({
   const { t } = useI18n();
   const [instanceState, setInstanceState] = useState<{
     readonly accountId: string | null;
-    readonly requestId: string;
+    readonly pinnedAuthGeneration: number | null;
     readonly overrideSession: ProviderLoginSessionResponse | null;
+    readonly confirmedSuccess: ProviderLoginSessionResponse | null;
     readonly extraCopy: AccountLoginCommandResponse | null;
-  }>({ accountId: null, requestId: "", overrideSession: null, extraCopy: null });
+  }>({
+    accountId: null,
+    pinnedAuthGeneration: null,
+    overrideSession: null,
+    confirmedSuccess: null,
+    extraCopy: null,
+  });
   const notifiedAttemptRef = useRef<string | null>(null);
 
   if (instanceState.accountId !== accountId) {
     setInstanceState({
       accountId,
-      requestId: accountId ? makeLoginRequestId() : "",
+      pinnedAuthGeneration: expectedAuthGeneration ?? null,
       overrideSession: null,
+      confirmedSuccess: null,
       extraCopy: null,
     });
   }
 
   const isLocalOwnerView = hostKind !== "cloud_vm" && !viewOnly;
-  const activeRequestId = instanceState.accountId === accountId ? instanceState.requestId : "";
+  const pinnedAuthGeneration =
+    instanceState.accountId === accountId
+      ? instanceState.pinnedAuthGeneration
+      : (expectedAuthGeneration ?? null);
 
-  const startQuery = useQuery<StartOutcome>({
-    queryKey: ["provider-login-start", accountId, activeRequestId],
-    enabled: Boolean(accountId && isLocalOwnerView && activeRequestId),
-    staleTime: Number.POSITIVE_INFINITY,
-    gcTime: 0,
-    retry: false,
-    queryFn: async () => {
-      const id = accountId ?? "";
-      try {
-        const started = await client.providerAccounts.startLoginSession(id, activeRequestId);
-        return { kind: "session", session: started };
-      } catch (error) {
-        if (error instanceof LegacyLoginCommandFallbackError) {
-          return { kind: "legacy", command: error.command };
-        }
-        if (isUnsupportedLoginSessionError(error)) {
-          const info = await client.providerAccounts.loginCommand(id);
-          return { kind: "legacy", command: info };
-        }
-        throw error;
-      }
-    },
-  });
-
-  const startedSession = startQuery.data?.kind === "session" ? startQuery.data.session : null;
-  const baseSession =
-    instanceState.accountId === accountId && instanceState.overrideSession
-      ? instanceState.overrideSession
-      : startedSession;
+  const startedSession = startOutcome?.kind === "session" ? startOutcome.session : null;
+  const confirmedSuccess =
+    instanceState.accountId === accountId ? instanceState.confirmedSuccess : null;
+  const overrideSession =
+    instanceState.accountId === accountId ? instanceState.overrideSession : null;
+  const baseSession = confirmedSuccess ?? overrideSession ?? startedSession;
 
   const isAuthGenStale = (resp: ProviderLoginSessionResponse | null) =>
     resp !== null &&
-    expectedAuthGeneration !== undefined &&
-    expectedAuthGeneration !== null &&
-    !matchesLoginAuthGeneration(resp, expectedAuthGeneration);
+    pinnedAuthGeneration !== null &&
+    resp.authGeneration !== undefined &&
+    !matchesLoginAuthGeneration(resp, pinnedAuthGeneration);
 
   const pollEnabled = Boolean(
     accountId &&
       isLocalOwnerView &&
       baseSession &&
+      !confirmedSuccess &&
       !isAuthGenStale(baseSession) &&
       !isTerminalLoginAttemptState(baseSession.state),
   );
@@ -156,7 +143,11 @@ export function ProviderLoginDialog({
   const statusQuery = useQuery<ProviderLoginSessionResponse>({
     queryKey: ["provider-login-status", accountId, baseSession?.attemptId],
     enabled: pollEnabled,
-    refetchInterval: POLL_INTERVAL_MS,
+    refetchInterval: (query) => {
+      const latest = query.state.data;
+      if (latest && isTerminalLoginAttemptState(latest.state)) return false;
+      return POLL_INTERVAL_MS;
+    },
     gcTime: 0,
     retry: false,
     queryFn: async () => {
@@ -167,34 +158,40 @@ export function ProviderLoginDialog({
       if (
         !isAuthGenStale(next) &&
         next.state === "succeeded" &&
-        hasValidLoginVerificationPair(next) &&
-        notifiedAttemptRef.current !== next.attemptId
+        hasValidLoginVerificationPair(next)
       ) {
-        notifiedAttemptRef.current = next.attemptId;
-        onVerified();
+        setInstanceState((prev) =>
+          prev.accountId === accountId && !prev.confirmedSuccess
+            ? { ...prev, confirmedSuccess: next }
+            : prev,
+        );
+        if (notifiedAttemptRef.current !== next.attemptId) {
+          notifiedAttemptRef.current = next.attemptId;
+          onVerified();
+        }
       }
       return next;
     },
   });
 
-  const rawSession =
-    instanceState.accountId === accountId && instanceState.overrideSession
-      ? instanceState.overrideSession
-      : (statusQuery.data ?? startedSession);
-
-  const staleDiscarded = isAuthGenStale(rawSession);
+  const rawSession = confirmedSuccess ?? overrideSession ?? statusQuery.data ?? startedSession;
+  const staleDiscarded = confirmedSuccess === null && isAuthGenStale(rawSession);
   const session = staleDiscarded ? null : rawSession;
+  const cancellableAttempt =
+    rawSession && !isTerminalLoginAttemptState(rawSession.state) ? rawSession : null;
 
   const copyCommand =
     (instanceState.accountId === accountId ? instanceState.extraCopy : null) ??
-    (startQuery.data?.kind === "legacy" ? startQuery.data.command : null);
+    (startOutcome?.kind === "legacy" ? startOutcome.command : null);
 
   const cancelMutation = useMutation({
     mutationFn: ({ id, attemptId }: { id: string; attemptId: string }) =>
       client.providerAccounts.cancelLoginSession(id, attemptId),
     onSuccess: (next) => {
       setInstanceState((prev) =>
-        prev.accountId === accountId ? { ...prev, overrideSession: next } : prev,
+        prev.accountId === accountId && !prev.confirmedSuccess
+          ? { ...prev, overrideSession: next }
+          : prev,
       );
     },
     onError: (error) => {
@@ -214,11 +211,10 @@ export function ProviderLoginDialog({
     },
   });
 
-  const errorMessage = startQuery.isError
-    ? formatError(startQuery.error, t("providers.loginGuideFailed"))
-    : statusQuery.isError
-      ? t("providers.login.failed")
-      : null;
+  const startErrorMessage = startError
+    ? formatError(startError, t("providers.loginGuideFailed"))
+    : null;
+  const pollErrorMessage = statusQuery.isError ? t("providers.login.pollError") : null;
 
   const formattedCommand = copyCommand ? formatIsolatedLoginCommand(copyCommand) : "";
   const validSuccess =
@@ -255,7 +251,7 @@ export function ProviderLoginDialog({
           </DialogTitle>
           <DialogDescription>
             {isLocalOwnerView
-              ? "호스트의 공식 CLI로 로그인한 뒤 서버가 계정 신원을 확인하면 연결됨으로 표시합니다."
+              ? t("providers.login.hostDescription")
               : t("providers.login.hostOnlyNotice")}
           </DialogDescription>
         </DialogHeader>
@@ -270,7 +266,7 @@ export function ProviderLoginDialog({
           </p>
         ) : (
           <div className="space-y-[var(--s2_5u)] text-xs">
-            {startQuery.isPending && (
+            {startPending && (
               <p role="status" className="text-[var(--fg3)]" data-testid="login-session-loading">
                 {t("providers.login.starting")}
               </p>
@@ -284,9 +280,14 @@ export function ProviderLoginDialog({
                 {t("providers.login.staleDiscarded")}
               </p>
             )}
-            {errorMessage && (
+            {startErrorMessage && (
               <p role="alert" data-testid="login-session-error" className="text-[var(--failed)]">
-                {errorMessage}
+                {startErrorMessage}
+              </p>
+            )}
+            {pollErrorMessage && (
+              <p role="status" data-testid="login-session-poll-error" className="text-[var(--fg2)]">
+                {pollErrorMessage}
               </p>
             )}
             {session && (
@@ -334,7 +335,7 @@ export function ProviderLoginDialog({
                 </pre>
                 {Object.keys(copyCommand.env).length > 0 && (
                   <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
-                    <span className="text-[var(--fg3)]">격리 환경 변수:</span>
+                    <span className="text-[var(--fg3)]">{t("providers.login.envVars")}</span>
                     {Object.entries(copyCommand.env).map(([k, v]) => (
                       <code
                         key={k}
@@ -358,21 +359,39 @@ export function ProviderLoginDialog({
                     ))}
                   </div>
                 )}
-                <p className="break-all text-[var(--fg3)]">프로필 경로: {copyCommand.profileDir}</p>
+                <p className="break-all text-[var(--fg3)]">
+                  {t("providers.login.profileDir", { path: copyCommand.profileDir })}
+                </p>
               </div>
             )}
           </div>
         )}
 
         <DialogFooter className="flex-wrap gap-[var(--s2u)]">
-          {isLocalOwnerView && session && !isTerminalLoginAttemptState(session.state) && (
+          {isLocalOwnerView &&
+            !startPending &&
+            !session &&
+            !copyCommand &&
+            onStartAttempt &&
+            accountId && (
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="login-session-start-btn"
+                onClick={() => onStartAttempt(accountId)}
+              >
+                {t("providers.login.start")}
+              </Button>
+            )}
+          {isLocalOwnerView && cancellableAttempt && (
             <Button
               type="button"
               variant="outline"
               data-testid="login-session-cancel-btn"
               disabled={cancelMutation.isPending}
               onClick={() =>
-                accountId && cancelMutation.mutate({ id: accountId, attemptId: session.attemptId })
+                accountId &&
+                cancelMutation.mutate({ id: accountId, attemptId: cancellableAttempt.attemptId })
               }
             >
               {t("providers.login.cancel")}
@@ -395,7 +414,7 @@ export function ProviderLoginDialog({
               variant="outline"
               onClick={() => {
                 void navigator.clipboard?.writeText(formattedCommand);
-                toast.success("명령어가 복사되었습니다.");
+                toast.success(t("providers.login.copied"));
               }}
             >
               {t("providers.login.copyCmd")}

@@ -61,6 +61,8 @@ import {
   defaultAccountNumberLabel,
   effectiveAccountDisplayName,
   failoverSettingsKey,
+  isUnsupportedLoginSessionError,
+  LegacyLoginCommandFallbackError,
   normalizeAccountFailoverProvider,
   providerAccountsKey,
   providerUsageLimitsKey,
@@ -75,7 +77,11 @@ import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { useConnectionStore } from "@/stores/connection";
 import { AddAccountDialog } from "./add-account-dialog";
-import { formatIsolatedLoginCommand, ProviderLoginDialog } from "./provider-login-dialog";
+import {
+  formatIsolatedLoginCommand,
+  type LoginStartOutcome,
+  ProviderLoginDialog,
+} from "./provider-login-dialog";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 export { formatIsolatedLoginCommand };
@@ -216,6 +222,7 @@ const ACCOUNT_ERRORS: ErrorMessages = {
   account_multi_login_unsupported: "providers.err.multiLoginUnsupported",
   account_concurrent_unsupported: "providers.err.concurrentUnsupported",
   mobile_account_switch_forbidden: "providers.err.mobileSwitchForbidden",
+  forbidden: "providers.err.forbidden",
 };
 
 const SWITCH_BLOCKS: ErrorMessages = {
@@ -468,8 +475,17 @@ export function ProviderAccountsSettings({
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
-  const [loginAccountId, setLoginAccountId] = useState<string | null>(null);
+  const [loginAttempt, setLoginAttempt] = useState<{
+    readonly accountId: string;
+    readonly expectedAuthGeneration: number | null;
+    readonly outcome: LoginStartOutcome | null;
+    readonly error: unknown;
+  } | null>(null);
+  const loginRequestSeqRef = useRef(0);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostKindRef = useRef<string>("local_other");
+  const viewOnlyRef = useRef(viewOnly);
+  viewOnlyRef.current = viewOnly;
   const [impactDialog, setImpactDialog] = useState<{
     accountId: string;
     mode: "logout" | "disconnect";
@@ -483,6 +499,7 @@ export function ProviderAccountsSettings({
   const accounts = data?.accounts ?? [];
   const hostKind = data?.hostKind ?? "local_other";
   const isBOff = data?.isBOff ?? false;
+  hostKindRef.current = hostKind;
   const windows = usageLimits?.windows ?? [];
   const activeProjects = snapshotProjects.filter((p) => !p.archivedAt);
   const activeProject =
@@ -611,8 +628,55 @@ export function ProviderAccountsSettings({
     }
   };
 
+  const startLoginMutation = useMutation({
+    mutationFn: async ({
+      id,
+      requestId,
+    }: {
+      id: string;
+      requestId: string;
+      seq: number;
+    }): Promise<LoginStartOutcome> => {
+      try {
+        const started = await client.providerAccounts.startLoginSession(id, requestId);
+        return { kind: "session", session: started };
+      } catch (error) {
+        if (error instanceof LegacyLoginCommandFallbackError) {
+          return { kind: "legacy", command: error.command };
+        }
+        if (isUnsupportedLoginSessionError(error)) {
+          const info = await client.providerAccounts.loginCommand(id);
+          return { kind: "legacy", command: info };
+        }
+        throw error;
+      }
+    },
+    onSuccess: (outcome, { id, seq }) => {
+      if (loginRequestSeqRef.current !== seq) return;
+      setLoginAttempt((prev) =>
+        prev && prev.accountId === id ? { ...prev, outcome, error: null } : prev,
+      );
+    },
+    onError: (error, { id, seq }) => {
+      if (loginRequestSeqRef.current !== seq) return;
+      setLoginAttempt((prev) =>
+        prev && prev.accountId === id ? { ...prev, outcome: null, error } : prev,
+      );
+    },
+  });
+
   const handleLoginCommand = (id: string) => {
-    setLoginAccountId(id);
+    const seq = ++loginRequestSeqRef.current;
+    const target = accounts.find((entry) => entry.account.id === id) ?? null;
+    const expectedAuthGeneration = target
+      ? (target.status.authGeneration ?? target.account.authGeneration ?? null)
+      : null;
+    setLoginAttempt({ accountId: id, expectedAuthGeneration, outcome: null, error: null });
+    if (hostKindRef.current === "cloud_vm" || viewOnlyRef.current) return;
+    const randomPart =
+      globalThis.crypto?.randomUUID?.() ??
+      `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    startLoginMutation.mutate({ id, requestId: `req-login-${randomPart}`, seq });
   };
 
   const handleSetProjectDefault = async (project: Project, item: ProviderAccountWithStatus) => {
@@ -626,7 +690,7 @@ export function ProviderAccountsSettings({
       refresh();
       setProjectPickerOpen(false);
       toast.success(
-        `${providerLabel(providerKey)} · ${effectiveAccountDisplayName(item, accountsByProvider(providerKey))} 계정을 프로젝트 기본으로 설정했습니다.`,
+        `${project.name} 프로젝트 기본 계정을 ${providerLabel(providerKey)} · ${effectiveAccountDisplayName(item, accountsByProvider(providerKey))}로 설정했습니다.`,
       );
     } catch (error) {
       toast.error(formatProviderAccountMutationError(error, t("providers.projectDefaultFailed")));
@@ -769,9 +833,6 @@ export function ProviderAccountsSettings({
     .sort()
     .at(-1);
 
-  const loginAccount = loginAccountId
-    ? (accounts.find((entry) => entry.account.id === loginAccountId) ?? null)
-    : null;
   const allowMobileSwitch = settings.mobile?.allowConversationAccountSwitch === true;
   const impactBlocked =
     impactData !== null &&
@@ -1203,7 +1264,8 @@ export function ProviderAccountsSettings({
                                         </Button>
                                       </>
                                     )}
-                                    {activeProject &&
+                                    {multiAccountLoginAvailable &&
+                                      activeProject &&
                                       isAccountVerifiedForDefault(item) &&
                                       !isProjectDefault(item) && (
                                         <Button
@@ -1213,12 +1275,15 @@ export function ProviderAccountsSettings({
                                           data-testid={`provider-account-set-default-btn-${account.id}`}
                                           aria-label={t("providers.setDefaultManualAria", {
                                             name: displayName,
+                                            project: activeProject.name,
                                           })}
                                           onClick={() =>
                                             void handleSetProjectDefault(activeProject, item)
                                           }
                                         >
-                                          {t("providers.setDefaultManual")}
+                                          {t("providers.setDefaultManualFor", {
+                                            project: activeProject.name,
+                                          })}
                                         </Button>
                                       )}
                                     {account.authMode === "subscription_cli" && (
@@ -1790,15 +1855,18 @@ export function ProviderAccountsSettings({
       </Dialog>
 
       <ProviderLoginDialog
-        accountId={loginAccountId}
-        expectedAuthGeneration={
-          loginAccount
-            ? (loginAccount.status.authGeneration ?? loginAccount.account.authGeneration)
-            : null
-        }
+        accountId={loginAttempt?.accountId ?? null}
+        expectedAuthGeneration={loginAttempt?.expectedAuthGeneration ?? null}
         hostKind={hostKind}
         viewOnly={viewOnly}
-        onClose={() => setLoginAccountId(null)}
+        startOutcome={loginAttempt?.outcome ?? null}
+        startPending={startLoginMutation.isPending && loginAttempt !== null}
+        startError={loginAttempt?.error ?? null}
+        onStartAttempt={(id) => handleLoginCommand(id)}
+        onClose={() => {
+          loginRequestSeqRef.current += 1;
+          setLoginAttempt(null);
+        }}
         onProbe={(id) => void handleProbe(id)}
         onVerified={refresh}
         formatError={formatProviderAccountMutationError}
