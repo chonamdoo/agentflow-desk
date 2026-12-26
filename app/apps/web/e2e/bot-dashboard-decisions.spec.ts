@@ -57,24 +57,52 @@ test("adding a decision keeps the ones already saved", async ({ page }) => {
       await expect(section).toContainText(title);
     }
 
+    const beforeOtherConfirm = (await (
+      await page.request.get(`${server.url}/api${dashboard}`, { headers })
+    ).json()) as {
+      decisionsVersion: string;
+      decisionItems: Array<{
+        itemId: string;
+        title: string;
+        reason?: string;
+        status: string;
+        evidenceLinks?: Array<{ kind: string; targetId: string; label?: string }>;
+      }>;
+    };
+    await post(`${dashboard}/decisions`, {
+      expectedDecisionsVersion: beforeOtherConfirm.decisionsVersion,
+      decisionItems: beforeOtherConfirm.decisionItems.map((item) => ({
+        itemId: item.itemId,
+        title: item.title,
+        reason: item.reason,
+        status: item.itemId === "phone" ? "resolved" : item.status,
+        evidenceLinks: item.evidenceLinks,
+      })),
+    });
+    await page.getByTestId("bot-dashboard-decision-title-input").fill("Keep phone resolved");
+    await page.getByTestId("bot-dashboard-decision-submit-btn").click();
+    await expect(section).toContainText("Keep phone resolved");
+
     const saved = await page.request.get(`${server.url}/api${dashboard}`, { headers });
     const { decisionItems } = (await saved.json()) as {
-      decisionItems: Array<{ itemId: string; title: string }>;
+      decisionItems: Array<{ itemId: string; title: string; status: string }>;
     };
     expect(decisionItems.map((item) => item.title)).toEqual([
       "Close applications on the 20th",
       "Answer by phone too",
       "Send a reminder first",
       "Reply in Korean",
+      "Keep phone resolved",
     ]);
-    expect(new Set(decisionItems.map((item) => item.itemId)).size).toBe(4);
+    expect(new Set(decisionItems.map((item) => item.itemId)).size).toBe(5);
+    expect(decisionItems[1]).toMatchObject({ itemId: "phone", status: "resolved" });
     expect(decisionItems[0]).toMatchObject({
       itemId: "deadline",
       reason: "The review takes ten days",
       status: "resolved",
       evidenceLinks: [{ kind: "work_item", targetId: "wi-1", label: "Schedule" }],
     });
-    await expect(section.getByRole("listitem")).toHaveCount(4);
+    await expect(section.getByRole("listitem")).toHaveCount(5);
   } finally {
     await server.stop();
   }
