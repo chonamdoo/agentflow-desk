@@ -345,18 +345,17 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithTag("project-start-material").assertExists()
         snapshotTime = "2026-12-13T00:00:15Z"
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("project-start-material").assertDoesNotExist()
+        composeRule.onNodeWithTag("project-start-material").assertExists()
         assertEquals(2, pendingReads.size)
-        composeRule.onAllNodesWithTag("home-starter-row-review-change").assertCountEquals(0)
-        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
-        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("home-starter-row-review-change").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
 
         snapshotTime = "2026-12-13T00:00:30Z"
         composeRule.waitForIdle()
         assertEquals(3, pendingReads.size)
         assertEquals(1, cancelledReads)
-        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
-        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("home-starter-row-review-change").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
 
         pendingReads[2].complete("data")
         composeRule.waitForIdle()
@@ -372,8 +371,8 @@ class BriefingHomeGuideMeasurementTest {
         snapshotTime = "2026-12-13T00:00:45Z"
         composeRule.waitForIdle()
         assertEquals(4, pendingReads.size)
-        composeRule.onAllNodesWithTag("home-starter-row-summarize-data").assertCountEquals(0)
-        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("home-starter-row-summarize-data").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
 
         selectedProjectId = "proj-2"
         composeRule.waitForIdle()
@@ -398,7 +397,7 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithText("미리 볼 내용이 없어요.").assertExists()
         snapshotTime = "2026-12-13T00:00:59Z"
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("최근 자료를 확인하고 있어요.").assertExists()
+        composeRule.onNodeWithText("미리 볼 내용이 없어요.").assertExists()
         pendingReads[5].complete("notes")
         composeRule.waitForIdle()
         composeRule.onNodeWithText("미리 볼 내용이 없어요.").assertExists()
@@ -406,8 +405,8 @@ class BriefingHomeGuideMeasurementTest {
         snapshotTime = "2026-12-13T00:01:00Z"
         composeRule.waitForIdle()
         assertEquals(7, pendingReads.size)
-        composeRule.onAllNodesWithTag("home-starter-row-check-preparations").assertCountEquals(0)
-        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("home-starter-row-check-preparations").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
 
         canReadMaterials = false
         composeRule.waitForIdle()

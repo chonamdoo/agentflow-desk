@@ -382,6 +382,10 @@ public final class PersonalDeviceStore {
             pendingQueries = payload.pendingQueries.filter { !$0.isExpired(at: currentTime) }
             actions = payload.actions
             webHandoffStatus = payload.webHandoffStatus
+            if !payload.capabilities.schemaVerified || payload.capabilities.webHandoff != .available {
+                handoffSeq &+= 1
+                isRefreshingHandoff = false
+            }
             deviceId = payload.deviceId
         } catch {
             guard gate.isCurrent(token), overviewSeq == mySeq else { return }
@@ -903,6 +907,18 @@ public final class PersonalDeviceStore {
             webHandoffStatus = .ownerHostGuidance(capability: .unverified)
             return
         }
+        let currentCapability: PersonalCapabilityState = capabilities.schemaVerified
+            ? capabilities.webHandoff
+            : .unverified
+        guard currentCapability == .available else {
+            handoffSeq &+= 1
+            isRefreshingHandoff = false
+            webHandoffStatus = .ownerHostGuidance(
+                capability: currentCapability,
+                webSessionId: trackedWebSessionId
+            )
+            return
+        }
         let token = gate.begin()
         handoffSeq &+= 1
         let mySeq = handoffSeq
@@ -913,7 +929,6 @@ public final class PersonalDeviceStore {
             }
         }
         let targetSessionId = trackedWebSessionId
-        let currentCapability = capabilities.webHandoff
         do {
             let latest = try await runTracked { [client] in
                 try await client.fetchWebHandoffStatus(
@@ -925,8 +940,11 @@ public final class PersonalDeviceStore {
             webHandoffStatus = latest
         } catch {
             guard gate.isCurrent(token), handoffSeq == mySeq else { return }
+            let fallbackCapability: PersonalCapabilityState = capabilities.schemaVerified
+                ? capabilities.webHandoff
+                : .unverified
             webHandoffStatus = .ownerHostGuidance(
-                capability: capabilities.webHandoff,
+                capability: fallbackCapability,
                 webSessionId: trackedWebSessionId
             )
         }

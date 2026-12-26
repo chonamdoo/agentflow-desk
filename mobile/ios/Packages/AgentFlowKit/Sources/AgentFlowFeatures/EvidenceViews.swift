@@ -720,7 +720,7 @@ public struct EvidenceDetailView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = evidence.state
         ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if state.isLoading && state.evidence == nil {
                     ProgressView().frame(maxWidth: .infinity)
                 }
