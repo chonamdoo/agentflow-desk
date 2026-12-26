@@ -1293,7 +1293,7 @@ async fn user_cancel_still_sends_af_abort_when_the_db_update_fails() {
              BEGIN SELECT RAISE(ABORT, 'cancel injected failure'); END;",
         )
         .expect("install trigger");
-    let _ = abort_af_delegation_best_effort(
+    let err = abort_af_delegation_best_effort(
         &rig.db,
         &Arc::new(Batch4State::default()),
         &rig.root.join("data"),
@@ -1302,7 +1302,9 @@ async fn user_cancel_still_sends_af_abort_when_the_db_update_fails() {
         AF_RUN,
         "user_cancelled",
     )
-    .await;
+    .await
+    .expect_err("DB update failure must propagate from abort_af_delegation_best_effort");
+    assert!(err.to_string().contains("cancel injected failure"), "{err}");
     assert_eq!(rig.record().status, AF_DELEGATION_STATUS_RUNNING);
     assert_eq!(abort_calls(&rig.root), 1);
 }

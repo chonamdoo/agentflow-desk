@@ -2076,21 +2076,25 @@ pub async fn abort_af_delegation_best_effort(
     };
     let transition = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
     sync_db_events_and_notify(db, realtime).await;
-    if let Ok((rec, false)) = transition {
-        if rec.status == AF_DELEGATION_STATUS_CANCELLED {
-            return ensure_cancelled_abort_and_send(
-                db,
-                realtime,
-                data_dir,
-                project_path,
-                delegation_id,
-                af_run_id,
-                reason,
-            )
-            .await;
+    let transition_err = match transition {
+        Ok((rec, false)) => {
+            if rec.status == AF_DELEGATION_STATUS_CANCELLED {
+                return ensure_cancelled_abort_and_send(
+                    db,
+                    realtime,
+                    data_dir,
+                    project_path,
+                    delegation_id,
+                    af_run_id,
+                    reason,
+                )
+                .await;
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
+        Ok((_, true)) => None,
+        Err(err) => Some(err),
+    };
     send_af_abort_and_record(
         db,
         realtime,
@@ -2100,7 +2104,10 @@ pub async fn abort_af_delegation_best_effort(
         af_run_id,
     )
     .await;
-    Ok(())
+    match transition_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 async fn invoke_user_abort(
