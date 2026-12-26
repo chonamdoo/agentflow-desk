@@ -233,4 +233,54 @@ class ReportedTodoServerTest : WiringServerCase() {
         compose.onNodeWithTag("session_todo_close").performClick()
         compose.onNodeWithTag("work_items_title_input").performScrollTo().assertTextContains("체크리스트 초안")
     }
+
+    @Test
+    fun initialUnpublishedTodoPlanAndWorkItemsKeepRunDoneSeparated() {
+        val sessionId = createSession("초기 미발행")
+        val phone = Phone()
+        val vm = phone.viewModel()
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = state,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    workItemsActions = vm.workItemsActions,
+                )
+            }
+        }
+        compose.runOnIdle { vm.openSession(sessionId) }
+        await { vm.state.value.session != null && vm.state.value.workItems.isLoadedOnce }
+
+        assertEquals(null, vm.state.value.reportedTodo)
+        compose.onAllNodesWithTag("reported_todo_card").assertCountEquals(0)
+        compose.onAllNodesWithTag("active_todo_plan_cleared").assertCountEquals(0)
+
+        compose.runOnIdle {
+            vm.workItemsActions.onCreateItem("배포 점검", "담당자", "확인 후 종결")
+        }
+        await { vm.state.value.workItems.items.any { it.title == "배포 점검" } }
+
+        val created = vm.state.value.workItems.items.single { it.title == "배포 점검" }
+        assertEquals(false, vm.state.value.workItems.isRunDoneTruth)
+        assertEquals(SessionWorkItemStatus.OPEN, created.status)
+        assertEquals(
+            "open:1",
+            sqlite("SELECT status || ':' || revision FROM session_work_items WHERE session_id='$sessionId' AND id='${created.id}';"),
+        )
+        compose.onNodeWithText("완료 판정(run.done) · 보고 TODO · 봇 B2 체크리스트와 분리됨")
+            .performScrollTo()
+            .assertIsDisplayed()
+        compose.onNodeWithTag("work_item_row_${created.id}").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("reported_todo_card").assertCountEquals(0)
+        compose.onAllNodesWithTag("active_todo_plan_cleared").assertCountEquals(0)
+    }
 }
