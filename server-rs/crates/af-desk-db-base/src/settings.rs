@@ -2788,6 +2788,23 @@ pub fn resolve_session_body_from_settings_with(
     Ok(out)
 }
 
+fn is_host_default_account_alias(req_id: &str, norm_provider: &str) -> bool {
+    let trimmed = req_id.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    let provider_lc = norm_provider.to_ascii_lowercase();
+    if provider_lc.is_empty() || is_direct_api_runtime_id(&provider_lc) {
+        return false;
+    }
+    trimmed.strip_prefix("default:") == Some(provider_lc.as_str())
+        || ProviderId::resolve(&provider_lc).is_some_and(|provider| {
+            provider
+                .registration()
+                .matches_legacy_account_alias(trimmed)
+        })
+}
+
 fn resolve_session_account_id(
     db: &impl SessionProviderLookup,
     provider: &str,
@@ -2800,8 +2817,9 @@ fn resolve_session_account_id(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let requested = explicit.or(default_account_id);
     let Ok(accounts) = db.list_provider_accounts() else {
-        return explicit.map(ToString::to_string);
+        return requested.map(ToString::to_string);
     };
     let matching_enabled: Vec<&Value> = accounts
         .iter()
@@ -2817,46 +2835,21 @@ fn resolve_session_account_id(
         .first()
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
         .map(ToString::to_string);
-    if let Some(req_id) = explicit {
-        let owner_kind = match accounts
-            .iter()
-            .find(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
-        {
-            Some(acc) => Some(
-                acc.get("providerKind")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-            ),
-            None => match db.get_provider_account(req_id) {
-                Ok(acc) => Some(
-                    acc.get("providerKind")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                ),
-                Err(DbError::NotFound { .. }) => None,
-                Err(_) => Some(None),
-            },
-        };
-        if let Some(kind) = owner_kind
-            && kind
-                .as_deref()
-                .map(str::trim)
-                .filter(|pk| !pk.is_empty())
-                .is_none_or(|pk| !normalize_provider_id(pk).eq_ignore_ascii_case(norm_provider))
-        {
-            return Some(req_id.to_string());
-        }
-    }
-    let requested = explicit.or(default_account_id);
     match requested {
         Some(req_id) => {
-            if matching_enabled
-                .iter()
-                .any(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
-            {
-                Some(req_id.to_string())
-            } else {
+            let is_alias = is_host_default_account_alias(req_id, norm_provider);
+            let has_stored_row = is_alias
+                && (accounts
+                    .iter()
+                    .any(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
+                    || !matches!(
+                        db.get_provider_account(req_id),
+                        Err(DbError::NotFound { .. })
+                    ));
+            if is_alias && !has_stored_row {
                 highest_priority
+            } else {
+                Some(req_id.to_string())
             }
         }
         None => highest_priority,
@@ -3138,4 +3131,172 @@ pub fn read_usage_settings_json(data_dir: &Path) -> Value {
         }
     }
     resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeLookup {
+        accounts: Result<Vec<Value>, ()>,
+        extra: Vec<Value>,
+    }
+
+    impl SessionProviderLookup for FakeLookup {
+        fn get_project(
+            &self,
+            _project_id: &str,
+        ) -> Result<af_desk_db_core::models::ProjectRecord, DbError> {
+            Err(DbError::NotFound {
+                code: "not_found",
+                message: "missing project".to_string(),
+            })
+        }
+
+        fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
+            self.accounts.clone().map_err(|()| DbError::InvalidInput {
+                code: "db_error",
+                message: "unavailable".to_string(),
+            })
+        }
+
+        fn get_provider_account(&self, account_id: &str) -> Result<Value, DbError> {
+            self.accounts
+                .as_ref()
+                .ok()
+                .into_iter()
+                .flatten()
+                .chain(self.extra.iter())
+                .find(|acc| acc.get("id").and_then(Value::as_str) == Some(account_id))
+                .cloned()
+                .ok_or_else(|| DbError::NotFound {
+                    code: "not_found",
+                    message: format!("missing {account_id}"),
+                })
+        }
+    }
+
+    #[test]
+    fn resolve_session_account_preserves_unavailable_and_stored_aliases() {
+        let lookup = FakeLookup {
+            accounts: Ok(vec![
+                json!({ "id": "agy-acc-high", "providerKind": "agy", "enabled": true }),
+                json!({ "id": "claude-acc-1", "providerKind": "claude", "enabled": true }),
+                json!({ "id": "default:claude", "providerKind": "claude", "enabled": false }),
+            ]),
+            extra: vec![json!({ "id": "default:codex", "providerKind": "codex", "enabled": true })],
+        };
+
+        assert_eq!(
+            resolve_session_account_id(&lookup, "agy", &json!({ "accountId": "legacy:agy" }), None)
+                .as_deref(),
+            Some("agy-acc-high")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "agy",
+                &json!({ "accountId": "deleted-missing-id" }),
+                None,
+            )
+            .as_deref(),
+            Some("deleted-missing-id")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "codex",
+                &json!({ "accountId": "missing-codex" }),
+                None
+            )
+            .as_deref(),
+            Some("missing-codex")
+        );
+        for foreign_or_unknown in ["default:codex", "legacy:agy", "legacy:deleted-1"] {
+            assert_eq!(
+                resolve_session_account_id(
+                    &lookup,
+                    "claude",
+                    &json!({ "accountId": foreign_or_unknown }),
+                    None,
+                )
+                .as_deref(),
+                Some(foreign_or_unknown)
+            );
+        }
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "claude",
+                &json!({ "accountId": "default:claude" }),
+                None,
+            )
+            .as_deref(),
+            Some("default:claude")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "codex",
+                &json!({ "accountId": "default:codex" }),
+                None,
+            )
+            .as_deref(),
+            Some("default:codex")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "acme-local",
+                &json!({ "accountId": "default:acme-local" }),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "acme-local",
+                &json!({ "accountId": "default:codex" }),
+                None,
+            )
+            .as_deref(),
+            Some("default:codex")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &lookup,
+                "acme-local",
+                &json!({ "accountId": "legacy:acme-local" }),
+                None,
+            )
+            .as_deref(),
+            Some("legacy:acme-local")
+        );
+
+        let err_lookup = FakeLookup {
+            accounts: Err(()),
+            extra: Vec::new(),
+        };
+        let resolved = resolve_session_body_from_settings_with(
+            &err_lookup,
+            &json!({
+                "providers": {
+                    "roles": {
+                        "agent": {
+                            "provider": "claude",
+                            "accountId": "acc-role-default"
+                        }
+                    }
+                }
+            }),
+            &[],
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "claude" }),
+        )
+        .expect("resolve preserves configured default on db error");
+        assert_eq!(resolved["accountId"], "acc-role-default");
+    }
 }
