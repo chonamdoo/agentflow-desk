@@ -60,9 +60,12 @@ import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
 import { AfMinApprovalsField } from "./af-min-approvals-field";
 import {
+  collectAuthoritativeProviders,
   evaluateAfStartProviderBlock,
-  isAfCodingProviderId,
+  findDescriptor,
+  formatAfProviderDisplayName,
   lookupProjectDefaultProvider,
+  normalizeAfStartProvider,
   readSnapshotProviderDescriptors,
   resolveInheritedAfProvider,
 } from "./af-provider-policy";
@@ -216,9 +219,7 @@ export function AfWorkflowDialog({
   const [conflictSha, setConflictSha] = useState<string | null | undefined>(undefined);
   const [tabLockError, setTabLockError] = useState<string | null>(null);
   const [trackedContext, setTrackedContext] = useState<string>("");
-  const [defaultProviderChoice, setDefaultProviderChoice] = useState<"follow" | "claude" | "codex">(
-    "follow",
-  );
+  const [defaultProviderChoice, setDefaultProviderChoice] = useState<string>("follow");
   const [defaultModelId, setDefaultModelId] = useState<string>("");
   const [defaultEffort, setDefaultEffort] = useState<string>("");
   const [modelDefaultDirty, setModelDefaultDirty] = useState<boolean>(false);
@@ -304,20 +305,29 @@ export function AfWorkflowDialog({
   useEffect(() => {
     if (!selectedFlowKey) return;
     const savedModel = normalizeAfModelId(savedFlowDefault?.model);
+    const savedProvider = savedFlowDefault?.provider
+      ? normalizeAfStartProvider(savedFlowDefault.provider, providerDescriptors)
+      : "follow";
     if (trackedModelFlowKey !== selectedFlowKey) {
       setTrackedModelFlowKey(selectedFlowKey);
-      setDefaultProviderChoice(savedFlowDefault?.provider ?? "follow");
+      setDefaultProviderChoice(savedProvider || "follow");
       setDefaultModelId(savedModel);
       setDefaultEffort(savedModel ? (savedFlowDefault?.effort ?? "") : "");
       setModelDefaultDirty(false);
       return;
     }
     if (!modelDefaultDirty) {
-      setDefaultProviderChoice(savedFlowDefault?.provider ?? "follow");
+      setDefaultProviderChoice(savedProvider || "follow");
       setDefaultModelId(savedModel);
       setDefaultEffort(savedModel ? (savedFlowDefault?.effort ?? "") : "");
     }
-  }, [selectedFlowKey, trackedModelFlowKey, savedFlowDefault, modelDefaultDirty]);
+  }, [
+    selectedFlowKey,
+    trackedModelFlowKey,
+    savedFlowDefault,
+    modelDefaultDirty,
+    providerDescriptors,
+  ]);
 
   const inheritedFollowProvider = useMemo(
     () =>
@@ -362,17 +372,43 @@ export function AfWorkflowDialog({
     ],
   );
 
-  const effectiveDefaultProviderId = useMemo<"claude" | "codex" | null>(() => {
-    if (isAfCodingProviderId(selectedWorkflowProvider)) return selectedWorkflowProvider;
-    return null;
-  }, [selectedWorkflowProvider]);
+  const effectiveDefaultProviderId = useMemo<string | null>(
+    () => (selectedWorkflowProvider ? selectedWorkflowProvider : null),
+    [selectedWorkflowProvider],
+  );
+
+  const workflowProviderChoices = useMemo(() => {
+    const ids = collectAuthoritativeProviders({
+      providerDescriptors,
+      runnerProviders,
+      executionMatrix,
+    });
+    const list: Array<{ readonly id: string; readonly label: string }> = [
+      { id: "follow", label: "기본값 따름" },
+      ...ids.map((id) => ({
+        id,
+        label: formatAfProviderDisplayName(id, providerDescriptors, runnerProviders),
+      })),
+    ];
+    if (defaultProviderChoice !== "follow" && !ids.includes(defaultProviderChoice)) {
+      list.push({
+        id: defaultProviderChoice,
+        label: formatAfProviderDisplayName(
+          defaultProviderChoice,
+          providerDescriptors,
+          runnerProviders,
+        ),
+      });
+    }
+    return list;
+  }, [providerDescriptors, runnerProviders, executionMatrix, defaultProviderChoice]);
 
   const defaultModelOptions = useMemo(
     () =>
       effectiveDefaultProviderId
-        ? resolveAfProviderModels(runnerProviders, effectiveDefaultProviderId)
+        ? resolveAfProviderModels(runnerProviders, effectiveDefaultProviderId, providerDescriptors)
         : [],
-    [runnerProviders, effectiveDefaultProviderId],
+    [runnerProviders, effectiveDefaultProviderId, providerDescriptors],
   );
 
   const hasCustomDefaultModel = useMemo(
@@ -391,9 +427,22 @@ export function AfWorkflowDialog({
     const matched = defaultModelOptions.find(
       (m) => m.id === defaultModelId || m.resolvedId === defaultModelId,
     );
-    const raw = matched ? matched.efforts : (["low", "medium", "high", "xhigh", "max"] as const);
+    const descriptorEfforts = effectiveDefaultProviderId
+      ? findDescriptor(providerDescriptors, effectiveDefaultProviderId)?.efforts
+      : undefined;
+    const raw = matched
+      ? matched.efforts
+      : descriptorEfforts && descriptorEfforts.length > 0
+        ? descriptorEfforts
+        : (["low", "medium", "high", "xhigh", "max"] as const);
     return effortMaxAvailable ? raw : raw.filter((level) => level !== "max");
-  }, [defaultModelOptions, defaultModelId, effortMaxAvailable]);
+  }, [
+    defaultModelOptions,
+    defaultModelId,
+    effortMaxAvailable,
+    effectiveDefaultProviderId,
+    providerDescriptors,
+  ]);
 
   const effectiveDefaultEffort =
     !effortMaxAvailable && defaultEffort === "max" ? "" : defaultEffort;
@@ -723,13 +772,17 @@ export function AfWorkflowDialog({
     }
     for (const preset of presets ?? []) {
       rows.push({
-        provider: preset.provider === "claude" ? "Claude" : "Codex",
+        provider: formatAfProviderDisplayName(
+          preset.provider,
+          providerDescriptors,
+          runnerProviders,
+        ),
         model: preset.model ?? "프리셋 기본 모델",
         role: `프리셋 · ${preset.name}`,
       });
     }
     return rows;
-  }, [roleDefaults, runnerProviders, presets]);
+  }, [roleDefaults, runnerProviders, presets, providerDescriptors]);
 
   const busy =
     installMutation.isPending ||
@@ -854,6 +907,8 @@ export function AfWorkflowDialog({
                   const selected = draft?.id === item.id && !draft.isNew;
                   const modelBadge = formatWorkflowDefaultBadge(
                     lookupWorkflowDefault(workflowDefaults, item.selector),
+                    providerDescriptors,
+                    runnerProviders,
                   );
                   return (
                     <button
@@ -862,21 +917,27 @@ export function AfWorkflowDialog({
                       data-testid={`af-workflow-item-${item.id}`}
                       onClick={() => selectExistingItem(item)}
                       className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
+                        "flex w-full flex-col gap-1 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
                         selected
                           ? "bg-[var(--s2)] font-medium text-[var(--fg)] ring-1 ring-[var(--line-2)]"
                           : "text-[var(--fg2)] hover:bg-[var(--s2)]/60",
                       )}
                     >
-                      <span className="truncate">{item.label}</span>
-                      <span className="flex shrink-0 items-center gap-1">
-                        {stageModelsAvailable && modelBadge && (
-                          <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
-                            {modelBadge}
-                          </Badge>
-                        )}
-                        <span className="chip t-3xs py-0 text-[var(--fg4)]">읽기 전용</span>
+                      <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                        <span className="min-w-0 truncate">{item.label}</span>
+                        <span className="chip t-3xs shrink-0 py-0 text-[var(--fg4)]">
+                          읽기 전용
+                        </span>
                       </span>
+                      {stageModelsAvailable && modelBadge && (
+                        <Badge
+                          tone="done"
+                          data-testid={`af-workflow-item-model-${item.id}`}
+                          className="max-w-full self-start break-all whitespace-normal"
+                        >
+                          {modelBadge}
+                        </Badge>
+                      )}
                     </button>
                   );
                 })}
@@ -895,6 +956,8 @@ export function AfWorkflowDialog({
                     const selected = draft?.id === item.id && !draft.isNew;
                     const modelBadge = formatWorkflowDefaultBadge(
                       lookupWorkflowDefault(workflowDefaults, item.selector),
+                      providerDescriptors,
+                      runnerProviders,
                     );
                     return (
                       <button
@@ -903,23 +966,27 @@ export function AfWorkflowDialog({
                         data-testid={`af-workflow-item-${item.id}`}
                         onClick={() => selectExistingItem(item)}
                         className={cn(
-                          "flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
+                          "flex w-full flex-col gap-1 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
                           selected
                             ? "bg-[var(--s2)] font-medium text-[var(--fg)] ring-1 ring-[var(--line-2)]"
                             : "text-[var(--fg2)] hover:bg-[var(--s2)]/60",
                         )}
                       >
-                        <span className="truncate font-mono">{item.id}</span>
-                        <span className="flex shrink-0 items-center gap-1">
-                          {stageModelsAvailable && modelBadge && (
-                            <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
-                              {modelBadge}
-                            </Badge>
-                          )}
-                          <Badge tone={item.valid ? "done" : "failed"}>
+                        <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                          <span className="min-w-0 truncate font-mono">{item.id}</span>
+                          <Badge tone={item.valid ? "done" : "failed"} className="shrink-0">
                             {item.valid ? "유효" : "오류"}
                           </Badge>
                         </span>
+                        {stageModelsAvailable && modelBadge && (
+                          <Badge
+                            tone="done"
+                            data-testid={`af-workflow-item-model-${item.id}`}
+                            className="max-w-full self-start break-all whitespace-normal"
+                          >
+                            {modelBadge}
+                          </Badge>
+                        )}
                       </button>
                     );
                   })
@@ -1557,9 +1624,17 @@ export function AfWorkflowDialog({
                                 : (activeItem?.label ?? draft.id)}{" "}
                               기본 모델
                             </span>
-                            {formatWorkflowDefaultBadge(savedFlowDefault) ? (
+                            {formatWorkflowDefaultBadge(
+                              savedFlowDefault,
+                              providerDescriptors,
+                              runnerProviders,
+                            ) ? (
                               <Badge tone="done" data-testid="af-wf-default-active-badge">
-                                {formatWorkflowDefaultBadge(savedFlowDefault)}
+                                {formatWorkflowDefaultBadge(
+                                  savedFlowDefault,
+                                  providerDescriptors,
+                                  runnerProviders,
+                                )}
                               </Badge>
                             ) : (
                               <Badge tone="idle" data-testid="af-wf-default-active-badge">
@@ -1638,13 +1713,7 @@ export function AfWorkflowDialog({
                               프로바이더
                             </span>
                             <div className="flex flex-wrap gap-1.5">
-                              {(
-                                [
-                                  { id: "follow", label: "기본값 따름" },
-                                  { id: "claude", label: "Claude" },
-                                  { id: "codex", label: "Codex" },
-                                ] as const
-                              ).map((opt) => {
+                              {workflowProviderChoices.map((opt) => {
                                 const active = defaultProviderChoice === opt.id;
                                 return (
                                   <button
@@ -1656,13 +1725,9 @@ export function AfWorkflowDialog({
                                     }
                                     onClick={() => {
                                       const nextEffective =
-                                        opt.id === "codex"
-                                          ? "codex"
-                                          : opt.id === "claude"
-                                            ? "claude"
-                                            : isAfCodingProviderId(inheritedFollowProvider)
-                                              ? inheritedFollowProvider
-                                              : null;
+                                        opt.id === "follow"
+                                          ? inheritedFollowProvider || null
+                                          : opt.id;
                                       setDefaultProviderChoice(opt.id);
                                       if (nextEffective !== effectiveDefaultProviderId) {
                                         setDefaultModelId("");
@@ -1686,15 +1751,15 @@ export function AfWorkflowDialog({
                               data-testid="af-wf-provider-scope-hint"
                               className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
                             >
-                              코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
-                              (Antigravity는 홈·봇 대화에서 사용)
+                              코딩 작업 흐름(af)은 서버가 코딩 위임을 허용한 프로바이더로
+                              실행됩니다.
                             </p>
                             {workflowProviderBlock && (
                               <p
                                 role="alert"
                                 data-testid={
                                   defaultProviderChoice === "follow" &&
-                                  workflowProviderBlock.provider === "agy"
+                                  workflowProviderBlock.code === "unsupported_af_coding_provider"
                                     ? "af-wf-provider-agy-warning"
                                     : "af-wf-provider-blocked"
                                 }
@@ -1789,6 +1854,8 @@ export function AfWorkflowDialog({
                             {allItems.map((item) => {
                               const itemBadge = formatWorkflowDefaultBadge(
                                 lookupWorkflowDefault(workflowDefaults, item.selector),
+                                providerDescriptors,
+                                runnerProviders,
                               );
                               const active = draft.id === item.id && !draft.isNew;
                               return (

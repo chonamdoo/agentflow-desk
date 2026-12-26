@@ -1,5 +1,6 @@
 import type { UsageDimension, UsageReport } from "@codeden/contracts";
 import { useState } from "react";
+import { useCachedProviders } from "@/lib/queries";
 import { useResolvedTheme } from "@/stores/theme";
 import { longDay, money, shortDay, tokens } from "./format";
 import { colorSlots, OTHER_COLOR, SERIES_COLORS } from "./palette";
@@ -35,9 +36,15 @@ export function DailyChart({
   onDrill?: (target: DrillTarget) => void;
 }) {
   const theme = useResolvedTheme();
+  const providers = useCachedProviders();
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
   const series = report.series[dimension];
-  const slots = colorSlots(series.map((s) => s.key));
+  const slots = colorSlots(
+    series.map((s) => s.key),
+    dimension === "provider"
+      ? { stable: true, orderedIds: providers?.map((p) => p.id) }
+      : undefined,
+  );
   const colorOf = (key: string): string => {
     const slot = slots.get(key);
     return key === "__other" || slot === undefined

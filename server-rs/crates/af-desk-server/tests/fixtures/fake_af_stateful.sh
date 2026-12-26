@@ -320,7 +320,7 @@ case "$cmd" in
       esac
     done
     if [ "$all" -eq 1 ]; then
-      [ -f "$st/status_delay" ] && sleep "$(cat "$st/status_delay")"
+      while [ -f "$st/status_hold" ]; do sleep 0.02; done
       runs=$(all_runs)
       broken=""
       if [ -f "$st/unreadable_project" ]; then
