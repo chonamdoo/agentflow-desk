@@ -1,7 +1,7 @@
-use crate::conversation_recall::*;
-use crate::migrate::DeskDb;
-use crate::test_support::migrations_dir;
-use crate::write_sessions::TurnOrigin;
+use af_desk_db::conversation_recall::*;
+use af_desk_db::migrate::DeskDb;
+use af_desk_db::test_support::migrations_dir;
+use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db_core::DbError;
 use rusqlite::params;
 use serde_json::Value;
@@ -27,7 +27,7 @@ fn seed_project_and_session(db: &DeskDb, slug: &str) -> (String, String) {
                 "provider": "claude",
                 "cwd": format!("/tmp/recall-unit-{slug}")
             }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
         )
         .expect("create session");
     (proj.id, sess.id)
@@ -153,7 +153,7 @@ fn resolve_enforces_revision_hash_scope_budget_and_non_truncation() {
                 "provider": "claude",
                 "cwd": "/tmp/recall-unit-scope-a"
             }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
         )
         .expect("sess a2");
     let (_proj_b, sess_b1) = seed_project_and_session(&db, "scope-b");
@@ -322,7 +322,7 @@ fn projectless_sessions_allow_same_session_but_deny_cross_session_quotes() {
                 "provider": "claude",
                 "cwd": "/tmp/recall-unit-projless-1"
             }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
         )
         .expect("projless 1");
     let (sess_2, _) = db
@@ -333,7 +333,7 @@ fn projectless_sessions_allow_same_session_but_deny_cross_session_quotes() {
                 "provider": "claude",
                 "cwd": "/tmp/recall-unit-projless-2"
             }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
         )
         .expect("projless 2");
 

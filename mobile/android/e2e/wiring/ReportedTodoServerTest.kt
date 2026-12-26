@@ -244,6 +244,63 @@ class ReportedTodoServerTest : WiringServerCase() {
     }
 
     @Test
+    fun realServerFollowupsLoadAndInsertWithoutSending() {
+        val workDir = File(root, "work-fu")
+        workDir.mkdirs()
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"followups-live","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).get("project")!!.let { (it as kotlinx.serialization.json.JsonObject).text("id") }
+        val sessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Followups live"}""",
+        ).text("sessionId")
+        val now = "2026-12-26T00:00:00Z"
+        val followupJson = """{"id":"fu-live","kind":"followups","status":"completed","source":"utility","suggestions":[{"prompt":"다음 단계 실행","label":"다음 단계"},{"prompt":"테스트 확인"}]}""".replace("'", "''")
+        sqlite(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES ('$sessionId','t-fu','root','completed','$now','$now');" +
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('$sessionId','a-fu','root','t-fu',1,'assistant_message','completed','{\"id\":\"a-fu\",\"kind\":\"assistant_message\",\"text\":\"완료했습니다.\"}','$now','$now');" +
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('$sessionId','fu-live','root','t-fu',2,'followups','completed','$followupJson','$now','$now');",
+        )
+        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val detail = kotlinx.coroutines.runBlocking { device.sessions.loadSession(sessionId).getOrThrow() }
+        assertEquals("fu-live", detail.followups?.itemId)
+        assertEquals(2, detail.followups?.suggestions?.size)
+
+        val phone = Phone()
+        val vm = phone.viewModel().apply { openSession(sessionId) }
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = state,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = vm::editInput,
+                    onSendMessage = vm::sendMessage,
+                    onLoadModels = vm::loadModels,
+                    onSelectModel = vm::selectModel,
+                    onRetry = vm::refresh,
+                    onBack = {},
+                    followupsEnabled = true,
+                    followupsSendOnClick = false,
+                    onSendFollowup = vm::sendFollowup,
+                )
+            }
+        }
+        await { vm.state.value.followups?.itemId == "fu-live" }
+        compose.onNodeWithTag("composer-followup-bar").assertIsDisplayed()
+        compose.onNodeWithText("다음 단계").assertIsDisplayed()
+        compose.onNodeWithText("1/2").assertIsDisplayed()
+        compose.onNodeWithTag("composer-followup-insert").performClick()
+        assertEquals("다음 단계 실행", vm.state.value.inputText)
+        assertEquals("1", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$sessionId';"))
+    }
+
+    @Test
     fun initialUnpublishedTodoPlanAndWorkItemsKeepRunDoneSeparated() {
         val sessionId = createSession("초기 미발행")
         val phone = Phone()

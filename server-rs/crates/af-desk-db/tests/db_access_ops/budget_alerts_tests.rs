@@ -5,10 +5,10 @@ mod tests {
 
     use chrono::{DateTime, FixedOffset, Utc};
 
-    use crate::budget_periods::BudgetPeriods;
-    use crate::migrate::DeskDb;
-    use crate::models::InboxItemRecord;
-    use crate::write_usage::RecordTurnUsageInput;
+    use af_desk_db::budget_periods::BudgetPeriods;
+    use af_desk_db::migrate::DeskDb;
+    use af_desk_db::models::InboxItemRecord;
+    use af_desk_db::write_usage::RecordTurnUsageInput;
     use serde_json::{Value, json};
     use std::collections::HashMap;
 
@@ -24,7 +24,7 @@ mod tests {
             fs::create_dir_all(&dir).expect("temp dir");
             let db = DeskDb::open(
                 &dir.join("test.sqlite"),
-                Some(&crate::test_support::migrations_dir()),
+                Some(&af_desk_db::test_support::migrations_dir()),
             )
             .expect("db");
             for (id, name) in [("p-shop", "Shop"), ("p-other", "Other")] {

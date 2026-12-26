@@ -5,13 +5,13 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::DeskDb;
-    use crate::models::InboxItemRecord;
-    use crate::write_usage::UsageInitiatorKind;
+    use af_desk_db::DeskDb;
+    use af_desk_db::models::InboxItemRecord;
+    use af_desk_db::write_usage::UsageInitiatorKind;
 
     fn open_temp_db() -> (PathBuf, DeskDb) {
         let dir = std::env::temp_dir().join(format!("af-routine-failure-{}", uuid::Uuid::new_v4()));
-        let migrations = crate::test_support::migrations_dir();
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("open test db");
         (dir, db)
     }
@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn comes_once_at_the_third_failure_in_a_row() {
-        for provider in crate::settings::KNOWN_PROVIDER_IDS
+        for provider in af_desk_db::settings::KNOWN_PROVIDER_IDS
             .iter()
             .copied()
             .chain(["local-llm"])
@@ -237,7 +237,7 @@ mod tests {
         let reopen = || {
             DeskDb::open(
                 &dir.join("desk.sqlite"),
-                Some(&crate::test_support::migrations_dir()),
+                Some(&af_desk_db::test_support::migrations_dir()),
             )
             .expect("reopen db")
         };

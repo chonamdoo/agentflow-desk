@@ -6,11 +6,11 @@ mod tests {
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::channel_tickets::RecordSignedWebhookDeliveryInput;
-    use crate::migrate::DeskDb;
-    use crate::workflow_routine_webhook::*;
-    use crate::write::now_millis;
-    use crate::write::sha256_lower_hex;
+    use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
+    use af_desk_db::migrate::DeskDb;
+    use af_desk_db::workflow_routine_webhook::*;
+    use af_desk_db::write::now_millis;
+    use af_desk_db::write::sha256_lower_hex;
     use af_desk_db_core::DbError;
     use rusqlite::params;
     use serde_json::{Value, json};
