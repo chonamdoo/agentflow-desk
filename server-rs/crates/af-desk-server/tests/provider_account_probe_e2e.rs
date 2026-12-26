@@ -450,6 +450,61 @@ exit 1
         "unknown"
     );
 
+    let (st_copy, copy_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_copy, StatusCode::OK);
+    assert!(copy_body.get("argv").is_some());
+    assert!(copy_body.get("command").is_some());
+
+    let (st_start, start_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "start", "requestId": "req-e2e-1" })),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::CONFLICT);
+    assert_eq!(start_body["error"]["code"], "login_unsupported");
+
+    let (st_bad, bad_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({
+            "action": "start",
+            "requestId": "req-e2e-2",
+            "oauthCode": "secret-do-not-echo"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    assert!(!bad_body.to_string().contains("secret-do-not-echo"));
+
+    let (st_status, status_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "status", "attemptId": "att-missing-e2e" })),
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::NOT_FOUND);
+    assert_eq!(status_body["error"]["code"], "login_attempt_not_found");
+
+    let (st_cancel, cancel_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "cancel", "attemptId": "att-missing-e2e" })),
+    )
+    .await;
+    assert_eq!(st_cancel, StatusCode::NOT_FOUND);
+    assert_eq!(cancel_body["error"]["code"], "login_attempt_not_found");
+
     server_2.shutdown();
     ollama_task.abort();
 }

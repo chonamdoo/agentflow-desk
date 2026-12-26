@@ -739,6 +739,11 @@ pub fn authorize_request_with_verifiers_and_mode(
                         "readonly_forbidden",
                         "Read-only mobile sessions cannot modify bot result checklists.",
                     )
+                } else if is_provider_account_login_command_path(&decoded_path) {
+                    (
+                        "forbidden",
+                        "Provider login must be started on the host machine.",
+                    )
                 } else {
                     (
                         "forbidden",
@@ -1138,6 +1143,16 @@ fn is_provider_account_host_only_read_path(path: &str) -> bool {
     }
     let mut parts = rest.split('/');
     matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("impact"))
+}
+
+fn is_provider_account_login_command_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/provider-accounts/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(parts.next(), Some(id) if !id.is_empty())
+        && matches!(parts.next(), Some("login-command"))
+        && parts.next().is_none()
 }
 
 fn is_provider_update_path(path: &str) -> bool {
@@ -1861,6 +1876,64 @@ mod cds_denied_path_tests {
             "/api/sessions/sess-1/switch-account",
             "mobile:readonly"
         ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/provider-accounts/acc-1/login-command",
+            "remote_browser"
+        ));
+        let cfg = AuthConfig {
+            token: "test-install-token".to_string(),
+            port: 4317,
+            ui_host: "ui-test.localhost".to_string(),
+            allowed_origins: std::collections::HashSet::new(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/provider-accounts/acc-1/login-command")
+            .header(http::header::HOST, "host.ts.net")
+            .header(http::header::AUTHORIZATION, "Bearer cds_mobile_tok")
+            .body(())
+            .expect("req");
+        let (parts, ()) = req.into_parts();
+        let peer_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        for scope in ["mobile:standard", "mobile:readonly", "remote_browser"] {
+            let scope_owned = scope.to_string();
+            let verify = move |_: &str, _: &str| Some(scope_owned.clone());
+            let verifiers = super::AuthVerifiers {
+                ws_ticket: None,
+                cds_bearer: Some(&verify),
+                attach_cookie: None,
+            };
+            let decision = super::authorize_request_with_verifiers_and_mode(
+                &parts,
+                peer_ip,
+                &cfg,
+                false,
+                verifiers,
+                &super::IngressMode::TailscaleServe {
+                    host: "host.ts.net".to_string(),
+                },
+            );
+            let AuthDecision::Respond(resp) = decision else {
+                panic!("expected 403 forbidden for {scope}");
+            };
+            assert_eq!(resp.status(), http::StatusCode::FORBIDDEN);
+            let raw = rt
+                .block_on(http_body_util::BodyExt::collect(resp.into_body()))
+                .expect("body")
+                .to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&raw).expect("json body");
+            assert_eq!(body["error"]["code"], "forbidden");
+            assert_eq!(
+                body["error"]["message"],
+                "Provider login must be started on the host machine."
+            );
+            assert!(body.get("deviceUserCode").is_none());
+            assert!(body.get("authUrl").is_none());
+        }
     }
 
     #[test]
