@@ -1082,6 +1082,69 @@ class MobileParityViewModelsAndWorkingCardTest {
         )
     }
 
+    @Test
+    fun createRoomDropsStaleResponseAfterResetConnection() = runTest {
+        val pendingCreate = CompletableDeferred<Result<RoomSummary>>()
+        val createdRoom = RoomSummary(
+            roomId = "room-stale",
+            name = "늦은 응답 방",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 0,
+            maxHops = 4,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+        )
+        val repo = object : TestRoomRepository {
+            override suspend fun listRooms() = Result.success(emptyList<RoomSummary>())
+            override suspend fun getRoom(roomId: String) = Result.failure<RoomSummary>(UnsupportedOperationException())
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ) = pendingCreate.await()
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ) = Result.failure<RoomSummary>(UnsupportedOperationException())
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) =
+                Result.failure<RoomSendResult>(UnsupportedOperationException())
+            override suspend fun stopRoom(roomId: String, reason: String?) =
+                Result.failure<RoomSummary>(UnsupportedOperationException())
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = flowOf()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        val createdIds = mutableListOf<String>()
+        val mutatedIds = mutableListOf<String>()
+        val createdJob = launch { vm.roomCreated.collect { createdIds += it } }
+        val mutatedJob = launch { vm.roomMutated.collect { mutatedIds += it } }
+
+        vm.createRoom(name = "늦은 응답 방", botIds = listOf("bot-a", "bot-b"))
+        runCurrent()
+        assertTrue(vm.state.value.isCreating)
+
+        vm.resetConnection()
+        assertFalse(vm.state.value.isCreating)
+
+        pendingCreate.complete(Result.success(createdRoom))
+        runCurrent()
+
+        assertTrue(createdIds.isEmpty())
+        assertTrue(mutatedIds.isEmpty())
+        assertNull(vm.state.value.roomId)
+        createdJob.cancel()
+        mutatedJob.cancel()
+    }
+
     private object FakeGenUiRepo : GenUiRepository {
         override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
             Result.failure<GenUiSubmission>(UnsupportedOperationException())

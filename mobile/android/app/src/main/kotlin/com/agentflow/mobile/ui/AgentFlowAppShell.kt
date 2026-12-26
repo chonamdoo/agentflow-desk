@@ -640,6 +640,9 @@ fun AgentFlowAppShell(
         val authJustExpired = homeState.authExpired && !lastAuthExpired
         if (lastHost != activeHost || homeState.authExpired) {
             if (hostIdentityChanged || authJustExpired) {
+                if (hostIdentityChanged) {
+                    showCreateRoomSheet = false
+                }
                 briefingViewModel.resetConnection()
                 botLiveViewModel.resetConnection()
                 projectSessionViewModel.resetConnection()
@@ -667,7 +670,11 @@ fun AgentFlowAppShell(
         }
 
     val workspaceSnapshot = snapshot?.takeIf { realtimeConnected }
-    val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull() == AppDestination.Projects()) {
+    val projectTabSelection = key(
+        activeHost?.id,
+        activeHost?.pairedAtEpochMs,
+        backStack.firstOrNull() == AppDestination.Projects(),
+    ) {
         rememberSaveable { mutableStateOf<String?>(null) }
     }
     val directoryHost = activeHost?.takeIf {
@@ -965,7 +972,16 @@ fun AgentFlowAppShell(
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                     }
-                    if (route.start == ProjectStart.CHANGES || activeHost == null || workspaceSnapshot == null) {
+                    var hasOpenProjectForm by remember(activeHost?.id) { mutableStateOf(false) }
+                    LaunchedEffect(realtimeConnected, hasOpenProjectForm, route.start) {
+                        if (route.start == ProjectStart.LIST && !realtimeConnected && !hasOpenProjectForm) {
+                            projectTabSelection.value = null
+                        }
+                    }
+                    val workspaceDisplaySnapshot = workspaceSnapshot ?: snapshot?.takeIf {
+                        activeHost != null && homeState.authExpired && hasOpenProjectForm
+                    }
+                    if (route.start == ProjectStart.CHANGES || activeHost == null || workspaceDisplaySnapshot == null) {
                         if (route.start == ProjectStart.LIST) evidence()
                         else Column(Modifier.fillMaxSize()) {
                             BackHeader(onBack = ::pop)
@@ -980,7 +996,7 @@ fun AgentFlowAppShell(
                             MobileQuickMenuSheet(
                                 statusPill = null,
                                 initiallyRecent = initial == ProjectDrawer.RECENT,
-                                projects = workspaceSnapshot.projects,
+                                projects = workspaceDisplaySnapshot.projects,
                                 onSearch = { dismiss(); push(AppDestination.Search) },
                                 onSession = { project, session -> dismiss(); openSession(session.sessionId, project.name) },
                                 onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
@@ -993,7 +1009,7 @@ fun AgentFlowAppShell(
                                 disabled = briefingState.isSending,
                                 unreadCount = unread,
                                 pendingQaCount = qaState.pendingApprovalCount,
-                                estopActive = workspaceSnapshot.estop.active,
+                                estopActive = workspaceDisplaySnapshot.estop.active,
                                 onDismiss = ::dismiss,
                                 onOpenProjects = { dismiss(); selection.value = null },
                                 onOpenQaList = { dismiss(); qaViewModel.loadRequests(); push(AppDestination.QaList) },
@@ -1013,8 +1029,8 @@ fun AgentFlowAppShell(
                             selected = selection.value,
                             onSelectProject = { selection.value = it },
                             host = activeHost,
-                            snapshot = workspaceSnapshot,
-                            online = homeState.errorMessage == null,
+                            snapshot = workspaceDisplaySnapshot,
+                            online = homeState.errorMessage == null && !homeState.authExpired,
                             scope = actionScope,
                             workspace = workspace,
                             onRefresh = homeViewModel::refresh,
@@ -1044,6 +1060,9 @@ fun AgentFlowAppShell(
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                             onCreateEmptyProject = afParityViewModel::createEmptyProjectAwait,
                             lastReadEpochMs = lastRead,
+                            authExpired = homeState.authExpired,
+                            onReconnect = { push(AppDestination.Pairing) },
+                            onFormVisibilityChange = { hasOpenProjectForm = it },
                         )
                     }
                 }
@@ -1329,7 +1348,9 @@ fun AgentFlowAppShell(
                         onOpenRoom = { room ->
                             push(AppDestination.RoomThread(room.roomId))
                         },
-                        onCreateRoomClick = { showCreateRoomSheet = true },
+                        onCreateRoomClick = {
+                            if (!homeState.authExpired) showCreateRoomSheet = true
+                        },
                         canCreateRoom = canCreateRoom,
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
@@ -2067,20 +2088,24 @@ fun AgentFlowAppShell(
             currentProjectId = currentHostProjectId,
             onDismiss = hostResourcesViewModel::closeSheet,
         )
-    }
-
-    if (showCreateRoomSheet) {
-        val installedBots = remember(snapshot?.bots) {
-            snapshot?.bots.orEmpty().toImmutableList()
+        if (showCreateRoomSheet) {
+            val installedBots = remember(snapshot?.bots) {
+                snapshot?.bots.orEmpty().toImmutableList()
+            }
+            CreateRoomSheet(
+                installedBots = installedBots,
+                isCreating = roomThreadState.isCreating,
+                onDismiss = { showCreateRoomSheet = false },
+                onCreate = { name, botIds, mode ->
+                    roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)
+                },
+                authExpired = homeState.authExpired,
+                onReconnect = {
+                    showCreateRoomSheet = false
+                    push(AppDestination.Pairing)
+                },
+            )
         }
-        CreateRoomSheet(
-            installedBots = installedBots,
-            isCreating = roomThreadState.isCreating,
-            onDismiss = { showCreateRoomSheet = false },
-            onCreate = { name, botIds, mode ->
-                roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)
-            },
-        )
     }
 }
 
