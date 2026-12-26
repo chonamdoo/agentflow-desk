@@ -1848,10 +1848,10 @@ class SccacheWrapper(unittest.TestCase):
         self.env_log = self.base / "env.json"
         self.probe_code = (
             "import json, os, pathlib, sys; "
-            "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'SCCACHE_ALLOW_INCREMENTAL', "
+            "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'CARGO_BUILD_INCREMENTAL', 'SCCACHE_ALLOW_INCREMENTAL', "
             "'CARGO_PROFILE_DEV_INCREMENTAL', 'CARGO_PROFILE_TEST_INCREMENTAL', "
             "'CARGO_PROFILE_DEV_CODEGEN_UNITS', 'CARGO_PROFILE_TEST_CODEGEN_UNITS', "
-            "'RUSTFLAGS', 'CARGO_TARGET_DIR'); "
+            "'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR'); "
             "data = {k: os.environ[k] for k in keys if k in os.environ}; "
             "data['_argv'] = sys.argv[1:]; "
             "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text(json.dumps(data))"
@@ -1874,11 +1874,11 @@ class SccacheWrapper(unittest.TestCase):
                                     gpui_observe_required=lambda *_: False)
         self.env_patch.start()
         self.api_patch.start()
-        for key in ("RUSTC_WRAPPER", "CARGO_INCREMENTAL", "SCCACHE_ALLOW_INCREMENTAL",
+        for key in ("RUSTC_WRAPPER", "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "SCCACHE_ALLOW_INCREMENTAL",
                     "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
                     "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
                     "AF_LEAF_INCREMENTAL", "AF_RUST_NIGHTLY", "AF_RUST_NIGHTLY_TOOLCHAIN",
-                    "RUSTUP_TOOLCHAIN", "RUSTFLAGS",
+                    "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
                     "CARGO_TARGET_DIR", "AF_SCCACHE_OFF", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
             os.environ.pop(key, None)
         self.addCleanup(self.api_patch.stop)
@@ -1931,7 +1931,7 @@ class SccacheWrapper(unittest.TestCase):
                 self.assertFalse(rec["sccache"])
         with patch.dict(os.environ, {"AF_SCCACHE_OFF": "1", "RUSTC_WRAPPER": "/custom/rustc-wrapper"}):
             env, rec = self.run_task("server")
-            self.assertEqual(env["RUSTC_WRAPPER"], "")
+            self.assertEqual(env["RUSTC_WRAPPER"], "/custom/rustc-wrapper")
             self.assertFalse(rec["sccache"])
         for wrapper in ("/custom/rustc-wrapper", ""):
             with self.subTest(wrapper=wrapper), patch.dict(os.environ, {"RUSTC_WRAPPER": wrapper}):
@@ -1948,9 +1948,10 @@ class SccacheWrapper(unittest.TestCase):
             self.assertFalse(rec["sccache"])
 
     def test_leaf_incremental_injects_quoted_config_for_explicit_packages(self):
-        with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "1", "CARGO_INCREMENTAL": "0"}):
+        with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "1", "CARGO_INCREMENTAL": "0", "CARGO_BUILD_INCREMENTAL": "1"}):
             env, _ = self.run_task("server-check", ["-p", "af-policy", "--package=af-redact@0.1.0", "--", "-p", "ignored"])
             self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertNotIn("CARGO_BUILD_INCREMENTAL", env)
             self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "false")
             self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
             self.assertEqual(env["_argv"], [
@@ -1959,6 +1960,14 @@ class SccacheWrapper(unittest.TestCase):
                 "--config", 'profile.dev.package."af-redact".incremental=true',
                 "--config", 'profile.test.package."af-redact".incremental=true',
                 "-p", "af-policy", "--package=af-redact@0.1.0", "--", "-p", "ignored",
+            ])
+            env_eq, _ = self.run_task("server-check", ["-p=af-policy", "-p", "af-redact:0.1.0"])
+            self.assertEqual(env_eq["_argv"], [
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                "--config", 'profile.dev.package."af-redact".incremental=true',
+                "--config", 'profile.test.package."af-redact".incremental=true',
+                "-p=af-policy", "-p", "af-redact:0.1.0",
             ])
             env_glob, _ = self.run_task("server-check", ["-p", "af-*", "--package", "https://example.com/p#foo"])
             self.assertEqual(env_glob["_argv"], [
@@ -1988,6 +1997,8 @@ class SccacheWrapper(unittest.TestCase):
                 self.run_task("server-check", ["-p", "af-policy"])
             env_rel, _ = self.run_task("server-check", ["--release", "-p", "af-policy"])
             self.assertNotIn("RUSTFLAGS", env_rel)
+            env_short_rel, _ = self.run_task("server-check", ["-r", "-p", "af-policy"])
+            self.assertNotIn("RUSTFLAGS", env_short_rel)
             env_dist, _ = self.run_task("server-check", ["--profile", "dist", "-p", "af-policy"])
             self.assertNotIn("RUSTFLAGS", env_dist)
         rustup.write_text(
@@ -2001,8 +2012,12 @@ class SccacheWrapper(unittest.TestCase):
         fake_cargo.write_text(
             f"#!{sys.executable}\n"
             "import json, os, pathlib, sys\n"
+            "if len(sys.argv) >= 2 and sys.argv[1].startswith('+') and sys.argv[-1] == '-V':\n"
+            "    print(f'cargo 1.0 ({sys.argv[1]})')\n"
+            "    sys.exit(0)\n"
             "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text("
             "json.dumps({'argv': sys.argv[1:], 'rustflags': os.environ.get('RUSTFLAGS', ''), "
+            "'encoded': os.environ.get('CARGO_ENCODED_RUSTFLAGS'), "
             "'wrapper': os.environ.get('RUSTC_WRAPPER')}))\n"
         )
         fake_cargo.chmod(0o755)
@@ -2017,6 +2032,7 @@ class SccacheWrapper(unittest.TestCase):
                 "-p", "af-policy",
             ])
             self.assertEqual(data["rustflags"], "-Zthreads=8")
+            self.assertIsNone(data["encoded"])
         with patch.dict(API, TASKS=nightly_tasks), \
                 patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_RUST_NIGHTLY_TOOLCHAIN": "nightly-2026-01-15",
                                         "CARGO_BUILD_JOBS": "4", "RUSTFLAGS": "-Dwarnings"}):
@@ -2024,9 +2040,65 @@ class SccacheWrapper(unittest.TestCase):
             self.assertEqual(data["argv"], ["+nightly-2026-01-15", "check", "--locked", "--tests", "-p", "af-policy"])
             self.assertEqual(data["rustflags"], "-Dwarnings -Zthreads=4")
         with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "RUSTFLAGS": "-Dwarnings -Zthreads=2"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["rustflags"], "-Dwarnings -Zthreads=2")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "CARGO_ENCODED_RUSTFLAGS": "-Dwarnings"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["encoded"], "-Dwarnings\x1f-Zthreads=4")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "CARGO_ENCODED_RUSTFLAGS": "-Dwarnings\x1f-Zthreads=2"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["encoded"], "-Dwarnings\x1f-Zthreads=2")
+        with patch.dict(API, TASKS=nightly_tasks), \
                 patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_RUST_NIGHTLY_TOOLCHAIN": "nightly-2026-02-01"}):
             with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly-2026-02-01"):
                 self.run_task("server-check", ["-p", "af-policy"])
+        rustc.write_text("#!/bin/sh\nexit 1\n")
+        rustc.chmod(0o755)
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+            with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly"):
+                self.run_task("server-check", ["-p", "af-policy"])
+
+    def test_nightly_toolchain_version_change_invalidates_pass_cache(self):
+        repo = self.base / "nightly-fp-repo"
+        (repo / "server-rs").mkdir(parents=True)
+        (repo / "server-rs" / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        ver_file = self.base / "nightly-version"
+        ver_file.write_text("rustc 1.98.0-nightly (aaa)\n")
+        rustc = self.bin_dir / "rustc"
+        rustc.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = '+nightly' ]; then\n"
+            f"  cat {ver_file}\n"
+            "else\n"
+            "  echo 'rustc 1.94.1 (stable)'\n"
+            "fi\n"
+        )
+        rustc.chmod(0o755)
+        cargo = self.bin_dir / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = '+nightly' ]; then\n"
+            f"  echo \"cargo $(cat {ver_file})\"\n"
+            "else\n"
+            "  echo 'cargo 1.94.1 (stable)'\n"
+            "fi\n"
+        )
+        cargo.chmod(0o755)
+        with patch.dict(API, ROOT=repo, READS={"server": ("server-rs",)},
+                        TOOLCHAINS={"server": [["rustc", "-vV"], ["cargo", "-V"]]},
+                        TASKS={"server": ("rust", "server-rs", ["cargo", "test", "--locked"])}):
+            with patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+                key_a = API["fingerprint"]("server", [])
+                ver_file.write_text("rustc 1.98.0-nightly (bbb)\n")
+                key_b = API["fingerprint"]("server", [])
+                self.assertNotEqual(key_a, key_b)
 
     def test_volatile_env_narrowed_and_sccache_toggle_invalidates_pass_cache(self):
         repo = self.base / "fp-repo"

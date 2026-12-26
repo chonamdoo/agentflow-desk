@@ -104,8 +104,9 @@ NIGHTLY_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-|$)")
 CLASS_B_ENV = "AFDESK_B_OFF"
 CLASS_B_ALT_ENV = "AF_B_OFF"
 UNSHIP_TRIGGER = (
-    "Remove sccache wrapper when Cargo shares content-addressed artifacts "
-    "for external crates across worktrees natively while keeping member incremental builds."
+    "Remove sccache wrapper, leaf incremental config, and nightly -Zthreads opt-in "
+    "when Cargo natively shares non-incremental external crate artifacts across worktrees "
+    "and stabilizes parallel frontend threads."
 )
 
 STATE_TASKS = ("server", "gpui")
@@ -389,7 +390,7 @@ def configure_sccache(task, env):
     if task not in SCCACHE_TASKS:
         return False
     if class_b_disabled(env, "AF_SCCACHE_OFF"):
-        if env.get("RUSTC_WRAPPER") != "":
+        if "RUSTC_WRAPPER" not in env:
             env["RUSTC_WRAPPER"] = ""
         return False
     if "RUSTC_WRAPPER" in env:
@@ -398,6 +399,7 @@ def configure_sccache(task, env):
     if not wrapper:
         return False
     env["RUSTC_WRAPPER"] = wrapper
+    env.pop("CARGO_BUILD_INCREMENTAL", None)
     env.setdefault("CARGO_PROFILE_DEV_INCREMENTAL", "false")
     env.setdefault("CARGO_PROFILE_TEST_INCREMENTAL", "false")
     env.setdefault("CARGO_PROFILE_DEV_CODEGEN_UNITS", "256")
@@ -421,13 +423,13 @@ def extract_leaf_packages(args):
         elif flag.startswith("--package="):
             raw = flag.split("=", 1)[1]
         elif flag.startswith("-p") and len(flag) > 2:
-            raw = flag[2:]
+            raw = flag[3:] if flag.startswith("-p=") else flag[2:]
         elif flag in skip_values:
             next(it, None)
             continue
         if raw is None or "://" in raw:
             continue
-        name = raw.split("@", 1)[0]
+        name = raw.split("@", 1)[0].split(":", 1)[0]
         if LEAF_PACKAGE_RE.fullmatch(name) and name not in seen:
             seen.add(name)
             packages.append(name)
@@ -441,6 +443,7 @@ def leaf_incremental_args(task, args, env):
     if not packages:
         return []
     env.pop("CARGO_INCREMENTAL", None)
+    env.pop("CARGO_BUILD_INCREMENTAL", None)
     env["CARGO_PROFILE_DEV_INCREMENTAL"] = "false"
     env["CARGO_PROFILE_TEST_INCREMENTAL"] = "false"
     extra = []
@@ -456,7 +459,7 @@ def release_profile_requested(args):
     flags = args[:args.index("--")] if "--" in args else args
     it = iter(flags)
     for flag in it:
-        if flag == "--release":
+        if flag in ("--release", "-r"):
             return True
         if flag == "--profile":
             if next(it, "") in ("release", "dist"):
@@ -469,6 +472,17 @@ def release_profile_requested(args):
 def has_explicit_toolchain(command, args):
     flags = args[:args.index("--")] if "--" in args else args
     return (len(command) > 1 and command[1].startswith("+")) or any(arg.startswith("+") for arg in flags)
+
+
+def has_zthreads(tokens):
+    for idx, tok in enumerate(tokens):
+        if tok == "-Zthreads" or tok.startswith("-Zthreads="):
+            return True
+        if tok == "-Z" and idx + 1 < len(tokens) and (
+            tokens[idx + 1] == "threads" or tokens[idx + 1].startswith("threads=")
+        ):
+            return True
+    return False
 
 
 def rustc_host(env):
@@ -507,7 +521,7 @@ def nightly_toolchain_available(tc, env):
         suffix = name[len(tc) + 1:]
         if NIGHTLY_DATE_SUFFIX_RE.match(suffix):
             continue
-        if host is None or suffix == host:
+        if host is not None and suffix == host:
             return True
     return False
 
@@ -534,9 +548,15 @@ def configure_nightly(task, command, args, env):
         parsed_jobs = 1
     threads = max(1, min(parsed_jobs, NIGHTLY_THREADS_CAP))
     thread_flag = f"-Zthreads={threads}"
-    existing_flags = env.get("RUSTFLAGS", "").strip()
-    if thread_flag not in existing_flags.split():
-        env["RUSTFLAGS"] = f"{existing_flags} {thread_flag}".strip()
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        encoded = env["CARGO_ENCODED_RUSTFLAGS"]
+        tokens = encoded.split("\x1f") if encoded else []
+        if not has_zthreads(tokens):
+            env["CARGO_ENCODED_RUSTFLAGS"] = f"{encoded}\x1f{thread_flag}" if encoded else thread_flag
+    else:
+        existing_flags = env.get("RUSTFLAGS", "").strip()
+        if not has_zthreads(existing_flags.split()):
+            env["RUSTFLAGS"] = f"{existing_flags} {thread_flag}".strip()
     return [command[0], f"+{tc}", *command[1:]]
 
 
@@ -1379,12 +1399,18 @@ def cacheable(task, args):
     return True
 
 
-def toolchain(task):
+def toolchain(task, env=None, args=()):
     directory = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
+    source = os.environ if env is None else env
+    commands = TOOLCHAINS.get(task, [])
+    if task in NIGHTLY_TASKS and source.get("AF_RUST_NIGHTLY") == "1" and not release_profile_requested(args):
+        tc = source.get("AF_RUST_NIGHTLY_TOOLCHAIN", "").strip() or "nightly"
+        if NIGHTLY_TOOLCHAIN_RE.fullmatch(tc):
+            commands = [["rustc", f"+{tc}", "-vV"], ["cargo", f"+{tc}", "-V"]]
     found = []
-    for command in TOOLCHAINS.get(task, []):
+    for command in commands:
         try:
-            done = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            done = subprocess.run(command, cwd=directory, env=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   stdin=subprocess.DEVNULL, timeout=30)
             found.append(done.stdout.decode(errors="replace"))
         except (OSError, subprocess.SubprocessError) as exc:
@@ -1630,7 +1656,7 @@ def fingerprint(task, args, tools=None, require_passed=False):
     except OSError:
         return None
     observe = gpui_observe_inputs() if gpui_observe_required(task, args) else None
-    material = [task, TASKS[task][2] + list(args), toolchain(task) if tools is None else tools,
+    material = [task, TASKS[task][2] + list(args), toolchain(task, args=args) if tools is None else tools,
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
     if observe is not None:
         material.append(observe)
@@ -1847,7 +1873,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         leaf_args = leaf_incremental_args(task, args, env)
         command = configure_nightly(task, command, args, env)
     start = time.monotonic()
-    tools = toolchain(task) if cacheable(task, args) else None
+    tools = toolchain(task, env, args) if cacheable(task, args) else None
     with ExitStack() as stack:
         try:
             record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)

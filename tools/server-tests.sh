@@ -581,13 +581,15 @@ cargo_names() {
 
 use_sccache() {
   if [ "${AF_SCCACHE_OFF:-0}" = 1 ] || [ "${AFDESK_B_OFF:-0}" = 1 ] || [ "${AF_B_OFF:-0}" = 1 ]; then
-    export RUSTC_WRAPPER=""
+    [ -n "${RUSTC_WRAPPER+x}" ] || export RUSTC_WRAPPER=""
     return 0
   fi
   [ -z "${RUSTC_WRAPPER+x}" ] || return 0
   [ -z "${CARGO_BUILD_RUSTC_WRAPPER+x}" ] || return 0
   command -v sccache >/dev/null 2>&1 || return 0
   export RUSTC_WRAPPER="sccache"
+  unset CARGO_INCREMENTAL
+  unset CARGO_BUILD_INCREMENTAL
   export CARGO_PROFILE_DEV_INCREMENTAL="${CARGO_PROFILE_DEV_INCREMENTAL:-false}"
   export CARGO_PROFILE_TEST_INCREMENTAL="${CARGO_PROFILE_TEST_INCREMENTAL:-false}"
   export CARGO_PROFILE_DEV_CODEGEN_UNITS="${CARGO_PROFILE_DEV_CODEGEN_UNITS:-256}"
