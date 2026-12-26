@@ -353,7 +353,7 @@ struct ProjectWorkspace: View {
         KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
         ProjectWorkspaceTools(project: project, connection: connection)
             .id(project.id)
-            .id(DirectoryScope(connection.state))
+            .id(HostDraftScope(connection.state))
         if store.state.serverCapabilities.supportsProjectsMaterials {
             NaraRow(
                 title: "최근 자료 보기",

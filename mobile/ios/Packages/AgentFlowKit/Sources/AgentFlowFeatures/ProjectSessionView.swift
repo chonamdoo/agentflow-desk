@@ -29,6 +29,8 @@ public struct ProjectSessionView: View {
     private let hostId: String?
     private let projectId: String?
     private let workItemsAuthContextKey: String?
+    private let workItemsSheetScopeKey: String?
+    private let workItemsIsExpired: Bool
     private let workItemsRepository: (any SessionWorkItemsRepository)?
     private let swarmBatchRepository: (any SwarmBatchRepository)?
     private let projectsStore: ProjectsStore?
@@ -54,6 +56,8 @@ public struct ProjectSessionView: View {
         hostId: String? = nil,
         projectId: String? = nil,
         workItemsAuthContextKey: String? = nil,
+        workItemsSheetScopeKey: String? = nil,
+        workItemsIsExpired: Bool = false,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         swarmBatchRepository: (any SwarmBatchRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
@@ -77,6 +81,8 @@ public struct ProjectSessionView: View {
         self.hostId = hostId
         self.projectId = projectId
         self.workItemsAuthContextKey = workItemsAuthContextKey
+        self.workItemsSheetScopeKey = workItemsSheetScopeKey
+        self.workItemsIsExpired = workItemsIsExpired
         self.workItemsRepository = workItemsRepository
         self.swarmBatchRepository = swarmBatchRepository
         self.projectsStore = projectsStore
@@ -294,16 +300,18 @@ public struct ProjectSessionView: View {
                     }
                 }
 
-                if workItemsRepository != nil {
+                if workItemsRepository != nil || workItemsIsExpired {
                     SessionWorkItemsSectionView(
                         sessionId: sessionId,
                         hostId: hostId,
                         authContextKey: workItemsAuthContextKey,
+                        sheetScopeKey: workItemsSheetScopeKey,
+                        isExpired: workItemsIsExpired,
                         canMutate: SessionWorkItemsPolicy.canMutate(
                             scope: sessionScope,
                             estopActive: estopActive,
                             hostMode: hostMode,
-                            isConnected: hostId != nil
+                            isConnected: hostId != nil && !workItemsIsExpired
                         ) && session?.isArchived != true,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
