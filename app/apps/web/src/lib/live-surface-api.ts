@@ -18,7 +18,7 @@ const ErrorEnvelopeSchema = z.object({
     .optional(),
 });
 
-class LiveSurfaceApiError extends Error {
+export class LiveSurfaceApiError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,

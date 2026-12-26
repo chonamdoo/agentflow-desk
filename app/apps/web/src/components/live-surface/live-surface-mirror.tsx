@@ -1,9 +1,9 @@
 import {
   isLiveSurfaceCapabilityAvailable,
+  type LiveSurfaceListResponse,
   type LiveSurfaceSummary,
-  supportsLiveSurfaceBackButton,
 } from "@codeden/contracts";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Camera,
@@ -72,6 +72,16 @@ export function LiveSurfaceChip({
   );
 }
 
+function formatLiveSurfaceTime(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
 export function LiveSurfaceMirrorDialog({
   open,
   surfaces,
@@ -104,7 +114,7 @@ export function LiveSurfaceMirrorDialog({
   readonly onSwipe: (start: { x: number; y: number }, end: { x: number; y: number }) => void;
   readonly onScroll: (point: { x: number; y: number }, deltaX: number, deltaY: number) => void;
   readonly onKey: (key: "home" | "back" | "enter") => void;
-  readonly onSendText: (text: string, isComposing: boolean) => void;
+  readonly onSendText: (text: string, isComposing: boolean) => string | null;
   readonly onReconnect: () => void;
   readonly onCapture?: (frameUrl: string) => void;
   readonly onFrameRendered?: (generation: number, frameSeq: number) => void;
@@ -112,23 +122,50 @@ export function LiveSurfaceMirrorDialog({
   const [menuMode, setMenuMode] = useState<"none" | "switch" | "more">("none");
   const [textBarOpen, setTextBarOpen] = useState(false);
   const [textValue, setTextValue] = useState("");
+  const [textNotice, setTextNotice] = useState<string | null>(null);
+  const [pendingTextInputId, setPendingTextInputId] = useState<string | null>(null);
   const [composing, setComposing] = useState(false);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
 
+  if (
+    pendingTextInputId !== null &&
+    snapshot.lastTextAck &&
+    snapshot.lastTextAck.inputId === pendingTextInputId
+  ) {
+    setPendingTextInputId(null);
+    if (snapshot.lastTextAck.accepted) {
+      setTextValue("");
+      setTextNotice("글자를 넣었어요");
+    } else {
+      setTextNotice(snapshot.lastTextAck.message ?? "입력이 거부되었어요");
+    }
+  }
+
   const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
   const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
+  const effectiveActions = snapshot.surfaceId ? snapshot.actions : activeSurface.actions;
   const effectiveCanControl =
     !readOnly && (snapshot.surfaceId ? snapshot.canControl : activeSurface.canControl);
   const effectiveOwner = snapshot.surfaceId ? snapshot.controlOwner : activeSurface.controlOwner;
-  const sensitiveRedacted =
-    (snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode) ===
-    "sensitive_screen_redacted";
+  const effectiveReasonCode = snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode;
+  const sensitiveRedacted = effectiveReasonCode === "sensitive_screen_redacted";
+  const deviceLocked = effectiveReasonCode === "device_locked";
   const disconnected =
     effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
-  const backSupported = supportsLiveSurfaceBackButton(effectiveKind);
-  const canClaimOrOperate = effectiveCanControl && !disconnected && !sensitiveRedacted;
-  const isUserControlling = effectiveCanControl && effectiveOwner === "user";
-  const canOperateKeys = isUserControlling && !disconnected && !sensitiveRedacted;
+  const homeSupported = effectiveActions.home;
+  const backSupported = effectiveActions.back;
+  const textSupported = effectiveActions.unicodeText;
+  const canClaimOrOperate =
+    effectiveCanControl && !disconnected && !sensitiveRedacted && !deviceLocked;
+  const isUserControlling =
+    effectiveCanControl && effectiveOwner === "user" && snapshot.holdsLocalControlLease;
+  const isOtherDeviceControlling =
+    effectiveCanControl && effectiveOwner === "user" && !snapshot.holdsLocalControlLease;
+  const canOperateKeys = isUserControlling && !disconnected && !sensitiveRedacted && !deviceLocked;
+  const canCapture = Boolean(snapshot.frameUrl && onCapture && !sensitiveRedacted && !disconnected);
+  const lastFrameTimeText = formatLiveSurfaceTime(
+    snapshot.lastFrameAt ?? activeSurface.lastFrameAt,
+  );
   const geometry = snapshot.geometry ??
     activeSurface.geometry ?? { width: 1080, height: 2400, rotationDeg: 0 };
 
@@ -197,18 +234,20 @@ export function LiveSurfaceMirrorDialog({
           </button>
           {!readOnly && (
             <>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                data-testid="live-surface-key-home"
-                aria-label="홈"
-                title={isUserControlling ? "홈" : "넘겨받은 뒤 조작할 수 있어요"}
-                disabled={!canOperateKeys}
-                onClick={() => onKey("home")}
-              >
-                <Home className="size-4" />
-              </Button>
+              {homeSupported && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  data-testid="live-surface-key-home"
+                  aria-label="홈"
+                  title={isUserControlling ? "홈" : "넘겨받은 뒤 조작할 수 있어요"}
+                  disabled={!canOperateKeys}
+                  onClick={() => onKey("home")}
+                >
+                  <Home className="size-4" />
+                </Button>
+              )}
               {backSupported && (
                 <Button
                   type="button"
@@ -246,9 +285,11 @@ export function LiveSurfaceMirrorDialog({
                   <button
                     type="button"
                     data-testid="live-surface-capture"
-                    disabled={!snapshot.frameUrl || !onCapture}
+                    disabled={!canCapture}
                     onClick={() => {
-                      if (snapshot.frameUrl && onCapture) onCapture(snapshot.frameUrl);
+                      if (canCapture && snapshot.frameUrl && onCapture) {
+                        onCapture(snapshot.frameUrl);
+                      }
                       setMenuMode("none");
                     }}
                     className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)] disabled:opacity-50"
@@ -256,12 +297,13 @@ export function LiveSurfaceMirrorDialog({
                     <Camera className="size-4" />
                     <span>화면 캡처</span>
                   </button>
-                  {canClaimOrOperate && (
+                  {canClaimOrOperate && textSupported && (
                     <button
                       type="button"
                       data-testid="live-surface-text-toggle"
                       onClick={() => {
                         setTextBarOpen(true);
+                        setTextNotice(null);
                         setMenuMode("none");
                         if (!isUserControlling) onClaimControl();
                       }}
@@ -320,11 +362,11 @@ export function LiveSurfaceMirrorDialog({
             aria-label={`${activeSurface.displayName} 화면`}
             style={{ aspectRatio: `${geometry.width} / ${geometry.height}` }}
             onPointerDown={(e) => {
-              if (!isUserControlling || disconnected || sensitiveRedacted) return;
+              if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
               dragStartRef.current = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
             }}
             onPointerUp={(e) => {
-              if (!isUserControlling || disconnected || sensitiveRedacted) return;
+              if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
               const start = dragStartRef.current;
               dragStartRef.current = null;
               if (!start) return;
@@ -337,7 +379,7 @@ export function LiveSurfaceMirrorDialog({
               }
             }}
             onWheel={(e) => {
-              if (!isUserControlling || disconnected || sensitiveRedacted) return;
+              if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
               const point = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
               onScroll(point, e.deltaX, e.deltaY);
             }}
@@ -353,7 +395,7 @@ export function LiveSurfaceMirrorDialog({
                 <p className="font-medium text-[var(--fg)]">민감한 화면이 가려졌습니다</p>
                 <p>인증·결제 화면이 표시되는 동안 실시간 미러링이 일시 정지됩니다.</p>
               </div>
-            ) : snapshot.frameUrl ? (
+            ) : !disconnected && snapshot.frameUrl ? (
               <img
                 src={snapshot.frameUrl}
                 alt={`${activeSurface.displayName} live frame`}
@@ -378,47 +420,81 @@ export function LiveSurfaceMirrorDialog({
           </div>
         </div>
 
-        {textBarOpen && canClaimOrOperate && (
-          <form
-            data-testid="live-surface-text-bar"
-            className="flex items-center gap-2 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!isUserControlling || composing || !textValue.trim()) return;
-              onSendText(textValue, false);
-              setTextValue("");
-            }}
-          >
-            <Input
-              data-testid="live-surface-text-input"
-              value={textValue}
-              onCompositionStart={() => setComposing(true)}
-              onCompositionEnd={() => setComposing(false)}
-              onChange={(e) => setTextValue(e.target.value)}
-              placeholder={`${activeSurface.displayName}에 넣을 글`}
-              aria-label={`${activeSurface.displayName}에 넣을 글`}
-            />
-            <Button
-              type="submit"
-              size="sm"
-              data-testid="live-surface-text-send"
-              disabled={!isUserControlling || composing || !textValue.trim()}
+        {textBarOpen && canClaimOrOperate && textSupported && (
+          <div className="border-t border-[var(--line)] bg-[var(--card)] px-3 py-2">
+            <form
+              data-testid="live-surface-text-bar"
+              className="flex items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!isUserControlling || composing || !textValue.trim()) return;
+                const sentId = onSendText(textValue, false);
+                if (sentId) {
+                  setPendingTextInputId(sentId);
+                  setTextNotice("전송하는 중");
+                }
+              }}
             >
-              넣기
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label="글자 입력 닫기"
-              onClick={() => setTextBarOpen(false)}
-            >
-              <X className="size-4" />
-            </Button>
-          </form>
+              <Input
+                data-testid="live-surface-text-input"
+                value={textValue}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onChange={(e) => {
+                  setTextValue(e.target.value);
+                  if (textNotice) setTextNotice(null);
+                }}
+                placeholder={`${activeSurface.displayName}에 넣을 글`}
+                aria-label={`${activeSurface.displayName}에 넣을 글`}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="live-surface-text-send"
+                disabled={
+                  !isUserControlling ||
+                  composing ||
+                  !textValue.trim() ||
+                  pendingTextInputId !== null
+                }
+              >
+                넣기
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="글자 입력 닫기"
+                onClick={() => {
+                  setTextBarOpen(false);
+                  setTextNotice(null);
+                }}
+              >
+                <X className="size-4" />
+              </Button>
+            </form>
+            {textNotice && (
+              <p
+                data-testid="live-surface-text-status"
+                role="status"
+                className="mt-1 text-2xs text-[var(--fg2)]"
+              >
+                {textNotice}
+              </p>
+            )}
+          </div>
         )}
 
-        <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs">
+        <div className="flex flex-col gap-1 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs">
+          {snapshot.lastErrorMessage && (
+            <p
+              data-testid="live-surface-error-notice"
+              role="alert"
+              className="truncate text-2xs text-[var(--bad)]"
+            >
+              {snapshot.lastErrorMessage}
+            </p>
+          )}
           {disconnected ? (
             <div
               role="status"
@@ -439,6 +515,15 @@ export function LiveSurfaceMirrorDialog({
                 다시 연결
               </Button>
             </div>
+          ) : deviceLocked ? (
+            <div
+              role="status"
+              data-testid="live-surface-device-locked-notice"
+              className="flex items-center gap-1.5 text-[var(--fg2)]"
+            >
+              <ShieldAlert className="size-4 text-[var(--fg3)]" />
+              <span>기기가 잠겨 있어요 · 잠금을 푼 뒤 다룰 수 있어요</span>
+            </div>
           ) : !effectiveCanControl ? (
             <div
               role="status"
@@ -450,20 +535,32 @@ export function LiveSurfaceMirrorDialog({
             </div>
           ) : (
             <div className="flex w-full items-center justify-between gap-2 text-[var(--fg2)]">
-              <span data-testid="live-surface-control-owner">
+              <span data-testid="live-surface-control-owner" className="min-w-0 truncate">
                 {isUserControlling
                   ? "내가 다루는 중"
-                  : `${snapshot.controlOwnerLabel ?? activeSurface.controlOwnerLabel ?? "에이전트"}가 다루는 중`}
+                  : isOtherDeviceControlling
+                    ? "다른 기기에서 다루는 중"
+                    : `${snapshot.controlOwnerLabel ?? activeSurface.controlOwnerLabel ?? "에이전트"}가 다루는 중`}
               </span>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="live-surface-control-toggle"
-                onClick={() => (isUserControlling ? onReleaseControl() : onClaimControl())}
-              >
-                {isUserControlling ? "돌려주기" : "넘겨받기"}
-              </Button>
+              <div className="flex shrink-0 items-center gap-2">
+                {lastFrameTimeText && (
+                  <span
+                    data-testid="live-surface-last-frame-at"
+                    className="font-mono text-2xs text-[var(--fg3)]"
+                  >
+                    {lastFrameTimeText}
+                  </span>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="live-surface-control-toggle"
+                  onClick={() => (isUserControlling ? onReleaseControl() : onClaimControl())}
+                >
+                  {isUserControlling ? "돌려주기" : "넘겨받기"}
+                </Button>
+              </div>
             </div>
           )}
         </div>
@@ -475,15 +572,27 @@ export function LiveSurfaceMirrorDialog({
 function LiveSurfaceSessionBody({
   surfaces,
   viewOnly,
+  onRefreshSurfaces,
+  onTerminalSurface,
 }: {
   readonly surfaces: readonly LiveSurfaceSummary[];
   readonly viewOnly: boolean;
+  readonly onRefreshSurfaces: () => void;
+  readonly onTerminalSurface: (surfaceId: string) => void;
 }) {
   const connectionRef = useRef<LiveSurfaceConnection | null>(null);
   if (connectionRef.current === null) {
     connectionRef.current = new LiveSurfaceConnection();
   }
   const connection = connectionRef.current;
+  connection.setCallbacks({
+    onTerminalSurface: (surfaceId) => {
+      onTerminalSurface(surfaceId);
+    },
+    onVisibilityVisible: () => {
+      onRefreshSurfaces();
+    },
+  });
   const snapshot = useSyncExternalStore(
     connection.subscribe,
     connection.getSnapshot,
@@ -499,6 +608,7 @@ function LiveSurfaceSessionBody({
   const openSurface = (surfaceId: string) => {
     setSelectedSurfaceId(surfaceId);
     setOpen(true);
+    onRefreshSurfaces();
     void connection.open(surfaceId, "expanded");
   };
 
@@ -530,6 +640,7 @@ function LiveSurfaceSessionBody({
         onClose={() => {
           setOpen(false);
           connection.close();
+          onRefreshSurfaces();
         }}
         onSelectSurface={(surfaceId) => openSurface(surfaceId)}
         onClaimControl={() => {
@@ -550,10 +661,9 @@ function LiveSurfaceSessionBody({
         onKey={(key) => {
           connection.sendKey(key);
         }}
-        onSendText={(text, composing) => {
-          connection.sendText(text, composing);
-        }}
+        onSendText={(text, composing) => connection.sendText(text, composing)}
         onReconnect={() => {
+          onRefreshSurfaces();
           void connection.open(activeSurface.surfaceId, "expanded");
         }}
         onCapture={captureFrame}
@@ -569,6 +679,7 @@ export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: str
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const enabled = isLiveSurfaceCapabilityAvailable(capabilities, "live.surface");
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const queryClient = useQueryClient();
 
   const listQuery = useQuery({
     queryKey: liveSurfacesQueryKey(sessionId),
@@ -581,5 +692,27 @@ export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: str
   const surfaces = listQuery.data?.surfaces ?? [];
   if (surfaces.length === 0) return null;
 
-  return <LiveSurfaceSessionBody key={sessionId} surfaces={surfaces} viewOnly={viewOnly} />;
+  return (
+    <LiveSurfaceSessionBody
+      key={sessionId}
+      surfaces={surfaces}
+      viewOnly={viewOnly}
+      onRefreshSurfaces={() => {
+        void listQuery.refetch();
+      }}
+      onTerminalSurface={(surfaceId) => {
+        queryClient.setQueryData<LiveSurfaceListResponse>(
+          liveSurfacesQueryKey(sessionId),
+          (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  surfaces: prev.surfaces.filter((s) => s.surfaceId !== surfaceId),
+                }
+              : prev,
+        );
+        void listQuery.refetch();
+      }}
+    />
+  );
 }

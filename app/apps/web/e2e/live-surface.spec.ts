@@ -95,11 +95,32 @@ test("live-surface REST, ticket scope isolation, and mobile:readonly 403 enforce
     expect(roTicket.status()).toBe(200);
     expect((await roTicket.json()).canControl).toBe(false);
 
+    const secondControllerTicket = await page.request.post(
+      `${server.url}/api/live-surfaces/${encodeURIComponent(surface.surfaceId)}/ticket`,
+      { headers },
+    );
+    expect(secondControllerTicket.status()).toBe(200);
+    expect((await secondControllerTicket.json()).canControl).toBe(true);
+
     const delRes = await page.request.delete(
       `${server.url}/api/live-surfaces/${encodeURIComponent(surface.surfaceId)}`,
       { headers },
     );
     expect(delRes.status()).toBe(200);
+
+    await page.waitForTimeout(3000);
+    const afterCloseList = await page.request.get(
+      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
+      { headers },
+    );
+    expect(afterCloseList.status()).toBe(200);
+    expect((await afterCloseList.json()).surfaces).toEqual([]);
+
+    const staleTicket = await page.request.post(
+      `${server.url}/api/live-surfaces/${encodeURIComponent(surface.surfaceId)}/ticket`,
+      { headers },
+    );
+    expect(staleTicket.status()).toBe(404);
   } finally {
     await server.stop();
   }
