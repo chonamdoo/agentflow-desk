@@ -630,10 +630,29 @@ public struct SessionTurnDTO: Decodable, Sendable {
 public struct QueuedMessageDTO: Decodable, Sendable {
     public let id: String
     public let sessionId: String?
+    public let turnId: String?
     public let input: JsonValue?
     public let sender: String?
     public let createdAt: FlexibleTimestamp?
     public let editable: Bool?
+
+    public init(
+        id: String,
+        sessionId: String?,
+        turnId: String? = nil,
+        input: JsonValue?,
+        sender: String?,
+        createdAt: FlexibleTimestamp?,
+        editable: Bool?
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.turnId = turnId
+        self.input = input
+        self.sender = sender
+        self.createdAt = createdAt
+        self.editable = editable
+    }
 }
 
 public struct QueueMutationResponseDTO: Decodable, Sendable {
@@ -2308,6 +2327,16 @@ extension DtoMapper {
             text = ""
             attachmentCount = 0
         }
+        let cleanTurnId = dto.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTurnId: String?
+        if let cleanTurnId, !cleanTurnId.isEmpty {
+            resolvedTurnId = cleanTurnId
+        } else if dto.id.hasPrefix("turn-") {
+            let suffix = String(dto.id.dropFirst("turn-".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            resolvedTurnId = suffix.isEmpty ? nil : suffix
+        } else {
+            resolvedTurnId = nil
+        }
         return QueuedSessionMessage(
             id: dto.id,
             sessionId: dto.sessionId ?? fallbackSessionId,
@@ -2315,7 +2344,8 @@ extension DtoMapper {
             sender: dto.sender,
             createdAt: dto.createdAt?.date,
             editable: dto.editable,
-            attachmentCount: attachmentCount
+            attachmentCount: attachmentCount,
+            turnId: resolvedTurnId
         )
     }
 

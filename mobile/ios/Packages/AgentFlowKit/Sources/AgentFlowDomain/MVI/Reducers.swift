@@ -2030,6 +2030,16 @@ public struct OrchestratorState: Sendable, Equatable {
     public var showsThinkingIndicator: Bool {
         isSending || isAwaitingReply || isActiveTurn
     }
+
+    public static func latestChoiceMessageId(in messages: [OrchestratorMessage]) -> String? {
+        guard let offset = messages.lastIndex(where: { $0.role == .orchestrator && $0.turnState.isSent }) else {
+            return nil
+        }
+        guard !messages[(offset + 1)...].contains(where: { $0.role == .user && $0.turnState.isSent }) else {
+            return nil
+        }
+        return messages[offset].id
+    }
 }
 
 public enum OrchestratorIntent: Sendable, Equatable {
@@ -2149,7 +2159,9 @@ public struct OrchestratorReducer: MviReducer {
                     attachments: message.attachments,
                     timestamp: message.createdAt ?? Date.distantPast,
                     isError: message.isError,
-                    genuiBlocksJson: message.genuiBlocksJson
+                    genuiBlocksJson: message.genuiBlocksJson,
+                    turnState: message.turnState,
+                    hasAttachments: message.hasAttachments
                 )
             }
             next.persistedMessages = persisted

@@ -1204,14 +1204,38 @@ public struct ProjectSessionView: View {
         }
     }
 
+    static func visibleQueuedMessages(
+        queuedMessages: [QueuedSessionMessage],
+        messages: [ProjectSessionMessage]
+    ) -> [QueuedSessionMessage] {
+        let renderedQueuedTurnIds = Set(
+            messages.compactMap { message -> String? in
+                guard message.role == .user, message.turnState == .queued else { return nil }
+                let clean = message.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (clean?.isEmpty == false) ? clean : nil
+            }
+        )
+        guard !renderedQueuedTurnIds.isEmpty else { return queuedMessages }
+        return queuedMessages.filter { queued in
+            if let resolvedTurnId = queued.resolvedTurnId, renderedQueuedTurnIds.contains(resolvedTurnId) {
+                return false
+            }
+            return !renderedQueuedTurnIds.contains(queued.id)
+        }
+    }
+
     @ViewBuilder
     private func queuedMessagesSection(
         state: ProjectSessionState,
         disconnected: Bool,
         palette: AgentFlowPalette
     ) -> some View {
-        if let latest = state.queuedMessages.last {
-            let earlier = Array(state.queuedMessages.dropLast())
+        let visibleQueued = Self.visibleQueuedMessages(
+            queuedMessages: state.queuedMessages,
+            messages: state.messages
+        )
+        if let latest = visibleQueued.last {
+            let earlier = Array(visibleQueued.dropLast())
             let isHeld = state.heldQueuedMessageIds.contains(latest.id)
             let isBusy = state.queueActionMessageId != nil
             let canAct = canCompose && !disconnected && !state.accessState.isUnavailable && !isBusy

@@ -1268,4 +1268,171 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertFalse(failed.showsThinkingIndicator)
         XCTAssertEqual(failed.errorMessage, "서버 오류")
     }
+
+    @MainActor
+    func testOrchestratorReducerAndBriefingViewPreserveTurnStateAndUseSentMessagesForChoices() throws {
+        let reducer = OrchestratorReducer()
+        let genuiJson = #"""
+        [{"blockId":"home-choice-sent","fenceIndex":0,"block":{"kind":"choice_list","title":"진행 방향","options":[{"id":"opt-1","title":"첫째 안"},{"id":"opt-2","title":"둘째 안"}]}}]
+        """#
+        let loadStart = reducer.reduce(state: OrchestratorState(), intent: .load).state
+        let detail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-turn-state", projectId: "", title: "홈", status: "idle"),
+            messages: [
+                ProjectSessionMessage(
+                    id: "m-assistant-sent",
+                    turnId: "t-1",
+                    role: .assistant,
+                    content: "골라 주세요.\n```a2ui\n{}\n```",
+                    genuiBlocksJson: genuiJson,
+                    turnState: .sent
+                ),
+                ProjectSessionMessage(
+                    id: "m-user-cancelled",
+                    turnId: "t-2",
+                    role: .user,
+                    content: "취소한 홈 질문\n\n첨부 파일: spec.png",
+                    rawText: "취소한 홈 질문",
+                    turnState: .cancelled,
+                    hasAttachments: true
+                ),
+                ProjectSessionMessage(
+                    id: "m-assistant-cancelled",
+                    turnId: "t-2",
+                    role: .assistant,
+                    content: "취소된 부분 답변",
+                    turnState: .cancelled
+                ),
+                ProjectSessionMessage(
+                    id: "m-user-queued",
+                    turnId: "t-3",
+                    role: .user,
+                    content: "줄 선 홈 질문",
+                    rawText: "줄 선 홈 질문",
+                    turnState: .queued,
+                    hasAttachments: false
+                )
+            ]
+        )
+        let loaded = reducer.reduce(
+            state: loadStart,
+            intent: .sessionLoaded(detail, generation: loadStart.loadGeneration)
+        ).state
+
+        XCTAssertEqual(loaded.messages.map(\.turnState), [.sent, .cancelled, .cancelled, .queued])
+        XCTAssertEqual(loaded.messages[1].hasAttachments, true)
+        XCTAssertEqual(loaded.messages[1].restorableUnsentText, "취소한 홈 질문")
+        XCTAssertEqual(loaded.messages[3].hasAttachments, false)
+        XCTAssertEqual(loaded.messages[3].restorableUnsentText, "줄 선 홈 질문")
+
+        XCTAssertEqual(OrchestratorState.latestChoiceMessageId(in: loaded.messages), "m-assistant-sent")
+        let withSentFollowup = loaded.messages + [
+            OrchestratorMessage(
+                id: "m-user-sent",
+                turnId: "t-4",
+                role: .user,
+                text: "실제 보낸 말",
+                timestamp: Date(),
+                turnState: .sent
+            )
+        ]
+        XCTAssertNil(OrchestratorState.latestChoiceMessageId(in: withSentFollowup))
+
+        XCTAssertEqual(
+            BriefingView.turnStateCaption(for: loaded.messages[1], isSessionActive: false),
+            "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+        )
+        XCTAssertEqual(
+            BriefingView.turnStateCaption(for: loaded.messages[3], isSessionActive: true),
+            "답변이 끝나면 이어서 볼게요"
+        )
+        XCTAssertEqual(
+            BriefingView.turnStateCaption(for: loaded.messages[3], isSessionActive: false),
+            "아직 보내지 않았어요"
+        )
+        XCTAssertFalse(
+            BriefingView.canRestoreUnsent(canEditWorkspace: false, isConnected: true, estopActive: false)
+        )
+        XCTAssertTrue(
+            BriefingView.canRestoreUnsent(canEditWorkspace: true, isConnected: true, estopActive: false)
+        )
+
+        #if os(macOS)
+        let stdProfile = RemoteHostProfile(
+            id: "https://home-std.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://home-std.tail.ts.net")),
+            scope: .standard
+        )
+        let stdConnection = ConnectionStore(
+            initialState: ConnectionState(
+                profiles: [stdProfile],
+                activeProfileId: stdProfile.id
+            ),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        var stdInitial = loaded
+        stdInitial.composerText = "기존 홈 초안"
+        var sentPrompts = 0
+        let stdOrchestrator = OrchestratorStore(
+            initialState: stdInitial,
+            reducer: OrchestratorReducer()
+        ) { effect, _ in
+            if case .sendPrompt = effect { sentPrompts += 1 }
+        }
+        let boardStore = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let stdScreen = HostedScreen(
+            BriefingView(
+                board: boardStore,
+                orchestrator: stdOrchestrator,
+                connection: stdConnection,
+                unreadCount: 0,
+                qaPendingCount: 0,
+                estopActive: false
+            ),
+            width: 390,
+            height: 1600
+        )
+        defer { stdScreen.close() }
+        XCTAssertTrue(stdScreen.shows("보내지 않은 말이에요. 첨부는 다시 골라 주세요."))
+        XCTAssertTrue(stdScreen.shows("아직 보내지 않았어요"))
+        XCTAssertNotNil(stdScreen.element("home-msg-restore-button"))
+        XCTAssertTrue(stdScreen.press("home-msg-restore-button"))
+        XCTAssertEqual(stdOrchestrator.state.composerText, "기존 홈 초안\n취소한 홈 질문")
+        XCTAssertEqual(sentPrompts, 0)
+
+        let roProfile = RemoteHostProfile(
+            id: "https://home-ro.tail.ts.net",
+            label: "Desk RO",
+            baseURL: try XCTUnwrap(URL(string: "https://home-ro.tail.ts.net")),
+            scope: .readonly
+        )
+        let roConnection = ConnectionStore(
+            initialState: ConnectionState(
+                profiles: [roProfile],
+                activeProfileId: roProfile.id
+            ),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        let roOrchestrator = OrchestratorStore(
+            initialState: loaded,
+            reducer: OrchestratorReducer()
+        ) { _, _ in }
+        let roScreen = HostedScreen(
+            BriefingView(
+                board: boardStore,
+                orchestrator: roOrchestrator,
+                connection: roConnection,
+                unreadCount: 0,
+                qaPendingCount: 0,
+                estopActive: false
+            ),
+            width: 390,
+            height: 1600
+        )
+        defer { roScreen.close() }
+        XCTAssertTrue(roScreen.shows("보내지 않은 말이에요. 첨부는 다시 골라 주세요."))
+        XCTAssertNil(roScreen.element("home-msg-restore-button"))
+        #endif
+    }
 }

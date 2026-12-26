@@ -75,7 +75,7 @@ final class SessionQueuedCancelledRealServerTests: XCTestCase {
         baseURL: URL,
         serverToken: String,
         scope: MobileScope
-    ) async throws -> (RemoteProfileStore, RemoteHostProfile, LiveAgentFlowRepository) {
+    ) async throws -> (RemoteProfileStore, RemoteHostProfile, LiveAgentFlowRepository, String) {
         let (pairStatus, pairBody) = try await Self.requestJSON(
             method: "POST",
             url: baseURL.appendingPathComponent("/api/network/mobile-pair"),
@@ -106,7 +106,7 @@ final class SessionQueuedCancelledRealServerTests: XCTestCase {
             profileStore: profiles,
             signer: RealServerStubSigner()
         )
-        return (profiles, profile, repository)
+        return (profiles, profile, repository, token)
     }
 
     func testRealServerQueuedTransitionsToSentAndInterruptMapsCancelledWithReadonlyGuard() async throws {
@@ -132,13 +132,13 @@ final class SessionQueuedCancelledRealServerTests: XCTestCase {
             )
             XCTAssertLessThan(setupStatus, 300)
 
-            let (stdProfiles, stdProfile, stdRepo) = try await pairPhone(
+            let (stdProfiles, stdProfile, stdRepo, _) = try await pairPhone(
                 baseURL: server.baseURL,
                 serverToken: server.token,
                 scope: .standard
             )
             cleanupProfiles.append((stdProfiles, stdProfile.id))
-            let (roProfiles, roProfile, roRepo) = try await pairPhone(
+            let (roProfiles, roProfile, roRepo, roToken) = try await pairPhone(
                 baseURL: server.baseURL,
                 serverToken: server.token,
                 scope: .readonly
@@ -320,6 +320,24 @@ final class SessionQueuedCancelledRealServerTests: XCTestCase {
                     session: afterInterruptRo.session
                 )
             )
+            let (roSendStatus, roSendBody) = try await Self.requestJSON(
+                method: "POST",
+                url: server.baseURL.appendingPathComponent("/api/sessions/\(sessionId2)/messages"),
+                token: roToken,
+                body: ["input": ["text": "서버에서 직접 차단돼야 함"]]
+            )
+            XCTAssertEqual(roSendStatus, 403)
+            XCTAssertEqual((roSendBody["error"] as? [String: Any])?["code"] as? String, "forbidden")
+
+            let (roInterruptStatus, roInterruptBody) = try await Self.requestJSON(
+                method: "POST",
+                url: server.baseURL.appendingPathComponent("/api/sessions/\(sessionId2)/interrupt"),
+                token: roToken,
+                body: [:]
+            )
+            XCTAssertEqual(roInterruptStatus, 403)
+            XCTAssertEqual((roInterruptBody["error"] as? [String: Any])?["code"] as? String, "forbidden")
+
             await assertRefused("readonly 전송 거절") {
                 _ = try await roRepo.sendSessionMessage(sessionId: sessionId2, text: "차단돼야 함")
             }

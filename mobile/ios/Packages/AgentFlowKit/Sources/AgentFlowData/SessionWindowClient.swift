@@ -24,6 +24,7 @@ package struct SessionWindow: Sendable {
 
 private struct SessionWindowDTO: Decodable {
     struct Focused: Decodable {
+        let turns: [SessionTurnDTO]?
         let items: [SessionItemDTO]?
     }
 
@@ -61,11 +62,12 @@ extension WorkspaceClient {
                 .keepingGenuiSources(stored?.focusedSources ?? [])
                 .items ?? []
             let items = older + (latest.items ?? [])
+            let mergedTurns = (extra.focused?.turns ?? []) + (latest.turns ?? [])
             let detail = DtoMapper.mapSessionDetail(
                 SessionDetailResponseDTO(
                     session: latest.session,
                     items: items,
-                    turns: latest.turns,
+                    turns: mergedTurns,
                     queuedMessages: latest.queuedMessages
                 ),
                 fallbackSessionId: sessionId

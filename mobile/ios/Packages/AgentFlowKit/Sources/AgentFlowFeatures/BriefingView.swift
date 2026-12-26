@@ -602,12 +602,45 @@ public struct BriefingView: View {
         .frame(maxWidth: .infinity, minHeight: minHeight, alignment: orchestratorState.selectedProjectId == nil ? .center : .topLeading)
     }
 
+    static func turnStateCaption(
+        for message: OrchestratorMessage,
+        isSessionActive: Bool
+    ) -> String? {
+        guard message.role == .user else { return nil }
+        switch message.turnState {
+        case .sent:
+            return nil
+        case .queued:
+            return isSessionActive ? "답변이 끝나면 이어서 볼게요" : "아직 보내지 않았어요"
+        case .cancelled:
+            return message.hasAttachments
+                ? "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+                : "보내지 않은 말이에요."
+        }
+    }
+
+    static func canRestoreUnsent(
+        canEditWorkspace: Bool,
+        isConnected: Bool,
+        estopActive: Bool
+    ) -> Bool {
+        canEditWorkspace && isConnected && !estopActive
+    }
+
     private func conversationCanvas(
         boardState: BoardState,
         orchestratorState: OrchestratorState,
         isConnected: Bool
     ) -> some View {
-        let lastAssistantOffset = orchestratorState.messages.lastIndex { $0.role == .orchestrator }
+        let latestChoiceId = OrchestratorState.latestChoiceMessageId(in: orchestratorState.messages)
+        let regularMessages = orchestratorState.messages.filter { !($0.role == .user && $0.turnState == .queued) }
+        let queuedUserMessages = orchestratorState.messages.filter { $0.role == .user && $0.turnState == .queued }
+        let isSessionActive = orchestratorState.isActiveTurn || orchestratorState.isSending || orchestratorState.isAwaitingReply
+        let allowRestoreUnsent = Self.canRestoreUnsent(
+            canEditWorkspace: connection.state.canEditWorkspace,
+            isConnected: isConnected,
+            estopActive: estopActive
+        )
         let choiceBlocked = !canSubmit || orchestratorState.isSending || orchestratorState.showsThinkingIndicator
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
@@ -630,14 +663,25 @@ public struct BriefingView: View {
                 )
             }
 
-            ForEach(Array(orchestratorState.messages.enumerated()), id: \.element.id) { offset, message in
-                let isLatestAssistant = offset == lastAssistantOffset
-                    && !orchestratorState.messages[(offset + 1)...].contains { $0.role == .user }
+            ForEach(regularMessages) { message in
+                let isLatestAssistant = message.id == latestChoiceId
                 Group {
                     if message.isError {
                         RefusalNoticeBanner(title: "실행 오류", detail: message.text)
                     } else if message.role == .user {
-                        HomeUserBubble(text: message.text)
+                        HomeUserBubble(
+                            text: message.text,
+                            turnState: message.turnState,
+                            caption: Self.turnStateCaption(for: message, isSessionActive: isSessionActive),
+                            restorableUnsentText: allowRestoreUnsent ? message.restorableUnsentText : nil,
+                            onRestoreUnsent: allowRestoreUnsent ? { restoreText in
+                                let nextDraft = SessionUnsentDraftPolicy.appendUnsentText(
+                                    restoreText,
+                                    to: orchestrator.state.composerText
+                                )
+                                orchestrator.send(.updateComposer(nextDraft))
+                            } : nil
+                        )
                     } else {
                         HomeAssistantProse(
                             text: message.text,
@@ -659,6 +703,15 @@ public struct BriefingView: View {
             if orchestratorState.showsThinkingIndicator {
                 HomeAssistantThinkingRow()
                     .id("home-thinking-row")
+            }
+
+            ForEach(queuedUserMessages) { message in
+                HomeUserBubble(
+                    text: message.text,
+                    turnState: message.turnState,
+                    caption: Self.turnStateCaption(for: message, isSessionActive: isSessionActive)
+                )
+                .id(message.id)
             }
 
             if let error = orchestratorState.errorMessage {

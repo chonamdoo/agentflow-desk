@@ -464,4 +464,103 @@ final class SessionQueuedCancelledTests: XCTestCase {
         XCTAssertNil(roScreen.element("session-msg-restore-button"))
         #endif
     }
+
+    @MainActor
+    func testQueuedMessagesDeduplicateRenderedQueuedTurnIdsAndKeepUnrenderedEntries() throws {
+        let json = #"""
+        {
+          "session": { "id": "s-dedup", "projectId": "p-1", "title": "중복", "status": "running", "role": "agent" },
+          "turns": [
+            { "id": "t-done", "status": "completed", "kind": "messages" },
+            { "id": "t-q1", "status": "queued", "kind": "messages" }
+          ],
+          "items": [
+            { "turnId": "t-done", "position": 1, "item": { "id": "m-a", "kind": "assistant_message", "text": "진행 답변" } },
+            { "turnId": "t-q1", "position": 2, "item": { "id": "m-q1", "kind": "user_message", "input": { "text": "중복 방지 대기 말" } } }
+          ],
+          "queuedMessages": [
+            { "id": "turn-t-q1", "sessionId": "s-dedup", "input": { "text": "중복 방지 대기 말" }, "sender": "user" },
+            { "id": "qm-only", "sessionId": "s-dedup", "input": { "text": "별도 대기열 항목" }, "sender": "user" }
+          ]
+        }
+        """#
+        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(json.utf8))
+        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s-dedup")
+
+        XCTAssertEqual(detail.queuedMessages.map(\.id), ["turn-t-q1", "qm-only"])
+        XCTAssertEqual(detail.queuedMessages.first?.resolvedTurnId, "t-q1")
+        XCTAssertNil(detail.queuedMessages.last?.resolvedTurnId)
+
+        let visibleBoth = ProjectSessionView.visibleQueuedMessages(
+            queuedMessages: detail.queuedMessages,
+            messages: detail.messages
+        )
+        XCTAssertEqual(visibleBoth.map(\.id), ["qm-only"])
+
+        let visibleOnlyDuplicate = ProjectSessionView.visibleQueuedMessages(
+            queuedMessages: [try XCTUnwrap(detail.queuedMessages.first)],
+            messages: detail.messages
+        )
+        XCTAssertTrue(visibleOnlyDuplicate.isEmpty)
+
+        #if os(macOS)
+        let runningSession = detail.session
+        var duplicateOnlyState = ProjectSessionState(
+            sessionId: "s-dedup",
+            projectName: "P",
+            session: runningSession,
+            messages: detail.messages
+        )
+        duplicateOnlyState.queuedMessages = [try XCTUnwrap(detail.queuedMessages.first)]
+        let duplicateOnlyStore = ProjectSessionStore(
+            initialState: duplicateOnlyState,
+            reducer: ProjectSessionReducer()
+        ) { _, _ in }
+        let duplicateOnlyScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-dedup",
+                projectName: "P",
+                initialTitle: "중복",
+                store: duplicateOnlyStore,
+                cachedSession: runningSession,
+                sessionScope: .standard
+            ),
+            width: 390,
+            height: 1200
+        )
+        defer { duplicateOnlyScreen.close() }
+        XCTAssertTrue(duplicateOnlyScreen.shows("중복 방지 대기 말"))
+        XCTAssertTrue(duplicateOnlyScreen.shows("답변이 끝나면 이어서 볼게요"))
+        XCTAssertNil(duplicateOnlyScreen.element("session-queued-message-bubble"))
+
+        var mixedState = ProjectSessionState(
+            sessionId: "s-dedup",
+            projectName: "P",
+            session: runningSession,
+            messages: detail.messages
+        )
+        mixedState.queuedMessages = detail.queuedMessages
+        let mixedStore = ProjectSessionStore(
+            initialState: mixedState,
+            reducer: ProjectSessionReducer()
+        ) { _, _ in }
+        let mixedScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-dedup",
+                projectName: "P",
+                initialTitle: "중복",
+                store: mixedStore,
+                cachedSession: runningSession,
+                sessionScope: .standard
+            ),
+            width: 390,
+            height: 1200
+        )
+        defer { mixedScreen.close() }
+        XCTAssertTrue(mixedScreen.shows("중복 방지 대기 말"))
+        XCTAssertTrue(mixedScreen.shows("별도 대기열 항목"))
+        XCTAssertNotNil(mixedScreen.element("session-queued-message-bubble"))
+        XCTAssertNil(mixedScreen.element("session-queue-earlier-toggle"))
+        #endif
+    }
 }
