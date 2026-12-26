@@ -341,7 +341,7 @@ class ContinuedConversationTest {
         assertEquals(listOf("s2" to "책방"), opened)
 
         conversation.open("s2")
-        compose.onNodeWithText("대화를 불러오지 못했습니다").assertIsDisplayed()
+        compose.onNodeWithText("대화를 불러오지 못했어요").assertIsDisplayed()
         card().assertDoesNotExist()
 
         conversation.open("s1")
