@@ -88,6 +88,7 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .environment(
             \.projectWorkspaceContext,
             ProjectWorkspaceContext(
