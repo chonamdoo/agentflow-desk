@@ -231,4 +231,53 @@ test.describe("Studio tools real server E2E", () => {
     expect(verifyFail.status()).toBe(422);
     await expect(page.getByTestId("studio-backup-verify-invalid")).toBeVisible();
   });
+
+  test("resolves Nara SSOT tokens without overflow across light/dark and 320/1280px", async ({
+    page,
+  }) => {
+    await openAppAndNavigateToStudios(page, server);
+    const outDir = process.env.AF_CAPTURE_DIR;
+    for (const theme of ["light", "dark"] as const) {
+      await page.evaluate(async (nextTheme) => {
+        await fetch("/api/settings", {
+          method: "PATCH",
+          credentials: "include",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ appearance: { theme: nextTheme, language: "ko" } }),
+        });
+      }, theme);
+      await page.reload();
+      await expect(page.getByTestId("studio-hub")).toBeVisible();
+      await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+      const tokens = await page.evaluate(() => {
+        const s = getComputedStyle(document.documentElement);
+        return {
+          hl: s.getPropertyValue("--hl").trim(),
+          hl2: s.getPropertyValue("--hl-2").trim(),
+          sealed: s.getPropertyValue("--sealed").trim(),
+          lift1: s.getPropertyValue("--lift-1").trim(),
+          lift2: s.getPropertyValue("--lift-2").trim(),
+          lift3: s.getPropertyValue("--lift-3").trim(),
+        };
+      });
+      for (const [k, v] of Object.entries(tokens)) {
+        expect(v, `${theme} token --${k}`).not.toBe("");
+      }
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await expect(page.getByTestId("studio-hub")).toBeVisible();
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${theme} ${width}px overflow`).toBeLessThanOrEqual(1);
+        if (outDir) {
+          await page.screenshot({
+            path: `${outDir}/studios-${theme}-${width}.png`,
+            fullPage: false,
+            animations: "disabled",
+          });
+        }
+      }
+    }
+  });
 });

@@ -316,7 +316,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
               aria-label="Show the PM chat"
               data-testid="factory-view-chat-show"
             >
-              <Bot className="size-4 text-[var(--sealed,oklch(0.720_0.170_278))]" aria-hidden />
+              <Bot className="size-4 text-[var(--sealed)]" aria-hidden />
               <span className="[writing-mode:vertical-rl]">PM chat</span>
             </button>
           )}
