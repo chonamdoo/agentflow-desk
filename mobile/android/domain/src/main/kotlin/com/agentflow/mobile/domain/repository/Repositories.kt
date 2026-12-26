@@ -225,6 +225,11 @@ interface UsageRepository {
         target: ComposerDirectoryTarget,
         skills: Boolean,
     ): Result<List<String>>
+    fun cachedComposerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): List<String>? = null
     suspend fun load(): Result<UsageSnapshot>
 }
 
@@ -330,6 +335,20 @@ interface ProjectSessionRepository {
         excludeMemoryIds: List<String>,
         clientMessageId: String?,
     ): Result<String>
+    suspend fun deliverMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
+    ): Result<SentMessage> =
+        if (quoteRefs.isEmpty() && excludeMemoryIds.isEmpty() && clientMessageId == null) {
+            sendMessage(sessionId, text, selection, attachments)
+        } else {
+            sendMessage(sessionId, text, selection, attachments, quoteRefs, excludeMemoryIds, clientMessageId)
+        }.map { SentMessage(it, null) }
     suspend fun interruptSession(sessionId: String): Result<String>
     suspend fun sendQueuedMessageNow(sessionId: String, messageId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("대기 말 즉시 전송이 지원되지 않습니다"))

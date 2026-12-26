@@ -73,7 +73,12 @@ impl Factory {
                     "name": "Demo",
                     "path": repo,
                     "kind": "github",
-                    "github": { "owner": "acme", "repo": "demo" }
+                    "github": {
+                        "owner": "acme",
+                        "repo": "demo",
+                        "remoteUrl": "https://github.com/acme/demo.git",
+                        "defaultBranch": "main"
+                    }
                 }),
             )
             .await;

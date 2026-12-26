@@ -294,13 +294,26 @@ public struct ApprovalDetailView: View {
                 ResultButton(title: denied ? "거절" : "승인", phase: .awaitingSnapshot) {}
             } else {
                 if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
-                    RefusalNoticeBanner(
-                        title: "요청이 처리되지 않았습니다",
-                        detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
-                    )
+                    if code == "remote_unreachable" {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "clock",
+                            title: "결과를 확인하고 있어요",
+                            detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+                        )
+                    } else {
+                        RefusalNoticeBanner(
+                            title: "요청이 처리되지 않았습니다",
+                            detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+                        )
+                    }
                 }
+                let buttonPhase: ResultButtonPhase = {
+                    if case .refused("remote_unreachable") = phase { return .idle }
+                    return phase
+                }()
                 ForEach([ApprovalResolution.approve, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
-                    button(resolution, approval: approval, phase: phase, palette: palette)
+                    button(resolution, approval: approval, phase: buttonPhase, palette: palette)
                 }
             }
         }
@@ -330,7 +343,8 @@ public struct ApprovalDetailView: View {
                     }
                 }
             )
-            .disabled(sendGateBlocked || approveBlocked)
+            .disabled(sendGateBlocked || approveBlocked || approval.needsRunScreen)
+            .accessibilityIdentifier("approve-once")
         case .deny:
             Button {
                 presentDenial(approval)
@@ -339,8 +353,13 @@ public struct ApprovalDetailView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive))
+            .disabled(isWorking(phase) || readonlyBlocked || approval.runAction != nil || approval.needsRunScreen || (approval.sessionTool == nil && estopActive))
             .accessibilityIdentifier("deny-open")
+            if approval.runAction != nil || approval.needsRunScreen {
+                Text(approval.needsRunScreen ? UserFacingCopy.runApprovalNeedsRunScreen : UserFacingCopy.runApprovalHasNoReject)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
         }
     }
 
