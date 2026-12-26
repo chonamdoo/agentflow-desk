@@ -563,6 +563,7 @@ impl ServerState {
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
+                    crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
